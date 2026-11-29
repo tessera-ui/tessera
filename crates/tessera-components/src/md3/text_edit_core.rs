@@ -2837,6 +2837,11 @@ impl TextEditorController {
         self.selection().ordered_range()
     }
 
+    /// Returns whether the editor currently owns keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.focus_handler.is_focused()
+    }
+
     /// Replaces the current selection with `text` and places the cursor after
     /// the inserted text. The caller owns change notification and validation.
     pub fn insert_text(&mut self, text: &str) {
