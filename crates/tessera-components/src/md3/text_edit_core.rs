@@ -258,6 +258,14 @@ fn previous_word_boundary(text: &str, offset: usize) -> usize {
     boundaries[index]
 }
 
+fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 fn word_range_at_offset(text: &str, offset: usize) -> Option<Range<usize>> {
     let boundaries = char_boundary_offsets(text);
     let characters: Vec<char> = text.chars().collect();
@@ -2824,6 +2832,40 @@ impl TextEditorController {
         self.edit_state.text()
     }
 
+    /// Returns the current selection as UTF-8 byte offsets into [`Self::text`].
+    pub fn selection_range(&self) -> Range<usize> {
+        self.selection().ordered_range()
+    }
+
+    /// Returns whether the editor currently owns keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.focus_handler.is_focused()
+    }
+
+    /// Replaces the current selection with `text` and places the cursor after
+    /// the inserted text. The caller owns change notification and validation.
+    pub fn insert_text(&mut self, text: &str) {
+        let range = self.selection().ordered_range();
+        let current = self.text();
+        let start = clamp_to_char_boundary(&current, range.start);
+        let end = clamp_to_char_boundary(&current, range.end.max(start));
+        let mut next = String::with_capacity(current.len() + text.len());
+        next.push_str(&current[..start]);
+        next.push_str(text);
+        next.push_str(&current[end..]);
+        let cursor = start + text.len();
+        self.set_text_and_selection(&next, TextSelection::collapsed(cursor));
+    }
+
+    /// Appends `text` to the end of the current content and places the cursor
+    /// after the appended text. The caller owns change notification.
+    pub fn append_text(&mut self, text: &str) {
+        let mut next = self.text();
+        next.push_str(text);
+        let cursor = next.len();
+        self.set_text_and_selection(&next, TextSelection::collapsed(cursor));
+    }
+
     pub(crate) fn cursor_offset(&self) -> usize {
         self.edit_state.cursor_offset()
     }
@@ -3905,6 +3947,36 @@ mod tests {
                 controller.with(|c| c.current_text_data().unwrap().measure_info().size[0])
                     > initial_width
             );
+        }
+
+        #[test]
+        fn insert_and_append_text_follow_the_current_selection() {
+            use super::super::TextSelection;
+
+            let probe = Probe::default();
+            let mut session = UiTest::new()
+                .content(|| editor_fixture(probe.clone()))
+                .viewport(400, 100);
+            session.frame();
+            session.frames(3);
+            let controller = probe.controller.get().expect("editor controller");
+            controller.with_mut(|controller| {
+                controller
+                    .set_text_and_selection("hello world", TextSelection { start: 6, end: 11 });
+                controller.insert_text("there");
+                assert_eq!(controller.text(), "hello there");
+                assert_eq!(controller.selection_range(), 11..11);
+
+                controller.append_text("{{request}}");
+                let end = controller.text().len();
+                assert_eq!(controller.text(), "hello there{{request}}");
+                assert_eq!(controller.selection_range(), end..end);
+
+                controller.set_text_and_selection("abc", TextSelection::collapsed(1));
+                controller.insert_text("X");
+                assert_eq!(controller.text(), "aXbc");
+                assert_eq!(controller.selection_range(), 2..2);
+            });
         }
     }
 
