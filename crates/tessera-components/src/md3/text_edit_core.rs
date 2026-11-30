@@ -450,6 +450,7 @@ struct VerticalScrollLayout {
 struct TextLayoutSnapshot {
     text_cache_key: Option<TextLayoutCacheKey>,
     geometry_cache_key: Option<TextLayoutCacheKey>,
+    includes_scrollbar_metrics: bool,
     text_data: Option<TextData>,
     buffer: Option<glyphon::Buffer>,
     transformed_text: Option<TransformedText>,
@@ -1249,6 +1250,7 @@ impl TextLayoutState {
         computed_data: ComputedData,
     ) {
         self.snapshot.geometry_cache_key = Some(cache_key);
+        self.snapshot.includes_scrollbar_metrics = false;
         self.snapshot.selection_rects = selection_rects;
         self.snapshot.composition_rects = composition_rects;
         self.snapshot.cursor_rect = cursor_rect;
@@ -3574,10 +3576,14 @@ impl tessera_ui::LayoutPolicy for TextEditLayout {
             });
             return Ok(result.with_size(size));
         }
-        if !self.show_scrollbar
-            && let Some((_, _, _, computed_data)) =
-                self.controller.with(|c| c.cached_layout(&text_constraint))
-        {
+        // A cache hit must not write to the controller: publishing the write
+        // would invalidate both the editor and the scrollbar during this frame.
+        if let Some((_, _, _, computed_data)) = self.controller.with(|c| {
+            if self.show_scrollbar && !c.layout_state.snapshot.includes_scrollbar_metrics {
+                return None;
+            }
+            c.cached_layout(&text_constraint)
+        }) {
             return Ok(result.with_size(computed_data));
         }
 
@@ -3625,6 +3631,7 @@ impl tessera_ui::LayoutPolicy for TextEditLayout {
                 ime_rect,
                 computed_data,
             );
+            c.layout_state.snapshot.includes_scrollbar_metrics = self.show_scrollbar;
         });
 
         Ok(result.with_size(computed_data))
