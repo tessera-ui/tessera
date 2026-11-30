@@ -797,55 +797,20 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
     let mut nodes: HashMap<String, ComponentRecordBuilder> = HashMap::new();
 
     for node in frame_meta.nodes {
-        let id = node.node_id.clone();
-        let parent = node.parent.clone();
-        let node_fn_name = mangle_component_fn_name_opt(node.fn_name.as_deref());
-        let entry = nodes
-            .entry(id.clone())
-            .or_insert_with(|| ComponentRecordBuilder {
-                id: id.clone(),
-                parent: parent.clone(),
-                fn_name: node_fn_name.clone(),
+        nodes.insert(
+            node.node_id.clone(),
+            ComponentRecordBuilder {
+                id: node.node_id,
+                parent: node.parent,
+                fn_name: mangle_component_fn_name_opt(node.fn_name.as_deref()),
                 abs_pos: node.abs_pos.map(|(x, y)| Pos { x, y }),
                 size: node.size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: node.layout_cache_hit,
                 phases: PhaseDurations::default(),
                 self_phases: PhaseDurations::default(),
                 children: Vec::new(),
-            });
-
-        if entry.fn_name.is_none() {
-            entry.fn_name = node_fn_name.clone();
-        }
-        if entry.abs_pos.is_none() {
-            entry.abs_pos = node.abs_pos.map(|(x, y)| Pos { x, y });
-        }
-        if entry.size.is_none() {
-            entry.size = node.size.map(|(w, h)| Size { w, h });
-        }
-        if entry.layout_cache_hit.is_none() {
-            entry.layout_cache_hit = node.layout_cache_hit;
-        }
-
-        if let Some(parent_id) = parent {
-            let parent_entry =
-                nodes
-                    .entry(parent_id.clone())
-                    .or_insert_with(|| ComponentRecordBuilder {
-                        id: parent_id.clone(),
-                        parent: None,
-                        fn_name: None,
-                        abs_pos: None,
-                        size: None,
-                        layout_cache_hit: None,
-                        phases: PhaseDurations::default(),
-                        self_phases: PhaseDurations::default(),
-                        children: Vec::new(),
-                    });
-            if !parent_entry.children.contains(&id) {
-                parent_entry.children.push(id.clone());
-            }
-        }
+            },
+        );
     }
 
     let self_times = component_sample_times(&samples);
@@ -913,15 +878,17 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         });
     }
 
-    // Determine roots: nodes whose parent is None or parent not present.
+    // Link only after collecting metadata and samples, which can arrive in any order.
     let mut roots = Vec::new();
-    for (id, builder) in nodes.iter() {
-        let parent_missing = match &builder.parent {
-            Some(pid) => !nodes.contains_key(pid),
-            None => true,
-        };
-        if parent_missing {
-            roots.push(id.clone());
+    let links: Vec<_> = nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), node.parent.clone()))
+        .collect();
+    for (id, parent) in links {
+        if let Some(parent) = parent.and_then(|id| nodes.get_mut(&id)) {
+            parent.children.push(id);
+        } else {
+            roots.push(id);
         }
     }
 
@@ -1116,7 +1083,58 @@ impl Drop for ScopeGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{mangle_component_fn_name, mangle_component_fn_name_opt};
+    use super::{
+        BuildMode, FrameMeta, NodeMeta, build_frame_record, mangle_component_fn_name,
+        mangle_component_fn_name_opt,
+    };
+
+    #[test]
+    fn frame_paths_do_not_depend_on_metadata_order() {
+        let node = |id: &str, parent: Option<&str>| NodeMeta {
+            node_id: id.to_owned(),
+            parent: parent.map(str::to_owned),
+            fn_name: Some("boxed".to_owned()),
+            abs_pos: None,
+            size: None,
+            layout_cache_hit: None,
+        };
+        let frame = build_frame_record(
+            FrameMeta {
+                frame_idx: 0,
+                build_mode: BuildMode::PartialReplay,
+                redraw_reasons: Vec::new(),
+                inter_frame_wait_ns: None,
+                partial_replay_nodes: None,
+                total_nodes_before_build: None,
+                render_time_ns: None,
+                render_prepare_ns: None,
+                render_acquire_ns: None,
+                render_build_passes_ns: None,
+                render_encode_ns: None,
+                render_submit_ns: None,
+                render_present_ns: None,
+                render_gpu_ns: None,
+                build_tree_time_ns: None,
+                draw_time_ns: None,
+                record_time_ns: None,
+                frame_total_ns: None,
+                layout_diagnostics: None,
+                nodes: vec![node("3", Some("2")), node("2", Some("1")), node("1", None)],
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let [root] = frame.components.as_slice() else {
+            panic!("expected one root");
+        };
+        assert_eq!(root.id, "1");
+        let [child] = root.children.as_slice() else {
+            panic!("expected one child");
+        };
+        assert_eq!(child.id, "2");
+        assert_eq!(child.children.len(), 1);
+        assert_eq!(child.children[0].id, "3");
+    }
 
     #[test]
     fn self_time_follows_nested_scopes_across_phases() {
