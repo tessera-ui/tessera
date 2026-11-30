@@ -21,6 +21,10 @@ struct CallRecord {
     parent: Option<CallId>,
     logic_id: u64,
     name: &'static str,
+    #[cfg(feature = "profiling")]
+    profile_source: Option<&'static str>,
+    #[cfg(feature = "profiling")]
+    profile_callsite: Option<&'static std::panic::Location<'static>>,
     node: Option<NodeId>,
     // Calls declared before node emission are siblings of the node, not its children.
     leading: usize,
@@ -38,6 +42,10 @@ impl CallRecord {
             parent,
             logic_id,
             name,
+            #[cfg(feature = "profiling")]
+            profile_source: None,
+            #[cfg(feature = "profiling")]
+            profile_callsite: None,
             node: None,
             leading: 0,
             children: CallIds::new(),
@@ -209,6 +217,33 @@ impl CallTable {
 }
 
 impl ComponentTree {
+    #[cfg(feature = "profiling")]
+    pub(crate) fn set_call_profile_source(
+        &mut self,
+        id: CallId,
+        source: &'static str,
+        callsite: Option<&'static std::panic::Location<'static>>,
+    ) {
+        let record = &mut self.calls.records[id];
+        record.profile_source = Some(source);
+        if let Some(callsite) = callsite {
+            if record.profile_callsite != Some(callsite) {
+                self.profiler_dirty_nodes.extend(record.node);
+            }
+            record.profile_callsite = Some(callsite);
+        }
+    }
+
+    #[cfg(feature = "profiling")]
+    pub(super) fn call_profile_source(&self, key: u64) -> Option<&'static str> {
+        self.calls.records[self.calls.id(key)?].profile_source
+    }
+
+    #[cfg(feature = "profiling")]
+    pub(super) fn call_profile_callsite(&self, key: u64) -> Option<(&'static str, u32)> {
+        let location = self.calls.records[self.calls.id(key)?].profile_callsite?;
+        Some((location.file(), location.line()))
+    }
     pub(crate) fn begin_build_root(&mut self) {
         let root = self.add_node(super::ComponentNode::new(
             "__tessera_build_root",

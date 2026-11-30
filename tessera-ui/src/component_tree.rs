@@ -12,6 +12,7 @@ use std::{
     num::NonZero,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -474,6 +475,13 @@ pub(crate) struct ComputeParams {
     pub retry_focus_reveal: bool,
     pub modifiers: winit::keyboard::ModifiersState,
     pub layout_dirty_nodes: LayoutDirtyNodes,
+}
+
+#[derive(Default)]
+pub(crate) struct ComputeTimings {
+    pub(crate) record: Duration,
+    pub(crate) scene: Duration,
+    pub(crate) input: Duration,
 }
 
 #[derive(Debug)]
@@ -1707,6 +1715,8 @@ impl ComponentTree {
                     node_id: node_id.to_string(),
                     parent: node.parent().map(|id| id.to_string()),
                     fn_name: Some(node.get().fn_name.to_owned()),
+                    source: self.call_profile_source(node.get().instance_key),
+                    callsite: self.call_profile_callsite(node.get().instance_key),
                     abs_pos: metadata
                         .and_then(|metadata| metadata.abs_position)
                         .map(|position| (position.x_px().0, position.y_px().0)),
@@ -2363,7 +2373,7 @@ impl ComponentTree {
         RenderGraph,
         WindowRequests,
         LayoutFrameDiagnostics,
-        std::time::Duration,
+        ComputeTimings,
         Option<FocusDirection>,
         bool,
         bool,
@@ -2399,7 +2409,7 @@ impl ComponentTree {
                     pointer_nodes_dispatched: self.pointer_work.1.len() as u64,
                     ..Default::default()
                 },
-                std::time::Duration::ZERO,
+                ComputeTimings::default(),
                 None,
                 false,
                 false,
@@ -2608,7 +2618,7 @@ impl ComponentTree {
                     RenderGraph::default(),
                     window_requests,
                     diagnostics_snapshot,
-                    std::time::Duration::ZERO,
+                    ComputeTimings::default(),
                     pending_focus_move_retry,
                     false,
                     pending_keyboard_retry,
@@ -2654,6 +2664,7 @@ impl ComponentTree {
             &self.removed_frame_nodes,
             screen_size,
         );
+        let scene_cost = compute_draw_timer.elapsed();
         diagnostics_snapshot.scene_nodes_updated = scene_updates;
         record_frame_stage(&mut stage_timer, "scene");
         self.focus_owner.sync_geometry_changes(
@@ -2714,16 +2725,18 @@ impl ComponentTree {
                 false
             };
 
-        debug!(
-            "Typed input dispatch executed in {:?}",
-            input_dispatch_timer.elapsed()
-        );
+        let input_cost = input_dispatch_timer.elapsed();
+        debug!("Typed input dispatch executed in {input_cost:?}");
         record_frame_stage(&mut stage_timer, "focused_input");
         (
             graph,
             window_requests,
             diagnostics_snapshot,
-            record_cost,
+            ComputeTimings {
+                record: record_cost,
+                scene: scene_cost,
+                input: input_cost,
+            },
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,

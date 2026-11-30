@@ -50,6 +50,8 @@ impl PendingCall {
 
 struct PendingDeclaration {
     name: &'static str,
+    #[cfg(feature = "profiling")]
+    callsite: &'static std::panic::Location<'static>,
     parent: Option<NodeId>,
     execution_parent: Option<NodeId>,
     identity: u64,
@@ -507,6 +509,8 @@ fn declare_call(
     let parent = globals.with_runtime(|runtime| runtime.component_tree.current_build_node_id());
     PendingDeclaration {
         name,
+        #[cfg(feature = "profiling")]
+        callsite: std::panic::Location::caller(),
         parent,
         execution_parent: context.node_context_stack.last().copied(),
         identity,
@@ -634,6 +638,8 @@ fn execute_call(
 ) {
     let PendingDeclaration {
         name,
+        #[cfg(feature = "profiling")]
+        callsite,
         parent,
         execution_parent,
         identity,
@@ -684,7 +690,11 @@ fn execute_call(
             }
         });
     }
-    with_replay_scope(identity, group_path, key_override, context, || props.run());
+    with_replay_scope(identity, group_path, key_override, context, || {
+        #[cfg(feature = "profiling")]
+        let _callsite = crate::profiler::enter_component_callsite(callsite);
+        props.run();
+    });
 }
 
 pub(crate) fn reset_pending_calls() {

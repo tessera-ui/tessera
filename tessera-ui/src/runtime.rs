@@ -2706,11 +2706,12 @@ impl Drop for ComponentNodeScope {
 /// Enter the build scope for one registered component call.
 pub fn begin_component_node<P: Prop>(
     name: &'static str,
+    source: &'static str,
     component_type_id: u64,
     props: ComponentProps<P>,
 ) -> (ComponentNodeScope, ComponentProps<P>) {
     let mut props = Some(props);
-    let scope = begin_erased_component_node(name, component_type_id, &mut props);
+    let scope = begin_erased_component_node(name, source, component_type_id, &mut props);
     (scope, props.expect("component props"))
 }
 
@@ -2733,11 +2734,14 @@ impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
 
 fn begin_erased_component_node(
     name: &'static str,
+    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))] source: &'static str,
     component_type_id: u64,
     props: &mut dyn ScopeProps,
 ) -> ComponentNodeScope {
     let (mut context, instance_logic_id, instance_key) =
         ComponentBuildContext::begin(component_type_id);
+    #[cfg(feature = "profiling")]
+    let callsite = crate::profiler::take_component_callsite();
     let pending_dirty = consume_pending_build_invalidation(instance_key);
     let dirty = pending_dirty || is_instance_key_build_dirty(instance_key);
     let (host, retained) = TesseraRuntime::with_mut(|runtime| {
@@ -2766,6 +2770,8 @@ fn begin_erased_component_node(
             Some(id) if retained => id,
             call => tree.begin_call(call, instance_key, instance_logic_id, name),
         };
+        #[cfg(feature = "profiling")]
+        tree.set_call_profile_source(id, source, callsite);
         match update {
             SnapshotUpdate::Keep => {}
             SnapshotUpdate::Refresh => tree.refresh_call_snapshot(id, |snapshot| {

@@ -6,12 +6,16 @@ use indicatif::HumanDuration;
 const STATUS_WIDTH: usize = 12;
 
 pub fn status(label: &str, message: impl AsRef<str>) {
-    eprintln!(
+    eprintln!("{}", status_line(label, message.as_ref()));
+}
+
+pub(crate) fn status_line(label: &str, message: &str) -> String {
+    format!(
         "{:>width$} {}",
         style(label).green().bold(),
-        message.as_ref(),
+        message,
         width = STATUS_WIDTH
-    );
+    )
 }
 
 pub fn warn(message: impl AsRef<str>) {

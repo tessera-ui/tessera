@@ -16,6 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 #[cfg(any(
@@ -41,7 +42,8 @@ use crate::{
     ImeRequest, ImeState, PxPosition, ScrollEventContent,
     build_tree::build_component_tree,
     component_tree::{
-        LayoutFrameDiagnostics, WindowDragRequest, WindowRequests, clear_layout_snapshots,
+        ComputeTimings, LayoutFrameDiagnostics, WindowDragRequest, WindowRequests,
+        clear_layout_snapshots,
     },
     context::reset_context_read_dependencies,
     cursor::{
@@ -70,7 +72,7 @@ use crate::{
     time::Instant,
 };
 
-use self::core::{RenderCore, RenderTimingBreakdown};
+use self::core::RenderCore;
 
 #[cfg(feature = "debug-dirty-overlay")]
 use crate::PxRect;
@@ -123,9 +125,9 @@ impl From<AccessKitEvent> for RendererUserEvent {
 type RenderComputationOutput = (
     RenderGraph,
     WindowRequests,
-    std::time::Duration,
+    Duration,
     LayoutFrameDiagnostics,
-    std::time::Duration,
+    ComputeTimings,
     Option<FocusDirection>,
     bool,
     bool,
@@ -917,58 +919,32 @@ where
     }
 
     fn log_frame_stats(
-        build_tree_cost: std::time::Duration,
-        draw_cost: std::time::Duration,
-        render_cost: std::time::Duration,
-        render_breakdown: Option<RenderTimingBreakdown>,
+        build: Duration,
+        layout: Duration,
+        input: Duration,
+        record: Duration,
+        draw: Duration,
     ) {
-        let total = build_tree_cost + draw_cost + render_cost;
-        let fps = 1.0 / total.as_secs_f32();
+        let total = build + layout + input + record + draw;
+        let fps = 1.0 / total.as_secs_f64();
         if fps < 30.0 {
-            if let Some(breakdown) = render_breakdown {
-                warn!(
-                    "Jank detected! Frame statistics:
-Build tree cost: {:?}
-Draw commands cost: {:?}
-Render cost: {:?}
-Total frame cost: {:?}
-Fps: {:.2}
-Render breakdown:
-Acquire: {:?}
-Build passes: {:?}
-Encode: {:?}
-Submit: {:?}
-Present: {:?}
-Render total (core): {:?}
-",
-                    build_tree_cost,
-                    draw_cost,
-                    render_cost,
-                    total,
-                    1.0 / total.as_secs_f32(),
-                    breakdown.acquire,
-                    breakdown.build_passes,
-                    breakdown.encode,
-                    breakdown.submit,
-                    breakdown.present,
-                    breakdown.total,
-                );
-            } else {
-                warn!(
-                    "Jank detected! Frame statistics:
-Build tree cost: {:?}
-Draw commands cost: {:?}
-Render cost: {:?}
-Total frame cost: {:?}
-Fps: {:.2}
-",
-                    build_tree_cost,
-                    draw_cost,
-                    render_cost,
-                    total,
-                    1.0 / total.as_secs_f32()
-                );
-            }
+            let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+            warn!(
+                "Jank detected! Frame statistics:\n\
+                 Build: {:.2} ms\n\
+                 Layout: {:.2} ms\n\
+                 Input: {:.2} ms\n\
+                 Record: {:.2} ms\n\
+                 Draw: {:.2} ms\n\
+                 Fps: {fps:.2}\n\
+                 Total: {:.2} ms",
+                ms(build),
+                ms(layout),
+                ms(input),
+                ms(record),
+                ms(draw),
+                ms(total),
+            );
         }
     }
 
@@ -1006,7 +982,7 @@ Fps: {:.2}
             graph,
             window_requests,
             layout_diagnostics,
-            record_cost,
+            mut timings,
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,
@@ -1027,7 +1003,9 @@ Fps: {:.2}
                 crate::component_tree::ComputeMode::Full,
             )
         });
+        let input_timer = Instant::now();
         flush_pending_focus_callbacks();
+        timings.input += input_timer.elapsed();
         crate::component_tree::flush_pending_globally_positioned_callbacks();
         let pending_keyboard_retry = pending_keyboard_retry
             || TesseraRuntime::with(|runtime| runtime.component_tree.has_pending_focus_reveal());
@@ -1039,7 +1017,7 @@ Fps: {:.2}
             window_requests,
             draw_cost,
             layout_diagnostics,
-            record_cost,
+            timings,
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,
@@ -1199,7 +1177,7 @@ Fps: {:.2}
             mut window_requests,
             mut draw_cost,
             mut layout_diagnostics,
-            mut record_cost,
+            mut timings,
             mut pending_focus_move_retry,
             mut pending_focus_reveal_retry,
             mut pending_keyboard_retry,
@@ -1228,7 +1206,7 @@ Fps: {:.2}
                 retry_window_requests,
                 retry_draw_cost,
                 retry_layout_diagnostics,
-                retry_record_cost,
+                retry_timings,
                 next_focus_move_retry,
                 next_focus_reveal_retry,
                 next_keyboard_retry,
@@ -1244,7 +1222,9 @@ Fps: {:.2}
             window_requests.settle(retry_window_requests);
             draw_cost += retry_draw_cost;
             layout_diagnostics.accumulate_pass(retry_layout_diagnostics);
-            record_cost += retry_record_cost;
+            timings.record += retry_timings.record;
+            timings.scene += retry_timings.scene;
+            timings.input += retry_timings.input;
             pending_focus_move_retry = next_focus_move_retry;
             pending_focus_reveal_retry = next_focus_reveal_retry;
             pending_keyboard_retry = next_keyboard_retry;
@@ -1261,7 +1241,7 @@ Fps: {:.2}
         }
         prune_persistent_focus_handles();
         #[cfg(not(feature = "profiling"))]
-        let _ = (layout_diagnostics, record_cost);
+        let _ = layout_diagnostics;
         #[cfg(feature = "debug-dirty-overlay")]
         let dirty_overlay_rects =
             Self::collect_dirty_overlay_rects(screen_size, &build_tree_result);
@@ -1273,17 +1253,20 @@ Fps: {:.2}
             #[cfg(feature = "debug-dirty-overlay")]
             &dirty_overlay_rects,
         );
-        // Log frame statistics
-        let render_breakdown = args.app.last_render_breakdown();
+        let record = timings.record + timings.scene;
+        // The rest of draw-command preparation is layout and geometry work.
+        let layout = draw_cost.saturating_sub(record + timings.input);
         Self::log_frame_stats(
             build_tree_result.duration(),
-            draw_cost,
+            layout,
+            timings.input,
+            record,
             render_cost,
-            render_breakdown,
         );
 
         #[cfg(feature = "profiling")]
         let frame_meta = {
+            let render_breakdown = args.app.last_render_breakdown();
             let render_duration_ns = Some(render_cost.as_nanos());
             let render_acquire_ns = render_breakdown.map(|breakdown| breakdown.acquire.as_nanos());
             let render_build_passes_ns =
@@ -1316,7 +1299,7 @@ Fps: {:.2}
                 render_gpu_ns,
                 build_tree_time_ns: Some(build_tree_result.duration().as_nanos()),
                 draw_time_ns: Some(draw_cost.as_nanos()),
-                record_time_ns: Some(record_cost.as_nanos()),
+                record_time_ns: Some(timings.record.as_nanos()),
                 frame_total_ns: None,
                 layout_diagnostics: Some(layout_diagnostics),
                 nodes,

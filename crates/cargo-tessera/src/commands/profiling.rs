@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::output;
 
-pub use watch::{WatchOptions, bind_ipc_listener, run_view};
+pub use watch::{bind_ipc_listener, run_view};
 
 mod watch;
 
@@ -101,6 +101,24 @@ struct FrameRecord {
     frame_total_ns: Option<u64>,
     layout_diagnostics: Option<LayoutDiagnosticsRecord>,
     components: Vec<ComponentRecord>,
+    #[serde(default)]
+    render_batches: Vec<RenderBatchRecord>,
+}
+
+#[derive(Deserialize)]
+struct RenderBatchRecord {
+    command: String,
+    kind: RenderBatchKind,
+    cpu_ns: u64,
+    batches: u64,
+    commands: u64,
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RenderBatchKind {
+    Draw,
+    Compute,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -137,6 +155,8 @@ struct RuntimeRecord {
 struct ComponentRecord {
     id: String,
     fn_name: Option<String>,
+    source: Option<String>,
+    callsite: Option<(String, u32)>,
     layout_cache_hit: Option<bool>,
     self_phases: PhaseDurations,
     children: Vec<ComponentRecord>,
@@ -731,6 +751,7 @@ fn process_frame(
         frame_total_ns,
         layout_diagnostics,
         components,
+        render_batches: _,
     } = frame;
 
     summary.frames += 1;

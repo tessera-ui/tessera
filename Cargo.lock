@@ -821,6 +821,7 @@ dependencies = [
  "annotate-snippets",
  "ansi-to-tui",
  "anyhow",
+ "arboard",
  "cargo_metadata",
  "clap 4.6.7",
  "comfy-table",

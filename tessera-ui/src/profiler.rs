@@ -127,6 +127,10 @@ pub struct NodeMeta {
     pub parent: Option<String>,
     /// Human-readable function name.
     pub fn_name: Option<String>,
+    /// Fully qualified component name.
+    pub source: Option<&'static str>,
+    /// File and line where this component was called.
+    pub callsite: Option<(&'static str, u32)>,
     /// Absolute position of the node.
     pub abs_pos: Option<(i32, i32)>,
     /// Computed size of the node.
@@ -202,7 +206,7 @@ pub struct RuntimeMeta {
 )]
 enum Message {
     Sample(Sample),
-    FrameMeta(FrameMeta),
+    FrameMeta(FrameMeta, Vec<RenderBatchRecord>),
     #[cfg(all(feature = "headless", feature = "profiling"))]
     FrameSummary(FrameMeta),
     #[cfg(all(test, feature = "headless", feature = "profiling"))]
@@ -252,8 +256,36 @@ struct WorkerState {
 struct ProfilerSettings {
     path: RefCell<Option<PathBuf>>,
     frame: Cell<u64>,
+    component_callsite: Cell<Option<&'static std::panic::Location<'static>>>,
+    record_render_batches: Cell<bool>,
+    render_batches: RefCell<HashMap<(&'static str, RenderBatchKind), RenderBatchRecord>>,
     #[cfg(all(feature = "headless", feature = "profiling"))]
     summary: Cell<bool>,
+}
+
+pub(crate) struct ComponentCallsiteGuard {
+    settings: Rc<ProfilerSettings>,
+    previous: Option<&'static std::panic::Location<'static>>,
+}
+
+impl Drop for ComponentCallsiteGuard {
+    fn drop(&mut self) {
+        self.settings.component_callsite.set(self.previous);
+    }
+}
+
+pub(crate) fn enter_component_callsite(
+    callsite: &'static std::panic::Location<'static>,
+) -> ComponentCallsiteGuard {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    let previous = settings.component_callsite.replace(Some(callsite));
+    ComponentCallsiteGuard { settings, previous }
+}
+
+pub(crate) fn take_component_callsite() -> Option<&'static std::panic::Location<'static>> {
+    crate::local_runtime_resource::<ProfilerSettings>()
+        .component_callsite
+        .take()
 }
 
 fn output_path() -> PathBuf {
@@ -404,17 +436,17 @@ fn worker_loop(receiver: mpsc::Receiver<Message>, path: PathBuf) {
                     .or_default()
                     .push(sample);
             }
-            Message::FrameMeta(frame_meta) => {
+            Message::FrameMeta(frame_meta, render_batches) => {
                 let samples = state
                     .frames
                     .remove(&frame_meta.frame_idx)
                     .unwrap_or_default();
-                flush_frame(&mut state, frame_meta, samples);
+                flush_frame(&mut state, frame_meta, samples, render_batches);
             }
             #[cfg(all(feature = "headless", feature = "profiling"))]
             Message::FrameSummary(frame_meta) => {
                 state.frames.remove(&frame_meta.frame_idx);
-                flush_frame(&mut state, frame_meta, Vec::new());
+                flush_frame(&mut state, frame_meta, Vec::new(), Vec::new());
             }
             #[cfg(all(test, feature = "headless", feature = "profiling"))]
             Message::Flush(done) => {
@@ -439,8 +471,14 @@ fn worker_loop(receiver: mpsc::Receiver<Message>, path: PathBuf) {
     }
 }
 
-fn flush_frame(state: &mut WorkerState, frame_meta: FrameMeta, samples: Vec<Sample>) {
-    if let Some(record) = build_frame_record(frame_meta, samples) {
+fn flush_frame(
+    state: &mut WorkerState,
+    frame_meta: FrameMeta,
+    samples: Vec<Sample>,
+    render_batches: Vec<RenderBatchRecord>,
+) {
+    if let Some(mut record) = build_frame_record(frame_meta, samples) {
+        record.render_batches = render_batches;
         let event = TraceEvent::Frame(record);
         write_event(state, &event);
     }
@@ -468,25 +506,28 @@ fn write_event(state: &mut WorkerState, event: &TraceEvent) {
 
 /// Reset the active frame index.
 pub fn begin_frame(frame_idx: u64) {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    settings.render_batches.borrow_mut().clear();
+    settings.record_render_batches.set(true);
     #[cfg(all(feature = "headless", feature = "profiling"))]
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .summary
-        .set(false);
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .frame
-        .set(frame_idx);
+    settings.summary.set(false);
+    settings.frame.set(frame_idx);
 }
 
 #[cfg(all(feature = "headless", feature = "profiling"))]
 pub(crate) fn begin_frame_summary(frame_idx: u64) {
     begin_frame(frame_idx);
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .summary
-        .set(true);
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    settings.summary.set(true);
+    settings.record_render_batches.set(false);
 }
 
-/// Samples are sent immediately; no-op for compatibility.
-pub fn end_frame() {}
+/// Ends detailed frame sampling.
+pub fn end_frame() {
+    crate::local_runtime_resource::<ProfilerSettings>()
+        .record_render_batches
+        .set(false);
+}
 
 fn current_frame_idx() -> u64 {
     crate::local_runtime_resource::<ProfilerSettings>()
@@ -599,6 +640,56 @@ pub struct FrameEventRecord {
     layout_diagnostics: Option<LayoutDiagnosticsRecord>,
     /// Component tree records.
     components: Vec<ComponentRecord>,
+    /// CPU encoding costs grouped by command type and kind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    render_batches: Vec<RenderBatchRecord>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RenderBatchKind {
+    Draw,
+    Compute,
+}
+
+#[derive(Serialize)]
+struct RenderBatchRecord {
+    command: &'static str,
+    kind: RenderBatchKind,
+    cpu_ns: u128,
+    batches: u64,
+    commands: usize,
+}
+
+pub(crate) struct RenderBatchTimer {
+    settings: Rc<ProfilerSettings>,
+    start: Instant,
+}
+
+impl RenderBatchTimer {
+    pub(crate) fn start() -> Option<Self> {
+        let settings = crate::local_runtime_resource::<ProfilerSettings>();
+        settings.record_render_batches.get().then(|| Self {
+            settings,
+            start: Instant::now(),
+        })
+    }
+
+    pub(crate) fn finish<T>(self, kind: RenderBatchKind, commands: usize) {
+        let cpu_ns = self.start.elapsed().as_nanos();
+        let command = std::any::type_name::<T>();
+        let mut records = self.settings.render_batches.borrow_mut();
+        let record = records.entry((command, kind)).or_insert(RenderBatchRecord {
+            command,
+            kind,
+            cpu_ns: 0,
+            batches: 0,
+            commands: 0,
+        });
+        record.cpu_ns += cpu_ns;
+        record.batches += 1;
+        record.commands += commands;
+    }
 }
 
 #[derive(Serialize)]
@@ -683,6 +774,10 @@ pub struct ComponentRecord {
     id: String,
     /// The name of the component function.
     fn_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callsite: Option<(&'static str, u32)>,
     /// Absolute position of the component on window.
     abs_pos: Option<Pos>,
     /// Size of the component.
@@ -773,6 +868,8 @@ struct ComponentRecordBuilder {
     id: String,
     parent: Option<String>,
     fn_name: Option<String>,
+    source: Option<&'static str>,
+    callsite: Option<(&'static str, u32)>,
     abs_pos: Option<Pos>,
     size: Option<Size>,
     layout_cache_hit: Option<bool>,
@@ -803,6 +900,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
                 id: node.node_id,
                 parent: node.parent,
                 fn_name: mangle_component_fn_name_opt(node.fn_name.as_deref()),
+                source: node.source,
+                callsite: node.callsite,
                 abs_pos: node.abs_pos.map(|(x, y)| Pos { x, y }),
                 size: node.size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: node.layout_cache_hit,
@@ -831,6 +930,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
                 id: node_key.clone(),
                 parent: sample.parent_node_id.map(|p| p.to_string()),
                 fn_name: sample_fn_name.clone(),
+                source: None,
+                callsite: None,
                 abs_pos: sample.abs_pos.map(|(x, y)| Pos { x, y }),
                 size: sample.computed_size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: None,
@@ -875,6 +976,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             frame_total_ns: frame_meta.frame_total_ns,
             layout_diagnostics: frame_meta.layout_diagnostics.map(Into::into),
             components: Vec::new(),
+            render_batches: Vec::new(),
         });
     }
 
@@ -897,6 +999,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             id: id.to_string(),
             parent: None,
             fn_name: None,
+            source: None,
+            callsite: None,
             abs_pos: None,
             size: None,
             layout_cache_hit: None,
@@ -913,6 +1017,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         ComponentRecord {
             id: builder.id,
             fn_name: builder.fn_name,
+            source: builder.source,
+            callsite: builder.callsite,
             abs_pos: builder.abs_pos,
             size: builder.size,
             layout_cache_hit: builder.layout_cache_hit,
@@ -949,6 +1055,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         frame_total_ns: frame_meta.frame_total_ns,
         layout_diagnostics: frame_meta.layout_diagnostics.map(Into::into),
         components,
+        render_batches: Vec::new(),
     })
 }
 
@@ -959,9 +1066,17 @@ pub struct ScopeGuard {
 
 /// Submit frame-level metadata after the component tree has finished computing.
 pub fn submit_frame_meta(frame_meta: FrameMeta) {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    let mut render_batches: Vec<_> = settings
+        .render_batches
+        .borrow_mut()
+        .drain()
+        .map(|(_, record)| record)
+        .collect();
+    render_batches.sort_unstable_by_key(|record| (record.kind, record.command));
     if let Err(err) = profiler_runtime()
         .sender
-        .send(Message::FrameMeta(frame_meta))
+        .send(Message::FrameMeta(frame_meta, render_batches))
     {
         eprintln!("tessera profiler frame meta send failed: {err}");
     }
@@ -1088,12 +1203,63 @@ mod tests {
         mangle_component_fn_name_opt,
     };
 
+    #[crate::tessera]
+    fn profiled_node() {
+        crate::layout::layout(crate::layout::Stack);
+    }
+
+    #[test]
+    fn instances_from_the_same_definition_keep_distinct_call_sites() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        super::set_output_path(directory.path().join("profile.jsonl"));
+        let expected = std::cell::Cell::new([0, 0]);
+        crate::build_tree::build_component_tree(&|| {
+            let first = line!() + 1;
+            profiled_node();
+            let second = line!() + 1;
+            profiled_node();
+            expected.set([first, second]);
+        });
+        let layout_dirty_nodes = crate::runtime::take_layout_dirty_nodes();
+        let nodes = crate::runtime::TesseraRuntime::with_mut(|runtime| {
+            use crate::component_tree::{ComputeMode, ComputeParams};
+
+            let tree = &mut runtime.component_tree;
+            tree.compute(
+                ComputeParams {
+                    screen_size: crate::PxSize::new(crate::Px::new(100), crate::Px::new(100)),
+                    cursor_position: None,
+                    pointer_changes: Vec::new(),
+                    keyboard_events: Vec::new(),
+                    ime_events: Vec::new(),
+                    retry_focus_move: None,
+                    retry_focus_reveal: false,
+                    modifiers: Default::default(),
+                    layout_dirty_nodes,
+                },
+                ComputeMode::LayoutOnly,
+            );
+            tree.profiler_nodes()
+        });
+        let mut locations: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.source == Some(concat!(module_path!(), "::profiled_node")))
+            .map(|node| node.callsite.unwrap())
+            .collect();
+        locations.sort_unstable();
+        assert_eq!(locations, expected.get().map(|line| (file!(), line)));
+    }
+
     #[test]
     fn frame_paths_do_not_depend_on_metadata_order() {
         let node = |id: &str, parent: Option<&str>| NodeMeta {
             node_id: id.to_owned(),
             parent: parent.map(str::to_owned),
             fn_name: Some("boxed".to_owned()),
+            source: None,
+            callsite: None,
             abs_pos: None,
             size: None,
             layout_cache_hit: None,

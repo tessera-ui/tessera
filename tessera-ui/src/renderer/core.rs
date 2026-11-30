@@ -59,6 +59,7 @@ struct FrameTargets {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(feature = "profiling"), allow(dead_code))]
 pub(crate) struct RenderTimingBreakdown {
     /// Time spent acquiring the swapchain texture.
     pub acquire: Duration,
@@ -70,8 +71,6 @@ pub(crate) struct RenderTimingBreakdown {
     pub submit: Duration,
     /// Time spent presenting the swapchain image.
     pub present: Duration,
-    /// Total render duration for the frame.
-    pub total: Duration,
 }
 
 /// Error returned when reading back an offscreen frame fails.
@@ -355,6 +354,7 @@ impl RenderCore {
         self.targets.sample_count
     }
 
+    #[cfg(feature = "profiling")]
     pub(crate) fn last_render_breakdown(&self) -> Option<RenderTimingBreakdown> {
         self.last_render_breakdown
     }

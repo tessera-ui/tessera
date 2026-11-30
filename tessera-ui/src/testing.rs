@@ -604,7 +604,7 @@ impl<'a> UiTest<'a> {
                         _graph,
                         _requests,
                         diagnostics,
-                        _record_cost,
+                        _timings,
                         next_move,
                         next_reveal,
                         next_keyboard,

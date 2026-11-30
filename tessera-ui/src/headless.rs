@@ -570,7 +570,7 @@ impl HeadlessRenderer {
         let mut _diagnostics = crate::component_tree::LayoutFrameDiagnostics::default();
         let graph = loop {
             let layout_dirty_nodes = take_layout_dirty_nodes();
-            let (graph, _requests, diagnostics, record_cost, next_move, next_reveal, next_keyboard) =
+            let (graph, _requests, diagnostics, timings, next_move, next_reveal, next_keyboard) =
                 TesseraRuntime::with_mut(|runtime| {
                     runtime.component_tree.compute(
                         ComputeParams {
@@ -587,7 +587,7 @@ impl HeadlessRenderer {
                         ComputeMode::Full,
                     )
                 });
-            _record_cost += record_cost;
+            _record_cost += timings.record;
             _diagnostics.accumulate_pass(diagnostics);
             flush_pending_focus_callbacks();
             crate::component_tree::flush_pending_globally_positioned_callbacks();

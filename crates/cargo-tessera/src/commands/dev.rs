@@ -78,13 +78,7 @@ pub fn execute(
         })
     };
 
-    let options = crate::commands::profiling::WatchOptions {
-        refresh: Duration::from_millis(250),
-        top: 15,
-        window: 120,
-        min_count: 1,
-    };
-    let view = crate::commands::profiling::run_view(listener, options, logs_rx, Arc::clone(&stop));
+    let view = crate::commands::profiling::run_view(listener, logs_rx, Arc::clone(&stop));
     // The user quit the live view; tear the dev server down as well.
     stop.store(true, Ordering::Relaxed);
     let _ = supervisor.join();
@@ -120,8 +114,7 @@ impl Reporter {
         match self {
             Reporter::Console => output::status(label, message),
             Reporter::Tui(tx) => {
-                let label = console::style(format!("{label:>10}")).green().bold();
-                let _ = tx.send(format!("{label} {}", message.as_ref()));
+                let _ = tx.send(output::status_line(label, message.as_ref()));
             }
         }
     }
@@ -629,6 +622,14 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn top_startup_status_aligns_with_cargo() {
+        let (logs, output) = channel();
+        Reporter::Tui(logs).status("Building", "project");
+        let line = output.try_recv().unwrap();
+        assert_eq!(console::strip_ansi_codes(&line), "    Building project");
+    }
 
     #[test]
     fn managed_child_cancels_idle_readers_and_terminates_before_closing_input() {

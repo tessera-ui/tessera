@@ -1,9 +1,4 @@
-//! Interactive, top-like profiler view for live Tessera frames.
-//!
-//! ## Usage
-//!
-//! Watch per-component build/measure costs while scrolling or interacting with
-//! a running app.
+//! Live per-component profiling by phase.
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
@@ -13,7 +8,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ansi_to_tui::IntoText as _;
@@ -33,75 +28,66 @@ use ratatui::{
         execute,
         terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
     },
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, TableState, Wrap},
+    widgets::{Block, Borders, Paragraph, Row, Sparkline, Table, TableState, Wrap},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{FrameRecord, TraceEvent, parse_json_line};
-
-/// Options for the profiling trace viewer.
-pub struct WatchOptions {
-    /// Refresh interval for reading new records and redrawing.
-    pub refresh: Duration,
-    /// Number of component rows to show.
-    pub top: usize,
-    /// Number of recent frames kept for the sparkline.
-    pub window: usize,
-    /// Minimum sample count for a component to be listed.
-    pub min_count: u64,
-}
+use super::{RenderBatchKind, TraceEvent, parse_json_line};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
+    Total,
     Build,
     Measure,
     Record,
     Input,
-    Total,
-    Count,
 }
 
 impl SortKey {
+    const COLUMNS: [Self; 5] = [
+        Self::Total,
+        Self::Build,
+        Self::Measure,
+        Self::Record,
+        Self::Input,
+    ];
+
     fn next(self) -> Self {
         match self {
+            SortKey::Total => SortKey::Build,
             SortKey::Build => SortKey::Measure,
             SortKey::Measure => SortKey::Record,
             SortKey::Record => SortKey::Input,
             SortKey::Input => SortKey::Total,
-            SortKey::Total => SortKey::Count,
-            SortKey::Count => SortKey::Build,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            SortKey::Build => "build",
-            SortKey::Measure => "measure",
-            SortKey::Record => "record",
-            SortKey::Input => "input",
-            SortKey::Total => "total",
-            SortKey::Count => "count",
+            SortKey::Total => "Total",
+            SortKey::Build => "Build",
+            SortKey::Measure => "Measure",
+            SortKey::Record => "Record",
+            SortKey::Input => "Input",
         }
     }
 
     fn value(self, agg: &Agg) -> u64 {
         match self {
+            SortKey::Total => agg.total(),
             SortKey::Build => agg.build,
             SortKey::Measure => agg.measure,
             SortKey::Record => agg.record,
             SortKey::Input => agg.input,
-            SortKey::Total => agg.total(),
-            SortKey::Count => agg.count,
         }
     }
 }
 
-/// Per-component, per-phase time accumulated over the rolling window.
 #[derive(Default, Clone, Copy)]
 struct Agg {
-    count: u64,
     build: u64,
     measure: u64,
     record: u64,
@@ -109,22 +95,11 @@ struct Agg {
 }
 
 impl Agg {
-    fn timed(count: u64, [build, measure, record, input]: [u64; 4]) -> Self {
-        Self {
-            count,
-            build,
-            measure,
-            record,
-            input,
-        }
-    }
-
-    fn total(&self) -> u64 {
+    fn total(self) -> u64 {
         self.build + self.measure + self.record + self.input
     }
 
     fn add(&mut self, other: &Agg) {
-        self.count += other.count;
         self.build += other.build;
         self.measure += other.measure;
         self.record += other.record;
@@ -135,20 +110,16 @@ impl Agg {
 #[derive(Default)]
 struct ComponentTotals {
     own: Agg,
-    instances: HashMap<(String, String), Agg>,
+    instances: HashMap<InstanceKey, Agg>,
 }
 
-#[derive(Clone, Copy)]
-struct FrameSample {
-    index: u64,
-    total_ns: u64,
-    build_ns: u64,
-    draw_ns: u64,
-    record_ns: u64,
-    measure_calls: u64,
-    cache_hits: u64,
-    cache_misses: u64,
-    dirty_effective: u64,
+type InstanceKey = (String, Option<(String, u32)>);
+
+#[derive(Default)]
+struct BatchTotals {
+    cpu_ns: u64,
+    batches: u64,
+    commands: u64,
 }
 
 struct WatchState {
@@ -159,26 +130,26 @@ struct WatchState {
     logs_rx: Receiver<String>,
     stop: Arc<AtomicBool>,
     recording: bool,
-    record_started: Option<Instant>,
-    interval_elapsed: Duration,
     sort: SortKey,
     table: TableState,
+    drawing: bool,
+    draw_table: TableState,
+    clipboard: Option<arboard::Clipboard>,
+    clipboard_status: Option<&'static str>,
     totals: HashMap<String, ComponentTotals>,
     detail: Option<String>,
     frames: u64,
-    samples: VecDeque<FrameSample>,
-    last: Option<FrameSample>,
-    total_frame_ns: u128,
-    last_error: Option<String>,
+    phases: Agg,
+    draw_ns: u64,
+    draw_frames: u64,
+    render_batches: HashMap<(String, RenderBatchKind), BatchTotals>,
+    recent_totals: VecDeque<u64>,
+    cache_hits: u64,
+    cache_misses: u64,
 }
 
 impl WatchState {
-    fn new(
-        events: StreamReader,
-        logs_rx: Receiver<String>,
-        stop: Arc<AtomicBool>,
-        options: &WatchOptions,
-    ) -> Self {
+    fn new(events: StreamReader, logs_rx: Receiver<String>, stop: Arc<AtomicBool>) -> Self {
         Self {
             events,
             connected: false,
@@ -187,22 +158,23 @@ impl WatchState {
             logs_rx,
             stop,
             recording: false,
-            record_started: None,
-            interval_elapsed: Duration::ZERO,
             sort: SortKey::Total,
             table: TableState::default(),
+            drawing: false,
+            draw_table: TableState::default(),
+            clipboard: None,
+            clipboard_status: None,
             totals: HashMap::new(),
             detail: None,
             frames: 0,
-            samples: VecDeque::with_capacity(options.window),
-            last: None,
-            total_frame_ns: 0,
-            last_error: None,
+            phases: Agg::default(),
+            draw_ns: 0,
+            draw_frames: 0,
+            render_batches: HashMap::new(),
+            recent_totals: VecDeque::new(),
+            cache_hits: 0,
+            cache_misses: 0,
         }
-    }
-
-    fn connected(&self) -> bool {
-        self.connected
     }
 
     fn drain_logs(&mut self) {
@@ -218,93 +190,128 @@ impl WatchState {
         }
     }
 
-    /// Clears the current recording interval (totals, sparkline and counters).
     fn clear_interval(&mut self) {
         self.totals.clear();
         self.detail = None;
         self.frames = 0;
-        self.samples.clear();
-        self.last = None;
-        self.total_frame_ns = 0;
-        self.interval_elapsed = Duration::ZERO;
-        self.record_started = None;
-        self.table.select(Some(0));
+        self.phases = Agg::default();
+        self.draw_ns = 0;
+        self.draw_frames = 0;
+        self.render_batches.clear();
+        self.recent_totals.clear();
+        self.cache_hits = 0;
+        self.cache_misses = 0;
+        self.table = TableState::default();
+        self.draw_table = TableState::default();
+        self.clipboard_status = None;
     }
 
-    fn ingest(&mut self, event: TraceEvent, window: usize) {
-        match event {
-            TraceEvent::Frame(frame) => self.ingest_frame(*frame, window),
-            TraceEvent::Wake(_) | TraceEvent::Runtime(_) => {}
-        }
-    }
-
-    fn ingest_frame(&mut self, frame: FrameRecord, window: usize) {
-        // Only recorded frames contribute to the displayed interval.
-        if !self.recording {
-            return;
-        }
-
-        let mut path = String::new();
-        for component in &frame.components {
-            accumulate_frame_component(component, &mut path, &mut self.totals);
-        }
-
-        let diagnostics = frame.layout_diagnostics.as_ref();
-        let sample = FrameSample {
-            index: frame.frame,
-            total_ns: frame.frame_total_ns.unwrap_or(0),
-            build_ns: frame.build_tree_time_ns.unwrap_or(0),
-            draw_ns: frame.draw_time_ns.unwrap_or(0),
-            record_ns: frame.record_time_ns.unwrap_or(0),
-            measure_calls: diagnostics.map_or(0, |d| d.measure_node_calls),
-            cache_hits: diagnostics.map_or(0, |d| d.cache_hits_direct + d.cache_hits_boundary),
-            cache_misses: diagnostics.map_or(0, |d| {
-                d.cache_miss_no_entry
-                    + d.cache_miss_constraint
-                    + d.cache_miss_dirty_self
-                    + d.cache_miss_child_size
-            }),
-            dirty_effective: diagnostics.map_or(0, |d| d.dirty_nodes_with_ancestors),
-        };
-
-        self.frames += 1;
-        self.total_frame_ns += u128::from(sample.total_ns);
-
-        if window > 0 {
-            while self.samples.len() >= window {
-                self.samples.pop_front();
+    fn ingest(&mut self, event: TraceEvent) {
+        if self.recording
+            && let TraceEvent::Frame(frame) = event
+        {
+            let mut phases = Agg::default();
+            for component in &frame.components {
+                accumulate_frame_component(component, &mut self.totals, &mut phases);
             }
-            self.samples.push_back(sample);
+            self.phases.add(&phases);
+            if let Some(draw) = frame.render_time_ns {
+                self.draw_ns += draw;
+                self.draw_frames += 1;
+            }
+            if self.recent_totals.len() == 120 {
+                self.recent_totals.pop_front();
+            }
+            self.recent_totals
+                .push_back(phases.total() + frame.render_time_ns.unwrap_or(0));
+            for batch in frame.render_batches {
+                let stats = self
+                    .render_batches
+                    .entry((batch.command, batch.kind))
+                    .or_default();
+                stats.cpu_ns += batch.cpu_ns;
+                stats.batches += batch.batches;
+                stats.commands += batch.commands;
+            }
+            if let Some(layout) = &frame.layout_diagnostics {
+                self.cache_hits += layout.cache_hits_direct + layout.cache_hits_boundary;
+                self.cache_misses += layout.cache_miss_no_entry
+                    + layout.cache_miss_constraint
+                    + layout.cache_miss_dirty_self
+                    + layout.cache_miss_child_size;
+            }
+            self.frames += 1;
         }
-        self.last = Some(sample);
+    }
+
+    fn per_frame(&self, ns: u64) -> String {
+        format_ms(ns / self.frames.max(1))
+    }
+
+    fn active_table(&mut self) -> &mut TableState {
+        if self.drawing {
+            &mut self.draw_table
+        } else {
+            &mut self.table
+        }
+    }
+
+    fn copy_location(&mut self) {
+        let location = if self.drawing {
+            render_batch_rows(self)
+                .get(self.draw_table.selected().unwrap_or(0))
+                .map(|((name, _), _)| name.clone())
+        } else {
+            component_rows(self)
+                .get(self.table.selected().unwrap_or(0))
+                .and_then(ComponentRow::location)
+        };
+        if location.is_some() && self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard_status = Some(match location {
+            Some(location) => {
+                if self
+                    .clipboard
+                    .as_mut()
+                    .is_some_and(|clipboard| clipboard.set_text(location).is_ok())
+                {
+                    "Copied path"
+                } else {
+                    "Clipboard unavailable"
+                }
+            }
+            None => "No source path for this row",
+        });
     }
 }
 
 fn accumulate_frame_component(
     component: &super::ComponentRecord,
-    path: &mut String,
     totals: &mut HashMap<String, ComponentTotals>,
+    frame: &mut Agg,
 ) {
     let name = component.fn_name.as_deref().unwrap_or("<unknown>");
-    let parent_end = path.len();
-    if parent_end != 0 {
-        path.push_str(" / ");
-    }
-    path.push_str(name);
     let p = &component.self_phases;
-    let own = [p.build_ns, p.measure_ns, p.record_ns, p.input_ns].map(|ns| ns.unwrap_or(0));
-    let sample = Agg::timed(1, own);
-    let group = totals.entry(name.to_owned()).or_default();
+    let sample = Agg {
+        build: p.build_ns.unwrap_or(0),
+        measure: p.measure_ns.unwrap_or(0),
+        record: p.record_ns.unwrap_or(0),
+        input: p.input_ns.unwrap_or(0),
+    };
+    frame.add(&sample);
+    let group = totals
+        .entry(component.source.as_deref().unwrap_or(name).to_owned())
+        .or_default();
     group.own.add(&sample);
     group
         .instances
-        .entry((component.id.clone(), path.clone()))
+        .entry((component.id.clone(), component.callsite.clone()))
         .or_default()
         .add(&sample);
     for child in &component.children {
-        accumulate_frame_component(child, path, totals);
+        accumulate_frame_component(child, totals, frame);
     }
-    path.truncate(parent_end);
 }
 
 /// Runs the live view on a local IPC listener, consuming profiler records from
@@ -312,27 +319,26 @@ fn accumulate_frame_component(
 /// connects, then the interactive view takes over the terminal.
 pub fn run_view(
     listener: Listener,
-    options: WatchOptions,
     logs_rx: Receiver<String>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let events = spawn_reader(listener, Arc::clone(&stop))?;
-    let mut state = WatchState::new(events, logs_rx, stop, &options);
+    let mut state = WatchState::new(events, logs_rx, stop);
 
-    if !wait_for_connection(&mut state, &options)? {
+    if !wait_for_connection(&mut state)? {
         return Ok(());
     }
 
     let mut terminal = setup_terminal().context("failed to initialize terminal")?;
     // The guard restores the terminal on early return or panic unwinding.
     let _guard = TerminalGuard;
-    run_loop(&mut terminal, &mut state, &options)
+    run_loop(&mut terminal, &mut state)
 }
 
 /// Streams dev-server logs to the console until the app connects over IPC.
 ///
 /// Returns `false` when the run was stopped before the app ever connected.
-fn wait_for_connection(state: &mut WatchState, options: &WatchOptions) -> Result<bool> {
+fn wait_for_connection(state: &mut WatchState) -> Result<bool> {
     while !state.connected {
         if state.stop.load(Ordering::Relaxed) {
             return Ok(false);
@@ -340,7 +346,7 @@ fn wait_for_connection(state: &mut WatchState, options: &WatchOptions) -> Result
         while let Ok(line) = state.logs_rx.try_recv() {
             println!("{line}");
         }
-        poll_stream(state, options.window)?;
+        poll_stream(state);
         if !state.connected {
             thread::sleep(Duration::from_millis(50));
         }
@@ -395,86 +401,85 @@ impl Drop for TerminalGuard {
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: &mut WatchState,
-    options: &WatchOptions,
 ) -> Result<()> {
     loop {
         state.drain_logs();
         if state.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        terminal.draw(|frame| draw(frame, state, options))?;
+        terminal.draw(|frame| draw(frame, state))?;
 
-        if event::poll(options.refresh)? {
+        if event::poll(Duration::from_millis(250))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc if state.detail.is_some() => {
-                        state.detail = None;
-                        state.table.select(Some(0));
-                    }
-                    KeyCode::Char('q') | KeyCode::Esc => {
-                        state.stop.store(true, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.stop.store(true, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    KeyCode::Char('s') => {
-                        state.sort = state.sort.next();
-                        state.table.select(Some(0));
-                    }
-                    KeyCode::Enter if state.detail.is_none() => {
-                        let selected = state.table.selected().unwrap_or(0);
-                        if let Some(row) = component_rows(state, options).get(selected) {
-                            state.detail = Some(row.name.to_owned());
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    state.clipboard_status = None;
+                    match key.code {
+                        KeyCode::Tab => state.drawing = !state.drawing,
+                        KeyCode::Esc if !state.drawing && state.detail.is_some() => {
+                            state.detail = None;
                             state.table.select(Some(0));
                         }
-                    }
-                    KeyCode::Char('r') => state.clear_interval(),
-                    KeyCode::Char(' ') => {
-                        if state.recording {
-                            if let Some(started) = state.record_started {
-                                state.interval_elapsed = started.elapsed();
-                            }
-                            state.recording = false;
-                        } else {
-                            state.clear_interval();
-                            state.recording = true;
-                            state.record_started = Some(Instant::now());
+                        KeyCode::Char('q') | KeyCode::Esc => {
+                            state.stop.store(true, Ordering::Relaxed);
+                            return Ok(());
                         }
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            state.stop.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        KeyCode::Char('c') => state.copy_location(),
+                        KeyCode::Char('s') if !state.drawing => {
+                            state.sort = state.sort.next();
+                            state.table.select(Some(0));
+                        }
+                        KeyCode::Enter if !state.drawing && state.detail.is_none() => {
+                            let selected = state.table.selected().unwrap_or(0);
+                            if let Some(row) = component_rows(state).get(selected) {
+                                state.detail = Some(row.name.to_owned());
+                                state.table.select(Some(0));
+                            }
+                        }
+                        KeyCode::Char('r') => state.clear_interval(),
+                        KeyCode::Char(' ') => {
+                            if !state.recording {
+                                state.clear_interval();
+                            }
+                            state.recording = !state.recording;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => scroll(state, 1),
+                        KeyCode::Up | KeyCode::Char('k') => scroll(state, -1),
+                        KeyCode::PageDown => scroll(state, 10),
+                        KeyCode::PageUp => scroll(state, -10),
+                        KeyCode::Home => state.active_table().select(Some(0)),
+                        KeyCode::End => state.active_table().select(Some(usize::MAX)),
+                        _ => {}
                     }
-                    KeyCode::Down | KeyCode::Char('j') => scroll(state, options.top, 1),
-                    KeyCode::Up | KeyCode::Char('k') => scroll(state, options.top, -1),
-                    KeyCode::PageDown => scroll(state, options.top, 10),
-                    KeyCode::PageUp => scroll(state, options.top, -10),
-                    KeyCode::Home => state.table.select(Some(0)),
-                    KeyCode::End => state.table.select(Some(usize::MAX)),
-                    _ => {}
-                },
+                }
                 Event::Resize(_, _) => {}
                 _ => {}
             }
         }
 
-        poll_stream(state, options.window)?;
+        poll_stream(state);
     }
 }
 
-fn scroll(state: &mut WatchState, top: usize, delta: i32) {
-    let len = match &state.detail {
-        Some(name) => state
+fn scroll(state: &mut WatchState, delta: i32) {
+    let len = match (state.drawing, &state.detail) {
+        (true, _) => state.render_batches.len(),
+        (false, Some(name)) => state
             .totals
             .get(name)
             .map_or(0, |group| group.instances.len()),
-        None => state.totals.len(),
-    }
-    .min(top.max(1));
+        (false, None) => state.totals.len(),
+    };
     if len == 0 {
         return;
     }
-    let current = state.table.selected().unwrap_or(0) as i32;
+    let table = state.active_table();
+    let current = table.selected().unwrap_or(0).min(len - 1) as i32;
     let next = (current + delta).clamp(0, len as i32 - 1);
-    state.table.select(Some(next as usize));
+    table.select(Some(next as usize));
 }
 
 /// Accepts a pending app connection and drains any buffered records.
@@ -595,13 +600,12 @@ fn read_chunk(
     stream.read(chunk)
 }
 
-fn poll_stream(state: &mut WatchState, window: usize) -> Result<()> {
+fn poll_stream(state: &mut WatchState) {
     while let Ok(event) = state.events.events.try_recv() {
         match event {
             StreamEvent::Connected => {
                 state.connected = true;
                 state.buffer.clear();
-                state.last_error = None;
             }
             StreamEvent::Bytes(bytes) => {
                 state.connected = true;
@@ -610,8 +614,6 @@ fn poll_stream(state: &mut WatchState, window: usize) -> Result<()> {
             StreamEvent::Disconnected => {
                 state.connected = false;
                 state.buffer.clear();
-                state.last_error =
-                    Some("app disconnected; waiting for it to reconnect".to_string());
             }
         }
     }
@@ -642,10 +644,9 @@ fn poll_stream(state: &mut WatchState, window: usize) -> Result<()> {
             continue;
         }
         if let Ok(event) = parse_json_line::<TraceEvent>(trimmed) {
-            state.ingest(event, window);
+            state.ingest(event);
         }
     }
-    Ok(())
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
@@ -656,24 +657,26 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     Ok(Terminal::new(backend)?)
 }
 
-fn draw(frame: &mut Frame, state: &mut WatchState, options: &WatchOptions) {
+fn draw(frame: &mut Frame, state: &mut WatchState) {
     let log_height = if state.logs.is_empty() { 0 } else { 6 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(log_height),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Min(6),
+        Constraint::Length(log_height),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
 
     draw_title(frame, chunks[0], state);
     draw_frame_summary(frame, chunks[1], state);
     draw_sparkline(frame, chunks[2], state);
-    draw_components(frame, chunks[3], state, options);
+    if state.drawing {
+        draw_render_batches(frame, chunks[3], state);
+    } else {
+        draw_components(frame, chunks[3], state);
+    }
     if log_height > 0 {
         draw_logs(frame, chunks[4], state);
     }
@@ -701,120 +704,109 @@ fn draw_logs(frame: &mut Frame, area: Rect, state: &WatchState) {
 }
 
 fn draw_title(frame: &mut Frame, area: Rect, state: &WatchState) {
-    let (mode, mode_style) = if !state.connected() {
+    let (mode, mode_style) = if !state.connected {
         ("waiting", Style::default().fg(Color::Yellow))
     } else if state.recording {
         ("recording", Style::default().fg(Color::Green))
     } else {
         ("stopped", Style::default().fg(Color::Yellow))
     };
-    let elapsed = if state.recording {
-        state
-            .record_started
-            .map(|started| started.elapsed())
-            .unwrap_or(state.interval_elapsed)
-    } else {
-        state.interval_elapsed
-    };
     let line = Line::from(vec![
         Span::styled(
             "Tessera profiler ",
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::raw("local ipc"),
-        Span::raw("  "),
         Span::styled(format!("[{mode}]"), mode_style),
-        Span::raw(format!(
-            "  interval {} frames   {:.1}s",
-            state.frames,
-            elapsed.as_secs_f64()
-        )),
+        Span::raw(format!("  {} frames", state.frames)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_frame_summary(frame: &mut Frame, area: Rect, state: &WatchState) {
-    let Some(last) = &state.last else {
-        let text = if !state.connected() {
-            state
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "waiting for the app to connect over local IPC".to_string())
+    if state.frames == 0 {
+        let text = if !state.connected {
+            "Waiting for the app to connect"
         } else if state.recording {
-            "recording - waiting for the first frame…".to_string()
+            "Waiting for the first frame…"
         } else {
-            "press [space] to start recording an interval".to_string()
+            "Press [space] to start recording"
         };
         frame.render_widget(
             Paragraph::new(text).style(Style::default().fg(Color::Yellow)),
             area,
         );
         return;
-    };
+    }
 
-    let avg_frame = if state.frames > 0 {
-        state.total_frame_ns as f64 / state.frames as f64
+    let averages = SortKey::COLUMNS.map(|key| {
+        format!(
+            "{} {}",
+            key.label(),
+            state.per_frame(key.value(&state.phases))
+        )
+    });
+    let lookups = state.cache_hits + state.cache_misses;
+    let hit_rate = if lookups > 0 {
+        format!("{:.0}%", 100.0 * state.cache_hits as f64 / lookups as f64)
     } else {
-        0.0
+        "—".to_owned()
     };
-    let hit_total = last.cache_hits + last.cache_misses;
-    let hit_rate = if hit_total > 0 {
-        last.cache_hits as f64 / hit_total as f64
+    let draw = if state.draw_frames > 0 {
+        format_ms(state.draw_ns / state.draw_frames)
     } else {
-        0.0
+        "—".to_owned()
     };
     let lines = vec![
-        Line::from(format!(
-            "frame #{}  total {}  build {}  draw {}  record {}  (avg total {})",
-            last.index,
-            format_ms(last.total_ns),
-            format_ms(last.build_ns),
-            format_ms(last.draw_ns),
-            format_ms(last.record_ns),
-            format_ms(avg_frame as u64),
-        )),
-        Line::from(format!(
-            "layout: dirty {}  measure calls {}  cache hit {:.0}%  misses {}",
-            last.dirty_effective,
-            last.measure_calls,
-            hit_rate * 100.0,
-            last.cache_misses,
-        )),
+        Line::from(format!("Draw {draw}/frame  |  Layout cache hit {hit_rate}")),
+        Line::from(format!("Component self avg/frame  {}", averages.join("  "))),
     ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_sparkline(frame: &mut Frame, area: Rect, state: &WatchState) {
-    let data: Vec<u64> = state.samples.iter().map(|s| s.build_ns / 1_000).collect();
-    let max = data.iter().copied().max().unwrap_or(1).max(1);
+    let start = state
+        .recent_totals
+        .len()
+        .saturating_sub(area.width.saturating_sub(2) as usize);
+    let data: Vec<u64> = state.recent_totals.iter().skip(start).copied().collect();
     let sparkline = Sparkline::default()
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" build time (µs)"),
+                .title("Component self + Draw by frame"),
         )
         .data(&data)
-        .max(max)
         .style(Style::default().fg(Color::Cyan));
     frame.render_widget(sparkline, area);
 }
 
 struct ComponentRow<'a> {
     name: &'a str,
-    id: Option<&'a str>,
+    instance: Option<&'a InstanceKey>,
     stats: &'a Agg,
 }
 
-fn component_rows<'a>(state: &'a WatchState, options: &WatchOptions) -> Vec<ComponentRow<'a>> {
+impl ComponentRow<'_> {
+    fn location(&self) -> Option<String> {
+        match self.instance {
+            Some((_, callsite)) => callsite
+                .as_ref()
+                .map(|(file, line)| format!("{file}:{line}")),
+            None => self.name.contains("::").then(|| self.name.to_owned()),
+        }
+    }
+}
+
+fn component_rows(state: &WatchState) -> Vec<ComponentRow<'_>> {
     let mut rows: Vec<_> = if let Some(name) = &state.detail {
         state
             .totals
             .get(name)
             .into_iter()
             .flat_map(|group| &group.instances)
-            .map(|((id, path), stats)| ComponentRow {
-                name: path,
-                id: Some(id),
+            .map(|(instance, stats)| ComponentRow {
+                name,
+                instance: Some(instance),
                 stats,
             })
             .collect()
@@ -824,139 +816,202 @@ fn component_rows<'a>(state: &'a WatchState, options: &WatchOptions) -> Vec<Comp
             .iter()
             .map(|(name, group)| ComponentRow {
                 name,
-                id: None,
+                instance: None,
                 stats: &group.own,
             })
             .collect()
     };
-    rows.retain(|row| row.stats.count >= options.min_count);
     rows.sort_by(|a, b| {
         state
             .sort
             .value(b.stats)
             .cmp(&state.sort.value(a.stats))
             .then_with(|| a.name.cmp(b.name))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.instance.cmp(&b.instance))
     });
     rows
 }
 
-fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState, options: &WatchOptions) {
-    let frames = state.frames.max(1) as f64;
+fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState) {
     let mut table_state = state.table.clone();
-    let rows = component_rows(state, options);
-    let phase_total: u64 = rows.iter().map(|row| state.sort.value(row.stats)).sum();
-    let visible = rows.len().min(options.top.max(1));
+    let rows = component_rows(state);
     let selected = state
         .table
         .selected()
         .unwrap_or(0)
-        .min(visible.saturating_sub(1));
-    table_state.select(Some(selected));
+        .min(rows.len().saturating_sub(1));
+    table_state.select((!rows.is_empty()).then_some(selected));
 
-    let mut table_area = area;
-    if let Some(row) = rows
-        .get(selected)
-        .filter(|row| row.id.is_some())
-        .filter(|_| area.height >= 7)
-    {
-        let areas = Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).split(area);
-        table_area = areas[0];
-        frame.render_widget(
-            Paragraph::new(row.name).wrap(Wrap { trim: false }),
-            areas[1],
-        );
-    }
-
-    let header = Row::new(vec![
-        Cell::from("Component"),
-        Cell::from("/frame"),
-        Cell::from("Build/f"),
-        Cell::from("Measure/f"),
-        Cell::from("Record/f"),
-        Cell::from("Input/f"),
-        Cell::from("%"),
-    ])
-    .style(
+    let columns = SortKey::COLUMNS.map(|key| {
+        let label = key.label();
+        if key == state.sort {
+            format!("{label} ↓")
+        } else {
+            label.to_owned()
+        }
+    });
+    let name_heading = if state.detail.is_some() {
+        "Call site"
+    } else {
+        "Component"
+    };
+    let header = Row::new(std::iter::once(name_heading.to_owned()).chain(columns)).style(
         Style::default()
             .add_modifier(Modifier::BOLD)
             .fg(Color::Gray),
     );
 
-    let per_frame = |value: u64| format_ms((value as f64 / frames) as u64);
-    let table_rows = rows.iter().take(options.top.max(1)).map(|row| {
-        let agg = row.stats;
-        let share = if phase_total > 0 {
-            state.sort.value(agg) as f64 / phase_total as f64
-        } else {
-            0.0
-        };
-        let name = if let Some(id) = row.id {
-            format!(
-                "#{id} · {}",
-                row.name
-                    .rsplit_once(" / ")
-                    .map_or(row.name, |(parents, _)| parents
-                        .rsplit(" / ")
-                        .next()
-                        .unwrap_or(parents))
-            )
-        } else {
-            row.name.to_owned()
-        };
-        Row::new(vec![
-            Cell::from(name),
-            Cell::from(format!("{:.1}", agg.count as f64 / frames)),
-            Cell::from(per_frame(agg.build)),
-            Cell::from(per_frame(agg.measure)),
-            Cell::from(per_frame(agg.record)),
-            Cell::from(per_frame(agg.input)),
-            Cell::from(format!("{:.0}%", share * 100.0)),
-        ])
+    let name_width = area.width.saturating_sub(2 + 2 + 5 * 11) as usize;
+    let table_rows = rows.iter().map(|row| {
+        let callsite = row
+            .instance
+            .is_some()
+            .then(|| row.location().unwrap_or_else(|| "—".to_owned()));
+        let name = tail_fit(callsite.as_deref().unwrap_or(row.name), name_width);
+        let times = SortKey::COLUMNS.map(|key| state.per_frame(key.value(row.stats)));
+        Row::new(std::iter::once(name).chain(times))
     });
 
     let widths = [
         Constraint::Min(16),
-        Constraint::Length(8),
         Constraint::Length(10),
-        Constraint::Length(11),
         Constraint::Length(10),
-        Constraint::Length(9),
-        Constraint::Length(6),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(10),
     ];
-    let label = state.detail.as_deref().unwrap_or("components");
-    let total = if state.sort == SortKey::Count {
-        format!("{:.1}/frame", phase_total as f64 / frames)
-    } else {
-        format!("{}/frame", per_frame(phase_total))
-    };
-    let title = format!("{label} · self {} ({total})", state.sort.label());
+    let title = state.detail.as_ref().map_or_else(
+        || "Components · self avg/frame".to_owned(),
+        |name| {
+            format!(
+                "{} instances · self avg/frame",
+                name.rsplit("::").next().unwrap_or(name)
+            )
+        },
+    );
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(Block::default().borders(Borders::ALL).title(title))
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, table_area, &mut table_state);
+    frame.render_stateful_widget(table, area, &mut table_state);
     state.table = table_state;
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &WatchState) {
+    if let Some(status) = state.clipboard_status {
+        frame.render_widget(Paragraph::new(status), area);
+        return;
+    }
     let text = format!(
-        "[s]ort: {}   [↑/↓] scroll   {}   [space] {} recording   [r]eset   [q]uit",
-        state.sort.label(),
-        if state.detail.is_some() {
-            "[Esc] back"
+        "[Tab] {}  [c] copy  [↑/↓] scroll  {}[space] {} recording  [r]eset  [q]uit",
+        if state.drawing { "components" } else { "draw" },
+        if state.drawing {
+            ""
+        } else if state.detail.is_some() {
+            "[s] sort   [Esc] back   "
         } else {
-            "[Enter] instances"
+            "[s] sort   [Enter] instances   "
         },
         if state.recording { "stop" } else { "start" },
     );
     frame.render_widget(
-        Paragraph::new(text)
-            .alignment(Alignment::Left)
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
         area,
     );
+}
+
+fn render_batch_rows(state: &WatchState) -> Vec<(&(String, RenderBatchKind), &BatchTotals)> {
+    let mut batches: Vec<_> = state.render_batches.iter().collect();
+    batches.sort_unstable_by(|(name_a, stats_a), (name_b, stats_b)| {
+        stats_b
+            .cpu_ns
+            .cmp(&stats_a.cpu_ns)
+            .then_with(|| name_a.cmp(name_b))
+    });
+    batches
+}
+
+fn draw_render_batches(frame: &mut Frame, area: Rect, state: &mut WatchState) {
+    let batches = render_batch_rows(state);
+    let selected = state
+        .draw_table
+        .selected()
+        .unwrap_or(0)
+        .min(batches.len().saturating_sub(1));
+    let mut table_state = state.draw_table.clone();
+    table_state.select((!batches.is_empty()).then_some(selected));
+    let mut table_area = area;
+    if let Some(((command, _), _)) = batches.get(selected).filter(|_| area.height >= 6) {
+        let areas = Layout::vertical([Constraint::Min(4), Constraint::Length(2)]).split(area);
+        table_area = areas[0];
+        frame.render_widget(
+            Paragraph::new(command.as_str()).wrap(Wrap { trim: false }),
+            areas[1],
+        );
+    }
+    let frames = state.frames.max(1) as f64;
+    let name_width = table_area.width.saturating_sub(2 + 2 + 7 + 10 + 9 + 9 + 4) as usize;
+    let rows = batches.into_iter().map(|((command, kind), stats)| {
+        let kind = match kind {
+            RenderBatchKind::Draw => "Draw",
+            RenderBatchKind::Compute => "Compute",
+        };
+        Row::new([
+            tail_fit(command, name_width),
+            kind.to_owned(),
+            state.per_frame(stats.cpu_ns),
+            format!("{:.1}", stats.batches as f64 / frames),
+            format!("{:.1}", stats.commands as f64 / frames),
+        ])
+    });
+    let title = if state.render_batches.is_empty() && state.frames > 0 {
+        "Render commands · no batch samples"
+    } else {
+        "Render commands · CPU encoding avg/frame"
+    };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(14),
+            Constraint::Length(7),
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Length(9),
+        ],
+    )
+    .header(
+        Row::new(["Command type", "Kind", "CPU ↓", "Batches", "Commands"]).style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Gray),
+        ),
+    )
+    .block(Block::default().borders(Borders::ALL).title(title))
+    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, table_area, &mut table_state);
+    state.draw_table = table_state;
+}
+
+fn tail_fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let ellipsis = "...";
+    if width <= ellipsis.len() {
+        return ellipsis[..width].to_owned();
+    }
+    let mut remaining = width - ellipsis.len();
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let Some(next) = remaining.checked_sub(ch.width().unwrap_or_default()) else {
+            break;
+        };
+        remaining = next;
+        start = index;
+    }
+    format!("{ellipsis}{}", &text[start..])
 }
 
 fn format_ms(ns: u64) -> String {
@@ -975,15 +1030,6 @@ mod tests {
     use interprocess::local_socket::prelude::*;
 
     use super::*;
-
-    fn options() -> WatchOptions {
-        WatchOptions {
-            refresh: Duration::from_millis(250),
-            top: 15,
-            window: 120,
-            min_count: 1,
-        }
-    }
 
     fn frame_line(index: u64, root_build: u64, child_build: u64) -> String {
         serde_json::json!({
@@ -1038,14 +1084,14 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let events = spawn_reader(listener, Arc::clone(&stop)).unwrap();
         let (_logs_tx, logs_rx) = std::sync::mpsc::channel();
-        let mut state = WatchState::new(events, logs_rx, stop, &options());
+        let mut state = WatchState::new(events, logs_rx, stop);
         state.recording = true;
         (state, client, directory)
     }
 
-    fn pump(state: &mut WatchState, options: &WatchOptions, iterations: usize) {
+    fn pump(state: &mut WatchState, iterations: usize) {
         for _ in 0..iterations {
-            poll_stream(state, options.window).unwrap();
+            poll_stream(state);
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1053,17 +1099,14 @@ mod tests {
     #[test]
     fn aggregates_streamed_frames_over_ipc() {
         let (mut state, mut client, _directory) = listening_state();
-        let options = options();
-
         client
             .write_all(format!("{}\n", frame_line(1, 1_000_000, 400_000)).as_bytes())
             .unwrap();
         client.flush().unwrap();
-        pump(&mut state, &options, 100);
+        pump(&mut state, 100);
 
         assert_eq!(state.frames, 1);
         let root = &state.totals.get("root").expect("root stats").own;
-        assert_eq!(root.count, 1);
         assert_eq!(root.build, 1_000_000);
         assert_eq!(
             state.totals.get("child").expect("child stats").own.build,
@@ -1074,14 +1117,13 @@ mod tests {
             .write_all(format!("{}\n", frame_line(2, 2_000_000, 500_000)).as_bytes())
             .unwrap();
         client.flush().unwrap();
-        pump(&mut state, &options, 100);
+        pump(&mut state, 100);
 
         assert_eq!(state.frames, 2);
         assert_eq!(
             state.totals.get("root").expect("root stats").own.build,
             3_000_000
         );
-        assert_eq!(state.samples.len(), 2);
     }
 
     #[test]
@@ -1089,26 +1131,34 @@ mod tests {
         let mut record: serde_json::Value = serde_json::from_str(&frame_line(1, 100, 70)).unwrap();
         let root = &mut record["components"][0];
         root["fn_name"] = "boxed".into();
+        root["source"] = "example::layout::boxed".into();
+        root["callsite"] = serde_json::json!(["src/root.rs", 12]);
         root["phases"]["measure_ns"] = 220.into();
         root["self_phases"] = serde_json::json!({"build_ns": 100, "measure_ns": 20});
         root["children"][0]["fn_name"] = "boxed".into();
+        root["children"][0]["source"] = "example::layout::boxed".into();
+        root["children"][0]["callsite"] = serde_json::json!(["src/panel.rs", 47]);
         root["children"][0]["self_phases"] = serde_json::json!({"build_ns": 70});
         let (mut state, _client, _directory) = listening_state();
-        let options = options();
-        state.ingest(
-            parse_json_line(&record.to_string()).unwrap(),
-            options.window,
-        );
+        state.ingest(parse_json_line(&record.to_string()).unwrap());
 
-        let rows = component_rows(&state, &options);
+        let rows = component_rows(&state);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].stats.build, rows[0].stats.measure), (170, 20));
 
-        state.detail = Some("boxed".to_string());
-        let rows = component_rows(&state, &options);
+        state.detail = Some("example::layout::boxed".to_string());
+        let rows = component_rows(&state);
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].id, rows[0].name), (Some("1"), "boxed"));
-        assert_eq!((rows[1].id, rows[1].name), (Some("2"), "boxed / boxed"));
+        assert_eq!(rows[0].location().as_deref(), Some("src/root.rs:12"));
+        assert_eq!(rows[1].location().as_deref(), Some("src/panel.rs:47"));
+        state.table.select(Some(1));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 22)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("Call site"));
+        assert!(screen.contains("src/root.rs:12"));
+        assert!(screen.contains("src/panel.rs:47"));
+        assert!(!screen.contains("Path:"));
     }
 
     #[test]
@@ -1135,43 +1185,70 @@ mod tests {
     #[test]
     fn waits_for_complete_lines() {
         let (mut state, mut client, _directory) = listening_state();
-        let options = options();
-
         client.write_all(frame_line(1, 100, 50).as_bytes()).unwrap();
         client.flush().unwrap();
-        pump(&mut state, &options, 30);
+        pump(&mut state, 30);
         assert_eq!(state.frames, 0, "a chunk without a newline is incomplete");
 
         client.write_all(b"\n").unwrap();
         client.flush().unwrap();
-        pump(&mut state, &options, 100);
+        pump(&mut state, 100);
         assert_eq!(state.frames, 1);
     }
 
+    fn screen_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
     #[test]
-    fn renders_waiting_and_recorded_frame_summaries() {
-        let options = options();
-        let directory = tempfile::tempdir().unwrap();
-        let listener = bind_ipc_listener(&endpoint(&directory)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let events = spawn_reader(listener, Arc::clone(&stop)).unwrap();
-        let (_logs_tx, logs_rx) = std::sync::mpsc::channel();
-        let mut state = WatchState::new(events, logs_rx, stop, &options);
-        state.recording = true;
+    fn summary_and_rows_use_interval_self_time_and_weighted_cache_hits() {
+        let (mut state, _client, _directory) = listening_state();
+        for (index, build, measure, hits, misses) in [
+            (1, 2_000_000, 4_000_000, 4, 0),
+            (2, 4_000_000, 8_000_000, 0, 1),
+        ] {
+            let mut frame: serde_json::Value =
+                serde_json::from_str(&frame_line(index, build, 0)).unwrap();
+            frame["render_time_ns"] = (index * 2_000_000).into();
+            frame["render_batches"] = serde_json::json!([{
+                "command": "example::a_long_module_path_for_rendering::commands::TextCommand",
+                "kind": "draw", "cpu_ns": index * 1_000_000, "batches": 1, "commands": 2,
+            }]);
+            frame["components"][0]["children"][0]["self_phases"]["measure_ns"] = measure.into();
+            frame["layout_diagnostics"] = serde_json::json!({
+                "dirty_nodes_param": 0, "dirty_nodes_structural": 0, "dirty_nodes_with_ancestors": 0,
+                "dirty_expand_ns": 0, "measure_node_calls": hits + misses,
+                "cache_hits_direct": hits, "cache_hits_boundary": 0, "cache_miss_no_entry": misses,
+                "cache_miss_constraint": 0, "cache_miss_dirty_self": 0, "cache_miss_child_size": 0,
+                "cache_store_count": 0, "cache_drop_non_cacheable_count": 0,
+            });
+            state.ingest(parse_json_line(&frame.to_string()).unwrap());
+        }
+        assert_eq!(state.recent_totals, [8_000_000, 16_000_000]);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(130, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Total 9.00 ms  Build 3.00 ms  Measure 6.00 ms"));
+        assert!(text.contains("Layout cache hit 80%"));
+        assert!(text.contains("Draw 3.00 ms/frame"));
+        assert!(text.contains("Total ↓"));
+        assert!(text.find("▶ child").unwrap() < text.find("root").unwrap());
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        // No client connected yet: the view shows the listening hint.
-        terminal
-            .draw(|frame| draw(frame, &mut state, &options))
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "w");
-
-        let event: TraceEvent = parse_json_line(&frame_line(1, 1_000_000, 400_000)).unwrap();
-        state.ingest(event, options.window);
         state.sort = state.sort.next();
-        terminal
-            .draw(|frame| draw(frame, &mut state, &options))
-            .unwrap();
-        assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "f");
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Build ↓"));
+        assert!(text.find("▶ root").unwrap() < text.find("child").unwrap());
+
+        state.drawing = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Draw 3.00 ms/frame"));
+        assert!(text.contains("Render commands · CPU encoding avg/frame"));
+        let selected = text.find("▶ ...").unwrap();
+        assert!(text[selected..].contains("TextCommand"));
+        assert!(text.contains("1.50 ms"));
     }
 }
