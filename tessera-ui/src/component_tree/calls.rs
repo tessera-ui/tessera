@@ -223,7 +223,7 @@ impl ComponentTree {
         id: CallId,
         source: &'static str,
         callsite: Option<&'static std::panic::Location<'static>>,
-    ) {
+    ) -> Option<(&'static str, u32)> {
         let record = &mut self.calls.records[id];
         record.profile_source = Some(source);
         if let Some(callsite) = callsite {
@@ -232,6 +232,9 @@ impl ComponentTree {
             }
             record.profile_callsite = Some(callsite);
         }
+        record
+            .profile_callsite
+            .map(|location| (location.file(), location.line()))
     }
 
     #[cfg(feature = "profiling")]

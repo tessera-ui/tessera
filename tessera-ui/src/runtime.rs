@@ -2624,16 +2624,9 @@ impl ComponentBuildContext {
         )
     }
 
-    fn enter_node(&mut self, node_id: NodeId, logic_id: u64, name: &str) {
-        let parent =
-            with_execution_context_mut(|context| push_node_context(context, node_id, logic_id));
+    fn enter_node(&mut self, node_id: NodeId, logic_id: u64) {
+        with_execution_context_mut(|context| push_node_context(context, node_id, logic_id));
         self.entered_node = true;
-        #[cfg(feature = "profiling")]
-        {
-            self.profiling_guard = crate::profiler::make_build_scope_guard(node_id, parent, name);
-        }
-        #[cfg(not(feature = "profiling"))]
-        let _ = (parent, name);
     }
 }
 
@@ -2771,7 +2764,7 @@ fn begin_erased_component_node(
             call => tree.begin_call(call, instance_key, instance_logic_id, name),
         };
         #[cfg(feature = "profiling")]
-        tree.set_call_profile_source(id, source, callsite);
+        let profile_callsite = tree.set_call_profile_source(id, source, callsite);
         match update {
             SnapshotUpdate::Keep => {}
             SnapshotUpdate::Refresh => tree.refresh_call_snapshot(id, |snapshot| {
@@ -2797,9 +2790,19 @@ fn begin_erased_component_node(
         let host = tree
             .current_build_node_id()
             .expect("component calls execute inside a host node");
+        #[cfg(feature = "profiling")]
+        {
+            context.profiling_guard = Some(crate::profiler::ScopeGuard::component_build(
+                host,
+                name,
+                instance_key,
+                source,
+                profile_callsite,
+            ));
+        }
         (host, retained)
     });
-    context.enter_node(host, instance_logic_id, name);
+    context.enter_node(host, instance_logic_id);
     ComponentNodeScope {
         instance_logic_id,
         retained,

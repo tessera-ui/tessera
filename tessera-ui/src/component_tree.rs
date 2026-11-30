@@ -1713,6 +1713,7 @@ impl ComponentTree {
                 node_id,
                 NodeMeta {
                     node_id: node_id.to_string(),
+                    instance_key: node.get().instance_key,
                     parent: node.parent().map(|id| id.to_string()),
                     fn_name: Some(node.get().fn_name.to_owned()),
                     source: self.call_profile_source(node.get().instance_key),
