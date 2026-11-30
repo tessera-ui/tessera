@@ -24,6 +24,7 @@ tessera-foundation = "0.1.1"
 tessera-ui = "4.0.0"
 
 [dependencies]
+ansi-to-tui = { version = "9.0.0", default-features = false }
 aho-corasick = "1.1.5"
 annotate-snippets = "0.12.18"
 anyhow = "1.0.104"

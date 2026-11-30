@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ansi_to_tui::IntoText as _;
 use anyhow::{Context, Result};
 use interprocess::local_socket::{
     Listener, ListenerNonblockingMode, ListenerOptions, Name,
@@ -85,14 +86,14 @@ impl SortKey {
         }
     }
 
-    fn value(self, agg: &Agg) -> f64 {
+    fn value(self, agg: &Agg) -> u64 {
         match self {
-            SortKey::Build => agg.build as f64,
-            SortKey::Measure => agg.measure as f64,
-            SortKey::Record => agg.record as f64,
-            SortKey::Input => agg.input as f64,
-            SortKey::Total => agg.total() as f64,
-            SortKey::Count => agg.count as f64,
+            SortKey::Build => agg.build,
+            SortKey::Measure => agg.measure,
+            SortKey::Record => agg.record,
+            SortKey::Input => agg.input,
+            SortKey::Total => agg.total(),
+            SortKey::Count => agg.count,
         }
     }
 }
@@ -108,6 +109,16 @@ struct Agg {
 }
 
 impl Agg {
+    fn timed(count: u64, [build, measure, record, input]: [u64; 4]) -> Self {
+        Self {
+            count,
+            build,
+            measure,
+            record,
+            input,
+        }
+    }
+
     fn total(&self) -> u64 {
         self.build + self.measure + self.record + self.input
     }
@@ -119,6 +130,12 @@ impl Agg {
         self.record += other.record;
         self.input += other.input;
     }
+}
+
+#[derive(Default)]
+struct ComponentTotals {
+    own: Agg,
+    instances: HashMap<(String, String), Agg>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +155,7 @@ struct WatchState {
     events: StreamReader,
     connected: bool,
     buffer: Vec<u8>,
-    logs: VecDeque<String>,
+    logs: VecDeque<Line<'static>>,
     logs_rx: Receiver<String>,
     stop: Arc<AtomicBool>,
     recording: bool,
@@ -146,13 +163,12 @@ struct WatchState {
     interval_elapsed: Duration,
     sort: SortKey,
     table: TableState,
-    totals: HashMap<String, Agg>,
+    totals: HashMap<String, ComponentTotals>,
+    detail: Option<String>,
     frames: u64,
-    nodes: u64,
     samples: VecDeque<FrameSample>,
     last: Option<FrameSample>,
     total_frame_ns: u128,
-    total_build_ns: u128,
     last_error: Option<String>,
 }
 
@@ -173,15 +189,14 @@ impl WatchState {
             recording: false,
             record_started: None,
             interval_elapsed: Duration::ZERO,
-            sort: SortKey::Build,
+            sort: SortKey::Total,
             table: TableState::default(),
             totals: HashMap::new(),
+            detail: None,
             frames: 0,
-            nodes: 0,
             samples: VecDeque::with_capacity(options.window),
             last: None,
             total_frame_ns: 0,
-            total_build_ns: 0,
             last_error: None,
         }
     }
@@ -192,22 +207,25 @@ impl WatchState {
 
     fn drain_logs(&mut self) {
         while let Ok(line) = self.logs_rx.try_recv() {
-            if self.logs.len() >= 200 {
-                self.logs.pop_front();
+            if let Ok(text) = line.into_text() {
+                for line in text.lines {
+                    if self.logs.len() >= 200 {
+                        self.logs.pop_front();
+                    }
+                    self.logs.push_back(line);
+                }
             }
-            self.logs.push_back(line);
         }
     }
 
     /// Clears the current recording interval (totals, sparkline and counters).
     fn clear_interval(&mut self) {
         self.totals.clear();
+        self.detail = None;
         self.frames = 0;
-        self.nodes = 0;
         self.samples.clear();
         self.last = None;
         self.total_frame_ns = 0;
-        self.total_build_ns = 0;
         self.interval_elapsed = Duration::ZERO;
         self.record_started = None;
         self.table.select(Some(0));
@@ -226,9 +244,9 @@ impl WatchState {
             return;
         }
 
-        let mut frame_agg: HashMap<String, Agg> = HashMap::new();
+        let mut path = String::new();
         for component in &frame.components {
-            accumulate_frame_component(component, &mut frame_agg);
+            accumulate_frame_component(component, &mut path, &mut self.totals);
         }
 
         let diagnostics = frame.layout_diagnostics.as_ref();
@@ -250,12 +268,7 @@ impl WatchState {
         };
 
         self.frames += 1;
-        self.nodes += frame.components.len() as u64;
         self.total_frame_ns += u128::from(sample.total_ns);
-        self.total_build_ns += u128::from(sample.build_ns);
-        for (name, agg) in &frame_agg {
-            self.totals.entry(name.clone()).or_default().add(agg);
-        }
 
         if window > 0 {
             while self.samples.len() >= window {
@@ -267,29 +280,31 @@ impl WatchState {
     }
 }
 
-/// Adds one component (and its descendants) into this frame's per-name totals.
-fn accumulate_frame_component(component: &super::ComponentRecord, agg: &mut HashMap<String, Agg>) {
-    let name = component
-        .fn_name
-        .clone()
-        .unwrap_or_else(|| "<unknown>".to_string());
-    let entry = agg.entry(name).or_default();
-    entry.count += 1;
-    if let Some(value) = component.phases.build_ns {
-        entry.build += value;
+fn accumulate_frame_component(
+    component: &super::ComponentRecord,
+    path: &mut String,
+    totals: &mut HashMap<String, ComponentTotals>,
+) {
+    let name = component.fn_name.as_deref().unwrap_or("<unknown>");
+    let parent_end = path.len();
+    if parent_end != 0 {
+        path.push_str(" / ");
     }
-    if let Some(value) = component.phases.measure_ns {
-        entry.measure += value;
-    }
-    if let Some(value) = component.phases.record_ns {
-        entry.record += value;
-    }
-    if let Some(value) = component.phases.input_ns {
-        entry.input += value;
-    }
+    path.push_str(name);
+    let p = &component.self_phases;
+    let own = [p.build_ns, p.measure_ns, p.record_ns, p.input_ns].map(|ns| ns.unwrap_or(0));
+    let sample = Agg::timed(1, own);
+    let group = totals.entry(name.to_owned()).or_default();
+    group.own.add(&sample);
+    group
+        .instances
+        .entry((component.id.clone(), path.clone()))
+        .or_default()
+        .add(&sample);
     for child in &component.children {
-        accumulate_frame_component(child, agg);
+        accumulate_frame_component(child, path, totals);
     }
+    path.truncate(parent_end);
 }
 
 /// Runs the live view on a local IPC listener, consuming profiler records from
@@ -392,6 +407,10 @@ fn run_loop(
         if event::poll(options.refresh)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc if state.detail.is_some() => {
+                        state.detail = None;
+                        state.table.select(Some(0));
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => {
                         state.stop.store(true, Ordering::Relaxed);
                         return Ok(());
@@ -403,6 +422,13 @@ fn run_loop(
                     KeyCode::Char('s') => {
                         state.sort = state.sort.next();
                         state.table.select(Some(0));
+                    }
+                    KeyCode::Enter if state.detail.is_none() => {
+                        let selected = state.table.selected().unwrap_or(0);
+                        if let Some(row) = component_rows(state, options).get(selected) {
+                            state.detail = Some(row.name.to_owned());
+                            state.table.select(Some(0));
+                        }
                     }
                     KeyCode::Char('r') => state.clear_interval(),
                     KeyCode::Char(' ') => {
@@ -435,7 +461,14 @@ fn run_loop(
 }
 
 fn scroll(state: &mut WatchState, top: usize, delta: i32) {
-    let len = state.totals.len().min(top.max(1));
+    let len = match &state.detail {
+        Some(name) => state
+            .totals
+            .get(name)
+            .map_or(0, |group| group.instances.len()),
+        None => state.totals.len(),
+    }
+    .min(top.max(1));
     if len == 0 {
         return;
     }
@@ -656,7 +689,7 @@ fn draw_logs(frame: &mut Frame, area: Rect, state: &WatchState) {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|line| Line::from(line.clone()))
+        .cloned()
         .collect();
     let paragraph = Paragraph::new(lines).block(
         Block::default()
@@ -766,29 +799,74 @@ fn draw_sparkline(frame: &mut Frame, area: Rect, state: &WatchState) {
     frame.render_widget(sparkline, area);
 }
 
-fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState, options: &WatchOptions) {
-    let frames = state.frames.max(1) as f64;
-    let mut rows: Vec<(&String, &Agg)> = state
-        .totals
-        .iter()
-        .filter(|(_, agg)| agg.count >= options.min_count && agg.count > 0)
-        .collect();
+struct ComponentRow<'a> {
+    name: &'a str,
+    id: Option<&'a str>,
+    stats: &'a Agg,
+}
+
+fn component_rows<'a>(state: &'a WatchState, options: &WatchOptions) -> Vec<ComponentRow<'a>> {
+    let mut rows: Vec<_> = if let Some(name) = &state.detail {
+        state
+            .totals
+            .get(name)
+            .into_iter()
+            .flat_map(|group| &group.instances)
+            .map(|((id, path), stats)| ComponentRow {
+                name: path,
+                id: Some(id),
+                stats,
+            })
+            .collect()
+    } else {
+        state
+            .totals
+            .iter()
+            .map(|(name, group)| ComponentRow {
+                name,
+                id: None,
+                stats: &group.own,
+            })
+            .collect()
+    };
+    rows.retain(|row| row.stats.count >= options.min_count);
     rows.sort_by(|a, b| {
         state
             .sort
-            .value(b.1)
-            .partial_cmp(&state.sort.value(a.1))
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .value(b.stats)
+            .cmp(&state.sort.value(a.stats))
+            .then_with(|| a.name.cmp(b.name))
+            .then_with(|| a.id.cmp(&b.id))
     });
+    rows
+}
 
-    let phase_total: f64 = rows.iter().map(|(_, agg)| state.sort.value(agg)).sum();
+fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState, options: &WatchOptions) {
+    let frames = state.frames.max(1) as f64;
+    let mut table_state = state.table.clone();
+    let rows = component_rows(state, options);
+    let phase_total: u64 = rows.iter().map(|row| state.sort.value(row.stats)).sum();
     let visible = rows.len().min(options.top.max(1));
     let selected = state
         .table
         .selected()
         .unwrap_or(0)
         .min(visible.saturating_sub(1));
-    state.table.select(Some(selected));
+    table_state.select(Some(selected));
+
+    let mut table_area = area;
+    if let Some(row) = rows
+        .get(selected)
+        .filter(|row| row.id.is_some())
+        .filter(|_| area.height >= 7)
+    {
+        let areas = Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).split(area);
+        table_area = areas[0];
+        frame.render_widget(
+            Paragraph::new(row.name).wrap(Wrap { trim: false }),
+            areas[1],
+        );
+    }
 
     let header = Row::new(vec![
         Cell::from("Component"),
@@ -806,14 +884,28 @@ fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState, option
     );
 
     let per_frame = |value: u64| format_ms((value as f64 / frames) as u64);
-    let table_rows = rows.iter().take(options.top.max(1)).map(|(name, agg)| {
-        let share = if phase_total > 0.0 {
-            state.sort.value(agg) / phase_total
+    let table_rows = rows.iter().take(options.top.max(1)).map(|row| {
+        let agg = row.stats;
+        let share = if phase_total > 0 {
+            state.sort.value(agg) as f64 / phase_total as f64
         } else {
             0.0
         };
+        let name = if let Some(id) = row.id {
+            format!(
+                "#{id} · {}",
+                row.name
+                    .rsplit_once(" / ")
+                    .map_or(row.name, |(parents, _)| parents
+                        .rsplit(" / ")
+                        .next()
+                        .unwrap_or(parents))
+            )
+        } else {
+            row.name.to_owned()
+        };
         Row::new(vec![
-            Cell::from(name.as_str()),
+            Cell::from(name),
             Cell::from(format!("{:.1}", agg.count as f64 / frames)),
             Cell::from(per_frame(agg.build)),
             Cell::from(per_frame(agg.measure)),
@@ -832,24 +924,31 @@ fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState, option
         Constraint::Length(9),
         Constraint::Length(6),
     ];
-    let title = format!(
-        "components · interval {} frames · sorted by {} ({}/frame)",
-        state.frames,
-        state.sort.label(),
-        format_ms((phase_total / frames) as u64),
-    );
+    let label = state.detail.as_deref().unwrap_or("components");
+    let total = if state.sort == SortKey::Count {
+        format!("{:.1}/frame", phase_total as f64 / frames)
+    } else {
+        format!("{}/frame", per_frame(phase_total))
+    };
+    let title = format!("{label} · self {} ({total})", state.sort.label());
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(Block::default().borders(Borders::ALL).title(title))
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(table, area, &mut state.table);
+    frame.render_stateful_widget(table, table_area, &mut table_state);
+    state.table = table_state;
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &WatchState) {
     let text = format!(
-        "[s]ort: {}   [↑/↓] scroll   [space] {} recording   [r]eset   [q]uit",
+        "[s]ort: {}   [↑/↓] scroll   {}   [space] {} recording   [r]eset   [q]uit",
         state.sort.label(),
+        if state.detail.is_some() {
+            "[Esc] back"
+        } else {
+            "[Enter] instances"
+        },
         if state.recording { "stop" } else { "start" },
     );
     frame.render_widget(
@@ -897,11 +996,11 @@ mod tests {
             "components": [{
                 "id": "1",
                 "fn_name": "root",
-                "phases": { "build_ns": root_build },
+                "self_phases": { "build_ns": root_build },
                 "children": [{
                     "id": "2",
                     "fn_name": "child",
-                    "phases": { "build_ns": child_build },
+                    "self_phases": { "build_ns": child_build },
                     "children": []
                 }]
             }]
@@ -963,12 +1062,11 @@ mod tests {
         pump(&mut state, &options, 100);
 
         assert_eq!(state.frames, 1);
-        let root = state.totals.get("root").expect("root stats");
+        let root = &state.totals.get("root").expect("root stats").own;
         assert_eq!(root.count, 1);
-        // Per-component phase times are reported as-is and summed per frame.
         assert_eq!(root.build, 1_000_000);
         assert_eq!(
-            state.totals.get("child").expect("child stats").build,
+            state.totals.get("child").expect("child stats").own.build,
             400_000
         );
 
@@ -980,10 +1078,58 @@ mod tests {
 
         assert_eq!(state.frames, 2);
         assert_eq!(
-            state.totals.get("root").expect("root stats").build,
+            state.totals.get("root").expect("root stats").own.build,
             3_000_000
         );
         assert_eq!(state.samples.len(), 2);
+    }
+
+    #[test]
+    fn prefers_scope_self_time_and_keeps_same_named_instances_separate() {
+        let mut record: serde_json::Value = serde_json::from_str(&frame_line(1, 100, 70)).unwrap();
+        let root = &mut record["components"][0];
+        root["fn_name"] = "boxed".into();
+        root["phases"]["measure_ns"] = 220.into();
+        root["self_phases"] = serde_json::json!({"build_ns": 100, "measure_ns": 20});
+        root["children"][0]["fn_name"] = "boxed".into();
+        root["children"][0]["self_phases"] = serde_json::json!({"build_ns": 70});
+        let (mut state, _client, _directory) = listening_state();
+        let options = options();
+        state.ingest(
+            parse_json_line(&record.to_string()).unwrap(),
+            options.window,
+        );
+
+        let rows = component_rows(&state, &options);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].stats.build, rows[0].stats.measure), (170, 20));
+
+        state.detail = Some("boxed".to_string());
+        let rows = component_rows(&state, &options);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].id, rows[0].name), (Some("1"), "boxed"));
+        assert_eq!((rows[1].id, rows[1].name), (Some("2"), "boxed / boxed"));
+    }
+
+    #[test]
+    fn renders_log_sgr_as_styles_not_escape_text() {
+        let (mut state, _client, _directory) = listening_state();
+        let (tx, rx) = channel();
+        state.logs_rx = rx;
+        tx.send("\x1b[0m\x1b[31;1mWARN\x1b[0m plain".to_string())
+            .unwrap();
+        state.drain_logs();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(28, 6)).unwrap();
+        terminal
+            .draw(|frame| draw_logs(frame, frame.area(), &state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (1..11).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+        assert_eq!(text, "WARN plain");
+        assert_eq!(buffer[(1, 1)].fg, Color::Red);
+        assert!(buffer[(1, 1)].modifier.contains(Modifier::BOLD));
+        assert_ne!(buffer[(6, 1)].fg, Color::Red);
+        assert!(!buffer[(6, 1)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]

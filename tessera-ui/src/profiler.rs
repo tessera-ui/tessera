@@ -525,7 +525,7 @@ impl FrameHeader {
             .map(|d| format!("{}", d.as_secs()))
             .unwrap_or_else(|_| String::from("unknown"));
         Self {
-            version: 1,
+            version: 2,
             format: "tessera-profiler",
             generated_at,
         }
@@ -692,6 +692,8 @@ pub struct ComponentRecord {
     layout_cache_hit: Option<bool>,
     /// How long each phase took.
     phases: PhaseDurations,
+    /// How long each phase took, excluding nested component scopes.
+    self_phases: PhaseDurations,
     /// Child components' records.
     children: Vec<ComponentRecord>,
 }
@@ -720,6 +722,53 @@ struct PhaseDurations {
     input_ns: Option<u128>,
 }
 
+impl PhaseDurations {
+    fn add(&mut self, phase: Phase, duration_ns: u128) {
+        let field = match phase {
+            Phase::Build => &mut self.build_ns,
+            Phase::Measure => &mut self.measure_ns,
+            Phase::Record => &mut self.record_ns,
+            Phase::Input => &mut self.input_ns,
+            Phase::RenderFrame => return,
+        };
+        *field.get_or_insert(0) += duration_ns;
+    }
+}
+
+fn component_sample_times(samples: &[Sample]) -> Vec<u128> {
+    // The execution stack can differ from the retained tree (for example,
+    // when measuring a lazy layout builds a child).
+    let mut ordered: Vec<_> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].node_id.is_some() && !matches!(samples[i].phase, Phase::RenderFrame)
+        })
+        .collect();
+    ordered.sort_unstable_by_key(|&i| {
+        // In a clock tie, the outer scope is sent last.
+        (
+            samples[i].start,
+            std::cmp::Reverse(samples[i].end),
+            std::cmp::Reverse(i),
+        )
+    });
+    let mut stack: Vec<usize> = Vec::new();
+    let mut own = vec![0_u128; samples.len()];
+    for index in ordered {
+        let sample = &samples[index];
+        let duration = sample.end.duration_since(sample.start).as_nanos();
+        while let Some(&parent) = stack.last() {
+            if sample.start < samples[parent].end && sample.end <= samples[parent].end {
+                own[parent] = own[parent].saturating_sub(duration);
+                break;
+            }
+            stack.pop();
+        }
+        own[index] = duration;
+        stack.push(index);
+    }
+    own
+}
+
 struct ComponentRecordBuilder {
     id: String,
     parent: Option<String>,
@@ -728,6 +777,7 @@ struct ComponentRecordBuilder {
     size: Option<Size>,
     layout_cache_hit: Option<bool>,
     phases: PhaseDurations,
+    self_phases: PhaseDurations,
     children: Vec<String>,
 }
 
@@ -760,6 +810,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
                 size: node.size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: node.layout_cache_hit,
                 phases: PhaseDurations::default(),
+                self_phases: PhaseDurations::default(),
                 children: Vec::new(),
             });
 
@@ -788,6 +839,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
                         size: None,
                         layout_cache_hit: None,
                         phases: PhaseDurations::default(),
+                        self_phases: PhaseDurations::default(),
                         children: Vec::new(),
                     });
             if !parent_entry.children.contains(&id) {
@@ -796,7 +848,11 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         }
     }
 
-    for sample in samples {
+    let self_times = component_sample_times(&samples);
+    for (sample, self_ns) in samples.into_iter().zip(self_times) {
+        if matches!(sample.phase, Phase::RenderFrame) {
+            continue;
+        }
         let duration_ns = sample.end.duration_since(sample.start).as_nanos();
         let Some(node_id) = sample.node_id else {
             continue;
@@ -814,6 +870,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
                 size: sample.computed_size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: None,
                 phases: PhaseDurations::default(),
+                self_phases: PhaseDurations::default(),
                 children: Vec::new(),
             });
 
@@ -827,21 +884,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             entry.size = sample.computed_size.map(|(w, h)| Size { w, h });
         }
 
-        match sample.phase {
-            Phase::Build => {
-                entry.phases.build_ns = Some(entry.phases.build_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Measure => {
-                entry.phases.measure_ns = Some(entry.phases.measure_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Record => {
-                entry.phases.record_ns = Some(entry.phases.record_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Input => {
-                entry.phases.input_ns = Some(entry.phases.input_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::RenderFrame => {}
-        }
+        entry.phases.add(sample.phase, duration_ns);
+        entry.self_phases.add(sample.phase, self_ns);
     }
 
     if nodes.is_empty() {
@@ -890,6 +934,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             size: None,
             layout_cache_hit: None,
             phases: PhaseDurations::default(),
+            self_phases: PhaseDurations::default(),
             children: Vec::new(),
         });
         let children_ids = builder.children.clone();
@@ -905,6 +950,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             size: builder.size,
             layout_cache_hit: builder.layout_cache_hit,
             phases: builder.phases,
+            self_phases: builder.self_phases,
             children,
         }
     }
@@ -1071,6 +1117,34 @@ impl Drop for ScopeGuard {
 #[cfg(test)]
 mod tests {
     use super::{mangle_component_fn_name, mangle_component_fn_name_opt};
+
+    #[test]
+    fn self_time_follows_nested_scopes_across_phases() {
+        use super::{Instant, Phase, Sample, component_sample_times};
+        use std::time::Duration;
+
+        let origin = Instant::now();
+        let node = indextree::Arena::new().new_node(());
+        let sample = |phase, start, end| Sample {
+            phase,
+            frame_idx: 0,
+            node_id: Some(node),
+            parent_node_id: None,
+            fn_name: None,
+            abs_pos: None,
+            start: origin + Duration::from_nanos(start),
+            end: origin + Duration::from_nanos(end),
+            computed_size: None,
+        };
+        let samples = [
+            sample(Phase::Build, 25, 35),
+            sample(Phase::Build, 60, 80),
+            sample(Phase::Measure, 20, 50),
+            sample(Phase::Measure, 0, 100),
+            sample(Phase::Build, 100, 112),
+        ];
+        assert_eq!(component_sample_times(&samples), [10, 20, 20, 50, 12]);
+    }
 
     #[test]
     fn mangle_shard_component_name() {

@@ -120,7 +120,8 @@ impl Reporter {
         match self {
             Reporter::Console => output::status(label, message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{label:>10} {}", message.as_ref()));
+                let label = console::style(format!("{label:>10}")).green().bold();
+                let _ = tx.send(format!("{label} {}", message.as_ref()));
             }
         }
     }
@@ -138,7 +139,8 @@ impl Reporter {
         match self {
             Reporter::Console => output::warn(message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{:>10} {}", "warn", message.as_ref()));
+                let label = console::style("      warn").yellow().bold();
+                let _ = tx.send(format!("{label} {}", message.as_ref()));
             }
         }
     }
@@ -147,13 +149,27 @@ impl Reporter {
         match self {
             Reporter::Console => output::error(message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{:>10} {}", "error", message.as_ref()));
+                let label = console::style("     error").red().bold();
+                let _ = tx.send(format!("{label} {}", message.as_ref()));
             }
         }
     }
 
     fn is_tui(&self) -> bool {
         matches!(self, Reporter::Tui(_))
+    }
+
+    fn capture_cargo_output(&self, command: &mut Command) {
+        if !self.is_tui() {
+            return;
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The pipes feed a terminal, but Cargo cannot detect that itself.
+        if std::env::var_os("CARGO_TERM_COLOR").is_none()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        {
+            command.env("CARGO_TERM_COLOR", "always");
+        }
     }
 }
 
@@ -324,9 +340,7 @@ fn supervise(config: SuperviseConfig) -> Result<()> {
                 profiling_ipc,
             );
             build_cmd.env("TESSERA_ASSET_BACKEND", asset_backend.as_str());
-            if reporter.is_tui() {
-                build_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            }
+            reporter.capture_cargo_output(&mut build_cmd);
 
             match build_cmd.spawn() {
                 Ok(c) => {
@@ -363,9 +377,7 @@ fn supervise(config: SuperviseConfig) -> Result<()> {
                             profiling_ipc,
                         );
                         run_cmd.env("TESSERA_ASSET_BACKEND", asset_backend.as_str());
-                        if reporter.is_tui() {
-                            run_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                        }
+                        reporter.capture_cargo_output(&mut run_cmd);
 
                         match run_cmd.spawn() {
                             Ok(c) => {

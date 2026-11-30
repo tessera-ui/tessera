@@ -72,6 +72,11 @@ cargo tessera dev -p example --profiling-output profiles/dev.jsonl
 cargo tessera dev -p example --debug-dirty-overlay
 ```
 
+Run `cargo tessera dev -p example --top` for the live profiler. Component timings
+show self time, excluding nested work. Press `s` to sort by a phase, `Enter` on a
+component to inspect its instances and parent paths, and `Esc` to go back.
+Use a runtime and CLI that both support profiler trace version 2.
+
 ### Build for release
 
 ```bash
