@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::output;
 
-pub use watch::{WatchOptions, bind_ipc_listener, run_view};
+pub use watch::{DevOutput, bind_ipc_listener, run_view};
 
 mod watch;
 
@@ -101,6 +101,24 @@ struct FrameRecord {
     frame_total_ns: Option<u64>,
     layout_diagnostics: Option<LayoutDiagnosticsRecord>,
     components: Vec<ComponentRecord>,
+    #[serde(default)]
+    render_batches: Vec<RenderBatchRecord>,
+}
+
+#[derive(Deserialize)]
+struct RenderBatchRecord {
+    command: String,
+    kind: RenderBatchKind,
+    cpu_ns: u64,
+    batches: u64,
+    commands: u64,
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RenderBatchKind {
+    Draw,
+    Compute,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -135,11 +153,12 @@ struct RuntimeRecord {
 
 #[derive(Deserialize)]
 struct ComponentRecord {
-    #[allow(dead_code)]
     id: String,
     fn_name: Option<String>,
+    source: Option<String>,
+    callsite: Option<(String, u32)>,
     layout_cache_hit: Option<bool>,
-    phases: PhaseDurations,
+    self_phases: PhaseDurations,
     children: Vec<ComponentRecord>,
 }
 
@@ -376,9 +395,9 @@ pub fn analyze(
     if header.format != "tessera-profiler" {
         bail!("unsupported profiler format `{}`", header.format);
     }
-    if header.version != 1 {
+    if header.version != 2 {
         bail!(
-            "unsupported profiler version {}; expected version 1",
+            "unsupported profiler version {}; expected version 2",
             header.version
         );
     }
@@ -732,6 +751,7 @@ fn process_frame(
         frame_total_ns,
         layout_diagnostics,
         components,
+        render_batches: _,
     } = frame;
 
     summary.frames += 1;
@@ -918,31 +938,19 @@ fn accumulate_component_exclusive(
     summary: &mut Summary,
     stats_by_name: &mut HashMap<String, Stats>,
     frame_totals: &mut PhaseTotals,
-) -> PhaseTotals {
+) {
     summary.node_count += 1;
 
-    let mut children_inclusive = PhaseTotals::default();
     for child in &component.children {
-        let child_inclusive =
-            accumulate_component_exclusive(child, summary, stats_by_name, frame_totals);
-        children_inclusive.build += child_inclusive.build;
-        children_inclusive.measure += child_inclusive.measure;
-        children_inclusive.record += child_inclusive.record;
-        children_inclusive.input += child_inclusive.input;
+        accumulate_component_exclusive(child, summary, stats_by_name, frame_totals);
     }
 
-    let inclusive = PhaseTotals {
-        build: u128::from(component.phases.build_ns.unwrap_or(0)),
-        measure: u128::from(component.phases.measure_ns.unwrap_or(0)),
-        record: u128::from(component.phases.record_ns.unwrap_or(0)),
-        input: u128::from(component.phases.input_ns.unwrap_or(0)),
-    };
-
+    let phases = &component.self_phases;
     let exclusive = PhaseTotals {
-        build: inclusive.build.saturating_sub(children_inclusive.build),
-        measure: inclusive.measure.saturating_sub(children_inclusive.measure),
-        record: inclusive.record.saturating_sub(children_inclusive.record),
-        input: inclusive.input.saturating_sub(children_inclusive.input),
+        build: u128::from(phases.build_ns.unwrap_or(0)),
+        measure: u128::from(phases.measure_ns.unwrap_or(0)),
+        record: u128::from(phases.record_ns.unwrap_or(0)),
+        input: u128::from(phases.input_ns.unwrap_or(0)),
     };
 
     frame_totals.build += exclusive.build;
@@ -976,8 +984,6 @@ fn accumulate_component_exclusive(
             summary.cache_unknown += 1;
         }
     }
-
-    inclusive
 }
 
 fn print_compact_report(

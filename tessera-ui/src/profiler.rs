@@ -110,6 +110,7 @@ struct Sample {
     phase: Phase,
     frame_idx: u64,
     node_id: Option<NodeId>,
+    build_call: Option<BuildCall>,
     parent_node_id: Option<NodeId>,
     fn_name: Option<String>,
     abs_pos: Option<(i32, i32)>,
@@ -118,15 +119,28 @@ struct Sample {
     computed_size: Option<(i32, i32)>,
 }
 
+#[derive(Clone, Copy)]
+struct BuildCall {
+    instance_key: u64,
+    source: &'static str,
+    callsite: Option<(&'static str, u32)>,
+}
+
 /// Metadata about a component node collected after a frame is computed.
 #[derive(Clone)]
 pub struct NodeMeta {
     /// Unique node identifier.
     pub node_id: String,
+    /// Component invocation that emitted this node.
+    pub instance_key: u64,
     /// Parent node identifier if present.
     pub parent: Option<String>,
     /// Human-readable function name.
     pub fn_name: Option<String>,
+    /// Fully qualified component name.
+    pub source: Option<&'static str>,
+    /// File and line where this component was called.
+    pub callsite: Option<(&'static str, u32)>,
     /// Absolute position of the node.
     pub abs_pos: Option<(i32, i32)>,
     /// Computed size of the node.
@@ -202,7 +216,7 @@ pub struct RuntimeMeta {
 )]
 enum Message {
     Sample(Sample),
-    FrameMeta(FrameMeta),
+    FrameMeta(FrameMeta, Vec<RenderBatchRecord>),
     #[cfg(all(feature = "headless", feature = "profiling"))]
     FrameSummary(FrameMeta),
     #[cfg(all(test, feature = "headless", feature = "profiling"))]
@@ -252,8 +266,36 @@ struct WorkerState {
 struct ProfilerSettings {
     path: RefCell<Option<PathBuf>>,
     frame: Cell<u64>,
+    component_callsite: Cell<Option<&'static std::panic::Location<'static>>>,
+    record_render_batches: Cell<bool>,
+    render_batches: RefCell<HashMap<(&'static str, RenderBatchKind), RenderBatchRecord>>,
     #[cfg(all(feature = "headless", feature = "profiling"))]
     summary: Cell<bool>,
+}
+
+pub(crate) struct ComponentCallsiteGuard {
+    settings: Rc<ProfilerSettings>,
+    previous: Option<&'static std::panic::Location<'static>>,
+}
+
+impl Drop for ComponentCallsiteGuard {
+    fn drop(&mut self) {
+        self.settings.component_callsite.set(self.previous);
+    }
+}
+
+pub(crate) fn enter_component_callsite(
+    callsite: &'static std::panic::Location<'static>,
+) -> ComponentCallsiteGuard {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    let previous = settings.component_callsite.replace(Some(callsite));
+    ComponentCallsiteGuard { settings, previous }
+}
+
+pub(crate) fn take_component_callsite() -> Option<&'static std::panic::Location<'static>> {
+    crate::local_runtime_resource::<ProfilerSettings>()
+        .component_callsite
+        .take()
 }
 
 fn output_path() -> PathBuf {
@@ -404,17 +446,17 @@ fn worker_loop(receiver: mpsc::Receiver<Message>, path: PathBuf) {
                     .or_default()
                     .push(sample);
             }
-            Message::FrameMeta(frame_meta) => {
+            Message::FrameMeta(frame_meta, render_batches) => {
                 let samples = state
                     .frames
                     .remove(&frame_meta.frame_idx)
                     .unwrap_or_default();
-                flush_frame(&mut state, frame_meta, samples);
+                flush_frame(&mut state, frame_meta, samples, render_batches);
             }
             #[cfg(all(feature = "headless", feature = "profiling"))]
             Message::FrameSummary(frame_meta) => {
                 state.frames.remove(&frame_meta.frame_idx);
-                flush_frame(&mut state, frame_meta, Vec::new());
+                flush_frame(&mut state, frame_meta, Vec::new(), Vec::new());
             }
             #[cfg(all(test, feature = "headless", feature = "profiling"))]
             Message::Flush(done) => {
@@ -439,8 +481,14 @@ fn worker_loop(receiver: mpsc::Receiver<Message>, path: PathBuf) {
     }
 }
 
-fn flush_frame(state: &mut WorkerState, frame_meta: FrameMeta, samples: Vec<Sample>) {
-    if let Some(record) = build_frame_record(frame_meta, samples) {
+fn flush_frame(
+    state: &mut WorkerState,
+    frame_meta: FrameMeta,
+    samples: Vec<Sample>,
+    render_batches: Vec<RenderBatchRecord>,
+) {
+    if let Some(mut record) = build_frame_record(frame_meta, samples) {
+        record.render_batches = render_batches;
         let event = TraceEvent::Frame(record);
         write_event(state, &event);
     }
@@ -468,25 +516,28 @@ fn write_event(state: &mut WorkerState, event: &TraceEvent) {
 
 /// Reset the active frame index.
 pub fn begin_frame(frame_idx: u64) {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    settings.render_batches.borrow_mut().clear();
+    settings.record_render_batches.set(true);
     #[cfg(all(feature = "headless", feature = "profiling"))]
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .summary
-        .set(false);
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .frame
-        .set(frame_idx);
+    settings.summary.set(false);
+    settings.frame.set(frame_idx);
 }
 
 #[cfg(all(feature = "headless", feature = "profiling"))]
 pub(crate) fn begin_frame_summary(frame_idx: u64) {
     begin_frame(frame_idx);
-    crate::local_runtime_resource::<ProfilerSettings>()
-        .summary
-        .set(true);
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    settings.summary.set(true);
+    settings.record_render_batches.set(false);
 }
 
-/// Samples are sent immediately; no-op for compatibility.
-pub fn end_frame() {}
+/// Ends detailed frame sampling.
+pub fn end_frame() {
+    crate::local_runtime_resource::<ProfilerSettings>()
+        .record_render_batches
+        .set(false);
+}
 
 fn current_frame_idx() -> u64 {
     crate::local_runtime_resource::<ProfilerSettings>()
@@ -525,7 +576,7 @@ impl FrameHeader {
             .map(|d| format!("{}", d.as_secs()))
             .unwrap_or_else(|_| String::from("unknown"));
         Self {
-            version: 1,
+            version: 2,
             format: "tessera-profiler",
             generated_at,
         }
@@ -599,6 +650,56 @@ pub struct FrameEventRecord {
     layout_diagnostics: Option<LayoutDiagnosticsRecord>,
     /// Component tree records.
     components: Vec<ComponentRecord>,
+    /// CPU encoding costs grouped by command type and kind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    render_batches: Vec<RenderBatchRecord>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RenderBatchKind {
+    Draw,
+    Compute,
+}
+
+#[derive(Serialize)]
+struct RenderBatchRecord {
+    command: &'static str,
+    kind: RenderBatchKind,
+    cpu_ns: u128,
+    batches: u64,
+    commands: usize,
+}
+
+pub(crate) struct RenderBatchTimer {
+    settings: Rc<ProfilerSettings>,
+    start: Instant,
+}
+
+impl RenderBatchTimer {
+    pub(crate) fn start() -> Option<Self> {
+        let settings = crate::local_runtime_resource::<ProfilerSettings>();
+        settings.record_render_batches.get().then(|| Self {
+            settings,
+            start: Instant::now(),
+        })
+    }
+
+    pub(crate) fn finish<T>(self, kind: RenderBatchKind, commands: usize) {
+        let cpu_ns = self.start.elapsed().as_nanos();
+        let command = std::any::type_name::<T>();
+        let mut records = self.settings.render_batches.borrow_mut();
+        let record = records.entry((command, kind)).or_insert(RenderBatchRecord {
+            command,
+            kind,
+            cpu_ns: 0,
+            batches: 0,
+            commands: 0,
+        });
+        record.cpu_ns += cpu_ns;
+        record.batches += 1;
+        record.commands += commands;
+    }
 }
 
 #[derive(Serialize)]
@@ -683,6 +784,10 @@ pub struct ComponentRecord {
     id: String,
     /// The name of the component function.
     fn_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callsite: Option<(&'static str, u32)>,
     /// Absolute position of the component on window.
     abs_pos: Option<Pos>,
     /// Size of the component.
@@ -692,6 +797,8 @@ pub struct ComponentRecord {
     layout_cache_hit: Option<bool>,
     /// How long each phase took.
     phases: PhaseDurations,
+    /// How long each phase took, excluding nested component scopes.
+    self_phases: PhaseDurations,
     /// Child components' records.
     children: Vec<ComponentRecord>,
 }
@@ -720,14 +827,64 @@ struct PhaseDurations {
     input_ns: Option<u128>,
 }
 
+impl PhaseDurations {
+    fn add(&mut self, phase: Phase, duration_ns: u128) {
+        let field = match phase {
+            Phase::Build => &mut self.build_ns,
+            Phase::Measure => &mut self.measure_ns,
+            Phase::Record => &mut self.record_ns,
+            Phase::Input => &mut self.input_ns,
+            Phase::RenderFrame => return,
+        };
+        *field.get_or_insert(0) += duration_ns;
+    }
+}
+
+fn component_sample_times(samples: &[Sample]) -> Vec<u128> {
+    // The execution stack can differ from the retained tree (for example,
+    // when measuring a lazy layout builds a child).
+    let mut ordered: Vec<_> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].node_id.is_some() && !matches!(samples[i].phase, Phase::RenderFrame)
+        })
+        .collect();
+    ordered.sort_unstable_by_key(|&i| {
+        // In a clock tie, the outer scope is sent last.
+        (
+            samples[i].start,
+            std::cmp::Reverse(samples[i].end),
+            std::cmp::Reverse(i),
+        )
+    });
+    let mut stack: Vec<usize> = Vec::new();
+    let mut own = vec![0_u128; samples.len()];
+    for index in ordered {
+        let sample = &samples[index];
+        let duration = sample.end.duration_since(sample.start).as_nanos();
+        while let Some(&parent) = stack.last() {
+            if sample.start < samples[parent].end && sample.end <= samples[parent].end {
+                own[parent] = own[parent].saturating_sub(duration);
+                break;
+            }
+            stack.pop();
+        }
+        own[index] = duration;
+        stack.push(index);
+    }
+    own
+}
+
 struct ComponentRecordBuilder {
     id: String,
     parent: Option<String>,
     fn_name: Option<String>,
+    source: Option<&'static str>,
+    callsite: Option<(&'static str, u32)>,
     abs_pos: Option<Pos>,
     size: Option<Size>,
     layout_cache_hit: Option<bool>,
     phases: PhaseDurations,
+    self_phases: PhaseDurations,
     children: Vec<String>,
 }
 
@@ -745,75 +902,67 @@ fn mangle_component_fn_name_opt(name: Option<&str>) -> Option<String> {
 
 fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<FrameEventRecord> {
     let mut nodes: HashMap<String, ComponentRecordBuilder> = HashMap::new();
+    let mut emitted_nodes = HashMap::new();
 
     for node in frame_meta.nodes {
-        let id = node.node_id.clone();
-        let parent = node.parent.clone();
-        let node_fn_name = mangle_component_fn_name_opt(node.fn_name.as_deref());
-        let entry = nodes
-            .entry(id.clone())
-            .or_insert_with(|| ComponentRecordBuilder {
-                id: id.clone(),
-                parent: parent.clone(),
-                fn_name: node_fn_name.clone(),
+        if node.instance_key != 0 {
+            emitted_nodes.insert(node.instance_key, node.node_id.clone());
+        }
+        nodes.insert(
+            node.node_id.clone(),
+            ComponentRecordBuilder {
+                id: node.node_id,
+                parent: node.parent,
+                fn_name: mangle_component_fn_name_opt(node.fn_name.as_deref()),
+                source: node.source,
+                callsite: node.callsite,
                 abs_pos: node.abs_pos.map(|(x, y)| Pos { x, y }),
                 size: node.size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: node.layout_cache_hit,
                 phases: PhaseDurations::default(),
+                self_phases: PhaseDurations::default(),
                 children: Vec::new(),
-            });
-
-        if entry.fn_name.is_none() {
-            entry.fn_name = node_fn_name.clone();
-        }
-        if entry.abs_pos.is_none() {
-            entry.abs_pos = node.abs_pos.map(|(x, y)| Pos { x, y });
-        }
-        if entry.size.is_none() {
-            entry.size = node.size.map(|(w, h)| Size { w, h });
-        }
-        if entry.layout_cache_hit.is_none() {
-            entry.layout_cache_hit = node.layout_cache_hit;
-        }
-
-        if let Some(parent_id) = parent {
-            let parent_entry =
-                nodes
-                    .entry(parent_id.clone())
-                    .or_insert_with(|| ComponentRecordBuilder {
-                        id: parent_id.clone(),
-                        parent: None,
-                        fn_name: None,
-                        abs_pos: None,
-                        size: None,
-                        layout_cache_hit: None,
-                        phases: PhaseDurations::default(),
-                        children: Vec::new(),
-                    });
-            if !parent_entry.children.contains(&id) {
-                parent_entry.children.push(id.clone());
-            }
-        }
+            },
+        );
     }
 
-    for sample in samples {
+    let self_times = component_sample_times(&samples);
+    for (sample, self_ns) in samples.into_iter().zip(self_times) {
+        if matches!(sample.phase, Phase::RenderFrame) {
+            continue;
+        }
         let duration_ns = sample.end.duration_since(sample.start).as_nanos();
         let Some(node_id) = sample.node_id else {
             continue;
         };
-        let node_key = node_id.to_string();
+        // The host at scope entry may belong to a different component.
+        let (node_key, parent) = if let Some(call) = sample.build_call {
+            let id = emitted_nodes
+                .get(&call.instance_key)
+                .cloned()
+                .unwrap_or_else(|| format!("call:{}", call.instance_key));
+            (id, Some(node_id.to_string()))
+        } else {
+            (
+                node_id.to_string(),
+                sample.parent_node_id.map(|p| p.to_string()),
+            )
+        };
         let sample_fn_name = mangle_component_fn_name_opt(sample.fn_name.as_deref());
 
         let entry = nodes
             .entry(node_key.clone())
             .or_insert_with(|| ComponentRecordBuilder {
                 id: node_key.clone(),
-                parent: sample.parent_node_id.map(|p| p.to_string()),
+                parent,
                 fn_name: sample_fn_name.clone(),
+                source: sample.build_call.map(|call| call.source),
+                callsite: sample.build_call.and_then(|call| call.callsite),
                 abs_pos: sample.abs_pos.map(|(x, y)| Pos { x, y }),
                 size: sample.computed_size.map(|(w, h)| Size { w, h }),
                 layout_cache_hit: None,
                 phases: PhaseDurations::default(),
+                self_phases: PhaseDurations::default(),
                 children: Vec::new(),
             });
 
@@ -827,21 +976,8 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             entry.size = sample.computed_size.map(|(w, h)| Size { w, h });
         }
 
-        match sample.phase {
-            Phase::Build => {
-                entry.phases.build_ns = Some(entry.phases.build_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Measure => {
-                entry.phases.measure_ns = Some(entry.phases.measure_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Record => {
-                entry.phases.record_ns = Some(entry.phases.record_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::Input => {
-                entry.phases.input_ns = Some(entry.phases.input_ns.unwrap_or(0) + duration_ns);
-            }
-            Phase::RenderFrame => {}
-        }
+        entry.phases.add(sample.phase, duration_ns);
+        entry.self_phases.add(sample.phase, self_ns);
     }
 
     if nodes.is_empty() {
@@ -866,18 +1002,21 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             frame_total_ns: frame_meta.frame_total_ns,
             layout_diagnostics: frame_meta.layout_diagnostics.map(Into::into),
             components: Vec::new(),
+            render_batches: Vec::new(),
         });
     }
 
-    // Determine roots: nodes whose parent is None or parent not present.
+    // Link only after collecting metadata and samples, which can arrive in any order.
     let mut roots = Vec::new();
-    for (id, builder) in nodes.iter() {
-        let parent_missing = match &builder.parent {
-            Some(pid) => !nodes.contains_key(pid),
-            None => true,
-        };
-        if parent_missing {
-            roots.push(id.clone());
+    let links: Vec<_> = nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), node.parent.clone()))
+        .collect();
+    for (id, parent) in links {
+        if let Some(parent) = parent.and_then(|id| nodes.get_mut(&id)) {
+            parent.children.push(id);
+        } else {
+            roots.push(id);
         }
     }
 
@@ -886,10 +1025,13 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             id: id.to_string(),
             parent: None,
             fn_name: None,
+            source: None,
+            callsite: None,
             abs_pos: None,
             size: None,
             layout_cache_hit: None,
             phases: PhaseDurations::default(),
+            self_phases: PhaseDurations::default(),
             children: Vec::new(),
         });
         let children_ids = builder.children.clone();
@@ -901,10 +1043,13 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         ComponentRecord {
             id: builder.id,
             fn_name: builder.fn_name,
+            source: builder.source,
+            callsite: builder.callsite,
             abs_pos: builder.abs_pos,
             size: builder.size,
             layout_cache_hit: builder.layout_cache_hit,
             phases: builder.phases,
+            self_phases: builder.self_phases,
             children,
         }
     }
@@ -936,6 +1081,7 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         frame_total_ns: frame_meta.frame_total_ns,
         layout_diagnostics: frame_meta.layout_diagnostics.map(Into::into),
         components,
+        render_batches: Vec::new(),
     })
 }
 
@@ -946,9 +1092,17 @@ pub struct ScopeGuard {
 
 /// Submit frame-level metadata after the component tree has finished computing.
 pub fn submit_frame_meta(frame_meta: FrameMeta) {
+    let settings = crate::local_runtime_resource::<ProfilerSettings>();
+    let mut render_batches: Vec<_> = settings
+        .render_batches
+        .borrow_mut()
+        .drain()
+        .map(|(_, record)| record)
+        .collect();
+    render_batches.sort_unstable_by_key(|record| (record.kind, record.command));
     if let Err(err) = profiler_runtime()
         .sender
-        .send(Message::FrameMeta(frame_meta))
+        .send(Message::FrameMeta(frame_meta, render_batches))
     {
         eprintln!("tessera profiler frame meta send failed: {err}");
     }
@@ -1022,6 +1176,7 @@ impl ScopeGuard {
             phase,
             frame_idx,
             node_id,
+            build_call: None,
             parent_node_id,
             fn_name: fn_name_owned,
             abs_pos: None,
@@ -1032,6 +1187,24 @@ impl ScopeGuard {
         Self {
             sample: Some(sample),
         }
+    }
+
+    pub(crate) fn component_build(
+        host: NodeId,
+        fn_name: &str,
+        instance_key: u64,
+        source: &'static str,
+        callsite: Option<(&'static str, u32)>,
+    ) -> Self {
+        let mut guard = Self::new(Phase::Build, Some(host), None, Some(fn_name));
+        if let Some(sample) = &mut guard.sample {
+            sample.build_call = Some(BuildCall {
+                instance_key,
+                source,
+                callsite,
+            });
+        }
+        guard
     }
 
     /// Attach the measured size for layout samples.
@@ -1057,6 +1230,7 @@ impl Drop for ScopeGuard {
                 tracing::trace!(
                     target: "tessera_ui::build_cost",
                     fn_name = sample.fn_name.as_deref(),
+                    call_instance = sample.build_call.map(|call| call.instance_key),
                     node_id = ?sample.node_id,
                     parent_node_id = ?sample.parent_node_id,
                     duration_ns = sample.end.duration_since(sample.start).as_nanos(),
@@ -1070,7 +1244,176 @@ impl Drop for ScopeGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{mangle_component_fn_name, mangle_component_fn_name_opt};
+    use super::{
+        BuildMode, FrameMeta, NodeMeta, build_frame_record, mangle_component_fn_name,
+        mangle_component_fn_name_opt,
+    };
+
+    #[crate::tessera]
+    fn profiled_node() {
+        crate::layout::layout(crate::layout::Stack);
+    }
+
+    #[crate::tessera]
+    fn profiled_wrapper() {
+        profiled_node();
+    }
+
+    #[test]
+    fn instances_from_the_same_definition_keep_distinct_call_sites() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let trace = directory.path().join("profile.jsonl");
+        super::set_output_path(&trace);
+        let expected = std::cell::Cell::new([0, 0, 0]);
+        crate::build_tree::build_component_tree(&|| {
+            let first = line!() + 1;
+            profiled_node();
+            let second = line!() + 1;
+            profiled_node();
+            let wrapper = line!() + 1;
+            profiled_wrapper();
+            expected.set([first, second, wrapper]);
+        });
+        let layout_dirty_nodes = crate::runtime::take_layout_dirty_nodes();
+        let nodes = crate::runtime::TesseraRuntime::with_mut(|runtime| {
+            use crate::component_tree::{ComputeMode, ComputeParams};
+
+            let tree = &mut runtime.component_tree;
+            tree.compute(
+                ComputeParams {
+                    screen_size: crate::PxSize::new(crate::Px::new(100), crate::Px::new(100)),
+                    cursor_position: None,
+                    pointer_changes: Vec::new(),
+                    keyboard_events: Vec::new(),
+                    ime_events: Vec::new(),
+                    retry_focus_move: None,
+                    retry_focus_reveal: false,
+                    modifiers: Default::default(),
+                    layout_dirty_nodes,
+                },
+                ComputeMode::LayoutOnly,
+            );
+            tree.profiler_nodes()
+        });
+        super::submit_frame_meta(frame_meta(nodes));
+        drop(_scope);
+        drop(session);
+
+        let trace = std::fs::read_to_string(trace).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(trace.lines().nth(1).unwrap()).unwrap();
+        let root = &frame["components"][0];
+        assert!(root["self_phases"]["build_ns"].is_null());
+        let children = root["children"].as_array().unwrap();
+        let [first, second, wrapper] = expected.get();
+        for line in [first, second, wrapper] {
+            let site = serde_json::json!([file!(), line]);
+            let record = children
+                .iter()
+                .find(|record| record["callsite"] == site)
+                .unwrap();
+            let name = if line == wrapper {
+                "profiled_wrapper"
+            } else {
+                "profiled_node"
+            };
+            assert_eq!(record["fn_name"], name);
+            assert!(record["self_phases"]["build_ns"].is_number());
+            assert_eq!(
+                record["id"].as_str().unwrap().starts_with("call:"),
+                line == wrapper
+            );
+        }
+    }
+
+    #[test]
+    fn frame_paths_do_not_depend_on_metadata_order() {
+        let node = |id: &str, parent: Option<&str>| NodeMeta {
+            node_id: id.to_owned(),
+            instance_key: 0,
+            parent: parent.map(str::to_owned),
+            fn_name: Some("boxed".to_owned()),
+            source: None,
+            callsite: None,
+            abs_pos: None,
+            size: None,
+            layout_cache_hit: None,
+        };
+        let frame = build_frame_record(
+            frame_meta(vec![
+                node("3", Some("2")),
+                node("2", Some("1")),
+                node("1", None),
+            ]),
+            Vec::new(),
+        )
+        .unwrap();
+        let [root] = frame.components.as_slice() else {
+            panic!("expected one root");
+        };
+        assert_eq!(root.id, "1");
+        let [child] = root.children.as_slice() else {
+            panic!("expected one child");
+        };
+        assert_eq!(child.id, "2");
+        assert_eq!(child.children.len(), 1);
+        assert_eq!(child.children[0].id, "3");
+    }
+
+    fn frame_meta(nodes: Vec<NodeMeta>) -> FrameMeta {
+        FrameMeta {
+            frame_idx: 0,
+            build_mode: BuildMode::PartialReplay,
+            redraw_reasons: Vec::new(),
+            inter_frame_wait_ns: None,
+            partial_replay_nodes: None,
+            total_nodes_before_build: None,
+            render_time_ns: None,
+            render_prepare_ns: None,
+            render_acquire_ns: None,
+            render_build_passes_ns: None,
+            render_encode_ns: None,
+            render_submit_ns: None,
+            render_present_ns: None,
+            render_gpu_ns: None,
+            build_tree_time_ns: None,
+            draw_time_ns: None,
+            record_time_ns: None,
+            frame_total_ns: None,
+            layout_diagnostics: None,
+            nodes,
+        }
+    }
+
+    #[test]
+    fn self_time_follows_nested_scopes_across_phases() {
+        use super::{Instant, Phase, Sample, component_sample_times};
+        use std::time::Duration;
+
+        let origin = Instant::now();
+        let node = indextree::Arena::new().new_node(());
+        let sample = |phase, start, end| Sample {
+            phase,
+            frame_idx: 0,
+            node_id: Some(node),
+            build_call: None,
+            parent_node_id: None,
+            fn_name: None,
+            abs_pos: None,
+            start: origin + Duration::from_nanos(start),
+            end: origin + Duration::from_nanos(end),
+            computed_size: None,
+        };
+        let samples = [
+            sample(Phase::Build, 25, 35),
+            sample(Phase::Build, 60, 80),
+            sample(Phase::Measure, 20, 50),
+            sample(Phase::Measure, 0, 100),
+            sample(Phase::Build, 100, 112),
+        ];
+        assert_eq!(component_sample_times(&samples), [10, 20, 20, 50, 12]);
+    }
 
     #[test]
     fn mangle_shard_component_name() {

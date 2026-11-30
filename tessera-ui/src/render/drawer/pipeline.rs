@@ -142,6 +142,8 @@ impl<T: DrawCommand + 'static, P: DrawablePipeline<T> + 'static> ErasedDrawableP
         } = context;
 
         if commands[0].0.is::<T>() {
+            #[cfg(feature = "profiling")]
+            let batch_timer = crate::profiler::RenderBatchTimer::start();
             let typed_commands: SmallVec<[(&T, DrawGeometry); 16]> = commands
                 .iter()
                 .map(|(cmd, geometry)| {
@@ -166,6 +168,10 @@ impl<T: DrawCommand + 'static, P: DrawablePipeline<T> + 'static> ErasedDrawableP
                 scene_rect,
                 clip_rect,
             });
+            #[cfg(feature = "profiling")]
+            if let Some(timer) = batch_timer {
+                timer.finish::<T>(crate::profiler::RenderBatchKind::Draw, commands.len());
+            }
             if let Some(timing) = timing {
                 tracing::debug!(
                     pipeline = std::any::type_name::<P>(),

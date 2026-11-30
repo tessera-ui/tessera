@@ -1115,6 +1115,7 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #(#fn_attrs)*
+            #[track_caller]
             #fn_vis fn #fn_name #entry_generics(
                 #(#constructor_params),*
             ) -> #builder_ident #ty_generics #where_clause {
@@ -1130,6 +1131,7 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #prop_assert_tokens
                 let (__tessera_scope, __tessera_props) = #begin_scope(
                     stringify!(#fn_name),
+                    concat!(module_path!(), "::", stringify!(#fn_name)),
                     #component_type_id_tokens,
                     __tessera_props,
                 );

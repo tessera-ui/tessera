@@ -93,20 +93,17 @@ impl RenderCore {
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
     ) {
         if self.surface.is_none() {
-            let render_start = Instant::now();
             let output_view = self.offscreen_copy().clone();
             self.render_into_view(
                 graph,
                 &output_view,
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
-                render_start,
                 std::time::Duration::ZERO,
             );
             return;
         }
 
-        let render_start = Instant::now();
         self.last_render_breakdown = None;
         #[cfg(target_os = "android")]
         let android_host = self
@@ -130,7 +127,6 @@ impl RenderCore {
                 graph,
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
-                render_start,
             );
             return;
         }
@@ -502,7 +498,6 @@ impl RenderCore {
             &output_view,
             #[cfg(feature = "debug-dirty-overlay")]
             dirty_overlay_rects,
-            render_start,
             acquire,
         );
 
@@ -533,7 +528,6 @@ impl RenderCore {
         slot: usize,
         graph: RenderGraph,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-        render_start: Instant,
     ) {
         let slices = graph
             .has_platform_views()
@@ -571,7 +565,6 @@ impl RenderCore {
                 graphs,
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
-                render_start,
                 acquire_start.elapsed(),
             ) {
                 warn!(%error, "Failed to present Android EGL scene slices");
@@ -618,7 +611,6 @@ impl RenderCore {
                 .create_view(&wgpu::TextureViewDescriptor::default()),
             #[cfg(feature = "debug-dirty-overlay")]
             dirty_overlay_rects,
-            render_start,
             acquire,
         );
         self.queue.present(base);
@@ -634,7 +626,6 @@ impl RenderCore {
         slot: usize,
         graphs: Vec<RenderGraph>,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-        render_start: Instant,
         acquire: std::time::Duration,
     ) -> Result<(), String> {
         self.android_egl
@@ -657,7 +648,6 @@ impl RenderCore {
                 &view,
                 #[cfg(feature = "debug-dirty-overlay")]
                 if index == 0 { dirty_overlay_rects } else { &[] },
-                render_start,
                 acquire,
             );
         }
@@ -692,7 +682,6 @@ impl RenderCore {
             &output_view,
             #[cfg(feature = "debug-dirty-overlay")]
             &[],
-            Instant::now(),
             std::time::Duration::ZERO,
         );
         self.queue.present(output_frame);
@@ -703,7 +692,6 @@ impl RenderCore {
         graph: RenderGraph,
         output_view: &wgpu::TextureView,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-        render_start: Instant,
         acquire: std::time::Duration,
     ) {
         let current_frame = self.frame_index;
@@ -923,7 +911,6 @@ impl RenderCore {
             encode,
             submit,
             present: std::time::Duration::ZERO,
-            total: render_start.elapsed(),
         });
     }
 

@@ -2624,16 +2624,9 @@ impl ComponentBuildContext {
         )
     }
 
-    fn enter_node(&mut self, node_id: NodeId, logic_id: u64, name: &str) {
-        let parent =
-            with_execution_context_mut(|context| push_node_context(context, node_id, logic_id));
+    fn enter_node(&mut self, node_id: NodeId, logic_id: u64) {
+        with_execution_context_mut(|context| push_node_context(context, node_id, logic_id));
         self.entered_node = true;
-        #[cfg(feature = "profiling")]
-        {
-            self.profiling_guard = crate::profiler::make_build_scope_guard(node_id, parent, name);
-        }
-        #[cfg(not(feature = "profiling"))]
-        let _ = (parent, name);
     }
 }
 
@@ -2706,11 +2699,12 @@ impl Drop for ComponentNodeScope {
 /// Enter the build scope for one registered component call.
 pub fn begin_component_node<P: Prop>(
     name: &'static str,
+    source: &'static str,
     component_type_id: u64,
     props: ComponentProps<P>,
 ) -> (ComponentNodeScope, ComponentProps<P>) {
     let mut props = Some(props);
-    let scope = begin_erased_component_node(name, component_type_id, &mut props);
+    let scope = begin_erased_component_node(name, source, component_type_id, &mut props);
     (scope, props.expect("component props"))
 }
 
@@ -2733,11 +2727,14 @@ impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
 
 fn begin_erased_component_node(
     name: &'static str,
+    #[cfg_attr(not(feature = "profiling"), allow(unused_variables))] source: &'static str,
     component_type_id: u64,
     props: &mut dyn ScopeProps,
 ) -> ComponentNodeScope {
     let (mut context, instance_logic_id, instance_key) =
         ComponentBuildContext::begin(component_type_id);
+    #[cfg(feature = "profiling")]
+    let callsite = crate::profiler::take_component_callsite();
     let pending_dirty = consume_pending_build_invalidation(instance_key);
     let dirty = pending_dirty || is_instance_key_build_dirty(instance_key);
     let (host, retained) = TesseraRuntime::with_mut(|runtime| {
@@ -2766,6 +2763,8 @@ fn begin_erased_component_node(
             Some(id) if retained => id,
             call => tree.begin_call(call, instance_key, instance_logic_id, name),
         };
+        #[cfg(feature = "profiling")]
+        let profile_callsite = tree.set_call_profile_source(id, source, callsite);
         match update {
             SnapshotUpdate::Keep => {}
             SnapshotUpdate::Refresh => tree.refresh_call_snapshot(id, |snapshot| {
@@ -2791,9 +2790,19 @@ fn begin_erased_component_node(
         let host = tree
             .current_build_node_id()
             .expect("component calls execute inside a host node");
+        #[cfg(feature = "profiling")]
+        {
+            context.profiling_guard = Some(crate::profiler::ScopeGuard::component_build(
+                host,
+                name,
+                instance_key,
+                source,
+                profile_callsite,
+            ));
+        }
         (host, retained)
     });
-    context.enter_node(host, instance_logic_id, name);
+    context.enter_node(host, instance_logic_id);
     ComponentNodeScope {
         instance_logic_id,
         retained,

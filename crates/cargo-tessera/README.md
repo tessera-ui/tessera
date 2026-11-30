@@ -72,6 +72,14 @@ cargo tessera dev -p example --profiling-output profiles/dev.jsonl
 cargo tessera dev -p example --debug-dirty-overlay
 ```
 
+Run `cargo tessera dev -p example --top` for the live profiler. Component timings
+show average self time per recorded frame, excluding nested work. Draw is the
+renderer stage's wall time; the chart adds it to component self time. Press `s`
+to sort by total or phase, `Enter` to inspect instance call sites, and `Esc` to go back.
+`Tab` switches to CPU encoding costs by render command type; `c` copies the
+selected full Rust path.
+Use a runtime and CLI that both support profiler trace version 2.
+
 ### Build for release
 
 ```bash

@@ -101,6 +101,8 @@ impl<C: ComputeCommand + 'static, P: ComputablePipeline<C>> ErasedComputablePipe
             return;
         }
 
+        #[cfg(feature = "profiling")]
+        let batch_timer = crate::profiler::RenderBatchTimer::start();
         let mut typed_items: Vec<ComputeBatchItem<'_, C>> = Vec::with_capacity(items.len());
         for item in items {
             let command = item
@@ -125,6 +127,10 @@ impl<C: ComputeCommand + 'static, P: ComputablePipeline<C>> ErasedComputablePipe
             input_view: context.input_view,
             output_view: context.output_view,
         });
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = batch_timer {
+            timer.finish::<C>(crate::profiler::RenderBatchKind::Compute, items.len());
+        }
     }
 }
 

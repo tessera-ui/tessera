@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdout, Command, Stdio},
@@ -18,7 +18,10 @@ use tessera_build::{AssetBackend, load_tessera_config_from_dir, resolve_resource
 
 use crate::{call_guard, output};
 
-use super::{build_tessera_ui_features, configure_tessera_ui_features, find_package_dir};
+use super::{
+    build_tessera_ui_features, configure_tessera_ui_features, find_package_dir,
+    profiling::DevOutput,
+};
 
 pub fn execute(
     verbose: bool,
@@ -78,13 +81,7 @@ pub fn execute(
         })
     };
 
-    let options = crate::commands::profiling::WatchOptions {
-        refresh: Duration::from_millis(250),
-        top: 15,
-        window: 120,
-        min_count: 1,
-    };
-    let view = crate::commands::profiling::run_view(listener, options, logs_rx, Arc::clone(&stop));
+    let view = crate::commands::profiling::run_view(listener, logs_rx, Arc::clone(&stop));
     // The user quit the live view; tear the dev server down as well.
     stop.store(true, Ordering::Relaxed);
     let _ = supervisor.join();
@@ -109,10 +106,9 @@ fn unique_profiler_endpoint() -> String {
 
 /// Where dev-server status messages go: the terminal, or the live view's log
 /// pane.
-#[derive(Clone)]
 enum Reporter {
     Console,
-    Tui(Sender<String>),
+    Tui(Sender<DevOutput>),
 }
 
 impl Reporter {
@@ -120,16 +116,10 @@ impl Reporter {
         match self {
             Reporter::Console => output::status(label, message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{label:>10} {}", message.as_ref()));
-            }
-        }
-    }
-
-    fn log(&self, line: impl Into<String>) {
-        match self {
-            Reporter::Console => println!("{}", line.into()),
-            Reporter::Tui(tx) => {
-                let _ = tx.send(line.into());
+                let _ = tx.send(DevOutput::Line(output::status_line(
+                    label,
+                    message.as_ref(),
+                )));
             }
         }
     }
@@ -138,7 +128,8 @@ impl Reporter {
         match self {
             Reporter::Console => output::warn(message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{:>10} {}", "warn", message.as_ref()));
+                let label = console::style("      warn").yellow().bold();
+                let _ = tx.send(DevOutput::Line(format!("{label} {}", message.as_ref())));
             }
         }
     }
@@ -147,13 +138,36 @@ impl Reporter {
         match self {
             Reporter::Console => output::error(message),
             Reporter::Tui(tx) => {
-                let _ = tx.send(format!("{:>10} {}", "error", message.as_ref()));
+                let label = console::style("     error").red().bold();
+                let _ = tx.send(DevOutput::Line(format!("{label} {}", message.as_ref())));
             }
         }
     }
 
     fn is_tui(&self) -> bool {
         matches!(self, Reporter::Tui(_))
+    }
+
+    fn capture_cargo_output(&self, command: &mut Command) {
+        if !self.is_tui() {
+            return;
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The pipes feed a terminal, but Cargo cannot detect that itself.
+        if std::env::var_os("CARGO_TERM_COLOR").is_none()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        {
+            command.env("CARGO_TERM_COLOR", "always");
+        }
+        // Cargo's automatic progress mode needs a width when stderr is piped.
+        // Leave `term.progress.when` alone so Cargo still honors `never`.
+        if std::env::var_os("CARGO_TERM_PROGRESS_WIDTH").is_none()
+            && io::stdout().is_terminal()
+            && let Ok((width, _)) = ratatui::crossterm::terminal::size()
+            && width > 2
+        {
+            command.env("CARGO_TERM_PROGRESS_WIDTH", (width - 2).to_string());
+        }
     }
 }
 
@@ -324,9 +338,7 @@ fn supervise(config: SuperviseConfig) -> Result<()> {
                 profiling_ipc,
             );
             build_cmd.env("TESSERA_ASSET_BACKEND", asset_backend.as_str());
-            if reporter.is_tui() {
-                build_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            }
+            reporter.capture_cargo_output(&mut build_cmd);
 
             match build_cmd.spawn() {
                 Ok(c) => {
@@ -363,9 +375,7 @@ fn supervise(config: SuperviseConfig) -> Result<()> {
                             profiling_ipc,
                         );
                         run_cmd.env("TESSERA_ASSET_BACKEND", asset_backend.as_str());
-                        if reporter.is_tui() {
-                            run_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                        }
+                        reporter.capture_cargo_output(&mut run_cmd);
 
                         match run_cmd.spawn() {
                             Ok(c) => {
@@ -429,16 +439,18 @@ struct ManagedChild {
 impl ManagedChild {
     fn new(mut child: Child, reporter: &Reporter) -> Self {
         let mut readers = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            match OutputReader::new(stdout, reporter.clone()) {
-                Ok(reader) => readers.push(reader),
-                Err(error) => reporter.warn(format!("failed to read child stdout: {error}")),
+        if let Reporter::Tui(output) = reporter {
+            if let Some(stdout) = child.stdout.take() {
+                match OutputReader::new(stdout, output.clone()) {
+                    Ok(reader) => readers.push(reader),
+                    Err(error) => reporter.warn(format!("failed to read child stdout: {error}")),
+                }
             }
-        }
-        if let Some(stderr) = child.stderr.take() {
-            match OutputReader::new(stderr, reporter.clone()) {
-                Ok(reader) => readers.push(reader),
-                Err(error) => reporter.warn(format!("failed to read child stderr: {error}")),
+            if let Some(stderr) = child.stderr.take() {
+                match OutputReader::new(stderr, output.clone()) {
+                    Ok(reader) => readers.push(reader),
+                    Err(error) => reporter.warn(format!("failed to read child stderr: {error}")),
+                }
             }
         }
         Self { child, readers }
@@ -528,11 +540,11 @@ struct OutputReader {
 }
 
 impl OutputReader {
-    fn new(stream: impl OutputPipe, reporter: Reporter) -> io::Result<Self> {
+    fn new(stream: impl OutputPipe, output: Sender<DevOutput>) -> io::Result<Self> {
         let (stop, stopped) = channel();
         let worker = thread::Builder::new()
             .name("tessera-dev-log".to_string())
-            .spawn(move || read_output(stream, reporter, stopped))?;
+            .spawn(move || read_output(stream, output, stopped))?;
         Ok(Self {
             stop,
             worker: Some(worker),
@@ -549,23 +561,70 @@ impl Drop for OutputReader {
     }
 }
 
-fn read_output(mut stream: impl OutputPipe, reporter: Reporter, stopped: Receiver<()>) {
-    let mut pending = Vec::new();
+#[derive(Default)]
+struct OutputLines {
+    pending: Vec<u8>,
+    after_cr: bool,
+}
+
+impl OutputLines {
+    fn push(&mut self, mut chunk: &[u8], mut emit: impl FnMut(DevOutput)) {
+        while !chunk.is_empty() {
+            if std::mem::take(&mut self.after_cr) && chunk[0] != b'\n' {
+                self.pending.clear();
+            }
+            let Some(end) = chunk.iter().position(|byte| matches!(byte, b'\n' | b'\r')) else {
+                self.pending.extend_from_slice(chunk);
+                break;
+            };
+            self.pending.extend_from_slice(&chunk[..end]);
+            let delimiter = chunk[end];
+            chunk = &chunk[end + 1..];
+            if delimiter == b'\n' {
+                emit(DevOutput::Line(self.text().into_owned()));
+                self.pending.clear();
+            } else {
+                // A CR at the end of a read is already a progress update. Keep
+                // its text until the next byte in case it is a split CRLF.
+                if !chunk.starts_with(b"\n") {
+                    emit(DevOutput::Progress(self.text().trim_end().to_owned()));
+                }
+                self.after_cr = true;
+            }
+        }
+    }
+
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        // On Unix Cargo can prefix the next message with an erase command.
+        String::from_utf8_lossy(
+            self.pending
+                .strip_prefix(b"\x1b[K")
+                .unwrap_or(&self.pending),
+        )
+    }
+
+    fn finish(self) -> Option<DevOutput> {
+        if self.after_cr || self.pending == b"\x1b[K" {
+            Some(DevOutput::Progress(String::new()))
+        } else if !self.pending.is_empty() {
+            Some(DevOutput::Line(self.text().into_owned()))
+        } else {
+            None
+        }
+    }
+}
+
+fn read_output(mut stream: impl OutputPipe, output: Sender<DevOutput>, stopped: Receiver<()>) {
+    let mut lines = OutputLines::default();
     let mut chunk = [0; 4096];
     loop {
         match stream.ready() {
             Ok(true) => match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
-                    pending.extend_from_slice(&chunk[..count]);
-                    while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                        let mut line: Vec<_> = pending.drain(..=end).collect();
-                        line.pop();
-                        if line.last() == Some(&b'\r') {
-                            line.pop();
-                        }
-                        reporter.log(String::from_utf8_lossy(&line));
-                    }
+                    lines.push(&chunk[..count], |event| {
+                        let _ = output.send(event);
+                    });
                 }
             },
             Ok(false) => match stopped.recv_timeout(Duration::from_millis(10)) {
@@ -578,8 +637,8 @@ fn read_output(mut stream: impl OutputPipe, reporter: Reporter, stopped: Receive
             break;
         }
     }
-    if !pending.is_empty() {
-        reporter.log(String::from_utf8_lossy(&pending));
+    if let Some(event) = lines.finish() {
+        let _ = output.send(event);
     }
 }
 
@@ -619,6 +678,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn top_startup_status_aligns_with_cargo() {
+        let (logs, output) = channel();
+        Reporter::Tui(logs).status("Building", "project");
+        let DevOutput::Line(line) = output.try_recv().unwrap() else {
+            panic!("expected a status line");
+        };
+        assert_eq!(console::strip_ansi_codes(&line), "    Building project");
+    }
+
+    #[test]
+    fn cargo_progress_is_forwarded_without_waiting_for_a_newline() {
+        use DevOutput::{Line, Progress};
+
+        let mut lines = OutputLines::default();
+        let mut output = Vec::new();
+        lines.push(b"Compiling app\r\n\x1b[96m    Building", |event| {
+            output.push(event)
+        });
+        lines.push(b"\x1b[0m [=>   ] 1/3  \r", |event| output.push(event));
+        assert_eq!(
+            output,
+            [
+                Line("Compiling app".into()),
+                Progress("\x1b[96m    Building\x1b[0m [=>   ] 1/3".into())
+            ]
+        );
+        output.clear();
+
+        lines.push(b"    Building [===> ] 2/3\r    \r\x1b[KDone\r", |event| {
+            output.push(event)
+        });
+        lines.push(b"\nlast line", |event| output.push(event));
+        assert_eq!(
+            output,
+            [
+                Progress("    Building [===> ] 2/3".into()),
+                Progress(String::new()),
+                Progress("Done".into()),
+                Line("Done".into())
+            ]
+        );
+        assert_eq!(lines.finish(), Some(Line("last line".into())));
+    }
+
+    #[test]
     fn managed_child_cancels_idle_readers_and_terminates_before_closing_input() {
         const CHILD: &str = "TESSERA_DEV_LOG_CHILD";
         if let Some(directory) = std::env::var_os(CHILD) {
@@ -646,10 +750,10 @@ mod tests {
         let mut owner = ManagedChild::new(child, &reporter);
         drop(reporter);
         loop {
-            let line = output
+            let event = output
                 .recv_timeout(Duration::from_secs(15))
                 .expect("child output must reach the live view");
-            if line.contains("owned child output") {
+            if matches!(event, DevOutput::Line(line) if line.contains("owned child output")) {
                 break;
             }
         }

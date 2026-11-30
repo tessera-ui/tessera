@@ -24,9 +24,11 @@ tessera-foundation = "0.1.1"
 tessera-ui = "4.0.0"
 
 [dependencies]
+ansi-to-tui = { version = "9.0.0", default-features = false }
 aho-corasick = "1.1.5"
 annotate-snippets = "0.12.18"
 anyhow = "1.0.104"
+arboard = { version = "3.7.0", default-features = false }
 cargo_metadata = "0.23.1"
 cargo_mobile2 = { package = "tessera-mobile", path = "../tessera-mobile", version = "0.2.0", default-features = false, features = ["native-tls"] }
 clap = { version = "4.6.7", features = ["derive", "cargo"] }
