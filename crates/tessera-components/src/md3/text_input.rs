@@ -2739,6 +2739,30 @@ mod tests {
         }
 
         #[test]
+        fn editor_with_scrollbar_does_not_rebuild_after_layout_settles() {
+            use tessera_ui::testing::WorkPhase;
+
+            for (single_line, label) in [
+                (true, "Horizontal scrollbar"),
+                (false, "Vertical scrollbar"),
+            ] {
+                let output = tessera_ui::testing::TestProbe::default();
+                let mut session = UiTest::new()
+                    .viewport(220, 200)
+                    .content(move || scrolling_editor(output.clone(), single_line));
+                session.frames(3);
+                assert_eq!(
+                    session.accessibility_node(label).1.numeric_value(),
+                    Some(0.0)
+                );
+                assert_eq!(
+                    session.work().count("text_input_editor", WorkPhase::Build),
+                    0
+                );
+            }
+        }
+
+        #[test]
         fn editor_scrollbars_follow_wheel_and_drag_without_editing_selection() {
             use tessera_ui::{MOUSE_POINTER_ID, PressKeyEventType, accesskit::Role};
 
