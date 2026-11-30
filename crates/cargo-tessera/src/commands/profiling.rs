@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::output;
 
-pub use watch::{bind_ipc_listener, run_view};
+pub use watch::{DevOutput, bind_ipc_listener, run_view};
 
 mod watch;
 

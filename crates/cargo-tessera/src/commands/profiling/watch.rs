@@ -122,12 +122,20 @@ struct BatchTotals {
     commands: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DevOutput {
+    Line(String),
+    // A carriage-return update replaces the transient row; empty clears it.
+    Progress(String),
+}
+
 struct WatchState {
     events: StreamReader,
     connected: bool,
     buffer: Vec<u8>,
     logs: VecDeque<Line<'static>>,
-    logs_rx: Receiver<String>,
+    progress: Option<Line<'static>>,
+    logs_rx: Receiver<DevOutput>,
     stop: Arc<AtomicBool>,
     recording: bool,
     sort: SortKey,
@@ -149,12 +157,13 @@ struct WatchState {
 }
 
 impl WatchState {
-    fn new(events: StreamReader, logs_rx: Receiver<String>, stop: Arc<AtomicBool>) -> Self {
+    fn new(events: StreamReader, logs_rx: Receiver<DevOutput>, stop: Arc<AtomicBool>) -> Self {
         Self {
             events,
             connected: false,
             buffer: Vec::new(),
             logs: VecDeque::new(),
+            progress: None,
             logs_rx,
             stop,
             recording: false,
@@ -178,13 +187,25 @@ impl WatchState {
     }
 
     fn drain_logs(&mut self) {
-        while let Ok(line) = self.logs_rx.try_recv() {
-            if let Ok(text) = line.into_text() {
-                for line in text.lines {
-                    if self.logs.len() >= 200 {
-                        self.logs.pop_front();
+        while let Ok(event) = self.logs_rx.try_recv() {
+            match event {
+                DevOutput::Line(line) => {
+                    self.progress = None;
+                    if let Ok(text) = line.into_text() {
+                        for line in text.lines {
+                            if self.logs.len() >= 200 {
+                                self.logs.pop_front();
+                            }
+                            self.logs.push_back(line);
+                        }
                     }
-                    self.logs.push_back(line);
+                }
+                DevOutput::Progress(line) if line.is_empty() => self.progress = None,
+                DevOutput::Progress(line) => {
+                    self.progress = line
+                        .into_text()
+                        .ok()
+                        .and_then(|text| text.lines.into_iter().next());
                 }
             }
         }
@@ -319,7 +340,7 @@ fn accumulate_frame_component(
 /// connects, then the interactive view takes over the terminal.
 pub fn run_view(
     listener: Listener,
-    logs_rx: Receiver<String>,
+    logs_rx: Receiver<DevOutput>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let events = spawn_reader(listener, Arc::clone(&stop))?;
@@ -339,19 +360,50 @@ pub fn run_view(
 ///
 /// Returns `false` when the run was stopped before the app ever connected.
 fn wait_for_connection(state: &mut WatchState) -> Result<bool> {
+    let mut progress = false;
+    let stdout = io::stdout();
     while !state.connected {
-        if state.stop.load(Ordering::Relaxed) {
-            return Ok(false);
+        {
+            let mut out = stdout.lock();
+            while let Ok(event) = state.logs_rx.try_recv() {
+                write_startup_output(&mut out, &mut progress, event)?;
+            }
         }
-        while let Ok(line) = state.logs_rx.try_recv() {
-            println!("{line}");
+        if state.stop.load(Ordering::Relaxed) {
+            break;
         }
         poll_stream(state);
         if !state.connected {
             thread::sleep(Duration::from_millis(50));
         }
     }
-    Ok(true)
+    if progress {
+        write_startup_output(
+            &mut stdout.lock(),
+            &mut progress,
+            DevOutput::Progress(String::new()),
+        )?;
+    }
+    Ok(state.connected)
+}
+
+fn write_startup_output(
+    out: &mut impl Write,
+    progress: &mut bool,
+    event: DevOutput,
+) -> io::Result<()> {
+    if *progress {
+        out.write_all(b"\r\x1b[K")?;
+    }
+    *progress = false;
+    match event {
+        DevOutput::Line(line) => writeln!(out, "{line}"),
+        DevOutput::Progress(line) => {
+            *progress = !line.is_empty();
+            out.write_all(line.as_bytes())?;
+            out.flush()
+        }
+    }
 }
 
 /// Builds an IPC listener name appropriate for the current platform.
@@ -658,7 +710,11 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
 }
 
 fn draw(frame: &mut Frame, state: &mut WatchState) {
-    let log_height = if state.logs.is_empty() { 0 } else { 6 };
+    let log_height = if state.logs.is_empty() && state.progress.is_none() {
+        0
+    } else {
+        6
+    };
     let chunks = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(2),
@@ -687,6 +743,7 @@ fn draw_logs(frame: &mut Frame, area: Rect, state: &WatchState) {
     let lines: Vec<Line> = state
         .logs
         .iter()
+        .chain(state.progress.iter())
         .rev()
         .take(area.height.saturating_sub(2) as usize)
         .collect::<Vec<_>>()
@@ -1166,8 +1223,10 @@ mod tests {
         let (mut state, _client, _directory) = listening_state();
         let (tx, rx) = channel();
         state.logs_rx = rx;
-        tx.send("\x1b[0m\x1b[31;1mWARN\x1b[0m plain".to_string())
-            .unwrap();
+        tx.send(DevOutput::Line(
+            "\x1b[0m\x1b[31;1mWARN\x1b[0m plain".to_string(),
+        ))
+        .unwrap();
         state.drain_logs();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(28, 6)).unwrap();
         terminal
@@ -1180,6 +1239,24 @@ mod tests {
         assert!(buffer[(1, 1)].modifier.contains(Modifier::BOLD));
         assert_ne!(buffer[(6, 1)].fg, Color::Red);
         assert!(!buffer[(6, 1)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn progress_replaces_one_transient_row_without_filling_the_log() {
+        let (mut state, _stream, _directory) = listening_state();
+        let (tx, rx) = channel();
+        state.logs_rx = rx;
+        tx.send(DevOutput::Line("Compiling app".into())).unwrap();
+        tx.send(DevOutput::Progress("Building 1/3".into())).unwrap();
+        tx.send(DevOutput::Progress("Building 2/3".into())).unwrap();
+        state.drain_logs();
+        assert_eq!(state.logs.len(), 1);
+        assert_eq!(state.progress.as_ref().unwrap().to_string(), "Building 2/3");
+
+        tx.send(DevOutput::Progress(String::new())).unwrap();
+        state.drain_logs();
+        assert!(state.progress.is_none());
+        assert_eq!(state.logs.len(), 1);
     }
 
     #[test]
