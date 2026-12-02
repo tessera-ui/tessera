@@ -266,6 +266,30 @@ fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
     offset
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionClass {
+    Word,
+    Space,
+    Newline,
+    Punctuation,
+}
+
+fn selection_class(character: char) -> SelectionClass {
+    if is_word_character(character) {
+        SelectionClass::Word
+    } else if character == '\n' || character == '\r' {
+        SelectionClass::Newline
+    } else if character.is_whitespace() {
+        SelectionClass::Space
+    } else {
+        SelectionClass::Punctuation
+    }
+}
+
+/// The run a double click selects at a caret offset: a word, a run of
+/// spaces, or a single punctuation mark. A caret just past the end of a word
+/// (a hit on the right half of its last glyph) selects that word, not the gap
+/// after it. A line break selects nothing.
 fn word_range_at_offset(text: &str, offset: usize) -> Option<Range<usize>> {
     let boundaries = char_boundary_offsets(text);
     let characters: Vec<char> = text.chars().collect();
@@ -274,26 +298,32 @@ fn word_range_at_offset(text: &str, offset: usize) -> Option<Range<usize>> {
     }
 
     let mut index = boundary_index_for_offset(&boundaries, offset.min(text.len()));
-    if index >= characters.len() {
-        index = characters.len().saturating_sub(1);
+    let before = index.checked_sub(1).map(|i| selection_class(characters[i]));
+    let at = characters.get(index).map(|&c| selection_class(c));
+    if before == Some(SelectionClass::Word) && at != Some(SelectionClass::Word) {
+        index -= 1;
+    } else if at.is_none() || at == Some(SelectionClass::Newline) {
+        match before {
+            Some(SelectionClass::Newline) | None => return None,
+            Some(_) => index -= 1,
+        }
     }
 
-    if !is_word_character(characters[index]) {
-        let next_index = (index..characters.len()).find(|&i| is_word_character(characters[i]));
-        let previous_index = (0..index).rev().find(|&i| is_word_character(characters[i]));
-        index = next_index.or(previous_index)?;
+    let class = selection_class(characters[index]);
+    if class == SelectionClass::Newline {
+        return None;
     }
-
+    if class == SelectionClass::Punctuation {
+        return Some(boundaries[index]..boundaries[index + 1]);
+    }
     let mut start = index;
-    while start > 0 && is_word_character(characters[start - 1]) {
+    while start > 0 && selection_class(characters[start - 1]) == class {
         start -= 1;
     }
-
     let mut end = index + 1;
-    while end < characters.len() && is_word_character(characters[end]) {
+    while end < characters.len() && selection_class(characters[end]) == class {
         end += 1;
     }
-
     Some(boundaries[start]..boundaries[end])
 }
 
@@ -891,13 +921,12 @@ impl TextSelectionState {
             if time_diff <= DOUBLE_CLICK_TIME_MS
                 && distance <= CLICK_DISTANCE_THRESHOLD.abs() as f32
             {
-                self.click_count += 1;
+                self.click_count = (self.click_count + 1).min(3);
                 match self.click_count {
                     2 => ClickType::Double,
-                    3 => {
-                        self.click_count = 0;
-                        ClickType::Triple
-                    }
+                    // Further rapid clicks keep the line selection instead of
+                    // dropping back to a caret.
+                    3 => ClickType::Triple,
                     _ => ClickType::Single,
                 }
             } else {
@@ -3780,6 +3809,52 @@ mod tests {
     use glyphon::{Action as GlyphonAction, Edit as _, cosmic_text::Motion};
     use tessera_ui::winit::keyboard::NamedKey;
     use tessera_ui::{CallbackWith, ComputedData, Dp, Px, winit};
+
+    #[test]
+    fn double_click_word_range_follows_the_glyph_under_the_pointer() {
+        fn word(text: &str, offset: usize) -> Option<&str> {
+            super::word_range_at_offset(text, offset).map(|range| &text[range])
+        }
+        // A caret at the end of a word comes from its last glyph's right half.
+        assert_eq!(word("hello world", 5), Some("hello"));
+        assert_eq!(word("hello world", 11), Some("world"));
+        assert_eq!(word("hello   world", 6), Some("   "));
+        assert_eq!(word("a, b", 1), Some("a"));
+        assert_eq!(word("a, b", 2), Some(" "));
+        assert_eq!(word("(x)", 0), Some("("));
+        assert_eq!(word("one\n\ntwo", 4), None);
+        assert_eq!(word("整理今天的进展。下一步", 3), Some("整理今天的进展"));
+        assert_eq!(word("整理今天的进展。下一步", 7), Some("整理今天的进展"));
+        assert_eq!(word("", 0), None);
+    }
+
+    #[test]
+    fn rapid_clicks_past_three_keep_the_line_selection() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let mut controller = TextEditorController::new(Dp(16.0), None);
+        let origin = tessera_ui::PxPosition::new(Px(4), Px(4));
+        let start = tessera_ui::time::Instant::now();
+        let kinds: Vec<_> = (0..5)
+            .map(|n| {
+                controller.handle_click(
+                    origin,
+                    origin,
+                    start + std::time::Duration::from_millis(100 * n),
+                )
+            })
+            .collect();
+        assert!(matches!(
+            kinds.as_slice(),
+            [
+                ClickType::Single,
+                ClickType::Double,
+                ClickType::Triple,
+                ClickType::Triple,
+                ClickType::Triple
+            ]
+        ));
+    }
 
     mod editor_layout {
 

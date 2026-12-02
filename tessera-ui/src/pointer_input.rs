@@ -185,6 +185,15 @@ pub enum GestureEnd {
     Cancelled,
 }
 
+/// Result of [`PointerInputScope::await_pointer_event_or_frame`].
+#[derive(Clone, Debug)]
+pub enum PointerWait {
+    /// A pointer event arrived first.
+    Event(PointerEvent),
+    /// The frame clock advanced first, at this frame time.
+    Frame(crate::time::Instant),
+}
+
 /// Result of waiting for a long press.
 #[derive(Clone, Debug)]
 pub enum LongPressResult {
@@ -247,6 +256,20 @@ impl PointerInputScope {
             pass,
         }
         .await
+    }
+
+    /// Waits for the next event in `pass`, or for the next frame if none
+    /// arrives first. Use it while a gesture keeps acting without new input,
+    /// such as auto-scrolling a drag selection held past an edge.
+    pub async fn await_pointer_event_or_frame(&mut self, pass: PointerEventPass) -> PointerWait {
+        let event = AwaitPointerEvent {
+            queue: self.queue.clone(),
+            pass,
+        };
+        match select(Box::pin(event), next_frame()).await {
+            Either::Left((event, _)) => PointerWait::Event(event),
+            Either::Right((now, _)) => PointerWait::Frame(now),
+        }
     }
 
     /// Waits for a press matching `button` and `requirement`.

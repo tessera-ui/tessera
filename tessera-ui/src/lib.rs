@@ -151,6 +151,7 @@ pub use crate::{
     plugin::{DesktopPlatformContext, Plugin, PluginContext, PluginResult, with_plugin},
     pointer_input::{
         DownRequirement, GestureEnd, LongPressResult, PointerDown, PointerEvent, PointerInputScope,
+        PointerWait,
     },
     prop::{Callback, CallbackWith, RenderSlot, RenderSlotWith},
     px::{Px, PxPosition, PxRect, PxSize},
