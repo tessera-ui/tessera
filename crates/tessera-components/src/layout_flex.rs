@@ -1,5 +1,6 @@
 //! Shared pure layout math for row and column.
 
+use smallvec::SmallVec;
 use tessera_ui::{AxisConstraint, Px};
 
 use crate::alignment::{CrossAxisAlignment, MainAxisAlignment};
@@ -13,9 +14,11 @@ pub(crate) fn cross_axis_child_constraint(
         _ => container_cross.without_min(),
     }
 }
-pub(crate) fn classify_children(child_weights: &[f32]) -> (Vec<usize>, Vec<usize>, f32) {
-    let mut weighted_indices = Vec::new();
-    let mut unweighted_indices = Vec::new();
+pub(crate) fn classify_children(
+    child_weights: &[f32],
+) -> (SmallVec<[usize; 8]>, SmallVec<[usize; 8]>, f32) {
+    let mut weighted_indices = SmallVec::new();
+    let mut unweighted_indices = SmallVec::new();
     let mut total_weight = 0.0;
     for (i, &weight) in child_weights.iter().enumerate() {
         if weight > 0.0 {
