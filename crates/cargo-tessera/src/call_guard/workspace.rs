@@ -544,6 +544,7 @@ pub(crate) fn relevant_dependencies(
         .intersection(&sensitive_crates)
         .chain(allowed_crates.iter())
         .copied()
+        .filter(|krate| !krate.data(db).is_proc_macro)
         .collect()
 }
 
@@ -731,4 +732,54 @@ mod tests {
             }
         }
     }
+}
+
+/// Replaces the root source text of non-essential external dependency crates
+/// with empty text so `rust-analyzer` does not parse or macro-expand private
+/// implementation crates (e.g. Vulkan/Wayland/X11/D-Bus backends) unless a
+/// fallback is needed.
+pub(crate) fn prune_non_essential_crates(
+    workspace: &mut LoadedWorkspace,
+    keep: &HashSet<ra_ap_base_db::Crate>,
+) -> Vec<(FileId, String)> {
+    let db = workspace.host.raw_database();
+    let mut saved = Vec::new();
+    let mut seen_files = HashSet::new();
+    for &krate in all_crates(db).iter() {
+        let data = krate.data(db);
+        if data.origin.is_lang()
+            || data.origin.is_local()
+            || data.is_proc_macro
+            || keep.contains(&krate)
+        {
+            continue;
+        }
+        let file = data.root_file_id;
+        if seen_files.insert(file) {
+            let text = db.file_text(file).text(db).to_string();
+            if !text.is_empty() {
+                saved.push((file, text));
+            }
+        }
+    }
+    if !saved.is_empty() {
+        let mut change = ChangeWithProcMacros::default();
+        for &(file, _) in &saved {
+            change.change_file(file, Some(String::new()));
+        }
+        workspace.host.apply_change(change);
+    }
+    saved
+}
+
+/// Restores previously pruned crate root files back into the Salsa database.
+pub(crate) fn restore_pruned_crates(workspace: &mut LoadedWorkspace, saved: Vec<(FileId, String)>) {
+    if saved.is_empty() {
+        return;
+    }
+    let mut change = ChangeWithProcMacros::default();
+    for (file, text) in saved {
+        change.change_file(file, Some(text));
+    }
+    workspace.host.apply_change(change);
 }
