@@ -2923,34 +2923,75 @@ pub trait ModifierExt {}
         inspect: impl FnOnce(&mut CallAnalyzer<'_>) -> T,
     ) -> T {
         let project = FixtureProject::new(source);
-        let workspace = workspace::load_workspace_from(&options, project.root())
+        let mut workspace = workspace::load_workspace_from(&options, project.root())
             .expect("fixture workspace should load");
+        let plan =
+            super::super::plan::Plan::resolve_at(&options, project.root()).expect("fixture plan");
+        let job_spec = plan
+            .jobs
+            .iter()
+            .find(|job| job.name == "fixture")
+            .expect("fixture job");
+        let crates = workspace::relevant_crates(
+            workspace.host.raw_database(),
+            &workspace.vfs,
+            &job_spec.target_roots,
+        )
+        .expect("fixture crates");
+        let workers = super::super::worker_count(options.jobs).unwrap_or(1);
+        let mut cache = super::super::cache::Cache::new(&workspace, &plan, &options);
+        cache.precompute_inputs(&workspace, &crates);
+        let pruned = workspace::prune_non_essential_crates(&mut workspace, &crates);
+        super::super::warmup::prime(
+            workspace.host.raw_database(),
+            &crates.iter().copied().collect::<Vec<_>>(),
+            workers,
+        );
+        let (job, metadata_files, has_unresolved) = {
+            let db = workspace.host.raw_database();
+            ra_ap_hir::attach_db(db, || {
+                cache
+                    .index(&workspace, &crates, workers)
+                    .expect("fixture index");
+                let (job, _) = cache
+                    .job(&workspace, job_spec, 0, &options)
+                    .expect("fixture job");
+                let job = cache
+                    .analysis_job(&workspace, &job)
+                    .expect("fixture job files");
+                let metadata_files: std::collections::HashSet<_> = job
+                    .call_index
+                    .inactive_code_ranges
+                    .keys()
+                    .copied()
+                    .collect();
+                let mut analyzer = CallAnalyzer::from_index(
+                    db,
+                    &workspace.vfs,
+                    job.files.clone(),
+                    job.call_index.clone(),
+                );
+                analyzer.metadata_files = metadata_files.clone();
+                analyzer.display_root = project.root().to_path_buf();
+                analyzer
+                    .check_files(&super::LintOptions::default())
+                    .expect("fixture should analyze");
+                let has_unresolved = analyzer.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code.error_code() == Some(ErrorCode::UnresolvedCall)
+                });
+                (job, metadata_files, has_unresolved)
+            })
+        };
+        if has_unresolved && !pruned.is_empty() {
+            workspace::restore_pruned_crates(&mut workspace, pruned);
+            super::super::warmup::prime(
+                workspace.host.raw_database(),
+                &crates.iter().copied().collect::<Vec<_>>(),
+                workers,
+            );
+        }
         let db = workspace.host.raw_database();
-
         ra_ap_hir::attach_db(db, || {
-            let plan = super::super::plan::Plan::resolve_at(&options, project.root())
-                .expect("fixture plan");
-            let job = plan
-                .jobs
-                .iter()
-                .find(|job| job.name == "fixture")
-                .expect("fixture job");
-            let crates = workspace::relevant_crates(db, &workspace.vfs, &job.target_roots)
-                .expect("fixture crates");
-            let mut cache = super::super::cache::Cache::new(&workspace, &plan, &options);
-            cache.index(&workspace, &crates, 1).expect("fixture index");
-            let (job, _) = cache
-                .job(&workspace, job, 0, &options)
-                .expect("fixture job");
-            let job = cache
-                .analysis_job(&workspace, &job)
-                .expect("fixture job files");
-            let metadata_files = job
-                .call_index
-                .inactive_code_ranges
-                .keys()
-                .copied()
-                .collect();
             let mut analyzer =
                 CallAnalyzer::from_index(db, &workspace.vfs, job.files, job.call_index);
             analyzer.metadata_files = metadata_files;

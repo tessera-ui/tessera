@@ -260,6 +260,8 @@ fn check(
             .flat_map(|job| job.crates.iter().copied())
             .collect::<HashSet<_>>();
         let crates = workspace::relevant_dependencies(workspace.host.raw_database(), selected);
+        cache.precompute_inputs(workspace, &crates);
+        let pruned = workspace::prune_non_essential_crates(workspace, &crates);
         warmup::prime(
             workspace.host.raw_database(),
             &crates.iter().copied().collect::<Vec<_>>(),
@@ -271,30 +273,77 @@ fn check(
         // process-wide type interners, so no other analysis may be running.
         workspace.host.trigger_garbage_collection();
         watchdog::progress();
-        let db = workspace.host.raw_database();
-        let workspace = &*workspace;
-        let jobs = finish_analysis(|| {
-            ra_ap_hir::attach_db(db, || {
-                cache.index(workspace, &crates, workers)?;
-                if verbose {
-                    crate::output::status(
-                        "Index",
-                        format!(
-                            "Tessera: {} rebuilt, {} reused",
-                            cache.indexed,
-                            crates.len() - cache.indexed
-                        ),
-                    );
-                }
-                pending
-                    .iter()
-                    .map(|job| cache.analysis_job(workspace, job))
-                    .collect::<Result<Vec<_>>>()
-            })
-        })?;
+        let jobs = {
+            let db = workspace.host.raw_database();
+            let workspace = &*workspace;
+            finish_analysis(|| {
+                ra_ap_hir::attach_db(db, || {
+                    cache.index(workspace, &crates, workers)?;
+                    if verbose {
+                        crate::output::status(
+                            "Index",
+                            format!(
+                                "Tessera: {} rebuilt, {} reused",
+                                cache.indexed,
+                                crates.len() - cache.indexed
+                            ),
+                        );
+                    }
+                    pending
+                        .iter()
+                        .map(|job| cache.analysis_job(workspace, job))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })?
+        };
         progress.begin_crates(jobs.len());
-        let analyzed =
-            analyze_parallel(db, &workspace.vfs, &jobs, workers, &options.lints, progress)?;
+        let mut analyzed = analyze_parallel(
+            workspace.host.raw_database(),
+            &workspace.vfs,
+            &jobs,
+            workers,
+            &options.lints,
+            progress,
+        )?;
+        let retry_positions: HashSet<usize> = analyzed
+            .iter()
+            .filter_map(|(position, result)| {
+                let needs_full = match result {
+                    Err(_) => true,
+                    Ok(diagnostics) => diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code.error_code() == Some(ErrorCode::UnresolvedCall)
+                    }),
+                };
+                needs_full.then_some(*position)
+            })
+            .collect();
+        if !retry_positions.is_empty() && !pruned.is_empty() {
+            workspace::restore_pruned_crates(workspace, pruned);
+            warmup::prime(
+                workspace.host.raw_database(),
+                &crates.iter().copied().collect::<Vec<_>>(),
+                workers,
+            );
+            workspace.host.trigger_garbage_collection();
+            watchdog::progress();
+            let retry_jobs: Vec<_> = jobs
+                .into_iter()
+                .filter(|job| retry_positions.contains(&job.index))
+                .collect();
+            let retried = analyze_parallel(
+                workspace.host.raw_database(),
+                &workspace.vfs,
+                &retry_jobs,
+                workers,
+                &options.lints,
+                progress,
+            )?;
+            let retried_map: HashMap<_, _> = retried.into_iter().collect();
+            analyzed.retain(|(position, _)| !retry_positions.contains(position));
+            analyzed.extend(retried_map);
+        } else {
+            workspace::restore_pruned_crates(workspace, pruned);
+        }
         for (position, result) in &analyzed {
             if let Ok(diagnostics) = result {
                 cache.save_diagnostics(workspace, &keys[*position], diagnostics);

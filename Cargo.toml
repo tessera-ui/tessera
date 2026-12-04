@@ -164,5 +164,35 @@ opt-level = 1
 [profile.dev.package."*"]
 debug = 0
 
+[profile.dev.package.ra_ap_base_db]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_def]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_expand]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_ty]
+opt-level = 3
+
+[profile.dev.package.ra_ap_mbe]
+opt-level = 3
+
+[profile.dev.package.ra_ap_parser]
+opt-level = 3
+
+[profile.dev.package.ra_ap_syntax]
+opt-level = 3
+
+[profile.dev.package.rowan]
+opt-level = 3
+
+[profile.dev.package.salsa]
+opt-level = 3
+
 [profile.test]
 debug = 0
