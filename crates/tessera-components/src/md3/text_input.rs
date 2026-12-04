@@ -736,10 +736,36 @@ async fn async_text_input(
     }
     let _lease = SelectionLease(controller);
     let mut active: Option<(tessera_ui::PointerId, PxPosition, ClickType, bool)> = None;
+    // Latest drag pointer and field size. While it is past an edge, frames
+    // keep scrolling the selection even if the pointer stops moving.
+    let mut held: Option<(PxPosition, ComputedData)> = None;
+    let mut last_frame: Option<tessera_ui::time::Instant> = None;
     loop {
-        let event = scope
-            .await_pointer_event(tessera_ui::PointerEventPass::Main)
-            .await;
+        let edge = held.filter(|&(cursor, size)| {
+            active.is_some() && drag_overflows(cursor, &args, &controller, size)
+        });
+        let event = if let Some((cursor, size)) = edge {
+            match scope
+                .await_pointer_event_or_frame(tessera_ui::PointerEventPass::Main)
+                .await
+            {
+                tessera_ui::PointerWait::Event(event) => event,
+                tessera_ui::PointerWait::Frame(now) => {
+                    let elapsed = last_frame.map_or(std::time::Duration::ZERO, |last| {
+                        now.saturating_duration_since(last)
+                    });
+                    last_frame = Some(now);
+                    auto_scroll_drag_selection(cursor, &args, &controller, size, elapsed);
+                    drag_selection_to(cursor, &args, &controller, size);
+                    continue;
+                }
+            }
+        } else {
+            last_frame = None;
+            scope
+                .await_pointer_event(tessera_ui::PointerEventPass::Main)
+                .await
+        };
         if event.is_cancelled() {
             return;
         }
@@ -809,34 +835,12 @@ async fn async_text_input(
                     if let (Some(cursor), Some((pointer, _, _, _))) = (cursor, active)
                         && pointer == change.pointer_id
                     {
-                        let target = drag_selection_pointer_position(
-                            cursor,
-                            &args,
-                            &controller,
-                            ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            },
-                        );
-                        auto_scroll_drag_selection(&target, &controller);
-                        let target = drag_selection_pointer_position(
-                            cursor,
-                            &args,
-                            &controller,
-                            ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            },
-                        );
-                        if controller.with(|s| s.last_click_position()) != Some(target.position) {
-                            controller.with_mut(|s| {
-                                s.apply_pointer_action(GlyphonAction::Drag {
-                                    x: target.position.x_px().0,
-                                    y: target.position.y_px().0,
-                                });
-                                s.update_last_click_position(target.position);
-                            });
-                        }
+                        let size = ComputedData {
+                            width: event.size.width,
+                            height: event.size.height,
+                        };
+                        held = Some((cursor, size));
+                        drag_selection_to(cursor, &args, &controller, size);
                         change.consume();
                     }
                 }
@@ -845,6 +849,7 @@ async fn async_text_input(
                 {
                     controller.with_mut(|s| s.stop_drag());
                     active = None;
+                    held = None;
                     change.consume();
                 }
                 CursorEventContent::Scroll(scroll) if inside && args.enabled => {
@@ -1000,19 +1005,66 @@ fn text_viewport_size_from_origin(size: ComputedData, text_origin: PxPosition) -
     }
 }
 
-fn auto_scroll_drag_selection(
-    drag_target: &DragSelectionPointerPosition,
+fn drag_selection_to(
+    cursor: PxPosition,
+    args: &TextInputProps,
     controller: &State<TextInputController>,
+    size: ComputedData,
 ) {
+    let target = drag_selection_pointer_position(cursor, args, controller, size);
+    if controller.with(|s| s.last_click_position()) != Some(target.position) {
+        controller.with_mut(|s| {
+            s.apply_pointer_action(GlyphonAction::Drag {
+                x: target.position.x_px().0,
+                y: target.position.y_px().0,
+            });
+            s.update_last_click_position(target.position);
+        });
+    }
+}
+
+/// Whether the drag pointer lies past the edge along the field's scroll axis.
+fn drag_overflows(
+    cursor: PxPosition,
+    args: &TextInputProps,
+    controller: &State<TextInputController>,
+    size: ComputedData,
+) -> bool {
+    let target = drag_selection_pointer_position(cursor, args, controller, size);
+    if controller.with(|s| s.single_line()) {
+        target.overflow_x != Px::ZERO
+    } else {
+        target.overflow_y != Px::ZERO
+    }
+}
+
+/// Scroll speed grows with the distance past the edge, independent of how
+/// often the pointer reports movement. One frame is capped to avoid jumps
+/// after a stall.
+fn auto_scroll_speed(overflow: Px) -> f32 {
+    const BASE: f32 = 240.0;
+    const PER_PX: f32 = 10.0;
+    const MAX_DISTANCE: f32 = 240.0;
+    let distance = overflow.to_f32().abs().min(MAX_DISTANCE);
+    (BASE + distance * PER_PX) * overflow.to_f32().signum()
+}
+
+fn auto_scroll_drag_selection(
+    cursor: PxPosition,
+    args: &TextInputProps,
+    controller: &State<TextInputController>,
+    size: ComputedData,
+    elapsed: std::time::Duration,
+) {
+    let target = drag_selection_pointer_position(cursor, args, controller, size);
+    let seconds = elapsed.as_secs_f32().min(0.05);
     controller.with_mut(|s| {
         if s.single_line() {
-            if drag_target.overflow_x != Px::ZERO {
-                s.scroll_horizontal_by(drag_target.overflow_x.to_f32());
+            if target.overflow_x != Px::ZERO {
+                s.scroll_horizontal_by(auto_scroll_speed(target.overflow_x) * seconds);
             }
-            return;
-        }
-        if drag_target.overflow_y != Px::ZERO {
-            s.scroll_vertical_by(drag_target.overflow_y.to_f32());
+        } else if target.overflow_y != Px::ZERO {
+            s.scroll_vertical_by(auto_scroll_speed(target.overflow_y) * seconds);
         }
     });
 }
