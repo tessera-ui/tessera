@@ -42,6 +42,7 @@ pub(crate) struct AccessibilityIndex {
     root_label: Option<String>,
     last_focus: Option<AccessKitNodeId>,
     changed: HashSet<ComponentNodeId>,
+    previous_changed_count: usize,
     geometry_changed: HashSet<ComponentNodeId>,
     removed: HashSet<ComponentNodeId>,
     /// The modal popup outside of which semantics are hidden.
@@ -103,8 +104,12 @@ impl AccessibilityIndex {
                 self.removed.insert(*id);
             }
         }
-        self.changed
-            .extend(changed.iter().filter(|id| !removed.contains(id)).copied());
+        if removed.is_empty() {
+            self.changed.extend(changed.iter().copied());
+        } else {
+            self.changed
+                .extend(changed.iter().filter(|id| !removed.contains(id)).copied());
+        }
     }
 
     pub(crate) fn update(
@@ -361,7 +366,19 @@ impl AccessibilityIndex {
             }
         }
         self.root = Some(AccessKitNodeId(tree[root].get().instance_key));
-        changed.len() + geometry_updated
+        let changed_count = changed.len();
+        let updated = changed_count + geometry_updated;
+        // Retain large journal capacity only when similar-sized updates recur.
+        let recent_count = changed_count.min(std::mem::replace(
+            &mut self.previous_changed_count,
+            changed_count,
+        ));
+        let capacity_limit = recent_count.max(64).saturating_mul(2);
+        if self.changed.is_empty() && changed.capacity() <= capacity_limit {
+            changed.clear();
+            self.changed = changed;
+        }
+        updated
     }
 
     fn remove(&mut self, key: AccessKitNodeId, changed: &mut HashSet<AccessKitNodeId>) {
