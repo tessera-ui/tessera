@@ -3,6 +3,7 @@
 //! ## Usage
 //!
 //! Use to stack children horizontally.
+use smallvec::{SmallVec, smallvec};
 use tessera_ui::{
     AxisConstraint, ComputedData, Constraint, LayoutResult, MeasurementError, Modifier, Px,
     PxPosition, RenderSlot,
@@ -55,10 +56,8 @@ impl tessera_ui::LayoutPolicy for RowLayout {
         _inner: &PlacementResult,
     ) -> Option<PlacementResult> {
         let children = scope.children();
-        let children_sizes = children
-            .iter()
-            .map(|child| Some(child.size()))
-            .collect::<Vec<_>>();
+        let children_sizes: SmallVec<[Option<ComputedData>; 8]> =
+            children.iter().map(|child| Some(child.size())).collect();
         let total_children_width = children
             .iter()
             .map(|child| child.size().width)
@@ -81,7 +80,6 @@ impl tessera_ui::LayoutPolicy for RowLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let children = input.children();
         let child_weights = collect_child_weights(input, &children);
         let row_parent_constraint = *input.parent_constraint().as_ref();
@@ -94,7 +92,6 @@ impl tessera_ui::LayoutPolicy for RowLayout {
             measure_weighted_row(
                 &children,
                 input,
-                &mut result,
                 self.main_axis_alignment,
                 self.cross_axis_alignment,
                 &child_weights,
@@ -104,7 +101,6 @@ impl tessera_ui::LayoutPolicy for RowLayout {
             measure_unweighted_row(
                 &children,
                 input,
-                &mut result,
                 self.main_axis_alignment,
                 self.cross_axis_alignment,
                 &row_parent_constraint,
@@ -167,13 +163,13 @@ pub fn row(
 fn measure_weighted_row(
     children: &[LayoutChild],
     input: &mut MeasureScope<'_>,
-    result: &mut LayoutResult,
     main_axis_alignment: MainAxisAlignment,
     cross_axis_alignment: CrossAxisAlignment,
     child_weights: &[f32],
     row_parent_constraint: &Constraint,
 ) -> Result<LayoutResult, MeasurementError> {
-    let mut children_sizes = vec![None; child_weights.len()];
+    let mut children_sizes: SmallVec<[Option<ComputedData>; 8]> =
+        smallvec![None; child_weights.len()];
     let mut max_child_height = Px(0);
     let available_width_for_children = row_parent_constraint
         .width
@@ -216,6 +212,7 @@ fn measure_weighted_row(
         .filter_map(|s| s.map(|s| s.width))
         .fold(Px(0), |acc, w| acc + w);
 
+    let mut result = LayoutResult::default();
     place_children_with_alignment(
         &PlaceChildrenArgs {
             children_sizes: &children_sizes,
@@ -227,25 +224,23 @@ fn measure_weighted_row(
             cross_axis_alignment,
             child_count: child_weights.len(),
         },
-        result,
+        &mut result,
     );
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: final_row_width,
         height: final_row_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 fn measure_unweighted_row(
     children: &[LayoutChild],
     input: &mut MeasureScope<'_>,
-    result: &mut LayoutResult,
     main_axis_alignment: MainAxisAlignment,
     cross_axis_alignment: CrossAxisAlignment,
     row_parent_constraint: &Constraint,
 ) -> Result<LayoutResult, MeasurementError> {
-    let mut children_sizes = vec![None; children.len()];
+    let mut children_sizes: SmallVec<[Option<ComputedData>; 8]> = smallvec![None; children.len()];
     let mut total_children_measured_width = Px(0);
     let mut max_child_height = Px(0);
 
@@ -271,6 +266,7 @@ fn measure_unweighted_row(
         .clamp(total_children_measured_width);
     let final_row_height = row_parent_constraint.height.clamp(max_child_height);
 
+    let mut result = LayoutResult::default();
     place_children_with_alignment(
         &PlaceChildrenArgs {
             children_sizes: &children_sizes,
@@ -282,14 +278,13 @@ fn measure_unweighted_row(
             cross_axis_alignment,
             child_count: children_sizes.len(),
         },
-        result,
+        &mut result,
     );
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: final_row_width,
         height: final_row_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 fn measure_unweighted_children(
@@ -353,7 +348,7 @@ fn measure_weighted_children(
     Ok(())
 }
 
-fn collect_child_weights(input: &MeasureScope<'_>, children: &[LayoutChild]) -> Vec<f32> {
+fn collect_child_weights(input: &MeasureScope<'_>, children: &[LayoutChild]) -> SmallVec<[f32; 8]> {
     children
         .iter()
         .map(|child_id| {

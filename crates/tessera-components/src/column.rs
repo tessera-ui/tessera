@@ -3,6 +3,7 @@
 //! ## Usage
 //!
 //! Use to stack children vertically.
+use smallvec::{SmallVec, smallvec};
 use tessera_ui::{
     AxisConstraint, ComputedData, Constraint, LayoutResult, MeasurementError, Modifier, Px,
     PxPosition, RenderSlot,
@@ -84,10 +85,8 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
         _inner: &PlacementResult,
     ) -> Option<PlacementResult> {
         let children = scope.children();
-        let children_sizes = children
-            .iter()
-            .map(|child| Some(child.size()))
-            .collect::<Vec<_>>();
+        let children_sizes: SmallVec<[Option<ComputedData>; 8]> =
+            children.iter().map(|child| Some(child.size())).collect();
         let total_children_height = children
             .iter()
             .map(|child| child.size().height)
@@ -122,7 +121,7 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
 
         let column_parent_constraint = *input.parent_constraint().as_ref();
 
-        let mut children_sizes = vec![None; n];
+        let mut children_sizes: SmallVec<[Option<ComputedData>; 8]> = smallvec![None; n];
         let mut max_child_width = Px(0);
 
         let has_weighted_children = child_weights.iter().any(|&weight| weight > 0.0);
@@ -312,7 +311,7 @@ fn measure_weighted_column(
     ))
 }
 
-fn collect_child_weights(input: &MeasureScope<'_>, children: &[LayoutChild]) -> Vec<f32> {
+fn collect_child_weights(input: &MeasureScope<'_>, children: &[LayoutChild]) -> SmallVec<[f32; 8]> {
     children
         .iter()
         .map(|child_id| {

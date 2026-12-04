@@ -3,6 +3,7 @@
 //! ## Usage
 //!
 //! Use to create layered UIs, overlays, or composite controls.
+use smallvec::SmallVec;
 use tessera_ui::{
     ComputedData, LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
     layout::{MeasureScope, PlacementResult, PlacementScope},
@@ -139,31 +140,29 @@ impl tessera_ui::LayoutPolicy for BoxedLayout {
 
         let mut max_child_width = Px(0);
         let mut max_child_height = Px(0);
-        let mut children_sizes = vec![None; n];
+        let mut children_sizes: SmallVec<[ComputedData; 8]> = SmallVec::with_capacity(n);
 
-        for (i, child) in children.iter().enumerate().take(n) {
+        for child in children.iter().take(n) {
             let child_result = child.measure(input, &child_constraint)?;
             max_child_width = max_child_width.max(child_result.width);
             max_child_height = max_child_height.max(child_result.height);
-            children_sizes[i] = Some(child_result);
+            children_sizes.push(child_result.size());
         }
 
         let final_width = parent_constraint.width.clamp(max_child_width);
         let final_height = parent_constraint.height.clamp(max_child_height);
 
-        for (i, child_size_opt) in children_sizes.iter().enumerate() {
-            if let Some(child_size) = child_size_opt {
-                let child_id = children[i];
-                let child_alignment = child_alignments[i].unwrap_or(self.alignment);
-                let (x, y) = compute_child_offset(
-                    child_alignment,
-                    final_width,
-                    final_height,
-                    child_size.width,
-                    child_size.height,
-                );
-                result.place_child(child_id, PxPosition::from_f32_xy(x, y));
-            }
+        for (i, child_size) in children_sizes.iter().enumerate() {
+            let child_id = children[i];
+            let child_alignment = child_alignments[i].unwrap_or(self.alignment);
+            let (x, y) = compute_child_offset(
+                child_alignment,
+                final_width,
+                final_height,
+                child_size.width,
+                child_size.height,
+            );
+            result.place_child(child_id, PxPosition::from_f32_xy(x, y));
         }
 
         Ok(result.with_size(ComputedData {
@@ -176,7 +175,7 @@ impl tessera_ui::LayoutPolicy for BoxedLayout {
 fn collect_child_alignments(
     scope: &MeasureScope<'_>,
     children: &[tessera_ui::layout::LayoutChild],
-) -> Vec<Option<Alignment>> {
+) -> SmallVec<[Option<Alignment>; 8]> {
     children
         .iter()
         .map(|child| {
