@@ -1,12 +1,12 @@
 use std::ops::Range;
 
-use encase::StorageBuffer;
+use encase::{ShaderSize, StorageBuffer, internal::WriteInto};
 use glam::Vec4;
 use tessera_ui::{PxSize, wgpu};
 
 use super::{
     super::command::{ShapeCommand, rect_to_uniforms},
-    ShapeInstances, ShapePipeline,
+    ShapePipeline,
 };
 
 const INSTANCES_PER_BUFFER: usize = 256;
@@ -32,18 +32,18 @@ impl BatchResources {
         }
     }
 
-    fn append(
+    fn append_instances<T: ShaderSize + WriteInto>(
         &mut self,
         device: &tessera_ui::render::GraphicsDevice,
         layout: &wgpu::BindGroupLayout,
-        bytes: &[u8],
-        instance_count: usize,
+        instances: impl ExactSizeIterator<Item = T>,
     ) -> (&wgpu::BindGroup, Range<u32>) {
-        let stride = bytes.len() / instance_count;
-        debug_assert!(stride > 0 && bytes.len().is_multiple_of(instance_count));
+        let instance_count = instances.len();
+        let stride = T::SHADER_SIZE.get() as usize;
+        let byte_len = instance_count * stride;
         if self.buffers.get(self.current).is_some_and(|buffer| {
             !buffer.bytes.is_empty()
-                && buffer.bytes.len().saturating_add(bytes.len()) > buffer.capacity
+                && buffer.bytes.len().saturating_add(byte_len) > buffer.capacity
         }) {
             self.current += 1;
         }
@@ -51,7 +51,7 @@ impl BatchResources {
         if self
             .buffers
             .get(index)
-            .is_none_or(|buffer| buffer.capacity < bytes.len())
+            .is_none_or(|buffer| buffer.capacity < byte_len)
         {
             let maximum_instances =
                 device.limits().max_storage_buffer_binding_size as usize / stride;
@@ -96,10 +96,16 @@ impl BatchResources {
         }
         let buffer = &mut self.buffers[index];
         debug_assert!(buffer.bytes.len().is_multiple_of(stride));
-        let start =
-            u32::try_from(buffer.bytes.len() / stride).expect("Shape instance offset overflow");
+        let start_byte = buffer.bytes.len();
+        let start = u32::try_from(start_byte / stride).expect("Shape instance offset overflow");
         let end = start + u32::try_from(instance_count).expect("Shape instance count overflow");
-        buffer.bytes.extend_from_slice(bytes);
+        buffer.bytes.resize(start_byte + byte_len, 0);
+        for (i, instance) in instances.enumerate() {
+            let offset = start_byte + i * stride;
+            StorageBuffer::new(&mut buffer.bytes[offset..offset + stride])
+                .write(&instance)
+                .expect("buffer write failed");
+        }
         (&buffer.bind_group, start..end)
     }
 
@@ -125,9 +131,10 @@ impl ShapePipeline {
         render_pass: &mut wgpu::RenderPass<'_>,
         commands: &[(&ShapeCommand, tessera_ui::render::DrawGeometry)],
     ) {
-        let instances = commands
-            .iter()
-            .map(|(command, geometry)| {
+        let (bind_group, instances) = self.batches.append_instances(
+            gpu,
+            &self.bind_group_layout,
+            commands.iter().map(|(command, geometry)| {
                 let mut uniforms =
                     rect_to_uniforms(command, geometry.local_size, geometry.window_origin());
                 let [width, height] = geometry.window_size();
@@ -139,19 +146,7 @@ impl ShapePipeline {
                 uniforms.screen_size =
                     [target_size.width.to_f32(), target_size.height.to_f32()].into();
                 uniforms
-            })
-            .collect();
-        let uniforms = ShapeInstances { instances };
-
-        let mut buffer_content = StorageBuffer::new(Vec::<u8>::new());
-        buffer_content
-            .write(&uniforms)
-            .expect("buffer write failed");
-        let (bind_group, instances) = self.batches.append(
-            gpu,
-            &self.bind_group_layout,
-            buffer_content.as_ref(),
-            uniforms.instances.len(),
+            }),
         );
 
         render_pass.set_pipeline(&self.pipeline);

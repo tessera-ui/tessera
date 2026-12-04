@@ -1,8 +1,8 @@
 use std::num::NonZeroUsize;
 
-use encase::{ShaderType, UniformBuffer, internal::WriteInto};
+use encase::{ShaderSize, ShaderType, UniformBuffer, internal::WriteInto};
 use lru::LruCache;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use tessera_ui::{
     render::{ComputablePipeline, ComputeContext, ScratchFit, ScratchTextureDescriptor},
     wgpu,
@@ -328,13 +328,14 @@ impl BlurPipeline {
         computed
     }
 
-    fn create_uniform_buffer<T: ShaderType + WriteInto>(
+    fn create_uniform_buffer<T: ShaderSize + WriteInto>(
         graphics: &tessera_ui::render::GraphicsDevice,
         data: &T,
     ) -> tessera_ui::render::FrameBuffer {
-        let mut buffer = UniformBuffer::new(Vec::new());
-        buffer.write(data).expect("buffer write failed");
-        let bytes = buffer.into_inner();
+        let mut bytes: SmallVec<[u8; 512]> = smallvec![0u8; T::SHADER_SIZE.get() as usize];
+        UniformBuffer::new(bytes.as_mut_slice())
+            .write(data)
+            .expect("buffer write failed");
         graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &bytes)
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use encase::{ShaderType, UniformBuffer};
+use encase::{ShaderSize, ShaderType, UniformBuffer};
 use etagere::{AllocId, AtlasAllocator, size2};
 use glam::{Vec2, Vec4};
 use tessera_ui::{
@@ -521,12 +521,7 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
             };
             let uniforms = compute_sample_uniforms(command, *geometry, entry, context.target_size);
             let page_index = entry.page_index;
-            let mut buffer = UniformBuffer::new(Vec::new());
-            buffer
-                .write(&uniforms)
-                .expect("sample uniform serialization failed");
-
-            let bytes = buffer.into_inner();
+            let uniform_size = AtlasSampleUniforms::SHADER_SIZE.get() as usize;
             let slot_index = self.next_sample / SAMPLES_PER_BUFFER;
             let offset = (self.next_sample % SAMPLES_PER_BUFFER) * self.sample_stride;
             self.next_sample += 1;
@@ -548,8 +543,10 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
                 });
             }
             let resources = &mut self.sample_resources[slot_index];
-            resources.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
-            resources.used = offset + bytes.len();
+            UniformBuffer::new(&mut resources.bytes[offset..offset + uniform_size])
+                .write(&uniforms)
+                .expect("sample uniform serialization failed");
+            resources.used = offset + uniform_size;
             let buffer = &resources.buffer;
             let bind_group = resources.bind_groups.entry(page_index).or_insert_with(|| {
                 create_sample_bind_group(
