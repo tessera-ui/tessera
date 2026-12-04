@@ -1293,14 +1293,68 @@ impl Modifier {
     }
 
     pub(crate) fn input_geometry_eq(&self, other: &Self) -> bool {
-        !self.changes_from(other).input_geometry
+        if self.element.is_same(&other.element) {
+            return true;
+        }
+        let (lhs_pointer, rhs_pointer) = (self.has_pointer_input(), other.has_pointer_input());
+        if !lhs_pointer && !rhs_pointer {
+            return true;
+        }
+        if lhs_pointer != rhs_pointer {
+            return false;
+        }
+        fn shape(
+            modifier: &Modifier,
+        ) -> impl Iterator<Item = std::mem::Discriminant<ModifierAction>> + '_ {
+            modifier
+                .element
+                .actions()
+                .filter(|action| !action.kind().intersects(ActionKinds::ATTACH_EFFECTS))
+                .map(std::mem::discriminant)
+        }
+        shape(self).eq(shape(other))
     }
 
     pub(crate) fn changes_from(&self, previous: &Self) -> ModifierChanges {
-        let kinds = self.element.kinds().union(previous.element.kinds());
+        let (current_kinds, previous_kinds) = (self.element.kinds(), previous.element.kinds());
+        let kinds = current_kinds.union(previous_kinds);
         if !kinds.intersects(ActionKinds::COMPARED) || self.element.is_same(&previous.element) {
             return ModifierChanges::default();
         }
+        let mut changes = ModifierChanges::default();
+        let layout_both = current_kinds.intersects(ActionKinds::LAYOUT)
+            && previous_kinds.intersects(ActionKinds::LAYOUT);
+        if kinds.intersects(ActionKinds::LAYOUT) && !layout_both {
+            changes.measure = true;
+            changes.placement = true;
+        }
+        let placement_both = current_kinds.intersects(ActionKinds::PLACEMENT)
+            && previous_kinds.intersects(ActionKinds::PLACEMENT);
+        if kinds.intersects(ActionKinds::PLACEMENT) && !placement_both {
+            changes.transform = true;
+        }
+        let draw_both = current_kinds.intersects(ActionKinds::DRAW)
+            && previous_kinds.intersects(ActionKinds::DRAW);
+        if kinds.intersects(ActionKinds::DRAW) && !draw_both {
+            changes.draw = true;
+        }
+        let parent_data_both = current_kinds.intersects(ActionKinds::PARENT_DATA)
+            && previous_kinds.intersects(ActionKinds::PARENT_DATA);
+        if kinds.intersects(ActionKinds::PARENT_DATA) && !parent_data_both {
+            changes.parent_data = true;
+        }
+        let (current_pointer, previous_pointer) = (
+            current_kinds.intersects(ActionKinds::POINTER),
+            previous_kinds.intersects(ActionKinds::POINTER),
+        );
+        let pointer_both = current_pointer && previous_pointer;
+        if (current_pointer || previous_pointer) && !pointer_both {
+            changes.input_geometry = true;
+        }
+        if !(layout_both || placement_both || draw_both || parent_data_both || pointer_both) {
+            return changes;
+        }
+
         fn collect(modifier: &Modifier) -> SmallVec<[&ModifierAction; 8]> {
             let mut actions = SmallVec::new();
             modifier
@@ -1311,85 +1365,106 @@ impl Modifier {
         fn select<'a, 'b>(
             actions: &'b [&'a ModifierAction],
             kind: ActionKinds,
-        ) -> impl Iterator<Item = &'a ModifierAction> + Clone + 'b {
+        ) -> impl Iterator<Item = &'a ModifierAction> + 'b {
             actions
                 .iter()
                 .copied()
                 .filter(move |action| action.kind().intersects(kind))
         }
-        let (current, previous) = (collect(self), collect(previous));
-        let mut changes = ModifierChanges::default();
-        if kinds.intersects(ActionKinds::LAYOUT) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::LAYOUT),
-                select(&previous, ActionKinds::LAYOUT),
-            );
-            if lhs.clone().count() != rhs.clone().count() {
-                changes.measure = true;
-                changes.placement = true;
-            }
-            for (lhs, rhs) in lhs.zip(rhs) {
-                if let (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) = (lhs, rhs) {
-                    changes.measure |= !lhs.measure_eq(rhs.as_ref());
-                    changes.placement |= !lhs.placement_eq(rhs.as_ref());
+        fn filtered_differs<'a>(
+            current: &[&'a ModifierAction],
+            previous: &[&'a ModifierAction],
+            kind: ActionKinds,
+            mut differs: impl FnMut(&'a ModifierAction, &'a ModifierAction) -> bool,
+        ) -> bool {
+            let mut lhs = select(current, kind);
+            let mut rhs = select(previous, kind);
+            loop {
+                match (lhs.next(), rhs.next()) {
+                    (Some(a), Some(b)) => {
+                        if differs(a, b) {
+                            return true;
+                        }
+                    }
+                    (None, None) => return false,
+                    _ => return true,
                 }
             }
         }
-        if kinds.intersects(ActionKinds::PLACEMENT) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::PLACEMENT),
-                select(&previous, ActionKinds::PLACEMENT),
-            );
-            changes.transform = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
+
+        let (current, previous) = (collect(self), collect(previous));
+        if layout_both {
+            let mut lhs = select(&current, ActionKinds::LAYOUT);
+            let mut rhs = select(&previous, ActionKinds::LAYOUT);
+            loop {
+                match (lhs.next(), rhs.next()) {
+                    (Some(ModifierAction::Layout(lhs)), Some(ModifierAction::Layout(rhs))) => {
+                        if !changes.measure {
+                            changes.measure = !lhs.measure_eq(rhs.as_ref());
+                        }
+                        if !changes.placement {
+                            changes.placement = !lhs.placement_eq(rhs.as_ref());
+                        }
+                        if changes.measure && changes.placement {
+                            break;
+                        }
+                    }
+                    (None, None) => break,
+                    _ => {
+                        changes.measure = true;
+                        changes.placement = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if placement_both {
+            changes.transform = filtered_differs(
+                &current,
+                &previous,
+                ActionKinds::PLACEMENT,
+                |lhs, rhs| match (lhs, rhs) {
                     (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => {
                         !lhs.eq(rhs.as_ref())
                     }
                     _ => true,
-                });
-        }
-        if kinds.intersects(ActionKinds::DRAW) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::DRAW),
-                select(&previous, ActionKinds::DRAW),
+                },
             );
-            changes.draw = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
+        }
+        if draw_both {
+            changes.draw = filtered_differs(&current, &previous, ActionKinds::DRAW, |lhs, rhs| {
+                match (lhs, rhs) {
                     (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
                         !NodeRef::ptr_eq(lhs, rhs)
                     }
                     _ => true,
-                });
+                }
+            });
         }
-        if kinds.intersects(ActionKinds::PARENT_DATA) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::PARENT_DATA),
-                select(&previous, ActionKinds::PARENT_DATA),
-            );
-            changes.parent_data = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
+        if parent_data_both {
+            changes.parent_data = filtered_differs(
+                &current,
+                &previous,
+                ActionKinds::PARENT_DATA,
+                |lhs, rhs| match (lhs, rhs) {
                     (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs)) => {
                         !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref())
                     }
                     _ => true,
-                });
+                },
+            );
         }
-        let pointer = |actions: &[&ModifierAction]| {
-            actions
-                .iter()
-                .any(|action| action.kind().intersects(ActionKinds::POINTER))
-        };
-        let (current_pointer, previous_pointer) = (pointer(&current), pointer(&previous));
-        if current_pointer || previous_pointer {
-            let shape = |actions: &[&ModifierAction]| {
+        if pointer_both {
+            fn shape<'a>(
+                actions: &'a [&ModifierAction],
+            ) -> impl Iterator<Item = std::mem::Discriminant<ModifierAction>> + 'a {
                 actions
                     .iter()
+                    .copied()
                     .filter(|action| !action.kind().intersects(ActionKinds::ATTACH_EFFECTS))
-                    .map(|action| std::mem::discriminant(*action))
-                    .collect::<SmallVec<[_; 8]>>()
-            };
-            changes.input_geometry =
-                current_pointer != previous_pointer || shape(&current) != shape(&previous);
+                    .map(std::mem::discriminant)
+            }
+            changes.input_geometry = shape(&current).ne(shape(&previous));
         }
         changes
     }
@@ -1850,6 +1925,9 @@ fn hash_callback_bits<T, R, H: Hasher>(callback: &CallbackWith<T, R>, state: &mu
 
 impl PartialEq for Modifier {
     fn eq(&self, other: &Self) -> bool {
+        if self.element.is_same(&other.element) {
+            return true;
+        }
         if self.element.kinds() != other.element.kinds() {
             return false;
         }
