@@ -15,6 +15,8 @@ new_key_type! {
 
 type CallIds = SmallVec<[CallId; 2]>;
 pub(super) type CallOutput = SmallVec<[NodeId; 4]>;
+const MAX_RECYCLED_CHILDREN_BUFFERS: usize = 64;
+const MAX_RECYCLED_CHILDREN_CAPACITY: usize = 4096;
 
 struct CallRecord {
     key: u64,
@@ -89,6 +91,7 @@ pub(super) struct CallTable {
     pub(super) removed_keys: rustc_hash::FxHashSet<u64>,
     pub(super) removed_logic_ids: rustc_hash::FxHashSet<u64>,
     retired: Vec<ReplayNodeSnapshot>,
+    recycled_children: Vec<CallIds>,
 }
 
 impl CallTable {
@@ -102,7 +105,36 @@ impl CallTable {
         self.root = None;
         self.active.clear();
         self.replay_root = None;
+        self.recycled_children.clear();
         self.clear_replay_results();
+    }
+
+    fn take_children_buffer(&mut self, min_capacity: usize) -> CallIds {
+        if min_capacity <= 2 {
+            return CallIds::new();
+        }
+        if let Some(position) = self
+            .recycled_children
+            .iter()
+            .position(|buffer| buffer.capacity() >= min_capacity)
+        {
+            return self.recycled_children.swap_remove(position);
+        }
+        if let Some(mut buffer) = self.recycled_children.pop() {
+            buffer.reserve(min_capacity);
+            return buffer;
+        }
+        CallIds::with_capacity(min_capacity)
+    }
+
+    fn recycle_children(&mut self, mut buffer: CallIds) {
+        if buffer.spilled()
+            && buffer.capacity() <= MAX_RECYCLED_CHILDREN_CAPACITY
+            && self.recycled_children.len() < MAX_RECYCLED_CHILDREN_BUFFERS
+        {
+            buffer.clear();
+            self.recycled_children.push(buffer);
+        }
     }
 
     fn clear_replay_results(&mut self) {
@@ -415,6 +447,8 @@ impl ComponentTree {
                 } else {
                     false
                 };
+                let previous_len = self.calls.records[id].children.len();
+                let next_children = self.calls.take_children_buffer(previous_len);
                 let record = &mut self.calls.records[id];
                 record.parent = parent;
                 record.logic_id = logic_id;
@@ -423,7 +457,7 @@ impl ComponentTree {
                 record.leading = 0;
                 (
                     id,
-                    std::mem::take(&mut record.children),
+                    std::mem::replace(&mut record.children, next_children),
                     output_paint_marked,
                 )
             }
@@ -452,17 +486,32 @@ impl ComponentTree {
 
     // Retained descendants can change their drawing even if their last fragment was empty.
     fn mark_call_output_paint_dirty(&mut self, id: CallId) -> bool {
-        let mut output = CallOutput::new();
-        self.calls.output(id, &mut output);
-        let marked = !output.is_empty();
-        for root in output {
-            for descendant in root.descendants(&self.tree) {
-                if self.tree[descendant].get().role == super::NodeRole::Layout {
-                    self.metadatas.mark_paint_dirty(descendant);
+        fn mark(
+            calls: &CallTable,
+            tree: &super::ComponentNodeTree,
+            metadatas: &mut super::ComponentNodeMetaDatas,
+            id: CallId,
+        ) -> bool {
+            let record = &calls.records[id];
+            let hosted = match record.node {
+                Some(_) => &record.children[..record.leading],
+                None => &record.children[..],
+            };
+            let mut marked = false;
+            for &child in hosted {
+                marked |= mark(calls, tree, metadatas, child);
+            }
+            if let Some(root) = record.node {
+                marked = true;
+                for descendant in root.descendants(tree) {
+                    if tree[descendant].get().role == super::NodeRole::Layout {
+                        metadatas.mark_paint_dirty(descendant);
+                    }
                 }
             }
+            marked
         }
-        marked
+        mark(&self.calls, &self.tree, &mut self.metadatas, id)
     }
 
     fn register_child_call(&mut self, parent: Option<CallId>, id: CallId) {
@@ -587,7 +636,7 @@ impl ComponentTree {
                 calls.records[child].mark = mark;
             }
             calls.records[call.id].children = current;
-            for stale in call.previous_children {
+            for &stale in &call.previous_children {
                 if calls
                     .records
                     .get(stale)
@@ -597,6 +646,7 @@ impl ComponentTree {
                 }
             }
         }
+        calls.recycle_children(call.previous_children);
         call.emitted
     }
 
