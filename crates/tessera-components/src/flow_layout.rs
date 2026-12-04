@@ -1,3 +1,6 @@
+use std::ops::Range;
+
+use smallvec::SmallVec;
 use tessera_ui::{
     AxisConstraint, ComputedData, Constraint, LayoutResult, MeasurementError, Px, PxPosition,
     layout::{LayoutChild, MeasureScope},
@@ -72,7 +75,7 @@ pub(crate) struct FlowLayout {
 impl tessera_ui::LayoutPolicy for FlowLayout {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let children = input.children();
-        let weights: Vec<_> = children
+        let weights: SmallVec<[Option<f32>; 8]> = children
             .iter()
             .map(|child| {
                 child
@@ -80,6 +83,7 @@ impl tessera_ui::LayoutPolicy for FlowLayout {
                     .map(|data| data.weight)
             })
             .collect();
+        let has_weighted = weights.iter().any(|weight| weight.unwrap_or(0.0) > 0.0);
         let parent = *input.parent_constraint().as_ref();
         let (main_constraint, cross_constraint) = match self.axis {
             FlowAxis::Horizontal => (parent.width, parent.height),
@@ -90,14 +94,14 @@ impl tessera_ui::LayoutPolicy for FlowLayout {
             main_constraint.without_min(),
             cross_axis_child_constraint(cross_constraint, self.cross_axis_alignment),
         );
-        let mut sizes = Vec::with_capacity(children.len());
+        let mut sizes: SmallVec<[ComputedData; 8]> = SmallVec::with_capacity(children.len());
         for (child, weight) in children.iter().zip(&weights) {
             let size = if max_main.is_some() && weight.unwrap_or(0.0) > 0.0 {
                 child.probe(input, &child_constraint)?.size()
             } else {
                 child.measure(input, &child_constraint)?.size()
             };
-            sizes.push(Some(size));
+            sizes.push(size);
         }
 
         let lines = build_lines(
@@ -108,7 +112,7 @@ impl tessera_ui::LayoutPolicy for FlowLayout {
             self.max_items_per_line,
             self.max_lines,
         );
-        if let Some(max_main) = max_main {
+        if has_weighted && let Some(max_main) = max_main {
             self.measure_weighted(
                 input,
                 &children,
@@ -123,19 +127,17 @@ impl tessera_ui::LayoutPolicy for FlowLayout {
         let metrics = compute_metrics(self.axis, &lines, &sizes, self.item_spacing);
         if self.cross_axis_alignment == CrossAxisAlignment::Stretch {
             for (line, metric) in lines.iter().zip(&metrics) {
-                for &index in line {
-                    let size = sizes[index].expect("measured flow child");
-                    sizes[index] = Some(
-                        children[index]
-                            .measure(
-                                input,
-                                &self.axis.constraint(
-                                    AxisConstraint::exact(self.axis.main(size)),
-                                    AxisConstraint::exact(metric.cross),
-                                ),
-                            )?
-                            .size(),
-                    );
+                for index in line.clone() {
+                    let size = sizes[index];
+                    sizes[index] = children[index]
+                        .measure(
+                            input,
+                            &self.axis.constraint(
+                                AxisConstraint::exact(self.axis.main(size)),
+                                AxisConstraint::exact(metric.cross),
+                            ),
+                        )?
+                        .size();
                 }
             }
         }
@@ -167,64 +169,62 @@ struct LineMetric {
 
 fn build_lines(
     axis: FlowAxis,
-    sizes: &[Option<ComputedData>],
+    sizes: &[ComputedData],
     max_main: Option<Px>,
     item_spacing: Px,
     max_items_per_line: usize,
     max_lines: usize,
-) -> Vec<Vec<usize>> {
-    if max_items_per_line == 0 || max_lines == 0 {
-        return Vec::new();
+) -> SmallVec<[Range<usize>; 4]> {
+    if max_items_per_line == 0 || max_lines == 0 || sizes.is_empty() {
+        return SmallVec::new();
     }
-    let mut lines = Vec::new();
-    let mut line = Vec::new();
+    let mut lines: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+    let mut line_start = 0;
     let mut main = Px::ZERO;
-    for (index, size) in sizes.iter().enumerate() {
-        let Some(size) = size else { continue };
-        let child_main = axis.main(*size);
-        let wraps = !line.is_empty()
-            && (line.len() >= max_items_per_line
+    for (index, &size) in sizes.iter().enumerate() {
+        let child_main = axis.main(size);
+        let line_len = index - line_start;
+        let wraps = line_len > 0
+            && (line_len >= max_items_per_line
                 || max_main.is_some_and(|limit| main + item_spacing + child_main > limit));
         if wraps {
-            lines.push(line);
+            lines.push(line_start..index);
             if lines.len() >= max_lines {
                 return lines;
             }
-            line = Vec::new();
-            main = Px::ZERO;
-        }
-        main = if line.is_empty() {
-            child_main
+            line_start = index;
+            main = child_main;
+        } else if line_len == 0 {
+            main = child_main;
         } else {
-            main + item_spacing + child_main
-        };
-        line.push(index);
+            main += item_spacing + child_main;
+        }
     }
-    if !line.is_empty() && lines.len() < max_lines {
-        lines.push(line);
+    if line_start < sizes.len() && lines.len() < max_lines {
+        lines.push(line_start..sizes.len());
     }
     lines
 }
 
 fn compute_metrics(
     axis: FlowAxis,
-    lines: &[Vec<usize>],
-    sizes: &[Option<ComputedData>],
+    lines: &[Range<usize>],
+    sizes: &[ComputedData],
     spacing: Px,
-) -> Vec<LineMetric> {
+) -> SmallVec<[LineMetric; 4]> {
     lines
         .iter()
         .map(|line| {
             let mut main = Px::ZERO;
             let mut cross = Px::ZERO;
-            for (pos, &index) in line.iter().enumerate() {
-                if let Some(size) = sizes[index] {
-                    main += axis.main(size);
-                    if pos + 1 < line.len() {
-                        main += spacing;
-                    }
-                    cross = cross.max(axis.cross(size));
+            let line_len = line.len();
+            for (pos, index) in line.clone().enumerate() {
+                let size = sizes[index];
+                main += axis.main(size);
+                if pos + 1 < line_len {
+                    main += spacing;
                 }
+                cross = cross.max(axis.cross(size));
             }
             LineMetric { main, cross }
         })
@@ -237,24 +237,25 @@ impl FlowLayout {
         &self,
         scope: &mut MeasureScope<'_>,
         children: &[LayoutChild],
-        lines: &[Vec<usize>],
-        sizes: &mut [Option<ComputedData>],
+        lines: &[Range<usize>],
+        sizes: &mut [ComputedData],
         weights: &[Option<f32>],
         max_main: Px,
         cross_constraint: AxisConstraint,
     ) -> Result<(), MeasurementError> {
-        let mut allocations = Vec::new();
+        let mut allocations: SmallVec<[(usize, Px); 8]> = SmallVec::new();
+        let mut weighted: SmallVec<[usize; 8]> = SmallVec::new();
         for line in lines {
             let mut total_weight = 0.0;
             let mut fixed_main = Px::ZERO;
-            let mut weighted = Vec::new();
-            for &index in line {
+            weighted.clear();
+            for index in line.clone() {
                 let weight = weights[index].unwrap_or(0.0);
                 if weight > 0.0 {
                     total_weight += weight;
                     weighted.push(index);
-                } else if let Some(size) = sizes[index] {
-                    fixed_main += self.axis.main(size);
+                } else {
+                    fixed_main += self.axis.main(sizes[index]);
                 }
             }
             if total_weight <= 0.0 {
@@ -281,20 +282,15 @@ impl FlowLayout {
             }
         }
         for (index, allocated) in allocations {
-            sizes[index] = Some(
-                children[index]
-                    .measure(
-                        scope,
-                        &self.axis.constraint(
-                            AxisConstraint::exact(allocated),
-                            cross_axis_child_constraint(
-                                cross_constraint,
-                                self.cross_axis_alignment,
-                            ),
-                        ),
-                    )?
-                    .size(),
-            );
+            sizes[index] = children[index]
+                .measure(
+                    scope,
+                    &self.axis.constraint(
+                        AxisConstraint::exact(allocated),
+                        cross_axis_child_constraint(cross_constraint, self.cross_axis_alignment),
+                    ),
+                )?
+                .size();
         }
         Ok(())
     }
@@ -303,8 +299,8 @@ impl FlowLayout {
         &self,
         result: &mut LayoutResult,
         children: &[LayoutChild],
-        lines: &[Vec<usize>],
-        sizes: &[Option<ComputedData>],
+        lines: &[Range<usize>],
+        sizes: &[ComputedData],
         metrics: &[LineMetric],
         size: ComputedData,
     ) {
@@ -322,27 +318,27 @@ impl FlowLayout {
         let mut current_cross = start_cross;
         for (line_index, line) in lines.iter().enumerate() {
             let metric = metrics[line_index];
+            let line_len = line.len();
             let available_main = (self.axis.main(size).0 - metric.main.0).max(0) as f32;
             let (start_main, extra_item_spacing) =
-                alignment_offsets(available_main, line.len(), self.main_axis_alignment);
+                alignment_offsets(available_main, line_len, self.main_axis_alignment);
             let item_gap = self.item_spacing.0 as f32 + extra_item_spacing;
             let mut current_main = start_main;
-            for (pos, &index) in line.iter().enumerate() {
-                if let Some(child_size) = sizes[index] {
-                    let cross_offset = cross_axis_offset(
-                        self.axis.cross(child_size),
-                        metric.cross,
-                        self.cross_axis_alignment,
-                    );
-                    result.place_child(
-                        children[index],
-                        self.axis
-                            .position(current_main, current_cross + cross_offset),
-                    );
-                    current_main += self.axis.main(child_size).0 as f32;
-                    if pos + 1 < line.len() {
-                        current_main += item_gap;
-                    }
+            for (pos, index) in line.clone().enumerate() {
+                let child_size = sizes[index];
+                let cross_offset = cross_axis_offset(
+                    self.axis.cross(child_size),
+                    metric.cross,
+                    self.cross_axis_alignment,
+                );
+                result.place_child(
+                    children[index],
+                    self.axis
+                        .position(current_main, current_cross + cross_offset),
+                );
+                current_main += self.axis.main(child_size).0 as f32;
+                if pos + 1 < line_len {
+                    current_main += item_gap;
                 }
             }
             current_cross += metric.cross.0 as f32;

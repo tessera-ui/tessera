@@ -666,14 +666,12 @@ impl PartialEq for Slider {
 
 impl tessera_ui::LayoutPolicy for Slider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.args, input.parent_constraint());
         let resolved_layout =
             slider_layout_with_handle_width(&self.args, component_width, self.handle_width);
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             self.clamped_value,
             self.has_inset_icon && resolved_layout.icon_size.is_some(),
@@ -704,7 +702,6 @@ impl PartialEq for CenteredSlider {
 
 impl tessera_ui::LayoutPolicy for CenteredSlider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.args, input.parent_constraint());
         let resolved_layout = CenteredSliderLayout {
             base: slider_layout_with_handle_width(&self.args, component_width, self.handle_width),
@@ -712,7 +709,6 @@ impl tessera_ui::LayoutPolicy for CenteredSlider {
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_centered_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             self.clamped_value,
             self.handle_width,
@@ -747,13 +743,11 @@ impl PartialEq for RangeSlider {
 
 impl tessera_ui::LayoutPolicy for RangeSlider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.slider, input.parent_constraint());
         let resolved_layout = range_slider_layout(&self.args, component_width);
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_range_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             RangeSliderMeasureArgs {
                 start: self.start,
@@ -1141,13 +1135,13 @@ fn range_slider_config_from_params(
 
 fn measure_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: SliderLayout,
     clamped_value: f32,
     has_inset_icon: bool,
     handle_width: Px,
     steps: usize,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.component_width;
     let self_height = layout.component_height;
@@ -1292,11 +1286,10 @@ fn measure_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 #[derive(Clone, PartialEq, Copy)]
@@ -1644,12 +1637,12 @@ fn slider_content(args: Option<SliderConfig>) {
 
 fn measure_centered_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: CenteredSliderLayout,
     value: f32,
     handle_width: Px,
     steps: usize,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.base.component_width;
     let self_height = layout.base.component_height;
@@ -1810,11 +1803,10 @@ fn measure_centered_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 /// # centered_slider
@@ -2070,10 +2062,10 @@ fn centered_slider_content(args: Option<SliderConfig>) {
 
 fn measure_range_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: RangeSliderLayout,
     args: RangeSliderMeasureArgs,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.base.component_width;
     let self_height = layout.base.component_height;
@@ -2253,11 +2245,10 @@ fn measure_range_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 /// # range_slider
