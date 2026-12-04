@@ -358,7 +358,7 @@ pub struct TextData {
     current_color: Color,
     text: Arc<str>,
     format: TextFormat,
-    styled_identity: Option<Arc<Vec<StyledLineIdentity>>>,
+    is_buffer_backed: bool,
     base_span_colors: Option<Arc<Vec<Option<glyphon::Color>>>>,
     span_opacity: f32,
 }
@@ -390,14 +390,6 @@ impl ShapedText {
             .set_size(constraint.max_width, constraint.max_height);
         self.reshape(fonts);
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct StyledLineIdentity {
-    text: String,
-    attrs: glyphon::AttrsList,
-    alignment: Option<glyphon::cosmic_text::Align>,
-    layout: Vec<glyphon::LayoutLine>,
 }
 
 /// Measurements of the visible glyph layout.
@@ -452,18 +444,37 @@ impl TextMeasureInfo {
     }
 }
 
+fn buffer_lines_eq(lhs: &[glyphon::BufferLine], rhs: &[glyphon::BufferLine]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs.iter()).all(|(a, b)| {
+            a.text() == b.text()
+                && a.attrs_list() == b.attrs_list()
+                && a.align() == b.align()
+                && a.layout_opt().map(Vec::as_slice).unwrap_or(&[])
+                    == b.layout_opt().map(Vec::as_slice).unwrap_or(&[])
+        })
+}
+
 impl PartialEq for TextData {
     fn eq(&self, other: &Self) -> bool {
+        if self.base_color != other.base_color
+            || self.current_color != other.current_color
+            || self.is_buffer_backed != other.is_buffer_backed
+            || self.span_opacity != other.span_opacity
+            || self.format != other.format
+            || self.text != other.text
+        {
+            return false;
+        }
+        if Arc::ptr_eq(&self.layout, &other.layout) {
+            return true;
+        }
         self.layout.measure == other.layout.measure
-            && self.base_color == other.base_color
-            && self.current_color == other.current_color
-            && self.text == other.text
-            && self.format == other.format
-            && self.styled_identity == other.styled_identity
-            && self.span_opacity == other.span_opacity
             && self.layout.buffer.wrap() == other.layout.buffer.wrap()
             && self.layout.buffer.ellipsize() == other.layout.buffer.ellipsize()
             && self.layout.buffer.scroll() == other.layout.buffer.scroll()
+            && (!self.is_buffer_backed
+                || buffer_lines_eq(&self.layout.buffer.lines, &other.layout.buffer.lines))
     }
 }
 
@@ -499,7 +510,7 @@ impl TextData {
             current_color: color,
             text,
             format,
-            styled_identity: None,
+            is_buffer_backed: false,
             base_span_colors: None,
             span_opacity: 1.0,
         }
@@ -527,22 +538,22 @@ impl TextData {
 
     /// Builds [`TextData`] directly from a pre-shaped glyphon buffer.
     pub fn from_buffer(text_buffer: glyphon::Buffer) -> Self {
-        let styled_identity = text_buffer
-            .lines
-            .iter()
-            .map(|line| StyledLineIdentity {
-                text: line.text().to_owned(),
-                attrs: line.attrs_list().clone(),
-                alignment: line.align(),
-                layout: line.layout_opt().cloned().unwrap_or_default(),
-            })
-            .collect();
-        let base_span_colors: Vec<_> = text_buffer
+        let has_span_colors = text_buffer
             .lines
             .iter()
             .flat_map(|line| line.layout_opt().into_iter().flatten())
-            .flat_map(|line| line.glyphs.iter().map(|glyph| glyph.color_opt))
-            .collect();
+            .flat_map(|line| line.glyphs.iter())
+            .any(|glyph| glyph.color_opt.is_some());
+        let base_span_colors = has_span_colors.then(|| {
+            Arc::new(
+                text_buffer
+                    .lines
+                    .iter()
+                    .flat_map(|line| line.layout_opt().into_iter().flatten())
+                    .flat_map(|line| line.glyphs.iter().map(|glyph| glyph.color_opt))
+                    .collect(),
+            )
+        });
         let metrics = text_buffer.metrics();
         Self {
             layout: Arc::new(ShapedText::new(text_buffer, 0)),
@@ -558,11 +569,8 @@ impl TextData {
                     family: None,
                 },
             },
-            styled_identity: Some(Arc::new(styled_identity)),
-            base_span_colors: base_span_colors
-                .iter()
-                .any(Option::is_some)
-                .then(|| Arc::new(base_span_colors)),
+            is_buffer_backed: true,
+            base_span_colors,
             span_opacity: 1.0,
         }
     }
