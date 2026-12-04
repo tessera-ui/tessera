@@ -10,7 +10,7 @@ use crate::{
     PxSize,
     clip::{finite_exponent, finite_radius},
     render::{ClipRegion, ClipShape},
-    render_pass::{ClipOps, DrawOrClip, RenderPassPlan},
+    render_pass::{ClipOps, DrawOrClip},
 };
 
 #[repr(C)]
@@ -147,20 +147,15 @@ impl ShapeClipper {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        passes: &mut [RenderPassPlan<'_>],
+        draws: &mut [DrawOrClip<'_>],
         viewport: [f32; 2],
     ) {
         self.stack.clear();
         self.instances.clear();
-        for pass in passes {
-            let RenderPassPlan::Draw { draws, .. } = pass else {
-                continue;
-            };
-            for op in draws {
-                if let DrawOrClip::Clip(ClipOps::ShapePush { region, index }) = op {
-                    *index = self.instances.len() as u32;
-                    self.instances.push(Self::instance(*region, viewport));
-                }
+        for op in draws {
+            if let DrawOrClip::Clip(ClipOps::ShapePush { region, index }) = op {
+                *index = self.instances.len() as u32;
+                self.instances.push(Self::instance(*region, viewport));
             }
         }
         if self.instances.len() > self.capacity {

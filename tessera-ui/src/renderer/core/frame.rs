@@ -11,7 +11,7 @@ use crate::{
         drawer::ErasedDrawContext,
     },
     render_graph::{DrawGeometry, RenderGraph},
-    render_pass::{ClipOps, ComputePlanItem, DrawOrClip, RenderPassGraph, RenderPassPlan},
+    render_pass::{ClipOps, ComputePlanItem, DrawOrClip, RenderPassGraph, RenderPassRef},
     time::Instant,
 };
 
@@ -30,7 +30,7 @@ struct RenderPassParams<'a, 'commands> {
     damage: PxRect,
     encoder: &'a mut wgpu::CommandEncoder,
     write_target: &'a wgpu::TextureView,
-    commands_in_pass: &'a mut SmallVec<[DrawOrClip<'commands>; 32]>,
+    commands_in_pass: &'a [DrawOrClip<'commands>],
     scene: Option<(&'a wgpu::TextureView, PxRect)>,
     drawer: &'a mut Drawer,
     graphics: &'a crate::render::GraphicsDevice,
@@ -724,7 +724,7 @@ impl RenderCore {
             .intersection(&target_rect)
             .unwrap_or(PxRect::ZERO);
         let local_graph = local_graph.as_ref().filter(|_| !full_redraw);
-        let mut passes = if damage.width > Px::ZERO && damage.height > Px::ZERO {
+        let mut pass_graph = if damage.width > Px::ZERO && damage.height > Px::ZERO {
             RenderPassGraph::build(
                 local_graph.unwrap_or(&graph).ordered_ops(
                     self.previous_graph
@@ -734,15 +734,14 @@ impl RenderCore {
                 texture_size,
                 (!full_redraw).then_some(damage),
             )
-            .into_passes()
         } else {
-            Vec::new()
+            RenderPassGraph::default()
         };
-        self.initialize_used_pipelines(&passes);
+        self.initialize_used_pipelines(&pass_graph);
         self.pipelines.clipper.prepare(
             &self.device,
             &self.queue,
-            &mut passes,
+            pass_graph.draws_mut(),
             [
                 self.draw_config.width as f32,
                 self.draw_config.height as f32,
@@ -759,7 +758,12 @@ impl RenderCore {
         let encode_start = Instant::now();
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         if let Some(timing) = &mut self.gpu_timing {
-            timing.begin(&self.device, &mut encoder, passes.len(), current_frame);
+            timing.begin(
+                &self.device,
+                &mut encoder,
+                pass_graph.passes().len(),
+                current_frame,
+            );
         }
 
         let mut state = RenderCoreFrameState {
@@ -772,7 +776,7 @@ impl RenderCore {
             blit: &self.blit,
         };
         if (!full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
-            || (full_redraw && passes.is_empty())
+            || (full_redraw && pass_graph.passes().is_empty())
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Damage Clear Pass"),
@@ -818,24 +822,24 @@ impl RenderCore {
         let mut filtered_scene = None;
         let mut scene_written = !full_redraw;
         let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
-        for mut pass in passes {
+        for pass in pass_graph.iter_passes() {
             let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
             Self::execute_render_pass(
                 &mut state,
                 &mut encoder,
                 &mut filtered_scene,
                 &mut scene_written,
-                &mut pass,
+                pass,
                 &mut clip_stack,
                 damage,
             );
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             if let Some(timing) = &mut self.gpu_timing {
-                timing.mark(&mut encoder, || match &pass {
-                    RenderPassPlan::Draw { reads_scene, .. } => {
+                timing.mark(&mut encoder, || match pass {
+                    RenderPassRef::Draw { reads_scene, .. } => {
                         format!("Draw reads_scene={reads_scene}")
                     }
-                    RenderPassPlan::Compute(_) => "Compute".to_owned(),
+                    RenderPassRef::Compute(_) => "Compute".to_owned(),
                 });
             }
             if let Some(timing) = timing {
@@ -1015,23 +1019,23 @@ impl RenderCore {
         encoder: &mut wgpu::CommandEncoder,
         filtered_scene: &mut Option<FilteredScene>,
         scene_written: &mut bool,
-        pass: &mut RenderPassPlan<'_>,
+        pass: RenderPassRef<'_, '_>,
         clip_stack: &mut SmallVec<[PxRect; 16]>,
         damage: PxRect,
     ) {
         match pass {
-            RenderPassPlan::Compute(items) => {
-                if let Some(filtered) = Self::filter_scene(state, encoder, std::mem::take(items)) {
+            RenderPassRef::Compute(items) => {
+                if let Some(filtered) = Self::filter_scene(state, encoder, items) {
                     *filtered_scene = Some(filtered);
                 }
             }
-            RenderPassPlan::Draw { draws, reads_scene } => {
+            RenderPassRef::Draw { draws, reads_scene } => {
                 if draws.is_empty() {
                     return;
                 }
                 let target_size = state.target_size();
                 let sample_copy;
-                let sampled = if *reads_scene {
+                let sampled = if reads_scene {
                     Some(match filtered_scene.as_ref() {
                         Some(FilteredScene { texture, rect }) => (&**texture, *rect),
                         None => {
@@ -1070,7 +1074,7 @@ impl RenderCore {
         }
     }
 
-    fn initialize_used_pipelines(&mut self, passes: &[RenderPassPlan<'_>]) {
+    fn initialize_used_pipelines(&mut self, pass_graph: &RenderPassGraph<'_>) {
         if self.pipeline_factories.is_empty() {
             return;
         }
@@ -1083,21 +1087,13 @@ impl RenderCore {
                 }
             }
         };
-        for pass in passes {
-            match pass {
-                RenderPassPlan::Draw { draws, .. } => {
-                    for op in draws {
-                        if let DrawOrClip::Draw(draw) = op {
-                            initialize((PipelineKind::Draw, draw.type_id));
-                        }
-                    }
-                }
-                RenderPassPlan::Compute(items) => {
-                    for item in items {
-                        initialize((PipelineKind::Compute, item.command.as_any().type_id()));
-                    }
-                }
+        for op in pass_graph.draws() {
+            if let DrawOrClip::Draw(draw) = op {
+                initialize((PipelineKind::Draw, draw.type_id));
             }
+        }
+        for item in pass_graph.computes() {
+            initialize((PipelineKind::Compute, item.command.as_any().type_id()));
         }
     }
 
@@ -1143,7 +1139,7 @@ impl RenderCore {
     fn filter_scene(
         state: &mut RenderCoreFrameState<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        items: Vec<ComputePlanItem<'_>>,
+        items: &[ComputePlanItem<'_>],
     ) -> Option<FilteredScene> {
         let target_size = state.target_size();
         let region = items
@@ -1186,8 +1182,9 @@ impl RenderCore {
             ..rect
         };
         let items: Vec<ComputePlanItem<'_>> = items
-            .into_iter()
+            .iter()
             .map(|item| ComputePlanItem {
+                command: item.command,
                 geometry: DrawGeometry::new(
                     item.geometry.local_size,
                     LocalToWindow::new(
@@ -1198,7 +1195,6 @@ impl RenderCore {
                 ),
                 target_rect: translate(item.target_rect),
                 sampling_rect: translate(item.sampling_rect),
-                ..item
             })
             .collect();
         let extent = wgpu::Extent3d {
@@ -1538,7 +1534,6 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
     }
 
     drop(buffer);
-    commands_in_pass.clear();
     let record_us = timing.map(|start| start.elapsed().as_micros());
     let finalize_start = timing.map(|_| Instant::now());
     drop(rpass);
