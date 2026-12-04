@@ -4557,33 +4557,32 @@ fn populate_layers(
             }
         }
     }
-    let requested = std::mem::take(&mut metadatas.geometry_dirty);
-    let mut dirty: HashSet<_> = requested
-        .into_iter()
-        .filter_map(|id| {
-            let node = tree.get(id).filter(|node| !node.is_removed())?;
-            if node.get().role == NodeRole::Layout || id == root_node {
-                Some(id)
-            } else {
-                None
+    let mut dirty = std::mem::take(&mut metadatas.geometry_dirty);
+    dirty.retain(|&id| {
+        tree.get(id)
+            .filter(|node| !node.is_removed())
+            .is_some_and(|node| node.get().role == NodeRole::Layout || id == root_node)
+    });
+    let mut dirty_children: HashMap<NodeId, SmallVec<[NodeId; 4]>> = HashMap::default();
+    if !dirty.is_empty() {
+        let seeds: Vec<_> = dirty.iter().copied().collect();
+        for mut id in seeds {
+            while let Some(parent) = geometry_parent(tree, id) {
+                // `dirty.insert(parent)` stops at the first already-dirty ancestor,
+                // so each `(parent, id)` edge is recorded at most once.
+                dirty_children.entry(parent).or_default().push(id);
+                if !dirty.insert(parent) {
+                    break;
+                }
+                id = parent;
             }
-        })
-        .collect();
-    let mut dirty_children: HashMap<NodeId, HashSet<NodeId>> = HashMap::default();
-    for mut id in dirty.iter().copied().collect::<Vec<_>>() {
-        while let Some(parent) = geometry_parent(tree, id) {
-            dirty_children.entry(parent).or_default().insert(id);
-            if !dirty.insert(parent) {
-                break;
-            }
-            id = parent;
         }
     }
     struct LayoutVisit<'a> {
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
         dirty: &'a mut HashSet<NodeId>,
-        dirty_children: &'a HashMap<NodeId, HashSet<NodeId>>,
+        dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 4]>>,
         root: NodeId,
         updates: u64,
     }
