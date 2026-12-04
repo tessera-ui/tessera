@@ -75,6 +75,8 @@ impl Coverage {
     }
 }
 
+type HitCache = HashMap<(u32, u32), Rc<[NodeId]>>;
+
 #[derive(Default)]
 pub(super) struct PointerIndex {
     eligible: HashSet<NodeId>,
@@ -82,10 +84,10 @@ pub(super) struct PointerIndex {
     cells: HashMap<(i32, i32), HashSet<NodeId>>,
     oversized: HashSet<NodeId>,
     pending: HashSet<NodeId>,
-    hovered: HashSet<NodeId>,
+    hovered: Rc<[NodeId]>,
     changed: HashSet<NodeId>,
     removed: HashSet<NodeId>,
-    hit_cache: RefCell<HashMap<(u32, u32), HashSet<NodeId>>>,
+    hit_cache: RefCell<HitCache>,
     modal: Option<NodeId>,
     popups: Vec<NodeId>,
     pub(super) hit_candidates: Cell<u64>,
@@ -193,8 +195,15 @@ impl PointerIndex {
         for &id in &removed {
             self.eligible.remove(&id);
             self.remove(id);
-            self.hovered.remove(&id);
             self.pending.remove(&id);
+        }
+        if !removed.is_empty() && self.hovered.iter().any(|id| removed.contains(id)) {
+            self.hovered = self
+                .hovered
+                .iter()
+                .copied()
+                .filter(|id| !removed.contains(id))
+                .collect();
         }
         let mut updates = HashSet::default();
         for &id in &structural {
@@ -455,15 +464,16 @@ impl PointerIndex {
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
         position: Option<PxPosition>,
-    ) -> HashSet<NodeId> {
+    ) -> Rc<[NodeId]> {
         let Some(position) = position else {
-            return HashSet::default();
+            return Rc::from([]);
         };
         let key = (position.x.to_bits(), position.y.to_bits());
         if let Some(hits) = self.hit_cache.borrow().get(&key) {
-            return hits.clone();
+            return Rc::clone(hits);
         }
-        let hits: HashSet<_> = self
+        // Grid cells and `oversized` are disjoint sets of unique node IDs.
+        let hits: Rc<[NodeId]> = self
             .cells
             .get(&cell(position))
             .into_iter()
@@ -476,7 +486,7 @@ impl PointerIndex {
                     && !pointer_occluded(tree, metadatas, self.modal, &self.popups, id, position)
             })
             .collect();
-        self.hit_cache.borrow_mut().insert(key, hits.clone());
+        self.hit_cache.borrow_mut().insert(key, Rc::clone(&hits));
         hits
     }
 
@@ -485,7 +495,7 @@ impl PointerIndex {
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
         position: Option<PxPosition>,
-    ) -> HashSet<NodeId> {
+    ) -> Rc<[NodeId]> {
         self.hits(tree, metadatas, position)
     }
 
@@ -553,8 +563,9 @@ impl PointerIndex {
     ) -> PointerDispatchPlan {
         let hovered = self.hits(tree, metadatas, position);
         let mut selected = std::mem::take(&mut self.pending);
-        selected.extend(std::mem::replace(&mut self.hovered, hovered.clone()));
-        selected.extend(hovered);
+        let previous_hovered = std::mem::replace(&mut self.hovered, Rc::clone(&hovered));
+        selected.extend(previous_hovered.iter().copied());
+        selected.extend(hovered.iter().copied());
         selected.extend(paths);
         let mut preorder: Vec<_> = selected
             .into_iter()

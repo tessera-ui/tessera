@@ -1770,11 +1770,16 @@ impl ComponentTree {
             );
         }
         for change in pointer_changes.iter() {
-            selected.extend(self.pointer_index.sample_targets(
-                &self.tree,
-                &self.metadatas,
-                change.resolved_position(*cursor_position),
-            ));
+            selected.extend(
+                self.pointer_index
+                    .sample_targets(
+                        &self.tree,
+                        &self.metadatas,
+                        change.resolved_position(*cursor_position),
+                    )
+                    .iter()
+                    .copied(),
+            );
             selected.extend(self.pointer_index.hit_path(
                 &self.tree,
                 &self.metadatas,
