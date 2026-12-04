@@ -297,6 +297,12 @@ impl ComponentTree {
     }
 
     pub(crate) fn group_replay_roots(&self, roots: Vec<(u64, CallId)>) -> Vec<Vec<(u64, CallId)>> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        if roots.len() == 1 {
+            return vec![roots];
+        }
         let mut by_node = HashMap::default();
         let mut hosts = Vec::new();
         let mut seen_hosts = rustc_hash::FxHashSet::default();

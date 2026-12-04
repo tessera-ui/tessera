@@ -198,9 +198,10 @@ fn plan_dirty_replay(dirty_instance_keys: &Arc<HashSet<u64>>) -> ReplayPlan {
                 all_live = false;
                 continue;
             };
-            if !component_tree
-                .call_ancestors_of(Some(id))
-                .any(|parent| dirty_instance_keys.contains(&parent))
+            if dirty_instance_keys.len() == 1
+                || !component_tree
+                    .call_ancestors_of(Some(id))
+                    .any(|parent| dirty_instance_keys.contains(&parent))
             {
                 roots.push((key, id));
             }
