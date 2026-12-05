@@ -724,6 +724,22 @@ impl RenderCore {
             .intersection(&target_rect)
             .unwrap_or(PxRect::ZERO);
         let local_graph = local_graph.as_ref().filter(|_| !full_redraw);
+        #[cfg(not(feature = "debug-dirty-overlay"))]
+        if self.surface.is_none()
+            && !full_redraw
+            && (damage.width <= Px::ZERO || damage.height <= Px::ZERO)
+        {
+            self.frame_index = self.frame_index.wrapping_add(1);
+            self.previous_graph = Some(graph);
+            self.last_render_breakdown = Some(RenderTimingBreakdown {
+                acquire,
+                build_passes: build_start.elapsed(),
+                encode: std::time::Duration::ZERO,
+                submit: std::time::Duration::ZERO,
+                present: std::time::Duration::ZERO,
+            });
+            return;
+        }
         let mut pass_graph = if damage.width > Px::ZERO && damage.height > Px::ZERO {
             RenderPassGraph::build(
                 local_graph.unwrap_or(&graph).ordered_ops(
