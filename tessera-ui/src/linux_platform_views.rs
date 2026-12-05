@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     ffi::{CString, c_void},
     io::Write,
     os::fd::{AsFd, FromRawFd},
@@ -11,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayland_client::{
     Connection as WaylandConnection, Dispatch, EventQueue, Proxy, QueueHandle,
     backend::{Backend, ObjectId},
@@ -159,7 +159,7 @@ struct WaylandSurfaceContext {
 }
 
 type WaylandFocusRequest = Rc<Cell<Option<WaylandViewIdentity>>>;
-type WaylandBuffers = Rc<RefCell<HashMap<WaylandSubmission, wl_buffer::WlBuffer>>>;
+type WaylandBuffers = Rc<RefCell<FxHashMap<WaylandSubmission, wl_buffer::WlBuffer>>>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct WaylandViewIdentity {
@@ -429,7 +429,7 @@ struct WaylandHost {
     viewporter: Option<wp_viewporter::WpViewporter>,
     queue: EventQueue<WaylandQueueState>,
     queue_state: WaylandQueueState,
-    entries: HashMap<u64, WaylandEntry>,
+    entries: FxHashMap<u64, WaylandEntry>,
     input: WaylandInput,
     focus_request: WaylandFocusRequest,
     slices: Vec<WaylandSlice>,
@@ -474,8 +474,8 @@ struct WaylandInput {
     position: Option<PxPosition>,
     hover: Option<u64>,
     owner: Option<WaylandInputOwner>,
-    mouse_buttons: std::collections::HashSet<MouseButton>,
-    touches: HashMap<u64, WaylandInputOwner>,
+    mouse_buttons: FxHashSet<MouseButton>,
+    touches: FxHashMap<u64, WaylandInputOwner>,
     keyboard: Option<u64>,
     modifiers: ModifiersState,
 }
@@ -549,7 +549,7 @@ pub(crate) struct LinuxPlatformViews {
 }
 
 struct X11Host {
-    connection: Arc<Connection>,
+    connection: Connection,
     root: XWindow,
     parent: XWindow,
     frame: XWindow,
@@ -557,7 +557,7 @@ struct X11Host {
     visual: *mut xlib::Visual,
     depth: i32,
     parent_visible: bool,
-    entries: HashMap<u64, Entry>,
+    entries: FxHashMap<u64, Entry>,
     overlays: Vec<X11Overlay>,
     compositor_available: bool,
     argb_visual: Option<X11Visual>,
@@ -707,11 +707,11 @@ impl X11Host {
             }
         });
         Ok(Self {
-            connection: Arc::new(Connection {
+            connection: Connection {
                 xlib,
                 display,
                 screen,
-            }),
+            },
             root,
             parent: parent.window,
             frame,
@@ -719,7 +719,7 @@ impl X11Host {
             visual: parent_attributes.visual,
             depth: parent_attributes.depth,
             parent_visible: parent_attributes.map_state == xlib::IsViewable,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             overlays: Vec::new(),
             compositor_available,
             argb_visual,
@@ -960,7 +960,7 @@ impl X11Host {
         let visible_ids = placements
             .iter()
             .map(|placement| placement.id)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         let window_bounds = FloatRect {
             x: 0.0,
             y: 0.0,
@@ -1213,7 +1213,7 @@ impl WaylandHost {
             queue,
             queue_state: WaylandQueueState::default(),
             focus_request: Rc::default(),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             input: WaylandInput::default(),
             slices: Vec::new(),
             connection,
@@ -1350,7 +1350,7 @@ impl WaylandHost {
             width: physical_size[0] as f32,
             height: physical_size[1] as f32,
         };
-        let mut visible_ids = std::collections::HashSet::new();
+        let mut visible_ids = FxHashSet::default();
         let mut input_targets = Vec::new();
         let mut previous = &self.root;
         let mut overlay_index = 0;
@@ -1663,7 +1663,7 @@ impl WaylandHost {
             .touches
             .values()
             .filter_map(|owner| owner.view())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         ids.extend(self.input.owner.and_then(WaylandInputOwner::view));
         ids.extend(self.input.hover.take());
         self.input.owner = None;

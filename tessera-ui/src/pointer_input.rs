@@ -9,6 +9,7 @@ use std::{
 };
 
 use futures_util::future::{Either, select};
+use rustc_hash::FxHashMap;
 
 use crate::{
     CursorEventContent, Modifier, PointerChange, PointerEventPass, PointerId, PointerInput,
@@ -110,7 +111,7 @@ impl PointerEvent {
 struct PointerDispatchCommands {
     block_cursor: Cell<bool>,
     drag_window: Cell<bool>,
-    scroll_remainders: RefCell<std::collections::HashMap<PointerId, crate::ScrollEventContent>>,
+    scroll_remainders: RefCell<FxHashMap<PointerId, crate::ScrollEventContent>>,
     ime_request: RefCell<Option<(crate::ImeRequest, bool)>>,
 }
 

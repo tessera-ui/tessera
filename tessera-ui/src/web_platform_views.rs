@@ -1,7 +1,8 @@
 //! DOM elements composed between WebGPU canvas layers.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, HtmlElement};
 
@@ -24,7 +25,7 @@ struct Entry {
 /// DOM host and ordered canvas layers for a Web renderer.
 pub(crate) struct WebPlatformViews {
     root: HtmlElement,
-    entries: HashMap<u64, Entry>,
+    entries: FxHashMap<u64, Entry>,
     slices: Vec<HtmlCanvasElement>,
 }
 
@@ -70,7 +71,7 @@ impl WebPlatformViews {
         canvas_style.set_property("margin", "0").map_err(js_error)?;
         Ok(Rc::new(RefCell::new(Self {
             root,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             slices: Vec::new(),
         })))
     }
@@ -146,7 +147,7 @@ impl WebPlatformViews {
         let visible = placements
             .iter()
             .map(|placement| placement.id)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         for (view_index, placement) in placements.iter().enumerate() {
             if let Some(entry) = self.entries.get(&placement.id) {
                 let element = &entry.element;

@@ -1455,6 +1455,7 @@ impl FocusOwner {
         {
             return;
         }
+        let mut order = FocusOrderPath::new();
         for node_id in geometry_changed.union(structure_changed) {
             let Some(&handle) = self.handles_by_component.get(node_id) else {
                 continue;
@@ -1488,8 +1489,11 @@ impl FocusOwner {
                     continue;
                 }
             }
-            let mut order = crate::component_tree::layer_ancestors(tree, *node_id)
-                .filter_map(|id| {
+            order.clear();
+            push_layer_order(tree, *node_id, &mut order);
+            let start = order.len();
+            order.extend(
+                crate::component_tree::layer_ancestors(tree, *node_id).filter_map(|id| {
                     let node = tree.get(id)?;
                     node.parent()?;
                     if node.get().role != NodeRole::Layout
@@ -1504,12 +1508,9 @@ impl FocusOwner {
                             .unwrap_or(u64::MAX),
                         sibling_index(id, tree),
                     ))
-                })
-                .collect::<Vec<_>>();
-            order.reverse();
-            let mut layered = layer_order(tree, *node_id);
-            layered.append(&mut order);
-            let order = layered;
+                }),
+            );
+            order[start..].reverse();
             let order_changed = self.order_paths.get(&handle) != Some(&order);
             if let Some(attachment) = self
                 .nodes
@@ -1529,7 +1530,7 @@ impl FocusOwner {
                 if let Some(previous) = previous_order {
                     children.remove(&(previous, handle));
                 }
-                children.insert((order, handle), handle);
+                children.insert((order.clone(), handle), handle);
             }
         }
         if self.active.is_some_and(|id| {
@@ -2671,11 +2672,18 @@ impl FocusOwner {
     }
 }
 
+fn push_layer_order(tree: &ComponentNodeTree, node_id: NodeId, out: &mut FocusOrderPath) {
+    out.extend(
+        crate::component_tree::layer_order_prefix(tree, node_id)
+            .into_iter()
+            .map(|value| (u64::try_from(value).unwrap_or(u64::MAX), 0)),
+    );
+}
+
 fn layer_order(tree: &ComponentNodeTree, node_id: NodeId) -> FocusOrderPath {
-    crate::component_tree::layer_order_prefix(tree, node_id)
-        .into_iter()
-        .map(|value| (u64::try_from(value).unwrap_or(u64::MAX), 0))
-        .collect()
+    let mut order = FocusOrderPath::new();
+    push_layer_order(tree, node_id, &mut order);
+    order
 }
 
 fn is_eligible_focus_rect(rect: PxRect) -> bool {
