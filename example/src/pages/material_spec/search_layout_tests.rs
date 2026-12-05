@@ -47,12 +47,8 @@ fn result_count(renderer: &UiTest) -> usize {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn divided_full_screen_configuration_filters_native_emails_and_preserves_activated_query() {
-    let mut renderer = UiTest::new()
-        .viewport(600, 600)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(600, 600).content(fixture);
     renderer.frames(5);
     assert_eq!(
         node(&renderer, "Search your messages", Role::TextInput)

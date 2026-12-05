@@ -38,7 +38,6 @@ fn viewport_fixture(geometry: tessera_ui::testing::TestProbe<Vec<LayoutCoordinat
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for first-frame viewport and track geometry"]
 fn gallery_track_reserves_exact_width_on_first_frame_and_after_resize() {
     let name = "pages::material_spec::scroll_viewport::tests::gallery_track_reserves_exact_width_on_first_frame_and_after_resize";
     if env::var("TESSERA_SPEC_SCROLL_TEST").as_deref() != Ok(name) {
@@ -70,7 +69,6 @@ fn gallery_track_reserves_exact_width_on_first_frame_and_after_resize() {
         let mut renderer = UiTest::new()
             .viewport(907, 320)
             .scale_factor(density)
-            .rendered(crate::TestPipelines)
             .content(move || fixture(output.clone()));
         renderer.frames(1);
         let first = geometry.with(|values| values[0]);

@@ -109,12 +109,10 @@ fn active_icon_marker(renderer: &UiTest, prefix: &str) -> tessera_ui::accesskit:
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for actual baseline navigation geometry and focus"]
 fn baseline_figures_keep_native_destination_dimensions_and_focus_without_selecting() {
     for rail in [false, true] {
         let mut renderer = UiTest::new()
             .viewport(1100, 700)
-            .rendered(crate::TestPipelines)
             .content(move || baseline_fixture(rail));
         renderer.frames(6);
         let prefix = if rail {
@@ -170,12 +168,10 @@ fn baseline_figures_keep_native_destination_dimensions_and_focus_without_selecti
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for actual navigation color figures and role annotations"]
 fn color_figures_publish_official_role_markers_and_independent_live_destination_selections() {
     for rail in [false, true] {
         let mut renderer = UiTest::new()
             .viewport(1100, 1300)
-            .rendered(crate::TestPipelines)
             .content(move || color_fixture(rail));
         renderer.frames(24);
         let roles: &[&str] = if rail {

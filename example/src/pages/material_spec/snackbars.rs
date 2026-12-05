@@ -2929,12 +2929,8 @@ mod anatomy_tests {
         (id, node.clone())
     }
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn snackbar_spec_anatomy_numbers_container_close_action_and_text_like_material() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 400)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(900, 400).content(fixture);
         renderer.frames(5);
         let message = node(&renderer, "Single-line snackbar with action", Role::Status)
             .1

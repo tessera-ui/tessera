@@ -79,12 +79,8 @@ fn select(renderer: &mut UiTest, label: &str) {
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for actual token menus, tables and accordion controls"]
 fn dialog_token_sets_switch_variants_and_accordion_controls_reveal_their_own_rows() {
-    let mut renderer = UiTest::new()
-        .viewport(1100, 2400)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(1100, 2400).content(fixture);
     renderer.frames(6);
 
     assert!(

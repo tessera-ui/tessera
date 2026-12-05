@@ -314,12 +314,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn state_dropdown_updates_trigger_and_retains_selected_state_after_reopening() {
-        let mut renderer = UiTest::new()
-            .viewport(650, 440)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(650, 440).content(fixture);
         renderer.frames(20);
         let snapshot = renderer.accessibility_snapshot().unwrap();
         assert!(
