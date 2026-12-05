@@ -276,6 +276,7 @@ fn check_pixels_and_motion() {
         .viewport(600, 120)
         .scale_factor(1.5)
         .rendered(crate::TesseraComponents)
+        .render_every_frame()
         .content(move || fixture().probe(probe.clone()));
     renderer.frames(3);
     let settings = observed.get().expect("settings");
@@ -581,6 +582,7 @@ fn check_circular_pixels_and_motion() {
         .viewport(600, 120)
         .scale_factor(1.5)
         .rendered(crate::TesseraComponents)
+        .render_every_frame()
         .content(move || fixture().circular(true).probe(probe.clone()));
     renderer.frames(3);
     let settings = observed.get().unwrap();

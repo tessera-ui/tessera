@@ -1691,6 +1691,7 @@ mod tests {
         let mut renderer = UiTest::new()
             .viewport(500, 300)
             .rendered(crate::TesseraComponents)
+            .render_every_frame()
             .content(|| fixture(probe.clone()));
         renderer.frames(8);
         let controller = probe.controller.get().expect("controller");

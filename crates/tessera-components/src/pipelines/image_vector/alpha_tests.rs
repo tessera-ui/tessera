@@ -93,6 +93,7 @@ fn vector_images_preserve_alpha_when_content_changes() {
                     .viewport(176, 128)
                     .samples(samples)
                     .rendered(crate::TesseraComponents)
+                    .render_every_frame()
                     .content(move || fixture(probe.clone()));
                 renderer.frames(4);
                 let initial = renderer.read_pixels();
