@@ -537,12 +537,8 @@ fn real_buttons_route_retains_visited_native_state_reveals_cold_sections_and_pre
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for actual date configuration navigation"]
 fn saving_date_range_configuration_preserves_article_position() {
-    let mut renderer = UiTest::new()
-        .viewport(1280, 800)
-        .rendered(crate::TestPipelines)
-        .content(crate::app::app);
+    let mut renderer = UiTest::new().viewport(1280, 800).content(crate::app::app);
     renderer.frames(32);
     click(&mut renderer, "Material components", None, -600.0, None);
     renderer.frames(60);
@@ -620,13 +616,9 @@ fn saving_date_range_configuration_preserves_article_position() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for actual carousel article navigation"]
 fn carousel_collection_page_keeps_return_visible_and_restores_article_position() {
     for width in [1280, 390] {
-        let mut renderer = UiTest::new()
-            .viewport(width, 800)
-            .rendered(crate::TestPipelines)
-            .content(crate::app::app);
+        let mut renderer = UiTest::new().viewport(width, 800).content(crate::app::app);
         renderer.frames(32);
         click(&mut renderer, "Material components", None, -600.0, None);
         renderer.frames(60);
@@ -767,11 +759,9 @@ fn responsive_article_fixture() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for actual responsive article layout"]
 fn article_body_and_contents_share_responsive_gutters_and_bounded_desktop_width() {
     let mut renderer = UiTest::new()
         .viewport(390, 3000)
-        .rendered(crate::TestPipelines)
         .content(responsive_article_fixture);
     for (width, expected_width, expected_left) in [
         (390, 327.0, 24.0),
@@ -947,13 +937,16 @@ fn app_mail_destination(renderer: &UiTest, label: &str) -> (NodeId, Node) {
         .expect("actual destination inside the live dialog, not an instructional figure")
 }
 
-fn actual_app_drawer_article() -> (UiTest<'static>, crate::app::AppNavigationHandles) {
+fn actual_app_drawer_article(
+    rendered: bool,
+) -> (UiTest<'static>, crate::app::AppNavigationHandles) {
     let navigation = tessera_ui::testing::TestProbe::default();
     let observed = navigation.clone();
-    let mut renderer = UiTest::new()
-        .viewport(907, 871)
-        .rendered(crate::TestPipelines)
-        .content(move || crate::app::app_fixture(observed.clone()));
+    let mut renderer = UiTest::new().viewport(907, 871);
+    if rendered {
+        renderer = renderer.rendered(crate::TestPipelines);
+    }
+    let mut renderer = renderer.content(move || crate::app::app_fixture(observed.clone()));
     renderer.frames(8);
     click(&mut renderer, "Material components", None, -600.0, None);
     renderer.frames(60);
@@ -1035,7 +1028,7 @@ fn initial_mail_focus_outline_pixels(renderer: &UiTest, bounds: Rect) -> usize {
 #[test]
 #[ignore = "requires a native GPU adapter for actual modal initial focus and painting"]
 fn live_drawer_initial_focus_paints_the_first_destination_and_traverses_without_selection() {
-    let (mut renderer, _navigation) = actual_app_drawer_article();
+    let (mut renderer, _navigation) = actual_app_drawer_article(true);
     let (opener, _) = reveal(
         &mut renderer,
         "Open modal navigation drawer",
@@ -1095,7 +1088,7 @@ fn live_drawer_initial_focus_paints_the_first_destination_and_traverses_without_
 #[test]
 #[ignore = "requires a native GPU adapter for the actual app shell and modal focus"]
 fn live_drawer_covers_the_real_app_bar_blocks_background_and_restores_its_launch_button() {
-    let (mut renderer, navigation) = actual_app_drawer_article();
+    let (mut renderer, navigation) = actual_app_drawer_article(true);
     reveal(
         &mut renderer,
         "Open modal navigation drawer",
@@ -1160,10 +1153,9 @@ fn live_drawer_covers_the_real_app_bar_blocks_background_and_restores_its_launch
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for actual article and router exit animations"]
 fn live_drawer_route_exit_closes_without_unmounting_the_host_or_losing_session_state() {
     for leave_material_route in [false, true] {
-        let (mut renderer, navigation) = actual_app_drawer_article();
+        let (mut renderer, navigation) = actual_app_drawer_article(false);
         launch_app_mail(&mut renderer);
         let outbox = app_mail_destination(&renderer, "Outbox");
         tap_app_bounds(&mut renderer, outbox.1.bounds().unwrap());
@@ -1230,13 +1222,14 @@ fn live_drawer_route_exit_closes_without_unmounting_the_host_or_losing_session_s
     }
 }
 
-fn actual_app_rail_article() -> (UiTest<'static>, crate::app::AppNavigationHandles) {
+fn actual_app_rail_article(rendered: bool) -> (UiTest<'static>, crate::app::AppNavigationHandles) {
     let navigation = tessera_ui::testing::TestProbe::default();
     let observed = navigation.clone();
-    let mut renderer = UiTest::new()
-        .viewport(907, 871)
-        .rendered(crate::TestPipelines)
-        .content(move || crate::app::app_fixture(observed.clone()));
+    let mut renderer = UiTest::new().viewport(907, 871);
+    if rendered {
+        renderer = renderer.rendered(crate::TestPipelines);
+    }
+    let mut renderer = renderer.content(move || crate::app::app_fixture(observed.clone()));
     renderer.frames(8);
     click(&mut renderer, "Material components", None, -600.0, None);
     renderer.frames(60);
@@ -1302,7 +1295,7 @@ fn assert_app_rail_closed(renderer: &UiTest, opener: NodeId) {
 #[test]
 #[ignore = "requires a native GPU adapter for actual app rail modality and initial focus"]
 fn live_rail_covers_the_real_app_bar_and_initial_focus_traverses_without_selection() {
-    let (mut renderer, navigation) = actual_app_rail_article();
+    let (mut renderer, navigation) = actual_app_rail_article(true);
     reveal(
         &mut renderer,
         "Open modal navigation rail",
@@ -1383,10 +1376,9 @@ fn live_rail_covers_the_real_app_bar_and_initial_focus_traverses_without_selecti
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for real rail route-exit focus cleanup"]
 fn live_rail_route_exit_clears_modal_focus_and_preserves_selection_on_return() {
     for leave_material_route in [false, true] {
-        let (mut renderer, navigation) = actual_app_rail_article();
+        let (mut renderer, navigation) = actual_app_rail_article(false);
         launch_app_rail(&mut renderer);
         let inbox = app_rail_destination(&renderer, "Inbox").0;
         assert!(renderer.accessibility_action(inbox, Action::Click));

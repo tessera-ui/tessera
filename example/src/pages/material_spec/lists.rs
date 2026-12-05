@@ -1125,7 +1125,6 @@ mod collection_article_tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn collection_articles_keep_official_chapters_and_independent_live_actions() {
         for (kind, guidelines, accessibility) in [
             (
@@ -1189,7 +1188,6 @@ mod collection_article_tests {
         ] {
             let mut renderer = UiTest::new()
                 .viewport(900, 8000)
-                .rendered(crate::TestPipelines)
                 .content(move || fixture(kind));
             renderer.frames(5);
             for (tab, sections) in [("Guidelines", guidelines), ("Accessibility", accessibility)] {

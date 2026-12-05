@@ -846,7 +846,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn article_measurement_clear_keeps_scrolled_geometry_through_pointer_press_and_release() {
         for same_frame in [false, true] {
             let initial_component = COMPONENTS
@@ -854,7 +853,6 @@ mod tests {
                 .position(|component| component.title == "ui-text-fields");
             let mut renderer = UiTest::new()
                 .viewport(900, 900)
-                .rendered(crate::TestPipelines)
                 .content(move || fixture().initial_component_optional(initial_component));
             renderer.frames(5);
             let specs = tab(&renderer, "Specs").bounds().unwrap();
@@ -978,14 +976,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn article_footer_routes_between_pages_and_components_and_resets_directory_entry() {
         let initial_component = COMPONENTS
             .iter()
             .position(|component| component.title == "ui-text-fields");
         let mut renderer = UiTest::new()
             .viewport(900, 1500)
-            .rendered(crate::TestPipelines)
             .content(move || fixture().initial_component_optional(initial_component));
         renderer.frames(5);
         enter_specs(&mut renderer);
@@ -1306,12 +1302,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn selection_articles_keep_four_pages_and_labels_operate_their_controls() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 8000)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(900, 8000).content(fixture);
         renderer.frames(4);
         for title in ["Checkbox", "Radio button", "Switch"] {
             let card = bounds(&renderer, &format!("Open {title} specifications"));
@@ -1485,12 +1477,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn new_articles_keep_four_pages_and_route_live_collection_and_modal_actions() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 1800)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(900, 1800).content(fixture);
         renderer.frames(4);
         for demo in [2, 10, 11, 26, 27, 33, 34] {
             let component = COMPONENTS[component_index(demo).unwrap()];
@@ -1725,14 +1713,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn time_modal_commits_only_on_confirmation_and_reopens_from_saved_time() {
         let initial_component = COMPONENTS
             .iter()
             .position(|component| component.title == "ui-time-pickers");
         let mut renderer = UiTest::new()
             .viewport(900, 1200)
-            .rendered(crate::TestPipelines)
             .content(move || fixture().initial_component_optional(initial_component));
         renderer.frames(8);
         enter_specs(&mut renderer);
@@ -1847,14 +1833,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn initial_app_bar_article_updates_its_variant_after_compact_resize() {
         let initial_component = COMPONENTS
             .iter()
             .position(|component| component.title == "ui-app-bars");
         let mut renderer = UiTest::new()
             .viewport(900, 8000)
-            .rendered(crate::TestPipelines)
             .content(move || fixture().initial_component_optional(initial_component));
         renderer.frames(8);
         enter_specs(&mut renderer);
@@ -1899,12 +1883,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter for actual directory and compact split button navigation"]
     fn split_button_xl_configuration_keeps_both_segments_visible_and_live_at_compact_width() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 8000)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(900, 8000).content(fixture);
         renderer.frames(8);
         let card = bounds(&renderer, "Open Split buttons specifications");
         click(&mut renderer, card);
@@ -1951,12 +1931,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter for real directory and article tracks"]
     fn reserved_track_preserves_directory_groups_wheel_and_article_routes() {
-        let mut renderer = UiTest::new()
-            .viewport(907, 1800)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(907, 1800).content(fixture);
         renderer.frames(8);
         let track = |renderer: &UiTest| {
             let bars = renderer

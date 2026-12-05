@@ -67,12 +67,8 @@ fn assert_default_draft(renderer: &UiTest) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn event_dialog_keeps_edits_when_discard_is_cancelled_and_resets_after_discard_or_save() {
-    let mut renderer = UiTest::new()
-        .viewport(900, 1000)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(900, 1000).content(fixture);
     renderer.frames(5);
     action(&mut renderer, "Overview", Role::Tab, Action::Click);
     action(
