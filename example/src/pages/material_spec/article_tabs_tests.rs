@@ -44,6 +44,18 @@ fn ink(renderer: &UiTest, index: usize, label: bool) -> Vec<(usize, usize)> {
     ink
 }
 
+fn ink_luma_sum(renderer: &UiTest, pixels: &[(usize, usize)]) -> u64 {
+    let rgba = renderer.read_pixels();
+    let width = renderer.physical_size().width as usize;
+    pixels
+        .iter()
+        .map(|&(x, y)| {
+            let offset = (y * width + x) * 4;
+            u64::from(rgba[offset]) + u64::from(rgba[offset + 1]) + u64::from(rgba[offset + 2])
+        })
+        .sum()
+}
+
 #[tessera]
 fn fixture(output: tessera_ui::testing::TestProbe<Option<Observed>>) {
     let selected = remember(|| "ui-specs");
@@ -134,14 +146,16 @@ fn article_tab_hover_hold_selection_and_focus_preserve_targets() {
     assert_pixel(&renderer, "Overview", 8.0, [248, 241, 246]);
     assert_pixel(&renderer, "Specs", 8.0, [220, 218, 245]);
     let normal_icon = ink(&renderer, 0, false);
+    let normal_icon_luma = ink_luma_sum(&renderer, &normal_icon);
     let overview = center(tab(&renderer, "Overview").1.bounds().unwrap());
     renderer.pointer_move(MOUSE_POINTER_ID, overview);
     renderer.frames(4);
     assert_pixel(&renderer, "Overview", 8.0, [234, 227, 233]);
     let hover_icon = ink(&renderer, 0, false);
-    assert_ne!(
-        hover_icon, normal_icon,
-        "hover must use the real heavier icon outline"
+    let hover_icon_luma = ink_luma_sum(&renderer, &hover_icon);
+    assert!(
+        hover_icon_luma < normal_icon_luma,
+        "hover must darken the icon foreground ({hover_icon_luma} vs {normal_icon_luma})"
     );
     assert_eq!(
         geometry(&renderer),

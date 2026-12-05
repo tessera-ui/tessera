@@ -519,7 +519,13 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
             let Some(entry) = self.cache.get(&key) else {
                 continue;
             };
-            let uniforms = compute_sample_uniforms(command, *geometry, entry, context.target_size);
+            let uniforms = compute_sample_uniforms(
+                command,
+                *geometry,
+                entry,
+                (width, height),
+                context.target_size,
+            );
             let page_index = entry.page_index;
             let uniform_size = AtlasSampleUniforms::SHADER_SIZE.get() as usize;
             let slot_index = self.next_sample / SAMPLES_PER_BUFFER;
@@ -618,14 +624,28 @@ fn compute_sample_uniforms(
     command: &ImageVectorCommand,
     geometry: DrawGeometry,
     entry: &AtlasCacheEntry,
+    atlas_size: (u32, u32),
     target_size: PxSize,
 ) -> AtlasSampleUniforms {
     let start_pos = geometry.window_origin();
-    let [width, height] = geometry.window_size();
-    let left = (start_pos.x / target_size.width.to_f32()) * 2.0 - 1.0;
-    let right = ((start_pos.x + width) / target_size.width.to_f32()) * 2.0 - 1.0;
-    let top = 1.0 - (start_pos.y / target_size.height.to_f32()) * 2.0;
-    let bottom = 1.0 - ((start_pos.y + height) / target_size.height.to_f32()) * 2.0;
+    let [window_width, window_height] = geometry.window_size();
+    let (origin_x, origin_y, width, height) = if command.rotation == 0.0 {
+        // Snap unrotated vector quads to whole physical pixels matching the
+        // rasterized atlas dimensions so linear sampling hits exact texel
+        // centers instead of blurring across neighboring pixels.
+        (
+            start_pos.x.round(),
+            start_pos.y.round(),
+            atlas_size.0 as f32,
+            atlas_size.1 as f32,
+        )
+    } else {
+        (start_pos.x, start_pos.y, window_width, window_height)
+    };
+    let left = (origin_x / target_size.width.to_f32()) * 2.0 - 1.0;
+    let right = ((origin_x + width) / target_size.width.to_f32()) * 2.0 - 1.0;
+    let top = 1.0 - (origin_y / target_size.height.to_f32()) * 2.0;
+    let bottom = 1.0 - ((origin_y + height) / target_size.height.to_f32()) * 2.0;
 
     AtlasSampleUniforms {
         origin: Vec2::new(left, top),
@@ -651,7 +671,10 @@ fn physical_dimensions(geometry: DrawGeometry) -> Option<(u32, u32)> {
     if width <= 0.0 || height <= 0.0 || width > u32::MAX as f32 || height > u32::MAX as f32 {
         None
     } else {
-        Some((width.ceil() as u32, height.ceil() as u32))
+        Some((
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        ))
     }
 }
 

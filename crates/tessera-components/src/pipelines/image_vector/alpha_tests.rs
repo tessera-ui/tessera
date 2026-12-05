@@ -1,6 +1,6 @@
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Color, Dp, Modifier, State, remember, tessera,
+    Color, Dp, Modifier, State, remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
 };
 
@@ -167,5 +167,65 @@ fn vector_images_preserve_alpha_when_content_changes() {
                 assert!(texture_bytes(&renderer) <= baseline);
             }
         },
+    );
+}
+
+#[tessera]
+fn fractional_origin_sharpness_fixture() {
+    let bar = remember(|| {
+        crate::image_vector::decode_vector(
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect x='4' y='11' width='16' height='2' fill='#000000'/></svg>"
+                .as_slice(),
+        )
+        .expect("Inline bar vector")
+    });
+    boxed()
+        .alignment(Alignment::TopStart)
+        .modifier(Modifier::new().fill_max_size().background(Color::WHITE))
+        .children(move || {
+            scaled_box(1.5).child(move || {
+                image().painter(bar.get()).modifier(
+                    Modifier::new()
+                        .offset(Dp(7.0), Dp(7.0))
+                        .size(Dp(16.0), Dp(16.0)),
+                );
+            });
+        });
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for vector sharpness verification"]
+fn unrotated_vector_images_snap_to_physical_pixels_without_bilinear_blur() {
+    let mut renderer = UiTest::new()
+        .viewport(64, 64)
+        .rendered(crate::TesseraComponents)
+        .content(fractional_origin_sharpness_fixture);
+    renderer.frames(2);
+    let pixels = renderer.read_pixels();
+    // 10.5 rounds to 11, so the 2px horizontal bar (y=11..13 in the 24x24 SVG)
+    // lands on exact physical rows y=22 and y=23 with crisp white neighbors.
+    let sample_luma = |x: usize, y: usize| -> u8 {
+        let idx = (y * 64 + x) * 4;
+        pixels[idx]
+    };
+    assert_eq!(
+        sample_luma(22, 21),
+        255,
+        "row above bar must stay crisp white"
+    );
+    assert_eq!(
+        sample_luma(22, 22),
+        0,
+        "first bar row must stay solid black"
+    );
+    assert_eq!(
+        sample_luma(22, 23),
+        0,
+        "second bar row must stay solid black"
+    );
+    assert_eq!(
+        sample_luma(22, 24),
+        255,
+        "row below bar must stay crisp white"
     );
 }
