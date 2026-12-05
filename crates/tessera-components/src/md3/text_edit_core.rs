@@ -875,7 +875,7 @@ impl TextEditState {
     }
 
     fn select_all(&mut self) {
-        let end = self.text().len();
+        let end = editor_content_len(&self.editor);
         let start_cursor = self.text_offset_to_cursor(0);
         let end_cursor = self.text_offset_to_cursor(end);
         self.set_cursor_and_selection(end_cursor, Some(Selection::Normal(start_cursor)));
@@ -1965,10 +1965,14 @@ impl TextEditorController {
         constraint: &TextConstraint,
         display: Option<TransformedText>,
     ) -> ComputedData {
-        let raw = self.edit_state.text();
-        let content = display
-            .as_ref()
-            .map_or(raw.as_str(), |display| display.text());
+        let raw;
+        let content = match display.as_ref() {
+            Some(display) => display.text(),
+            None => {
+                raw = self.edit_state.text();
+                raw.as_str()
+            }
+        };
         let (metrics, _) = self.edit_state.metrics_and_scroll();
         let buffer = build_display_buffer(
             content,
@@ -2074,19 +2078,19 @@ impl TextEditorController {
     }
 
     fn prepare_display(&self) -> Option<TransformedText> {
+        let transform = self.edit_state.display_transform_ref()?;
         let raw = self.edit_state.text();
-        self.edit_state
-            .display_transform_ref()
-            .map(|transform| transform.call(raw.clone()))
-            .filter(|display| display.text() != raw)
+        let display = transform.call(raw.clone());
+        (display.text() != raw).then_some(display)
     }
 
     fn fonts_for(&self, display: Option<&TransformedText>) -> Option<u64> {
-        let raw = self.edit_state.text();
-        crate::fonts::prepare(
-            display.map_or(raw.as_str(), |display| display.text()),
-            self.edit_state.style.font_family,
-        )
+        if let Some(display) = display {
+            crate::fonts::prepare(display.text(), self.edit_state.style.font_family)
+        } else {
+            let raw = self.edit_state.text();
+            crate::fonts::prepare(&raw, self.edit_state.style.font_family)
+        }
     }
 
     fn set_fonts(&mut self, fonts: Option<u64>) {
@@ -3403,13 +3407,29 @@ fn apply_horizontal_scroll_offset(rects: &mut [RectDef], scroll_horizontal: Px) 
     }
 }
 
-fn editor_content(editor: &glyphon::Editor) -> String {
+fn editor_content_len(editor: &glyphon::Editor) -> usize {
     editor.with_buffer(|buffer| {
         buffer
             .lines
             .iter()
-            .map(|line| line.text().to_string() + line.ending().as_str())
-            .collect::<String>()
+            .map(|line| line.text().len() + line.ending().as_str().len())
+            .sum()
+    })
+}
+
+fn editor_content(editor: &glyphon::Editor) -> String {
+    editor.with_buffer(|buffer| {
+        let total_len: usize = buffer
+            .lines
+            .iter()
+            .map(|line| line.text().len() + line.ending().as_str().len())
+            .sum();
+        let mut out = String::with_capacity(total_len);
+        for line in &buffer.lines {
+            out.push_str(line.text());
+            out.push_str(line.ending().as_str());
+        }
+        out
     })
 }
 
