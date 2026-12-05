@@ -40,11 +40,7 @@ jobs:
         run: cargo nextest run --workspace --no-fail-fast
 
   render:
-    name: Render tests (${{ matrix.shard }}/3)
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    name: Render tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +59,7 @@ jobs:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
         run: >
           cargo nextest run --workspace --run-ignored only --no-fail-fast
-          --test-threads 2 --partition hash:${{ matrix.shard }}/3
+          --test-threads 2
 
   package:
     name: Package (${{ matrix.os }})
