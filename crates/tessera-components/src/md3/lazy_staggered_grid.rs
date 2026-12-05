@@ -422,6 +422,9 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
             let mut placements = Vec::with_capacity(self.visible_items.len());
             for (visible, child) in self.visible_items.iter().zip(children.iter()) {
                 let index = visible.item_index;
+                if index >= c.cache.built_len() {
+                    c.cache.ensure_built(index + 1);
+                }
                 let Some(lane) = c.cache.lane_of(index) else {
                     continue;
                 };
@@ -433,7 +436,10 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
                 let child_size = child.measure(input, &child_constraint)?;
                 let child_size = child_size.size();
                 let item_main = self.axis.main(&child_size);
-                c.cache.record_measurement(index, item_main);
+                c.cache.record_measurement_deferred(index, item_main);
+                if index >= c.cache.built_len() {
+                    c.cache.ensure_built(index + 1);
+                }
                 let Some(lane) = c.cache.lane_of(index) else {
                     continue;
                 };
@@ -453,6 +459,7 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
                 );
                 placements.push((*child, position));
             }
+            c.cache.ensure_built(self.total_count);
 
             let total_main = c.cache.total_main();
             Ok::<_, MeasurementError>((placements, total_main))
@@ -922,7 +929,7 @@ impl StaggeredGridCache {
             .map(MeasuredMain::pixels)
     }
 
-    fn record_measurement(&mut self, index: usize, actual: Px) {
+    fn record_measurement_deferred(&mut self, index: usize, actual: Px) {
         if index >= self.item_main.len() {
             return;
         }
@@ -931,6 +938,11 @@ impl StaggeredGridCache {
         }
         self.item_main[index] = Some(MeasuredMain::new(actual, self.density));
         self.truncate_geometry(index);
+    }
+
+    #[cfg(test)]
+    fn record_measurement(&mut self, index: usize, actual: Px) {
+        self.record_measurement_deferred(index, actual);
         self.ensure_built(self.item_main.len());
     }
 
@@ -953,7 +965,7 @@ impl StaggeredGridCache {
         let Some(items) = self.lane_items.get(lane) else {
             return Px::ZERO;
         };
-        let Some(slot) = items.iter().position(|item| *item == index) else {
+        let Ok(slot) = items.binary_search(&index) else {
             return Px::ZERO;
         };
         if slot == 0 {
@@ -1010,28 +1022,10 @@ impl StaggeredGridCache {
             return;
         }
         self.lane_of.truncate(keep);
-        for items in &mut self.lane_items {
-            items.retain(|index| *index < keep);
-        }
-        let spacing = self.spacing;
-        let mains: Vec<Px> = (0..keep).map(|index| self.resolved_main(index)).collect();
-        for lane in 0..self.lane_items.len() {
-            let Some(items) = self.lane_items.get(lane).cloned() else {
-                continue;
-            };
-            let mut cursor = Px::ZERO;
-            let mut rebuilt = Vec::with_capacity(items.len());
-            for (slot, index) in items.iter().copied().enumerate() {
-                let main = mains.get(index).copied().unwrap_or(Px::ZERO);
-                if slot > 0 {
-                    cursor += spacing;
-                }
-                cursor += main;
-                rebuilt.push(cursor);
-            }
-            if let Some(ends) = self.lane_ends.get_mut(lane) {
-                *ends = rebuilt;
-            }
+        for (items, ends) in self.lane_items.iter_mut().zip(self.lane_ends.iter_mut()) {
+            let new_len = items.partition_point(|&index| index < keep);
+            items.truncate(new_len);
+            ends.truncate(new_len);
         }
     }
 

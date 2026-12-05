@@ -144,6 +144,7 @@ impl LazyItemsPlan {
         let mut total_count = 0;
         let entries = slots
             .into_iter()
+            .filter(|slot| slot.count > 0)
             .map(|slot| {
                 let start = total_count;
                 total_count += slot.count;
@@ -161,11 +162,10 @@ impl LazyItemsPlan {
     }
 
     pub(crate) fn resolve(&self, index: usize) -> Option<(&LazyItemsSlot, usize)> {
-        self.entries.iter().find_map(|(start, slot)| {
-            (*start..*start + slot.count)
-                .contains(&index)
-                .then(|| (slot, index - *start))
-        })
+        let pos = self.entries.partition_point(|(start, _)| *start <= index);
+        let (start, slot) = self.entries.get(pos.checked_sub(1)?)?;
+        let offset = index - *start;
+        (offset < slot.count).then_some((slot, offset))
     }
 }
 
