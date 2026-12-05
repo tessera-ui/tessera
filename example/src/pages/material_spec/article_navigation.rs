@@ -268,7 +268,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires a native GPU adapter for actual tab focus and queued wheel input"]
     fn tab_pointer_focus_preserves_a_newer_wheel_before_its_first_layout() {
         let name = concat!(
             module_path!(),
@@ -300,7 +299,6 @@ mod tests {
             let output = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(400, 300)
-                .rendered(crate::TestPipelines)
                 .content(|| scrolling_tab_fixture(output.clone()));
             renderer.frames(3);
             let tree = renderer.accessibility_snapshot().unwrap();
@@ -526,14 +524,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires a native GPU adapter for actual tab focus and accessibility actions"]
     fn production_tab_key_handler_moves_native_focus_without_activation_and_roving_traversal_exits()
     {
         for available in [[true; 4], [true, false, false, true]] {
             let output = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(640, 240)
-                .rendered(crate::TestPipelines)
                 .content(|| fixture(available, output.clone()));
             renderer.frames(5);
             let initial = if available[1] { 1 } else { 0 };
