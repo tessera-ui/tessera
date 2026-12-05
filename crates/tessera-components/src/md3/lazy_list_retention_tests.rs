@@ -99,13 +99,11 @@ fn node(renderer: &UiTest, index: usize) -> (tessera_ui::accesskit::NodeId, Node
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for lazy focus and checkbox interaction"]
 fn retained_items_keep_real_checkbox_state_and_focus_through_cold_index_navigation_and_wheel() {
     let observed = tessera_ui::testing::TestProbe::default();
     let keep = true;
     let mut renderer = UiTest::new()
         .viewport(200, 220)
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(keep, observed.clone()));
     renderer.frames(8);
     let first = node(&renderer, 0).0;
@@ -203,13 +201,10 @@ fn make_renderer(
     keep: bool,
     observed: &tessera_ui::testing::TestProbe<FixtureHandles>,
 ) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(200, 220)
-        .rendered(crate::TesseraComponents)
-        .content({
-            let observed = observed.clone();
-            move || fixture(keep, observed.clone())
-        });
+    let mut renderer = UiTest::new().viewport(200, 220).content({
+        let observed = observed.clone();
+        move || fixture(keep, observed.clone())
+    });
     renderer.frames(8);
     assert_eq!(
         observed.get().list.unwrap().with(|list| {
@@ -233,7 +228,6 @@ fn toggle_first(renderer: &mut UiTest) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn default_lazy_items_release_local_state_when_they_leave_composition() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = make_renderer(false, &observed);
@@ -262,7 +256,6 @@ fn default_lazy_items_release_local_state_when_they_leave_composition() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn unmounting_the_list_clears_visit_history_from_a_live_external_controller() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = make_renderer(true, &observed);
@@ -282,7 +275,6 @@ fn unmounting_the_list_clears_visit_history_from_a_live_external_controller() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn emptying_a_mounted_list_discards_removed_item_state_and_focus_history() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = make_renderer(true, &observed);
@@ -306,7 +298,6 @@ fn emptying_a_mounted_list_discards_removed_item_state_and_focus_history() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn requested_focus_traversal_reveals_items_beyond_the_initial_visible_range() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = make_renderer(true, &observed);

@@ -68,12 +68,10 @@ fn drag(renderer: &mut UiTest, positions: &[f32]) {
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter"]
 fn native_pull_refresh_uses_scroll_threshold_and_reversal_with_custom_indicator() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = UiTest::new()
         .viewport(400, 400)
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(observed.clone()));
     renderer.frames(8);
     let requests = observed.get().requests.unwrap();

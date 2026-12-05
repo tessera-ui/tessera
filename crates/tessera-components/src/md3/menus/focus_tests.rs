@@ -157,12 +157,10 @@ fn lazy_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn gpu_menu_tab_exit_reveals_virtualized_neighbors_before_traversing() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = UiTest::new()
         .viewport(600, 350)
-        .rendered(crate::TesseraComponents)
         .content(|| lazy_fixture(observed.clone()));
     renderer.frames(5);
     assert!(

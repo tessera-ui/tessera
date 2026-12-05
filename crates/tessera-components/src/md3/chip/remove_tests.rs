@@ -57,7 +57,6 @@ fn check_removal() {
     let probe = tessera_ui::testing::TestProbe::default();
     let mut renderer = UiTest::new()
         .viewport(360, 120)
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(probe.clone()));
     renderer.frames(4);
     let counts = probe.get().unwrap();
@@ -122,7 +121,6 @@ fn check_removal() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn input_chip_removal_has_independent_48dp_target_focus_and_activation() {
     crate::test_utils::run_isolated_test(
         "md3::chip::remove_tests::input_chip_removal_has_independent_48dp_target_focus_and_activation",

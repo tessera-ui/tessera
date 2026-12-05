@@ -2620,13 +2620,25 @@ impl ComponentTree {
                         retry_focus_move,
                         &mut window_requests,
                     );
+                let pending_focus_reveal_retry = if pending_focus_move_retry.is_none()
+                    && !self.focus_owner.keyboard_is_deferred()
+                {
+                    dispatch_pending_focus_reveal_request(
+                        &self.tree,
+                        &self.metadatas,
+                        &mut self.focus_owner,
+                        retry_focus_reveal,
+                    )
+                } else {
+                    false
+                };
                 return (
                     RenderGraph::default(),
                     window_requests,
                     diagnostics_snapshot,
                     ComputeTimings::default(),
                     pending_focus_move_retry,
-                    false,
+                    pending_focus_reveal_retry,
                     pending_keyboard_retry,
                 );
             }

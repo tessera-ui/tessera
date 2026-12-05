@@ -3117,7 +3117,7 @@ mod tests {
         assert!(fallback.is_focused());
         assert_eq!(probe.events.get(), 1);
 
-        session.advance(Duration::from_nanos(1));
+        crate::runtime::reset_build_invalidations();
         assert!(!crate::runtime::has_pending_build_invalidations());
         assert!(!crate::runtime::has_pending_layout_invalidations());
         assert!(!crate::runtime::has_pending_frame_waiters());
@@ -3132,7 +3132,7 @@ mod tests {
         assert!(RuntimePendingWork::capture(false).requires_redraw());
         assert_eq!(probe.reveals.with(Vec::len), 1);
 
-        dispatch_frame_end_reveal();
+        session.advance(Duration::from_nanos(1));
         assert_eq!(
             probe.reveals.with(|rects| rects.clone()),
             vec![

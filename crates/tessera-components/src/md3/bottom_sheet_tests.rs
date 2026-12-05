@@ -127,7 +127,6 @@ fn check_handle() {
     let mut renderer = UiTest::new()
         .viewport(400, 640)
         .frame_step(Duration::from_millis(20))
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(observed.clone()));
     renderer.frames(8);
     let controller = observed.get().controller.unwrap();
@@ -205,7 +204,6 @@ fn check_handle() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn gpu_bottom_sheet_handle_cycles_real_heights_without_activating_after_a_drag() {
     crate::test_utils::run_isolated_test(
         "md3::bottom_sheet::accessibility_tests::gpu_bottom_sheet_handle_cycles_real_heights_without_activating_after_a_drag",
@@ -265,7 +263,6 @@ fn check_handle_resize(scale: f64) {
         .viewport((400.0 * scale) as u32, (640.0 * scale) as u32)
         .scale_factor(scale)
         .frame_step(Duration::from_millis(20))
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(observed.clone()));
     renderer.frames(8);
     let controller = observed.get().controller.unwrap();
@@ -345,7 +342,6 @@ fn check_handle_resize(scale: f64) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn gpu_bottom_sheet_handle_resizes_between_anchors_and_cancels() {
     crate::test_utils::run_isolated_test(
         "md3::bottom_sheet::accessibility_tests::gpu_bottom_sheet_handle_resizes_between_anchors_and_cancels",
@@ -354,7 +350,6 @@ fn gpu_bottom_sheet_handle_resizes_between_anchors_and_cancels() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn gpu_bottom_sheet_handle_resizes_between_anchors_at_fractional_density() {
     crate::test_utils::run_isolated_test(
         "md3::bottom_sheet::accessibility_tests::gpu_bottom_sheet_handle_resizes_between_anchors_at_fractional_density",
@@ -363,7 +358,6 @@ fn gpu_bottom_sheet_handle_resizes_between_anchors_at_fractional_density() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded() {
     crate::test_utils::run_isolated_test(
         "md3::bottom_sheet::accessibility_tests::gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded",
@@ -371,7 +365,6 @@ fn gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded() {
             let observed = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(400, 640)
-                .rendered(crate::TesseraComponents)
                 .content(|| fixture(observed.clone()));
             renderer.frames(8);
             assert_eq!(bounds(&renderer, "Resizable sheet").height(), 168.0);

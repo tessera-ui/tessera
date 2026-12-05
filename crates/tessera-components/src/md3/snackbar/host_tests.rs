@@ -106,7 +106,6 @@ fn check() {
             .viewport(800, 600)
             .scale_factor(scale)
             .frame_step(Duration::from_millis(100))
-            .rendered(crate::TesseraComponents)
             .content(|| fixture(observed.clone()));
         renderer.frames(3);
         let origin = node(&renderer, "Origin").0;
@@ -201,7 +200,6 @@ fn check() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn host_actions_queue_timeout_and_unavailable_origins_restore_focus() {
     crate::test_utils::run_isolated_test(
         "md3::snackbar::host_tests::host_actions_queue_timeout_and_unavailable_origins_restore_focus",
@@ -224,7 +222,6 @@ fn custom_slot_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>)
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn custom_host_slot_renders_current_queued_message() {
     crate::test_utils::run_isolated_test(
         "md3::snackbar::host_tests::custom_host_slot_renders_current_queued_message",
@@ -232,7 +229,6 @@ fn custom_host_slot_renders_current_queued_message() {
             let observed = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(400, 200)
-                .rendered(crate::TesseraComponents)
                 .content(|| custom_slot_fixture(observed.clone()));
             renderer.frames(3);
             let host = observed.get().host.unwrap();
