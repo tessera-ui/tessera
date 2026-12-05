@@ -527,6 +527,8 @@ pub struct ComponentTree {
     node_queue: Vec<indextree::NodeId>,
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
+    recycled_replace_result: ReplayReplaceResult,
+    previous_replay_retained_count: usize,
     replay_ancestry: replay::ReplayAncestry,
     replay_changed_parents: HashSet<NodeId>,
     calls: calls::CallTable,
@@ -577,10 +579,14 @@ pub(crate) struct ReplayReplaceResult {
 
 impl ReplayReplaceResult {
     fn clear(&mut self) {
+        self.clear_with_retained_limit(MAX_REPLAY_SCRATCH_CAPACITY);
+    }
+
+    fn clear_with_retained_limit(&mut self, retained_limit: usize) {
         clear_replay_set(&mut self.removed_instance_keys);
         clear_replay_set(&mut self.removed_instance_logic_ids);
         self.executed_calls.clear();
-        self.insertions.clear();
+        self.insertions.clear_with_retained_limit(retained_limit);
     }
 
     pub(crate) fn executed_keys(&self) -> impl Iterator<Item = u64> + '_ {
@@ -605,7 +611,11 @@ const MAX_REPLAY_SCRATCH_CAPACITY: usize = 256;
 const INLINE_REPLAY_INSERTIONS: usize = 8;
 
 fn clear_replay_set(set: &mut HashSet<u64>) {
-    if set.capacity() > MAX_REPLAY_SCRATCH_CAPACITY {
+    clear_replay_set_with_limit(set, MAX_REPLAY_SCRATCH_CAPACITY);
+}
+
+fn clear_replay_set_with_limit(set: &mut HashSet<u64>, limit: usize) {
+    if set.capacity() > limit {
         *set = HashSet::default();
     } else {
         set.clear();
@@ -633,13 +643,17 @@ struct ReplayInsertions {
 
 impl ReplayInsertions {
     fn clear(&mut self) {
+        self.clear_with_retained_limit(MAX_REPLAY_SCRATCH_CAPACITY);
+    }
+
+    fn clear_with_retained_limit(&mut self, retained_limit: usize) {
         if self.rebuilt.capacity() > MAX_REPLAY_SCRATCH_CAPACITY {
             self.rebuilt = SmallVec::new();
         } else {
             self.rebuilt.clear();
         }
-        clear_replay_set(&mut self.retained.keys);
-        clear_replay_set(&mut self.retained.logic_ids);
+        clear_replay_set_with_limit(&mut self.retained.keys, retained_limit);
+        clear_replay_set_with_limit(&mut self.retained.logic_ids, retained_limit);
     }
 }
 
@@ -726,6 +740,8 @@ impl ComponentTree {
             scale_factor_bits: crate::dp::scale_factor().to_bits(),
             replay_range: None,
             replay_insertions: ReplayInsertions::default(),
+            recycled_replace_result: ReplayReplaceResult::default(),
+            previous_replay_retained_count: 0,
             replay_ancestry: replay::ReplayAncestry::default(),
             replay_changed_parents: HashSet::default(),
             calls: calls::CallTable::default(),
@@ -777,6 +793,8 @@ impl ComponentTree {
         self.node_queue.clear();
         self.replay_range = None;
         self.replay_insertions.clear();
+        self.recycled_replace_result = ReplayReplaceResult::default();
+        self.previous_replay_retained_count = 0;
         self.replay_ancestry = replay::ReplayAncestry::default();
         self.replay_changed_parents.clear();
         self.calls.clear();
@@ -872,6 +890,32 @@ impl ComponentTree {
 
     pub(crate) fn take_removed_focus_owners(&mut self) -> HashSet<u64> {
         std::mem::take(&mut self.removed_focus_owners)
+    }
+
+    pub(crate) fn take_replay_replace_result(&mut self) -> ReplayReplaceResult {
+        let mut result = std::mem::take(&mut self.recycled_replace_result);
+        if self.replay_insertions.retained.keys.capacity()
+            < result.insertions.retained.keys.capacity()
+        {
+            std::mem::swap(&mut self.replay_insertions, &mut result.insertions);
+        }
+        result
+    }
+
+    pub(crate) fn recycle_replay_replace_result(&mut self, mut result: ReplayReplaceResult) {
+        let retained_count = result.insertions.retained.keys.len();
+        let live_nodes = self.node_ids_by_instance_key.len();
+        // Retain large replay sets only when similar-sized replays recur.
+        let recent_count = retained_count.min(std::mem::replace(
+            &mut self.previous_replay_retained_count,
+            retained_count,
+        ));
+        let retained_limit = recent_count
+            .min(live_nodes)
+            .max(MAX_REPLAY_SCRATCH_CAPACITY / 2)
+            .saturating_mul(2);
+        result.clear_with_retained_limit(retained_limit);
+        self.recycled_replace_result = result;
     }
 
     pub(crate) fn finish_replace_subtree(

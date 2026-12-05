@@ -4,7 +4,7 @@ use rustc_hash::FxHashSet as HashSet;
 use tracing::{debug, instrument};
 
 use crate::{
-    component_tree::{CallId, ReplayReplaceResult},
+    component_tree::CallId,
     context::{
         begin_recompose_context_slot_epoch, drop_context_slots_for_instance_logic_ids,
         normalize_context_snapshot, remove_context_read_dependencies,
@@ -348,7 +348,8 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         let mut deferred_backwards_instance_keys = HashSet::default();
         let mut executed_instance_keys =
             HashSet::with_capacity_and_hasher(capacity, Default::default());
-        let mut replace_result = ReplayReplaceResult::default();
+        let mut replace_result =
+            TesseraRuntime::with_mut(|runtime| runtime.component_tree.take_replay_replace_result());
         #[cfg(feature = "profiling")]
         let mut replayed_nodes = 0_u64;
         #[cfg(feature = "profiling")]
@@ -506,6 +507,11 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             plan = plan_dirty_replay(&pending_dirty_instance_keys);
         }
 
+        TesseraRuntime::with_mut(|runtime| {
+            runtime
+                .component_tree
+                .recycle_replay_replace_result(replace_result)
+        });
         release_retired_replay_snapshots();
         finalize_frame_layout_dirty_tracking();
         remove_focus_read_dependencies(&stale_instance_keys);
