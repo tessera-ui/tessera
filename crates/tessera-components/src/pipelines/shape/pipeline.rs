@@ -34,12 +34,6 @@ pub struct ShapeUniforms {
     pub screen_size: Vec2,
 }
 
-#[derive(PartialEq, ShaderType)]
-struct ShapeInstances {
-    #[shader(size(runtime))]
-    instances: Vec<ShapeUniforms>,
-}
-
 /// Pipeline for rendering vector shapes in UI components.
 pub struct ShapePipeline {
     pipeline: wgpu::RenderPipeline,

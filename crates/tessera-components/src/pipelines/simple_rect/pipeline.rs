@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use encase::{ShaderType, StorageBuffer};
+use encase::ShaderType;
 use glam::{Vec2, Vec4};
 use tessera_ui::{
     PxSize,
@@ -10,7 +10,7 @@ use tessera_ui::{
 
 use crate::pipelines::{
     SharedQuad,
-    instanced::{QUAD_VERTICES, QuadPipeline},
+    instanced::{QUAD_VERTICES, QuadPipeline, write_storage_instances},
 };
 
 use super::command::SimpleRectCommand;
@@ -22,18 +22,13 @@ struct RectUniform {
     screen_size: Vec2,
 }
 
-#[derive(PartialEq, ShaderType)]
-struct RectInstances {
-    #[shader(size(runtime))]
-    instances: Vec<RectUniform>,
-}
-
 /// Render pipeline for drawing batches of simple rectangles.
 pub struct SimpleRectPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     quad_vertex_buffer: Arc<wgpu::Buffer>,
     quad_index_buffer: Arc<wgpu::Buffer>,
+    staging: Vec<u8>,
 }
 
 impl SimpleRectPipeline {
@@ -80,26 +75,23 @@ impl SimpleRectPipeline {
             bind_group_layout,
             quad_vertex_buffer: Arc::clone(shared_quad.vertex()),
             quad_index_buffer: Arc::clone(shared_quad.index()),
+            staging: Vec::new(),
         }
     }
 }
 
-fn build_instances(
-    commands: &[(&SimpleRectCommand, tessera_ui::render::DrawGeometry)],
+fn build_instance(
+    command: &SimpleRectCommand,
+    geometry: tessera_ui::render::DrawGeometry,
     target_size: PxSize,
-) -> Vec<RectUniform> {
-    commands
-        .iter()
-        .map(|(command, geometry)| {
-            let position = geometry.window_origin();
-            let [width, height] = geometry.window_size();
-            RectUniform {
-                position: Vec4::new(position.x, position.y, width, height),
-                color: Vec4::from_array(command.color.to_array()),
-                screen_size: Vec2::new(target_size.width.to_f32(), target_size.height.to_f32()),
-            }
-        })
-        .collect()
+) -> RectUniform {
+    let position = geometry.window_origin();
+    let [width, height] = geometry.window_size();
+    RectUniform {
+        position: Vec4::new(position.x, position.y, width, height),
+        color: Vec4::from_array(command.color.to_array()),
+        screen_size: Vec2::new(target_size.width.to_f32(), target_size.height.to_f32()),
+    }
 }
 
 impl DrawablePipeline<SimpleRectCommand> for SimpleRectPipeline {
@@ -107,18 +99,18 @@ impl DrawablePipeline<SimpleRectCommand> for SimpleRectPipeline {
         if context.commands.is_empty() {
             return;
         }
-        let instances = build_instances(context.commands, context.target_size);
-
-        let uniforms = RectInstances { instances };
-        let mut buffer_content = StorageBuffer::new(Vec::<u8>::new());
-        buffer_content
-            .write(&uniforms)
-            .expect("buffer write failed");
-        let bytes = buffer_content.into_inner();
+        let target_size = context.target_size;
+        write_storage_instances(
+            &mut self.staging,
+            context
+                .commands
+                .iter()
+                .map(|(command, geometry)| build_instance(command, *geometry, target_size)),
+        );
 
         let buffer = context
             .graphics
-            .frame_buffer(wgpu::BufferUsages::STORAGE, &bytes);
+            .frame_buffer(wgpu::BufferUsages::STORAGE, &self.staging);
 
         let bind_group = context
             .graphics

@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use encase::{ShaderType, UniformBuffer};
+use encase::{ShaderSize, ShaderType, UniformBuffer};
 use glam::Vec4;
 use tessera_ui::{
     PxSize,
@@ -379,9 +379,10 @@ impl DrawablePipeline<ImageCommand> for ImagePipeline {
             }
             let uniforms = Self::compute_uniforms(*geometry, context.target_size, command.opacity);
 
-            let mut buffer = UniformBuffer::new(Vec::new());
-            buffer.write(&uniforms).expect("buffer write failed");
-            let bytes = buffer.into_inner();
+            let mut bytes = [0u8; ImageUniforms::SHADER_SIZE.get() as usize];
+            UniformBuffer::new(&mut bytes[..])
+                .write(&uniforms)
+                .expect("buffer write failed");
             let alignment = u64::from(
                 context
                     .graphics

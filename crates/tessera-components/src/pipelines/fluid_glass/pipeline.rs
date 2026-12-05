@@ -1,11 +1,11 @@
-use encase::{ShaderType, StorageBuffer};
+use encase::ShaderType;
 use glam::{Vec2, Vec4};
 use tessera_ui::{
     render::{DrawContext, DrawablePipeline},
     wgpu,
 };
 
-use crate::pipelines::fluid_glass::FluidGlassCommand;
+use crate::pipelines::{fluid_glass::FluidGlassCommand, instanced::write_storage_instances};
 
 #[derive(ShaderType, Clone, PartialEq, Copy, Debug, Default)]
 struct GlassUniforms {
@@ -34,18 +34,13 @@ struct GlassUniforms {
     feedback: f32,
 }
 
-#[derive(PartialEq, ShaderType)]
-struct GlassInstances {
-    #[shader(size(runtime))]
-    instances: Vec<GlassUniforms>,
-}
-
 // --- Pipeline Definition ---
 
 pub(crate) struct FluidGlassPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    staging: Vec<u8>,
 }
 
 impl FluidGlassPipeline {
@@ -82,6 +77,7 @@ impl FluidGlassPipeline {
             pipeline,
             bind_group_layout,
             sampler,
+            staging: Vec::new(),
         }
     }
 
@@ -192,20 +188,16 @@ impl DrawablePipeline<FluidGlassCommand> for FluidGlassPipeline {
         if context.commands.is_empty() {
             return;
         }
-        let instances = GlassInstances {
-            instances: context
+        write_storage_instances(
+            &mut self.staging,
+            context
                 .commands
                 .iter()
-                .map(|(command, geometry)| glass_uniforms(command, *geometry, &*context))
-                .collect(),
-        };
-        let mut content = StorageBuffer::new(Vec::<u8>::new());
-        content
-            .write(&instances)
-            .expect("fluid glass instance serialization failed");
+                .map(|(command, geometry)| glass_uniforms(command, *geometry, &*context)),
+        );
         let buffer = context
             .graphics
-            .frame_buffer(wgpu::BufferUsages::STORAGE, content.as_ref());
+            .frame_buffer(wgpu::BufferUsages::STORAGE, &self.staging);
         let bind_group = context
             .graphics
             .cached_bind_group(&wgpu::BindGroupDescriptor {
@@ -230,7 +222,7 @@ impl DrawablePipeline<FluidGlassCommand> for FluidGlassPipeline {
         context.render_pass.set_bind_group(0, &bind_group, &[]);
         context
             .render_pass
-            .draw(0..6, 0..instances.instances.len() as u32);
+            .draw(0..6, 0..context.commands.len() as u32);
     }
 }
 

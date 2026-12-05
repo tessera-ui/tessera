@@ -1,6 +1,7 @@
 use std::{marker::PhantomData, ops::Range};
 
 use bytemuck::Pod;
+use encase::{ShaderSize, StorageBuffer, internal::WriteInto};
 use tessera_ui::{
     render::{GraphicsDevice, TrackedBuffer},
     wgpu,
@@ -300,5 +301,72 @@ impl<T: Pod> DrawBuffers<T> {
         device.write_buffer(&slot.buffer, 0, bytemuck::cast_slice(instances));
         self.cursor += 1;
         &slot.bind_group
+    }
+}
+
+pub(super) fn write_storage_instances<T: ShaderSize + WriteInto>(
+    staging: &mut Vec<u8>,
+    instances: impl ExactSizeIterator<Item = T>,
+) {
+    let stride = T::SHADER_SIZE.get() as usize;
+    let total_bytes = instances.len() * stride;
+    staging.clear();
+    staging.resize(total_bytes, 0);
+    for (index, instance) in instances.enumerate() {
+        let offset = index * stride;
+        StorageBuffer::new(&mut staging[offset..offset + stride])
+            .write(&instance)
+            .expect("storage instance serialization failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use encase::{ShaderType, StorageBuffer};
+    use glam::{Vec2, Vec4};
+
+    use super::write_storage_instances;
+
+    #[derive(ShaderType, Clone, Copy, Debug, PartialEq)]
+    struct SampleInstance {
+        position: Vec4,
+        color: Vec4,
+        screen_size: Vec2,
+        flag: f32,
+    }
+
+    #[derive(ShaderType)]
+    struct SampleInstances {
+        #[shader(size(runtime))]
+        instances: Vec<SampleInstance>,
+    }
+
+    #[test]
+    fn write_storage_instances_matches_encase_runtime_array_layout() {
+        let items = vec![
+            SampleInstance {
+                position: Vec4::new(1.0, 2.0, 3.0, 4.0),
+                color: Vec4::new(0.1, 0.2, 0.3, 0.4),
+                screen_size: Vec2::new(800.0, 600.0),
+                flag: 1.0,
+            },
+            SampleInstance {
+                position: Vec4::new(5.0, 6.0, 7.0, 8.0),
+                color: Vec4::new(0.5, 0.6, 0.7, 0.8),
+                screen_size: Vec2::new(1024.0, 768.0),
+                flag: 0.0,
+            },
+        ];
+
+        let mut expected = StorageBuffer::new(Vec::<u8>::new());
+        expected
+            .write(&SampleInstances {
+                instances: items.clone(),
+            })
+            .expect("expected serialization failed");
+
+        let mut actual = Vec::new();
+        write_storage_instances(&mut actual, items.into_iter());
+        assert_eq!(actual, expected.into_inner());
     }
 }
