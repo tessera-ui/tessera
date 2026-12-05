@@ -374,6 +374,7 @@ mod tests {
         let mut renderer = UiTest::new()
             .viewport(128, 128)
             .rendered(crate::TesseraComponents)
+            .render_every_frame()
             .content(|| fixture().probe(probe.clone()));
         renderer.frames(3);
         let initial = renderer.read_pixels();

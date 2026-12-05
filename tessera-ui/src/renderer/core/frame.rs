@@ -87,6 +87,11 @@ struct SubmitBatchParams<'a, 'b> {
 }
 
 impl RenderCore {
+    #[cfg(all(feature = "headless", not(target_family = "wasm")))]
+    pub(crate) fn invalidate_previous_graph(&mut self) {
+        self.previous_graph = None;
+    }
+
     pub(crate) fn render(
         &mut self,
         graph: RenderGraph,

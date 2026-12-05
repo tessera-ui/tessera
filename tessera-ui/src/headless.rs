@@ -507,22 +507,27 @@ impl HeadlessRenderer {
         cursor: &mut CursorState,
         keyboard: &mut KeyboardState,
         ime: &mut ImeState,
+        submit_gpu: bool,
     ) {
         std::mem::swap(&mut self.cursor, cursor);
         std::mem::swap(&mut self.keyboard, keyboard);
         std::mem::swap(&mut self.ime, ime);
-        self.render_frame_at(time, content);
+        self.render_frame_at_inner(time, content, submit_gpu);
         std::mem::swap(&mut self.cursor, cursor);
         std::mem::swap(&mut self.keyboard, keyboard);
         std::mem::swap(&mut self.ime, ime);
     }
 
     pub(crate) fn render_frame_at(&mut self, time: Duration, content: &dyn Fn()) {
+        self.render_frame_at_inner(time, content, true);
+    }
+
+    fn render_frame_at_inner(&mut self, time: Duration, content: &dyn Fn(), submit_gpu: bool) {
         let _session = self.session.enter();
         #[cfg(feature = "profiling")]
         let wait_timer = Instant::now();
         // Offscreen rendering has no swapchain to bound frames in flight.
-        if self.frame_index.is_multiple_of(2) {
+        if submit_gpu && self.frame_index.is_multiple_of(2) {
             self.core
                 .device()
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -632,10 +637,14 @@ impl HeadlessRenderer {
 
         #[cfg(feature = "profiling")]
         let render_timer = Instant::now();
-        #[cfg(feature = "debug-dirty-overlay")]
-        self.core.render(graph, &[]);
-        #[cfg(not(feature = "debug-dirty-overlay"))]
-        self.core.render(graph);
+        if submit_gpu {
+            #[cfg(feature = "debug-dirty-overlay")]
+            self.core.render(graph, &[]);
+            #[cfg(not(feature = "debug-dirty-overlay"))]
+            self.core.render(graph);
+        } else {
+            self.core.invalidate_previous_graph();
+        }
         #[cfg(feature = "profiling")]
         let render_duration = render_timer.elapsed();
         self.cursor.frame_cleanup();

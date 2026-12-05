@@ -46,6 +46,8 @@ pub struct UiTest<'a> {
     owner: ModelScope,
     #[cfg(all(feature = "headless", not(target_family = "wasm")))]
     renderer: Option<Box<crate::headless::HeadlessRenderer>>,
+    #[cfg(all(feature = "headless", not(target_family = "wasm")))]
+    render_every_frame: bool,
     content: Box<dyn Fn() + 'a>,
     session: crate::RuntimeSession,
     viewport: (u32, u32),
@@ -76,6 +78,8 @@ impl<'a> UiTest<'a> {
             owner: ModelScope::new(),
             #[cfg(all(feature = "headless", not(target_family = "wasm")))]
             renderer: None,
+            #[cfg(all(feature = "headless", not(target_family = "wasm")))]
+            render_every_frame: false,
             content: Box::new(|| {}),
             session,
             viewport: (800, 600),
@@ -155,6 +159,18 @@ impl<'a> UiTest<'a> {
         self
     }
 
+    /// Submits GPU work on every intermediate frame during [`UiTest::frames`].
+    ///
+    /// By default, multi-frame [`UiTest::frames`] calls run the full CPU frame
+    /// (build, layout, scene, input, focus, and accessibility) on every frame
+    /// and submit GPU rasterization only on the final frame. Enable this when
+    /// asserting cumulative [`UiTest::graphics_work`] across multiple frames.
+    #[cfg(all(feature = "headless", not(target_family = "wasm")))]
+    pub fn render_every_frame(mut self) -> Self {
+        self.render_every_frame = true;
+        self
+    }
+
     /// Sets the UI built on each frame.
     pub fn content<F, Output>(mut self, content: F) -> Self
     where
@@ -195,9 +211,10 @@ impl<'a> UiTest<'a> {
 
     /// Runs `count` frames, advancing the clock by the frame step before each.
     pub fn frames(&mut self, count: u32) -> LayoutSnapshot {
-        for _ in 0..count {
+        for i in 0..count {
             self.time += self.frame_step;
-            self.step();
+            let submit_gpu = i + 1 == count;
+            self.step_with_gpu(submit_gpu);
         }
         self.run(LayoutSnapshot::capture)
     }
@@ -553,6 +570,10 @@ impl<'a> UiTest<'a> {
     }
 
     fn step(&mut self) {
+        self.step_with_gpu(true);
+    }
+
+    fn step_with_gpu(&mut self, submit_gpu: bool) {
         #[cfg(all(feature = "headless", not(target_family = "wasm")))]
         if let Some(renderer) = &mut self.renderer {
             renderer.render_test_frame(
@@ -561,6 +582,7 @@ impl<'a> UiTest<'a> {
                 &mut self.cursor,
                 &mut self.keyboard,
                 &mut self.ime,
+                submit_gpu || self.render_every_frame,
             );
             self.diagnostics = renderer.diagnostics();
             self.work = renderer.work().clone();
@@ -568,6 +590,7 @@ impl<'a> UiTest<'a> {
             self.frame_clock_diagnostics = renderer.frame_clock_diagnostics().clone();
             return;
         }
+        let _ = submit_gpu;
         self.layout_frame();
     }
 

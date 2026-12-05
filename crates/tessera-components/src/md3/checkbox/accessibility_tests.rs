@@ -121,6 +121,7 @@ fn check_controls() {
         .scale_factor(1.5)
         .frame_step(Duration::from_millis(16))
         .rendered(crate::TesseraComponents)
+        .render_every_frame()
         .content(|| fixture(probe.clone()));
     renderer.frames(12);
     let allocations = renderer
