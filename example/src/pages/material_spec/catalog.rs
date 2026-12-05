@@ -2071,7 +2071,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter; runs in a fresh child process"]
     fn directory_packs_visible_rows_across_breakpoints_and_resizes() {
         let name = "pages::material_spec::catalog::tests::directory_packs_visible_rows_across_breakpoints_and_resizes";
         if std::env::var("TESSERA_DIRECTORY_PACKING_TEST").as_deref() != Ok(name) {
@@ -2100,7 +2099,6 @@ mod tests {
         let mut renderer = UiTest::new()
             .viewport(1650, 1200)
             .scale_factor(1.5)
-            .rendered(crate::TestPipelines)
             .content(fixture);
         renderer.frames(8);
         reveal_card(&mut renderer, "Open Button groups specifications");
