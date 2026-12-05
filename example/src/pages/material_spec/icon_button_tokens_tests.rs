@@ -37,12 +37,8 @@ fn click(renderer: &mut UiTest, node: Node) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for token menu selection and icon-button input"]
 fn token_sets_select_size_values_and_keep_the_preview_live() {
-    let mut renderer = UiTest::new()
-        .viewport(900, 2000)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(900, 2000).content(fixture);
     renderer.frames(20);
     let selector = node(&renderer, Role::Button, "Show Extra large size tokens");
     click(&mut renderer, selector);

@@ -91,12 +91,8 @@ fn menu_options(renderer: &UiTest) -> Vec<(NodeId, Node)> {
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for actual token menus, tables and accordion controls"]
 fn token_selector_switches_all_sets_and_accordion_controls_hide_and_restore_rows() {
-    let mut renderer = UiTest::new()
-        .viewport(1100, 1800)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(1100, 1800).content(fixture);
     renderer.frames(6);
     let options = [
         ("Slider", "Enabled", "md.comp.slider.active.track.height"),
@@ -196,12 +192,10 @@ fn token_selector_switches_all_sets_and_accordion_controls_hide_and_restore_rows
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for retained token drawing and popup positioning"]
 fn translated_expanded_tokens_keep_bounds_and_popup_on_selector() {
     let output = tessera_ui::testing::TestProbe::default();
     let mut renderer = UiTest::new()
         .viewport(1100, 600)
-        .rendered(crate::TestPipelines)
         .content(|| scrolling_fixture(output.clone()));
     renderer.frames(8);
     click_button(&mut renderer, "Expand all");

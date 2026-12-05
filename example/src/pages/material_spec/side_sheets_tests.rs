@@ -145,13 +145,11 @@ fn live_modal_side_sheet_covers_the_app_bar_and_closes_when_its_route_exits() {
 }
 
 #[test]
-#[ignore = "Requires a native GPU adapter for complete side-sheet measurement accessibility snapshots"]
 fn measurement_figures_publish_real_headlines_content_and_controls_in_both_variants() {
     for modal in [false, true] {
         for width in [720, 320] {
             let mut renderer = UiTest::new()
                 .viewport(width, 800)
-                .rendered(crate::TestPipelines)
                 .content(move || measurement_fixture(modal));
             renderer.frames(8);
             let snapshot = renderer.accessibility_snapshot().unwrap();

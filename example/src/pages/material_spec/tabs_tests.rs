@@ -9,29 +9,26 @@ use super::*;
 fn renderer(
     selection: Option<tessera_ui::testing::TestProbe<Option<State<usize>>>>,
 ) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(600, 480)
-        .rendered(crate::TestPipelines)
-        .content(move || {
-            material_theme().child({
-                let selection = selection.clone();
-                move || {
-                    boxed().modifier(Modifier::new().fill_max_size()).children({
-                        let selection = selection.clone();
-                        move || match &selection {
-                            Some(selection) => {
-                                let selected = remember(|| 0usize);
-                                selection.set(Some(selected));
-                                swipe_tabs(selected);
-                            }
-                            None => {
-                                native_tabs_figure(true, true, false, 0, 3);
-                            }
+    let mut renderer = UiTest::new().viewport(600, 480).content(move || {
+        material_theme().child({
+            let selection = selection.clone();
+            move || {
+                boxed().modifier(Modifier::new().fill_max_size()).children({
+                    let selection = selection.clone();
+                    move || match &selection {
+                        Some(selection) => {
+                            let selected = remember(|| 0usize);
+                            selection.set(Some(selected));
+                            swipe_tabs(selected);
                         }
-                    });
-                }
-            })
-        });
+                        None => {
+                            native_tabs_figure(true, true, false, 0, 3);
+                        }
+                    }
+                });
+            }
+        })
+    });
     renderer.frames(8);
     renderer
 }
@@ -96,7 +93,6 @@ fn panel_center(renderer: &UiTest) -> PxPosition {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn swiping_fixed_tab_content_moves_selection_between_neighbours() {
     let selection = tessera_ui::testing::TestProbe::default();
     let observed = selection.clone();
@@ -145,7 +141,6 @@ fn swiping_fixed_tab_content_moves_selection_between_neighbours() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn viewing_badged_tab_removes_badge_from_its_accessibility_label() {
     let mut renderer = renderer(None);
     let badged = center(tab_bounds(&renderer, "Flights, 3 new items"));

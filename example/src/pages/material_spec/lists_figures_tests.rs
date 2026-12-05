@@ -36,10 +36,7 @@ fn selection_fixture() {
 }
 
 fn renderer<Output: 'static>(fixture: fn() -> Output) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(1024, 1000)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(1024, 1000).content(fixture);
     renderer.frames(6);
     renderer
 }
@@ -66,7 +63,6 @@ fn click(renderer: &mut UiTest, bounds: tessera_ui::accesskit::Rect) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn baseline_rows_stay_flush_and_keep_minimum_height() {
     let renderer = renderer(baseline_fixture);
     let rows = [
@@ -89,7 +85,6 @@ fn baseline_rows_stay_flush_and_keep_minimum_height() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn single_selection_moves_between_segmented_rows() {
     let mut renderer = renderer(selection_fixture);
     assert_eq!(

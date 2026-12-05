@@ -22,10 +22,7 @@ fn overview_fixture() {
 }
 
 fn renderer<Output: 'static>(fixture: fn() -> Output) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(600, 300)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(600, 300).content(fixture);
     renderer.frames(5);
     renderer
 }
@@ -55,7 +52,6 @@ fn click(renderer: &mut UiTest, x: f64, y: f64) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn compact_ringtone_places_four_native_options_and_adjacent_label_selects_its_radio() {
     let mut renderer = renderer(ringtone_fixture);
     let mut bottom = 0.0;
@@ -97,7 +93,6 @@ fn compact_ringtone_places_four_native_options_and_adjacent_label_selects_its_ra
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn overview_two_native_radios_keep_exclusive_selection_on_pointer_activation() {
     let mut renderer = renderer(overview_fixture);
     let radios = renderer
@@ -173,7 +168,6 @@ fn click_label(renderer: &mut UiTest, label: &str) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn checkout_label_selection_remains_exclusive_and_explicit_clear_works_after_resize() {
     let mut renderer = renderer(checkout_fixture);
     for width in [1024, 390, 1024] {
@@ -202,7 +196,6 @@ fn checkout_label_selection_remains_exclusive_and_explicit_clear_works_after_res
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn language_dialog_cancel_restores_saved_choice_and_continue_commits_the_draft() {
     let mut renderer = renderer(language_fixture);
     renderer.resize(676, 900);
@@ -226,7 +219,6 @@ fn language_dialog_cancel_restores_saved_choice_and_continue_commits_the_draft()
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn state_matrix_keeps_twenty_native_radios_and_disabled_examples_inert_after_resize() {
     let mut renderer = renderer(matrix_fixture);
     for width in [1024, 390, 1024] {

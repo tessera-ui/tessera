@@ -1668,12 +1668,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn contextual_menu_executes_action_and_closes_its_popup() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 500)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(600, 500).content(fixture);
         renderer.frames(4);
         click(&mut renderer, "Open menu");
         assert!(

@@ -3535,12 +3535,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires a native GPU adapter for toolbar actions and focus routing"]
     fn collapsing_toolbar_preserves_toggle_state_without_activating_on_focus() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 360)
-            .rendered(crate::TestPipelines)
-            .content(collapse_fixture);
+        let mut renderer = UiTest::new().viewport(600, 360).content(collapse_fixture);
         renderer.frames(8);
         let (_, toolbar) = action_node(&renderer, "Floating editing actions").unwrap();
         assert_eq!(toolbar.role(), Role::Toolbar);

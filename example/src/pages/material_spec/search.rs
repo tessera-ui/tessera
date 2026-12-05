@@ -1208,11 +1208,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn search_anatomy_keeps_two_full_trailing_targets_and_centered_input() {
         let mut renderer = UiTest::new()
             .viewport(400, 100)
-            .rendered(crate::TestPipelines)
             .content(trailing_targets_fixture);
         renderer.frames(4);
         let tree = renderer.accessibility_snapshot().unwrap();
@@ -1243,12 +1241,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn live_search_filters_real_input_and_result_activation_preserves_query() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 500)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(600, 500).content(fixture);
         renderer.frames(3);
         assert!(
             renderer
@@ -1334,12 +1328,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn search_anatomy_keeps_six_callouts_and_adapts_phone_geometry() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 800)
-            .rendered(crate::TestPipelines)
-            .content(anatomy_fixture);
+        let mut renderer = UiTest::new().viewport(900, 800).content(anatomy_fixture);
         renderer.frames(6);
         let bounds = |renderer: &UiTest, label: &str| {
             renderer
