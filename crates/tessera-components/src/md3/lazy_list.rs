@@ -1477,6 +1477,9 @@ impl LazySlotPlan {
         let mut sticky_indices = Vec::new();
         for slot in slots {
             let len = slot.len();
+            if len == 0 {
+                continue;
+            }
             if matches!(slot, LazySlot::Sticky(_)) {
                 sticky_indices.push(cursor);
             }
@@ -1513,8 +1516,7 @@ impl LazySlotPlan {
         }
     }
 
-    fn visible_child(&self, index: usize) -> Option<VisibleChild> {
-        let resolved = self.resolve(index)?;
+    fn build_visible_child(index: usize, resolved: ResolvedSlot<'_>) -> VisibleChild {
         let key_hash = match resolved {
             ResolvedSlot::Items(slot, local_index) => {
                 if let Some(provider) = &slot.key_provider {
@@ -1529,35 +1531,57 @@ impl LazySlotPlan {
             ResolvedSlot::Items(slot, local_index) => (slot.builder, local_index),
             ResolvedSlot::Sticky(slot) => (slot.builder, 0),
         };
-        Some(VisibleChild {
+        VisibleChild {
             item_index: index,
             local_index,
             builder,
             key_hash,
-        })
+        }
+    }
+
+    fn visible_child(&self, index: usize) -> Option<VisibleChild> {
+        let resolved = self.resolve(index)?;
+        Some(Self::build_visible_child(index, resolved))
     }
 
     fn visible_children(&self, range: Range<usize>) -> Vec<VisibleChild> {
-        let mut result = Vec::new();
+        if range.is_empty() || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut result = Vec::with_capacity(range.len());
+        let mut entry_index = self
+            .entries
+            .partition_point(|entry| entry.start <= range.start)
+            .saturating_sub(1);
         for index in range {
-            if let Some(child) = self.visible_child(index) {
-                result.push(child);
+            while let Some(entry) = self.entries.get(entry_index)
+                && index >= entry.start + entry.len
+            {
+                entry_index += 1;
             }
+            let Some(entry) = self.entries.get(entry_index) else {
+                break;
+            };
+            if index < entry.start {
+                continue;
+            }
+            let local_index = index - entry.start;
+            let resolved = match &entry.slot {
+                LazySlot::Items(slot) => ResolvedSlot::Items(slot, local_index),
+                LazySlot::Sticky(slot) => ResolvedSlot::Sticky(slot),
+            };
+            result.push(Self::build_visible_child(index, resolved));
         }
         result
     }
 
     fn resolve(&self, index: usize) -> Option<ResolvedSlot<'_>> {
-        self.entries.iter().find_map(|entry| {
-            if index >= entry.start && index < entry.start + entry.len {
-                let local_index = index - entry.start;
-                match &entry.slot {
-                    LazySlot::Items(slot) => Some(ResolvedSlot::Items(slot, local_index)),
-                    LazySlot::Sticky(slot) => Some(ResolvedSlot::Sticky(slot)),
-                }
-            } else {
-                None
-            }
+        let pos = self.entries.partition_point(|entry| entry.start <= index);
+        let entry = self.entries.get(pos.checked_sub(1)?)?;
+        let local_index = index - entry.start;
+        (local_index < entry.len).then(|| match &entry.slot {
+            LazySlot::Items(slot) => ResolvedSlot::Items(slot, local_index),
+            LazySlot::Sticky(slot) => ResolvedSlot::Sticky(slot),
         })
     }
 }
