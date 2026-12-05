@@ -93,7 +93,6 @@ fn check_chips() {
         let mut renderer = UiTest::new()
             .viewport(800, 600)
             .scale_factor(scale)
-            .rendered(crate::TesseraComponents)
             .content(|| fixture(probe.clone()));
         renderer.frames(5);
         let settings = probe.get().unwrap();
@@ -208,7 +207,6 @@ fn check_chips() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn native_chips_preserve_edge_spacing_live_typography_selection_and_disabled_input() {
     crate::test_utils::run_isolated_test(
         "md3::chip::tests::native_chips_preserve_edge_spacing_live_typography_selection_and_disabled_input",

@@ -72,7 +72,6 @@ fn fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for responsive scroll extent publication"]
 fn wheel_bottom_is_clamped_during_resize_before_further_input() {
     crate::test_utils::run_isolated_test(
         "md3::scrollable::extent_tests::wheel_bottom_is_clamped_during_resize_before_further_input",
@@ -80,7 +79,6 @@ fn wheel_bottom_is_clamped_during_resize_before_further_input() {
             let observed = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(1024, 800)
-                .rendered(crate::TesseraComponents)
                 .content(|| fixture(observed.clone()));
             renderer.frames(12);
             let scroll = observed.get().scroll.expect("Scrollable controller");

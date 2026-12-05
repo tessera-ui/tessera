@@ -149,7 +149,6 @@ fn check() {
         let mut renderer = UiTest::new()
             .viewport(600, 540)
             .scale_factor(scale)
-            .rendered(crate::TesseraComponents)
             .content(move || fixture().probe(probe.clone()));
         renderer.frames(4);
         let settings = observed.get().unwrap();
@@ -226,7 +225,6 @@ fn check() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn selection_modes_request_latest_controlled_values_and_preserve_roles() {
     crate::test_utils::run_isolated_test(
         "md3::list_item::selection_tests::selection_modes_request_latest_controlled_values_and_preserve_roles",

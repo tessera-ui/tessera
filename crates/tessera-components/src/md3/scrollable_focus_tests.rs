@@ -87,7 +87,6 @@ fn nested_reveal_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn focus_request_reveals_the_target_through_both_nested_scroll_viewports() {
     let name = concat!(
         module_path!(),
@@ -98,7 +97,6 @@ fn focus_request_reveals_the_target_through_both_nested_scroll_viewports() {
         let observed = tessera_ui::testing::TestProbe::default();
         let mut renderer = UiTest::new()
             .viewport(400, 300)
-            .rendered(crate::TesseraComponents)
             .content(|| nested_reveal_fixture(observed.clone()));
         renderer.frames(3);
         let (outer, inner, target) = observed.get().nested.unwrap();
@@ -174,12 +172,10 @@ fn fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn wheel_scroll_keeps_a_focused_editor_offscreen_through_later_idle_frames() {
     let observed = tessera_ui::testing::TestProbe::default();
     let mut renderer = UiTest::new()
         .viewport(360, 240)
-        .rendered(crate::TesseraComponents)
         .content(|| fixture(observed.clone()));
     renderer.frames(3);
     let scroll = observed.get().scroll.unwrap();

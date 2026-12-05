@@ -1566,7 +1566,6 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn gpu_menu_prefix_matching_moves_focus_skips_disabled_items_and_cleans_removed_items() {
         use tessera_ui::{
             accesskit::{Action, Role},
@@ -1576,7 +1575,6 @@ mod tests {
         let observed = tessera_ui::testing::TestProbe::default();
         let mut renderer = UiTest::new()
             .viewport(600, 400)
-            .rendered(crate::TesseraComponents)
             .content(|| typeahead_fixture(observed.clone()));
         renderer.frames(6);
         let registry = observed.get().typeahead.unwrap();

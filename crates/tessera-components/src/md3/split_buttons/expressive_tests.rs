@@ -176,7 +176,6 @@ fn check_sizes_and_shrink(scale: f64) {
     let mut renderer = UiTest::new()
         .viewport((750.0 * scale) as u32, (750.0 * scale) as u32)
         .scale_factor(scale)
-        .rendered(crate::TesseraComponents)
         .content(move || fixture(probe.clone(), styles.clone()));
     renderer.frames(8);
     let initial = renderer.accessibility_snapshot().unwrap();
@@ -297,13 +296,11 @@ fn check_sizes_and_shrink(scale: f64) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn expressive_sizes_and_trailing_width_priority() {
     check_sizes_and_shrink(1.0);
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn expressive_sizes_and_trailing_width_priority_fractional_density() {
     check_sizes_and_shrink(1.5);
 }

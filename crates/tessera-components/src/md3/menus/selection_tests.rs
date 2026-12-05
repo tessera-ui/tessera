@@ -77,12 +77,8 @@ fn action(renderer: &mut UiTest, label: &str, role: Role, action: Action) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn explicit_menu_selection_roles_preserve_independent_checkbox_actions() {
-    let mut renderer = UiTest::new()
-        .viewport(600, 600)
-        .rendered(crate::TesseraComponents)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(600, 600).content(fixture);
     renderer.frames(20);
     let generic = item(&renderer, "Visual selection action", Role::MenuItem).1;
     assert_eq!(generic.toggled(), None);

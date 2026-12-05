@@ -82,7 +82,6 @@ fn check_edits() {
     let output = probe.clone();
     let mut renderer = UiTest::new()
         .viewport(480, 240)
-        .rendered(crate::TesseraComponents)
         .content(move || fixture(output.clone()));
     renderer.frames(4);
     let editor = probe.editor.get().expect("editor");
@@ -194,7 +193,6 @@ fn check_edits() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn focused_edits_keep_ime_ownership_and_acknowledge_clipboard_writes() {
     crate::test_utils::run_isolated_test(
         "md3::text_input::clipboard_tests::focused_edits_keep_ime_ownership_and_acknowledge_clipboard_writes",

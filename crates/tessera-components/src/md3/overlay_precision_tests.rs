@@ -140,16 +140,12 @@ fn renderer<Output: 'static>(
     samples: u32,
     observed: &tessera_ui::testing::TestProbe<FixtureHandles>,
 ) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(600, 400)
-        .samples(samples)
-        .rendered(crate::TesseraComponents)
-        .content({
-            let observed = observed.clone();
-            move || {
-                entry(observed.clone());
-            }
-        });
+    let mut renderer = UiTest::new().viewport(600, 400).samples(samples).content({
+        let observed = observed.clone();
+        move || {
+            entry(observed.clone());
+        }
+    });
     renderer.frames(8);
     renderer
 }
@@ -197,7 +193,6 @@ fn menu_bounds(renderer: &UiTest, label: &str) -> Rect {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for fractional tooltip placement and actions"]
 fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click",
@@ -270,7 +265,6 @@ fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click(
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for fractional submenu placement and actions"]
 fn scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click",
@@ -328,7 +322,6 @@ fn scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click()
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for scaled held-touch tooltip gestures"]
 fn scaled_tooltip_touch_slop_uses_window_samples_after_ancestor_translation() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_tooltip_touch_slop_uses_window_samples_after_ancestor_translation",
@@ -432,7 +425,6 @@ fn timed_click(renderer: &mut UiTest, point: PxPosition, timestamp: Instant) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for scaled editor multi-click selection"]
 fn scaled_editor_multi_click_uses_window_history_and_keeps_local_selection_geometry() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_editor_multi_click_uses_window_history_and_keeps_local_selection_geometry",

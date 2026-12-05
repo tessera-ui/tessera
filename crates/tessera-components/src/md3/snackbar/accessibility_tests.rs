@@ -86,7 +86,6 @@ fn check() {
         let mut renderer = UiTest::new()
             .viewport(800, 420)
             .scale_factor(scale)
-            .rendered(crate::TesseraComponents)
             .content(|| fixture(observed.clone()));
         renderer.frames(3);
         let task = node(&renderer, "Current task", Role::Button).0;
@@ -119,7 +118,6 @@ fn check() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn snackbar_status_and_named_actions_preserve_existing_focus() {
     crate::test_utils::run_isolated_test(
         "md3::snackbar::accessibility_tests::snackbar_status_and_named_actions_preserve_existing_focus",
