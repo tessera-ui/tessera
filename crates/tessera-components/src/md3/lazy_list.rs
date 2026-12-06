@@ -895,8 +895,10 @@ fn lazy_list_view(
         controller,
         scroll_controller,
     })
-    .modifier(focus_modifier);
-    lazy_list_items(children, controller, keep_composed_items);
+    .modifier(focus_modifier)
+    .child(move || {
+        lazy_list_items(children.clone(), controller, keep_composed_items);
+    });
 }
 
 #[tessera]
