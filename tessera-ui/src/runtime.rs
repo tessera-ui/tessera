@@ -939,32 +939,65 @@ pub(crate) fn with_replay_scope<R>(
     context_map: ContextMap,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct ReplayScopeGuard {
+    let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+    with_replay_scope_in_session(
+        &session,
+        instance_logic_id,
+        group_path,
+        instance_key_override,
+        context_map,
+        f,
+    )
+}
+
+pub(crate) fn with_replay_scope_in_session<R>(
+    session: &crate::RuntimeSession,
+    instance_logic_id: u64,
+    group_path: GroupPath,
+    instance_key_override: Option<u64>,
+    context_map: ContextMap,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ReplayScopeGuard<'a> {
+        session: &'a crate::RuntimeSession,
         group_path: GroupPath,
         key_override: Option<u64>,
         logic_id_override: Option<u64>,
-        context_map: ContextMap,
+        context_map: Option<ContextMap>,
     }
 
-    impl Drop for ReplayScopeGuard {
+    impl Drop for ReplayScopeGuard<'_> {
         fn drop(&mut self) {
-            with_execution_context_mut(|context| {
-                context.group_path = self.group_path;
-                context.instance_key_override = self.key_override;
-                context.next_node_instance_logic_id_override = self.logic_id_override;
-                std::mem::swap(&mut context.context_map, &mut self.context_map);
-            });
+            let mut context = self.session.execution_context().borrow_mut();
+            context.group_path = self.group_path;
+            context.instance_key_override = self.key_override;
+            context.next_node_instance_logic_id_override = self.logic_id_override;
+            if let Some(previous_map) = self.context_map.take() {
+                context.context_map = previous_map;
+            }
         }
     }
 
-    let _guard = with_execution_context_mut(|context| ReplayScopeGuard {
-        group_path: std::mem::replace(&mut context.group_path, group_path),
-        key_override: std::mem::replace(&mut context.instance_key_override, instance_key_override),
-        logic_id_override: context
-            .next_node_instance_logic_id_override
-            .replace(instance_logic_id),
-        context_map: std::mem::replace(&mut context.context_map, context_map),
-    });
+    let _guard = {
+        let mut context = session.execution_context().borrow_mut();
+        let previous_map = if context.context_map.ptr_eq(&context_map) {
+            None
+        } else {
+            Some(std::mem::replace(&mut context.context_map, context_map))
+        };
+        ReplayScopeGuard {
+            session,
+            group_path: std::mem::replace(&mut context.group_path, group_path),
+            key_override: std::mem::replace(
+                &mut context.instance_key_override,
+                instance_key_override,
+            ),
+            logic_id_override: context
+                .next_node_instance_logic_id_override
+                .replace(instance_logic_id),
+            context_map: previous_map,
+        }
+    };
 
     f()
 }
@@ -1002,6 +1035,7 @@ pub(crate) fn with_build_dirty_instance_keys<R>(
     f()
 }
 
+#[cfg(test)]
 pub(crate) fn is_instance_key_build_dirty(instance_key: u64) -> bool {
     with_execution_context(|context| {
         context
@@ -1011,13 +1045,16 @@ pub(crate) fn is_instance_key_build_dirty(instance_key: u64) -> bool {
     })
 }
 
-fn consume_pending_build_invalidation(instance_key: u64) -> bool {
-    with_build_invalidation_tracker_mut(|tracker| {
+fn consume_pending_build_invalidation_in_tracker(
+    tracker: &mut BuildInvalidationTracker,
+    instance_key: u64,
+) -> bool {
+    if !tracker.cross_instance_dirty_instance_keys.is_empty() {
         tracker
             .cross_instance_dirty_instance_keys
             .remove(&instance_key);
-        tracker.dirty_instance_keys.remove(&instance_key)
-    })
+    }
+    !tracker.dirty_instance_keys.is_empty() && tracker.dirty_instance_keys.remove(&instance_key)
 }
 
 pub(crate) fn record_replay_boundary_invalidation_for_instance_key(instance_key: u64) {
@@ -2599,47 +2636,22 @@ fn push_node_context(
 }
 
 struct ComponentBuildContext {
-    entered_node: bool,
+    entered_stacks: bool,
     #[cfg(feature = "profiling")]
     profiling_guard: Option<crate::profiler::ScopeGuard>,
-}
-
-impl ComponentBuildContext {
-    fn begin(component_type_id: u64) -> (Self, u64, u64) {
-        let (logic_id, instance_key) = with_execution_context_mut(|context| {
-            let logic_id = reserve_component_identity_in(context, component_type_id);
-            let instance_key = instance_key_in(context, logic_id);
-            context.phase_stack.push(RuntimePhase::Build);
-            context.current_component_instance_stack.push(instance_key);
-            (logic_id, instance_key)
-        });
-        (
-            Self {
-                entered_node: false,
-                #[cfg(feature = "profiling")]
-                profiling_guard: None,
-            },
-            logic_id,
-            instance_key,
-        )
-    }
-
-    fn enter_node(&mut self, node_id: NodeId, logic_id: u64) {
-        with_execution_context_mut(|context| push_node_context(context, node_id, logic_id));
-        self.entered_node = true;
-    }
 }
 
 impl Drop for ComponentBuildContext {
     fn drop(&mut self) {
         #[cfg(feature = "profiling")]
         drop(self.profiling_guard.take());
+        if !self.entered_stacks {
+            return;
+        }
         with_execution_context_mut(|context| {
             let instance = context.current_component_instance_stack.pop();
             debug_assert!(instance.is_some(), "component instance must be active");
-            if self.entered_node {
-                pop_node_context(context);
-            }
+            pop_node_context(context);
             let phase = context.phase_stack.pop();
             debug_assert_eq!(phase, Some(RuntimePhase::Build));
         });
@@ -2650,7 +2662,7 @@ impl Drop for ComponentBuildContext {
 pub struct ComponentNodeScope {
     instance_logic_id: u64,
     retained: bool,
-    _context: ComponentBuildContext,
+    _context: Option<ComponentBuildContext>,
 }
 
 impl ComponentNodeScope {
@@ -2731,13 +2743,43 @@ fn begin_erased_component_node(
     component_type_id: u64,
     props: &mut dyn ScopeProps,
 ) -> ComponentNodeScope {
-    let (mut context, instance_logic_id, instance_key) =
-        ComponentBuildContext::begin(component_type_id);
+    let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+    let exec_ctx = session.execution_context();
+    let (
+        instance_logic_id,
+        instance_key,
+        dirty_from_frame,
+        group_path,
+        instance_key_override,
+        context_ptr,
+    ) = {
+        let mut context = exec_ctx.borrow_mut();
+        let logic_id = reserve_component_identity_in(&mut context, component_type_id);
+        let key = instance_key_in(&context, logic_id);
+        let dirty_from_frame = context
+            .build_dirty_instance_keys_stack
+            .last()
+            .is_some_and(|keys| keys.contains(&key));
+        (
+            logic_id,
+            key,
+            dirty_from_frame,
+            context.group_path,
+            context.instance_key_override,
+            context.context_map.ptr_addr(),
+        )
+    };
     #[cfg(feature = "profiling")]
     let callsite = crate::profiler::take_component_callsite();
-    let pending_dirty = consume_pending_build_invalidation(instance_key);
-    let dirty = pending_dirty || is_instance_key_build_dirty(instance_key);
-    let (host, retained) = TesseraRuntime::with_mut(|runtime| {
+    let globals = session.runtime_globals();
+    let pending_dirty = consume_pending_build_invalidation_in_tracker(
+        &mut globals.build_invalidation_tracker.borrow_mut(),
+        instance_key,
+    );
+    let dirty = pending_dirty || dirty_from_frame;
+    #[cfg(feature = "profiling")]
+    let mut profiling_guard = None;
+    let (host, retained) = globals.with_runtime_mut(|runtime| {
         let tree = &mut runtime.component_tree;
         let (call, update) = tree.locate_call(instance_key, |previous, executed| {
             if previous.instance_logic_id != instance_logic_id
@@ -2745,11 +2787,9 @@ fn begin_erased_component_node(
             {
                 return SnapshotUpdate::Replace;
             }
-            let same_scope = with_execution_context(|context| {
-                previous.group_path == context.group_path
-                    && previous.instance_key_override == context.instance_key_override
-                    && previous.context.ptr_eq(&context.context_map)
-            });
+            let same_scope = previous.group_path == group_path
+                && previous.instance_key_override == instance_key_override
+                && previous.context.ptr_addr() == context_ptr;
             if same_scope && !executed {
                 SnapshotUpdate::Keep
             } else {
@@ -2768,31 +2808,45 @@ fn begin_erased_component_node(
         match update {
             SnapshotUpdate::Keep => {}
             SnapshotUpdate::Refresh => tree.refresh_call_snapshot(id, |snapshot| {
-                with_execution_context(|context| {
-                    snapshot.group_path = context.group_path;
-                    snapshot.instance_key_override = context.instance_key_override;
-                    snapshot.context = context.context_map.clone();
-                });
+                snapshot.group_path = group_path;
+                snapshot.instance_key_override = instance_key_override;
+                snapshot.context = exec_ctx.borrow().context_map.clone();
             }),
             SnapshotUpdate::Replace => {
                 // Only changed props are moved to the heap.
                 let replay = props.share();
-                let snapshot = with_execution_context(|context| ReplayNodeSnapshot {
+                let snapshot = ReplayNodeSnapshot {
                     instance_logic_id,
-                    group_path: context.group_path,
-                    instance_key_override: context.instance_key_override,
-                    context: context.context_map.clone(),
+                    group_path,
+                    instance_key_override,
+                    context: exec_ctx.borrow().context_map.clone(),
                     replay,
-                });
+                };
                 tree.store_call_snapshot(id, snapshot);
             }
+        }
+        if retained {
+            #[cfg(feature = "profiling")]
+            {
+                let host = tree
+                    .current_build_node_id()
+                    .expect("component calls execute inside a host node");
+                profiling_guard = Some(crate::profiler::ScopeGuard::component_build(
+                    host,
+                    name,
+                    instance_key,
+                    source,
+                    profile_callsite,
+                ));
+            }
+            return (None, true);
         }
         let host = tree
             .current_build_node_id()
             .expect("component calls execute inside a host node");
         #[cfg(feature = "profiling")]
         {
-            context.profiling_guard = Some(crate::profiler::ScopeGuard::component_build(
+            profiling_guard = Some(crate::profiler::ScopeGuard::component_build(
                 host,
                 name,
                 instance_key,
@@ -2800,13 +2854,40 @@ fn begin_erased_component_node(
                 profile_callsite,
             ));
         }
-        (host, retained)
+        (Some(host), false)
     });
-    context.enter_node(host, instance_logic_id);
+    if retained {
+        #[cfg(feature = "profiling")]
+        let context = Some(ComponentBuildContext {
+            entered_stacks: false,
+            profiling_guard,
+        });
+        #[cfg(not(feature = "profiling"))]
+        let context = None;
+        return ComponentNodeScope {
+            instance_logic_id,
+            retained: true,
+            _context: context,
+        };
+    }
+    {
+        let mut context = exec_ctx.borrow_mut();
+        context.phase_stack.push(RuntimePhase::Build);
+        context.current_component_instance_stack.push(instance_key);
+        push_node_context(
+            &mut context,
+            host.expect("active build host"),
+            instance_logic_id,
+        );
+    }
     ComponentNodeScope {
         instance_logic_id,
-        retained,
-        _context: context,
+        retained: false,
+        _context: Some(ComponentBuildContext {
+            entered_stacks: true,
+            #[cfg(feature = "profiling")]
+            profiling_guard,
+        }),
     }
 }
 pub(crate) fn emit_node<P>(role: NodeRole, policy: &P)
