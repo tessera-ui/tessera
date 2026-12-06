@@ -146,7 +146,12 @@ impl LazyListController {
     pub fn scroll_to(&mut self, x: Dp, y: Dp) {
         let position = PxPosition::new(-Dp(x.0.max(0.0)).to_px(), -Dp(y.0.max(0.0)).to_px());
         self.scroll.set_scroll_position(position);
-        self.pending_position = Some(position);
+        if let Some(viewport) = self.viewport.filter(State::is_alive) {
+            viewport.with_mut(|viewport| viewport.set_scroll_position(position));
+            self.pending_position = None;
+        } else {
+            self.pending_position = Some(position);
+        }
         self.pending_item = None;
     }
 
@@ -356,7 +361,6 @@ fn lazy_column_slots(parameters: State<LazyListSlotsArgs>) {
     // comparing every frame would overwrite a newer wheel or drag offset
     // with the previous frame's value.
     let scroll_controller = args.scroll_controller;
-    restore_scroll_position(args.controller, scroll_controller);
 
     scrollable()
         .modifier(args.modifier)
@@ -373,15 +377,6 @@ fn lazy_column_slots(parameters: State<LazyListSlotsArgs>) {
             let estimated_item_main = ensure_positive_px(Px::from(args.estimated_item_size));
             let padding_main = Px::from(args.content_padding).max(Px::ZERO);
             let padding_cross = Px::from(args.content_padding).max(Px::ZERO);
-            // Sync scroll position back to controller
-            let current_pos = scroll_controller.with(|sc| sc.child_position());
-            let should_sync_position = args
-                .controller
-                .with(|c| c.scroll.child_position() != current_pos);
-            if should_sync_position {
-                args.controller
-                    .with_mut(|c| c.scroll.set_scroll_position(current_pos));
-            }
             lazy_list_view()
                 .axis(LazyAxis::Vertical)
                 .cross_axis_alignment(args.cross_axis_alignment)
@@ -610,7 +605,6 @@ fn lazy_row_slots(parameters: State<LazyListSlotsArgs>) {
     // comparing every frame would overwrite a newer wheel or drag offset
     // with the previous frame's value.
     let scroll_controller = args.scroll_controller;
-    restore_scroll_position(args.controller, scroll_controller);
 
     scrollable()
         .modifier(args.modifier)
@@ -627,15 +621,6 @@ fn lazy_row_slots(parameters: State<LazyListSlotsArgs>) {
             let estimated_item_main = ensure_positive_px(Px::from(args.estimated_item_size));
             let padding_main = Px::from(args.content_padding).max(Px::ZERO);
             let padding_cross = Px::from(args.content_padding).max(Px::ZERO);
-            // Sync scroll position back to controller
-            let current_pos = scroll_controller.with(|sc| sc.child_position());
-            let should_sync_position = args
-                .controller
-                .with(|c| c.scroll.child_position() != current_pos);
-            if should_sync_position {
-                args.controller
-                    .with_mut(|c| c.scroll.set_scroll_position(current_pos));
-            }
             lazy_list_view()
                 .axis(LazyAxis::Horizontal)
                 .cross_axis_alignment(args.cross_axis_alignment)
@@ -682,6 +667,12 @@ fn lazy_list_view(
         controller,
         viewport: scroll_controller,
     });
+    restore_scroll_position(controller, scroll_controller);
+    let current_pos = scroll_controller.with(|sc| sc.child_position());
+    let should_sync_position = controller.with(|c| c.scroll.child_position() != current_pos);
+    if should_sync_position {
+        controller.with_mut(|c| c.scroll.set_scroll_position(current_pos));
+    }
     let cached_window = remember(|| Option::<CachedVisibleWindow>::None);
     let total_count = slots.iter().map(LazySlot::item_count).sum();
 
