@@ -610,20 +610,42 @@ impl ComponentTree {
         call.emitted
     }
 
-    pub(crate) fn attach_retained_call(&mut self, id: CallId, logic_id: u64) -> bool {
-        if self.calls.replay_root == Some(id) || self.calls.records[id].logic_id != logic_id {
-            return false;
-        }
-        let mut output = CallOutput::new();
-        self.calls.output(id, &mut output);
-        for node in output {
-            let instance_key = self.tree[node].get().instance_key;
-            let candidate = self
-                .claim_replay_candidate(instance_key, |_| true)
-                .expect("retained call output stays live");
-            self.capture_reused_ancestry(candidate.id);
+    fn attach_retained_node(&mut self, node: NodeId) {
+        let (instance_key, instance_logic_id) = {
+            let n = self.tree[node].get();
+            (n.instance_key, n.instance_logic_id)
+        };
+        let candidate = self
+            .claim_replay_candidate(instance_key, |_| true)
+            .expect("retained call output stays live");
+        self.capture_reused_ancestry(candidate.id);
+        if candidate.keeps_link {
+            if self.replay_range.is_some() {
+                self.replay_insertions
+                    .retained
+                    .insert(instance_key, instance_logic_id);
+            }
+        } else {
             self.attach_replayed_node(candidate, true);
             self.pop_node();
+        }
+    }
+
+    pub(crate) fn attach_retained_call(&mut self, id: CallId, logic_id: u64) -> bool {
+        let record = &self.calls.records[id];
+        if self.calls.replay_root == Some(id) || record.logic_id != logic_id {
+            return false;
+        }
+        if let Some(node) = record.node
+            && record.leading == 0
+        {
+            self.attach_retained_node(node);
+        } else {
+            let mut output = CallOutput::new();
+            self.calls.output(id, &mut output);
+            for node in output {
+                self.attach_retained_node(node);
+            }
         }
         let parent = self.calls.parent_of_new_call(Some(id));
         self.calls.records[id].parent = parent;

@@ -1157,57 +1157,89 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             return None;
         }
 
-        let mut placements = Vec::with_capacity(self.visible_item_indices.len());
         let scroll_offset = self.axis.scroll_offset(
             self.scroll_controller
                 .with(|controller| controller.child_position()),
         );
-        let mut inner_cross = Px::ZERO;
-        for (&item_index, &child) in self.composed_item_indices.iter().zip(children.iter()) {
-            if self
-                .visible_item_indices
-                .binary_search(&item_index)
-                .is_err()
-            {
-                continue;
+        if self.sticky_indices.is_empty()
+            && self.composed_item_indices.len() == self.visible_item_indices.len()
+        {
+            let mut inner_cross = Px::ZERO;
+            for &child in children.iter() {
+                inner_cross = inner_cross.max(self.axis.cross(&child.size()));
             }
-            let child_size = child.size();
-            let measured_cross = self.axis.cross(&child_size);
-            inner_cross = inner_cross.max(measured_cross);
-            let offset_main = self.controller.with(|c| {
-                c.cache
-                    .offset_for(item_index, self.estimated_item_main, self.item_spacing)
+            self.controller.with(|c| {
+                for (&item_index, &child) in self.composed_item_indices.iter().zip(children.iter())
+                {
+                    let offset_main =
+                        c.cache
+                            .offset_for(item_index, self.estimated_item_main, self.item_spacing);
+                    let cross_offset = compute_cross_offset(
+                        inner_cross,
+                        self.axis.cross(&child.size()),
+                        self.cross_axis_alignment,
+                    );
+                    let main_offset = offset_main + self.padding_main - scroll_offset;
+                    let position = self
+                        .axis
+                        .position(main_offset, self.padding_cross + cross_offset);
+                    result.place_child(child, position);
+                }
             });
-            placements.push((item_index, child, offset_main, child_size));
+            return Some(result.into_placement_result());
         }
 
-        placements.sort_unstable_by_key(|placement| placement.0);
-        for placement in &placements {
-            let cross_offset = compute_cross_offset(
-                inner_cross,
-                self.axis.cross(&placement.3),
-                self.cross_axis_alignment,
-            );
-            let mut main_offset = placement.2 + self.padding_main - scroll_offset;
-            if self.is_sticky(placement.0) {
-                let sticky_start = self.padding_main;
-                main_offset = main_offset.max(sticky_start);
-                if let Some(next_index) = self.next_sticky_after(placement.0) {
-                    let next_offset = self.controller.with(|c| {
-                        c.cache
-                            .offset_for(next_index, self.estimated_item_main, self.item_spacing)
-                    });
-                    let max_offset = next_offset + self.padding_main
-                        - self.axis.main(&placement.3)
-                        - scroll_offset;
-                    main_offset = main_offset.min(max_offset);
+        let mut placements = Vec::with_capacity(self.visible_item_indices.len());
+        let mut inner_cross = Px::ZERO;
+        self.controller.with(|c| {
+            for (&item_index, &child) in self.composed_item_indices.iter().zip(children.iter()) {
+                if self
+                    .visible_item_indices
+                    .binary_search(&item_index)
+                    .is_err()
+                {
+                    continue;
                 }
+                let child_size = child.size();
+                let measured_cross = self.axis.cross(&child_size);
+                inner_cross = inner_cross.max(measured_cross);
+                let offset_main =
+                    c.cache
+                        .offset_for(item_index, self.estimated_item_main, self.item_spacing);
+                placements.push((item_index, child, offset_main, child_size));
             }
-            let position = self
-                .axis
-                .position(main_offset, self.padding_cross + cross_offset);
-            result.place_child(placement.1, position);
-        }
+        });
+
+        placements.sort_unstable_by_key(|placement| placement.0);
+        self.controller.with(|c| {
+            for placement in &placements {
+                let cross_offset = compute_cross_offset(
+                    inner_cross,
+                    self.axis.cross(&placement.3),
+                    self.cross_axis_alignment,
+                );
+                let mut main_offset = placement.2 + self.padding_main - scroll_offset;
+                if self.is_sticky(placement.0) {
+                    let sticky_start = self.padding_main;
+                    main_offset = main_offset.max(sticky_start);
+                    if let Some(next_index) = self.next_sticky_after(placement.0) {
+                        let next_offset = c.cache.offset_for(
+                            next_index,
+                            self.estimated_item_main,
+                            self.item_spacing,
+                        );
+                        let max_offset = next_offset + self.padding_main
+                            - self.axis.main(&placement.3)
+                            - scroll_offset;
+                        main_offset = main_offset.min(max_offset);
+                    }
+                }
+                let position = self
+                    .axis
+                    .position(main_offset, self.padding_cross + cross_offset);
+                result.place_child(placement.1, position);
+            }
+        });
 
         Some(result.into_placement_result())
     }

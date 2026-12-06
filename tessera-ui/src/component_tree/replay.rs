@@ -19,6 +19,8 @@ pub(super) struct ReplayAncestry {
     pub(super) detached_roots: HashMap<NodeId, NodeId>,
     replaced: HashMap<NodeId, Ancestor>,
     reused: HashMap<NodeId, ConsumerAncestry>,
+    prev_parent_cache: HashMap<NodeId, ConsumerAncestry>,
+    curr_parent_cache: HashMap<NodeId, ConsumerAncestry>,
 }
 
 struct PendingChildren {
@@ -34,12 +36,12 @@ struct Ancestor {
     coordinate_space: Option<u64>,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ConsumerAncestry {
     // Retained roots are captured every frame; typical depths stay inline.
-    order: SmallVec<[usize; 32]>,
-    semantics: Vec<(u64, bool, Option<String>)>,
-    focus: Vec<(FocusHandleId, FocusRegistrationKind)>,
+    order: SmallVec<[usize; 16]>,
+    semantics: SmallVec<[(u64, bool, Option<String>); 2]>,
+    focus: SmallVec<[(FocusHandleId, FocusRegistrationKind); 2]>,
     coordinate_space: Option<u64>,
 }
 
@@ -54,6 +56,8 @@ impl ReplayAncestry {
         }
         recycle(&mut self.detached_roots);
         recycle(&mut self.replaced);
+        recycle(&mut self.prev_parent_cache);
+        recycle(&mut self.curr_parent_cache);
         self.pending_children.clear();
         if self.pending_children.capacity() > 256 {
             self.pending_children.shrink_to(256);
@@ -165,8 +169,45 @@ impl ComponentTree {
     }
 
     pub(super) fn capture_reused_ancestry(&mut self, root: NodeId) {
-        let ancestry = self.consumer_ancestry(root, true);
+        let ancestry = self.consumer_ancestry_cached(root, true);
         self.replay_ancestry.reused.insert(root, ancestry);
+    }
+
+    fn consumer_ancestry_cached(&mut self, root: NodeId, previous: bool) -> ConsumerAncestry {
+        let own = self.ancestor(root, previous);
+        let mut result = ConsumerAncestry::default();
+        result.order.push(own.order);
+        result.semantics.extend(own.semantics);
+        result.focus.extend(own.focus);
+        result.coordinate_space = own.coordinate_space;
+        if let Some(parent) = own.parent {
+            let parent_ancestry = if previous {
+                if let Some(cached) = self.replay_ancestry.prev_parent_cache.get(&parent) {
+                    cached.clone()
+                } else {
+                    let computed = self.consumer_ancestry(parent, true);
+                    self.replay_ancestry
+                        .prev_parent_cache
+                        .insert(parent, computed.clone());
+                    computed
+                }
+            } else if let Some(cached) = self.replay_ancestry.curr_parent_cache.get(&parent) {
+                cached.clone()
+            } else {
+                let computed = self.consumer_ancestry(parent, false);
+                self.replay_ancestry
+                    .curr_parent_cache
+                    .insert(parent, computed.clone());
+                computed
+            };
+            result.order.extend_from_slice(&parent_ancestry.order);
+            result.semantics.extend(parent_ancestry.semantics);
+            result.focus.extend(parent_ancestry.focus);
+            if result.coordinate_space.is_none() {
+                result.coordinate_space = parent_ancestry.coordinate_space;
+            }
+        }
+        result
     }
 
     fn ancestor(&self, id: NodeId, previous: bool) -> Ancestor {
@@ -224,12 +265,13 @@ impl ComponentTree {
     }
 
     pub(super) fn finish_replay_ancestry(&mut self) {
+        self.replay_ancestry.curr_parent_cache.clear();
         let mut reused = std::mem::take(&mut self.replay_ancestry.reused);
         for (root, previous) in reused.drain() {
             if self.tree.get(root).is_none_or(|node| node.is_removed()) {
                 continue;
             }
-            let current = self.consumer_ancestry(root, false);
+            let current = self.consumer_ancestry_cached(root, false);
             if current.coordinate_space != previous.coordinate_space {
                 self.pending_position_observers.extend(
                     root.descendants(&self.tree)
