@@ -510,7 +510,8 @@ impl ComponentTree {
             if let Some(root) = record.node {
                 marked = true;
                 for descendant in root.descendants(tree) {
-                    if tree[descendant].get().role == super::NodeRole::Layout {
+                    let node = tree[descendant].get();
+                    if node.role == super::NodeRole::Layout && node.draw_node.has_node() {
                         metadatas.mark_paint_dirty(descendant);
                     }
                 }
