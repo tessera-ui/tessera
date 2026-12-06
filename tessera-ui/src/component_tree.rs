@@ -4693,7 +4693,8 @@ fn populate_layers(
                 let publishes_geometry = metadata.observes_geometry
                     || metadata.accessibility.is_some()
                     || metadata.clips_children
-                    || !metadata.fragment.ops().is_empty();
+                    || !metadata.fragment.ops().is_empty()
+                    || was_hidden != prepared.is_none();
                 let size_changed = metadata.observes_size
                     && (was_placed != prepared.is_some()
                         || previous.map(|layout| layout.size)

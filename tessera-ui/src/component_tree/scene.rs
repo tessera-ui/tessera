@@ -183,7 +183,7 @@ struct SceneBranch {
 
 impl SceneBranch {
     fn transparent_child(&self) -> Option<NodeId> {
-        if self.draw.is_none() && self.clip.is_none() {
+        if !self.culled && self.draw.is_none() && self.clip.is_none() {
             self.children.single()
         } else {
             None
@@ -561,6 +561,7 @@ impl FrameScene {
                     branch.clip = clip.map(Arc::new);
                 }
             }
+            branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
             let is_transparent = branch.transparent_child().is_some();
             if was_transparent != is_transparent
                 && let Some(child) = branch.children.single()
@@ -572,7 +573,6 @@ impl FrameScene {
                     .children
                     .update_output(child, self.output(child).as_ref());
             }
-            branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
             if branch.draw.is_some() || branch.clip.is_some() || branch.culled {
                 self.geometry_consumers.insert(node_id);
             } else {
