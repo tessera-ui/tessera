@@ -68,6 +68,7 @@ struct ActiveCall {
     id: CallId,
     previous_children: CallIds,
     cursor: usize,
+    output_paint_marked: bool,
     emitted: Option<EmittedNode>,
 }
 
@@ -437,8 +438,21 @@ impl ComponentTree {
         name: &'static str,
     ) -> CallId {
         let parent = self.calls.parent_of_new_call(id);
-        let (id, previous_children) = match id {
+        let inherited_paint = self
+            .calls
+            .active
+            .last()
+            .is_some_and(|call| call.output_paint_marked);
+        let (id, previous_children, output_paint_marked) = match id {
             Some(id) => {
+                let record = &self.calls.records[id];
+                let output_paint_marked = if inherited_paint && record.parent == parent {
+                    true
+                } else if record.node.is_none() {
+                    self.mark_call_output_paint_dirty(id)
+                } else {
+                    false
+                };
                 let previous_len = self.calls.records[id].children.len();
                 let next_children = self.calls.take_children_buffer(previous_len);
                 let record = &mut self.calls.records[id];
@@ -447,7 +461,11 @@ impl ComponentTree {
                 // A re-executed call owns only the node it emits this time.
                 record.node = None;
                 record.leading = 0;
-                (id, std::mem::replace(&mut record.children, next_children))
+                (
+                    id,
+                    std::mem::replace(&mut record.children, next_children),
+                    output_paint_marked,
+                )
             }
             None => {
                 let id = self
@@ -455,7 +473,7 @@ impl ComponentTree {
                     .records
                     .insert(CallRecord::new(key, parent, logic_id, name));
                 self.calls.index.insert(key, id);
-                (id, CallIds::new())
+                (id, CallIds::new(), false)
             }
         };
         if self.calls.replay_root != Some(id) {
@@ -466,9 +484,41 @@ impl ComponentTree {
             id,
             previous_children,
             cursor: 0,
+            output_paint_marked,
             emitted: None,
         });
         id
+    }
+
+    // Retained descendants can change their drawing even if their last fragment was empty.
+    fn mark_call_output_paint_dirty(&mut self, id: CallId) -> bool {
+        fn mark(
+            calls: &CallTable,
+            tree: &super::ComponentNodeTree,
+            metadatas: &mut super::ComponentNodeMetaDatas,
+            id: CallId,
+        ) -> bool {
+            let record = &calls.records[id];
+            let hosted = match record.node {
+                Some(_) => &record.children[..record.leading],
+                None => &record.children[..],
+            };
+            let mut marked = false;
+            for &child in hosted {
+                marked |= mark(calls, tree, metadatas, child);
+            }
+            if let Some(root) = record.node {
+                marked = true;
+                for descendant in root.descendants(tree) {
+                    let node = tree[descendant].get();
+                    if node.role == super::NodeRole::Layout && node.draw_node.has_node() {
+                        metadatas.mark_paint_dirty(descendant);
+                    }
+                }
+            }
+            marked
+        }
+        mark(&self.calls, &self.tree, &mut self.metadatas, id)
     }
 
     fn register_child_call(&mut self, parent: Option<CallId>, id: CallId) {
