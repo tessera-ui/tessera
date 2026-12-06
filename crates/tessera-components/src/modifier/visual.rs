@@ -4,6 +4,8 @@
 //!
 //! Apply shape backgrounds and borders.
 
+use std::any::Any;
+
 use tessera_ui::{Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, PxSize};
 
 use crate::{
@@ -44,13 +46,17 @@ fn shape_border_command(color: Color, width: Dp, shape: Shape, size: PxSize) -> 
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BackgroundModifierNode {
     pub color: Color,
     pub shape: Shape,
 }
 
 impl DrawModifierNode for BackgroundModifierNode {
+    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
+        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -69,7 +75,7 @@ impl DrawModifierNode for BackgroundModifierNode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ScaledBackgroundModifierNode {
     pub color: Color,
     pub shape: Shape,
@@ -77,6 +83,10 @@ pub(crate) struct ScaledBackgroundModifierNode {
 }
 
 impl DrawModifierNode for ScaledBackgroundModifierNode {
+    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
+        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -103,7 +113,7 @@ impl DrawModifierNode for ScaledBackgroundModifierNode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BorderModifierNode {
     pub width: Dp,
     pub color: Color,
@@ -111,6 +121,10 @@ pub(crate) struct BorderModifierNode {
 }
 
 impl DrawModifierNode for BorderModifierNode {
+    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
+        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         content.draw(ctx.render_input);
         let mut metadata = ctx.render_input.metadata_mut();

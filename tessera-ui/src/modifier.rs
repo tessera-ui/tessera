@@ -239,6 +239,15 @@ pub trait DrawModifierNode: Any {
     /// For example, a background before padding includes that padding, while a
     /// background after padding covers only the inner content.
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent);
+
+    /// Returns whether this node produces the same drawing output as another.
+    ///
+    /// The default conservatively invalidates paint when the node is replaced.
+    /// Override this for value-based draw modifiers such as backgrounds,
+    /// borders, clips, and opacity.
+    fn equivalent(&self, _other: &dyn DrawModifierNode) -> bool {
+        false
+    }
 }
 
 /// A node-local parent-data modifier.
@@ -1435,7 +1444,7 @@ impl Modifier {
             changes.draw = filtered_differs(&current, &previous, ActionKinds::DRAW, |lhs, rhs| {
                 match (lhs, rhs) {
                     (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
-                        !NodeRef::ptr_eq(lhs, rhs)
+                        !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref())
                     }
                     _ => true,
                 }

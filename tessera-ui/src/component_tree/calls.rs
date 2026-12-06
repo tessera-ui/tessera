@@ -446,13 +446,7 @@ impl ComponentTree {
         let (id, previous_children, output_paint_marked) = match id {
             Some(id) => {
                 let record = &self.calls.records[id];
-                let output_paint_marked = if inherited_paint && record.parent == parent {
-                    true
-                } else if record.node.is_none() {
-                    self.mark_call_output_paint_dirty(id)
-                } else {
-                    false
-                };
+                let output_paint_marked = inherited_paint && record.parent == parent;
                 let previous_len = self.calls.records[id].children.len();
                 let next_children = self.calls.take_children_buffer(previous_len);
                 let record = &mut self.calls.records[id];
@@ -488,36 +482,6 @@ impl ComponentTree {
             emitted: None,
         });
         id
-    }
-
-    // Retained descendants can change their drawing even if their last fragment was empty.
-    fn mark_call_output_paint_dirty(&mut self, id: CallId) -> bool {
-        fn mark(
-            calls: &CallTable,
-            tree: &super::ComponentNodeTree,
-            metadatas: &mut super::ComponentNodeMetaDatas,
-            id: CallId,
-        ) -> bool {
-            let record = &calls.records[id];
-            let hosted = match record.node {
-                Some(_) => &record.children[..record.leading],
-                None => &record.children[..],
-            };
-            let mut marked = false;
-            for &child in hosted {
-                marked |= mark(calls, tree, metadatas, child);
-            }
-            if let Some(root) = record.node {
-                marked = true;
-                for descendant in root.descendants(tree) {
-                    if tree[descendant].get().role == super::NodeRole::Layout {
-                        metadatas.mark_paint_dirty(descendant);
-                    }
-                }
-            }
-            marked
-        }
-        mark(&self.calls, &self.tree, &mut self.metadatas, id)
     }
 
     fn register_child_call(&mut self, parent: Option<CallId>, id: CallId) {
@@ -559,11 +523,14 @@ impl ComponentTree {
             .last_mut()
             .and_then(|call| call.emitted.as_mut())
             .expect("draw configures the node emitted by the current component");
-        let previous = emitted
-            .previous
-            .as_mut()
-            .map(|previous| std::mem::take(&mut previous.draw))
-            .filter(|previous| previous.matches(&draw));
+        let previous = emitted.previous.as_mut().and_then(|previous| {
+            if previous.draw.matches(&draw) {
+                previous.draw_reused = true;
+                Some(std::mem::take(&mut previous.draw))
+            } else {
+                None
+            }
+        });
         self.tree[emitted.id].get_mut().draw_node =
             previous.unwrap_or_else(|| crate::layout::DrawModifierHandle::new(draw));
     }
