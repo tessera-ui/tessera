@@ -66,6 +66,21 @@ fn count_allocations(run: impl FnOnce()) -> usize {
 
 #[test]
 fn two_action_construction_allocates_nodes_but_clones_do_not() {
+    let generic_retained = count_allocations(|| {
+        let mut retained = Vec::with_capacity(64);
+        for _ in 0..64 {
+            retained.push(
+                Modifier::new()
+                    .push_layout(GenericLayout)
+                    .push_draw(NoopDrawModifier),
+            );
+        }
+        black_box(retained);
+    });
+    assert!(
+        generic_retained > 0,
+        "the allocator probe must observe generic action allocations"
+    );
     let generic = count_allocations(|| {
         for _ in 0..3_000 {
             black_box(
@@ -75,10 +90,6 @@ fn two_action_construction_allocates_nodes_but_clones_do_not() {
             );
         }
     });
-    assert!(
-        generic > 0,
-        "the allocator probe must observe generic action allocations"
-    );
     let generic_shared = Modifier::new()
         .push_layout(GenericLayout)
         .push_draw(NoopDrawModifier);

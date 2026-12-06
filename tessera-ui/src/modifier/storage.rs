@@ -1,5 +1,5 @@
 use std::{
-    cell::UnsafeCell,
+    cell::{RefCell, UnsafeCell},
     mem::{self, MaybeUninit},
     ops::Deref,
     ptr::NonNull,
@@ -9,8 +9,52 @@ use std::{
 use bumpalo::Bump;
 use smallvec::SmallVec;
 
-const INLINE_WORDS: usize = 16;
+const INLINE_WORDS: usize = 32;
 const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
+const MAX_POOLED_FRAGMENTS: usize = 64;
+
+thread_local! {
+    static FRAGMENT_POOL: RefCell<Vec<Rc<Fragment>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn acquire_fragment() -> Rc<Fragment> {
+    FRAGMENT_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Rc::new(Fragment::default()))
+}
+
+fn recycle_fragment(root: Rc<Fragment>) {
+    let mut pending = SmallVec::<[Rc<Fragment>; 4]>::new();
+    pending.push(root);
+    while let Some(mut current) = pending.pop() {
+        let Some(fragment) = Rc::get_mut(&mut current) else {
+            continue;
+        };
+        for entry in fragment.entries.drain(..) {
+            if let Entry::Chain(mut child) = entry
+                && let Some(child_root) = child.root.take()
+            {
+                pending.push(child_root);
+            }
+        }
+        fragment.destructors.clear();
+        if fragment.arena.is_none()
+            && fragment.entries.capacity() <= 8
+            && fragment.destructors.capacity() <= 8
+        {
+            fragment.inline_len = 0;
+            fragment.action_len = 0;
+            let _ = FRAGMENT_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_FRAGMENTS {
+                    pool.push(current);
+                }
+            });
+        }
+    }
+}
 
 use super::{ActionKinds, ModifierAction};
 
@@ -156,6 +200,14 @@ pub(super) struct Chain {
     kinds: ActionKinds,
 }
 
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            recycle_fragment(root);
+        }
+    }
+}
+
 impl Chain {
     pub(super) fn len(&self) -> usize {
         self.len
@@ -189,12 +241,13 @@ impl Chain {
             let previous = mem::take(self);
             self.len = previous.len;
             self.kinds = previous.kinds;
-            let mut fragment = Fragment::default();
+            let mut root = acquire_fragment();
+            let fragment = Rc::get_mut(&mut root).expect("pooled fragment is uniquely owned");
             if !previous.is_empty() {
                 fragment.entries.push(Entry::Chain(previous));
             }
             fragment.action_len = self.len;
-            self.root = Some(Rc::new(fragment));
+            self.root = Some(root);
         }
         Rc::get_mut(self.root.as_mut().expect("writable fragment")).expect("unique fragment")
     }
