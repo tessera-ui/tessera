@@ -676,7 +676,7 @@ fn lazy_list_view(
         controller,
         viewport: scroll_controller,
     });
-    let plan = LazySlotPlan::new(slots.clone());
+    let plan = LazySlotPlan::new(slots);
     let total_count = plan.total_count();
 
     let cache_config_changed = controller.with(|c| {
@@ -895,21 +895,28 @@ fn lazy_list_view(
         controller,
         scroll_controller,
     })
-    .modifier(focus_modifier)
-    .child(move || {
-        for child in &children {
-            let child = child.clone();
-            key(child.key_hash, || {
-                retained_lazy_item(
-                    child.item_index,
-                    child.local_index,
-                    child.builder,
-                    controller,
-                    keep_composed_items,
-                );
-            });
-        }
-    });
+    .modifier(focus_modifier);
+    lazy_list_items(children, controller, keep_composed_items);
+}
+
+#[tessera]
+fn lazy_list_items(
+    children: Vec<VisibleChild>,
+    controller: State<LazyListController>,
+    keep_composed_items: bool,
+) {
+    for child in &children {
+        let child = child.clone();
+        key(child.key_hash, || {
+            retained_lazy_item(
+                child.item_index,
+                child.local_index,
+                child.builder,
+                controller,
+                keep_composed_items,
+            );
+        });
+    }
 }
 
 #[derive(Clone, PartialEq)]
