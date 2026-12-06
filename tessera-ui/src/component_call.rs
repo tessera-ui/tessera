@@ -17,7 +17,7 @@ use crate::{
     execution_context::{OrderFrame, with_execution_context_mut},
     prop::{PendingProps, Prop},
     runtime::{
-        GroupPath, TesseraRuntime, ensure_build_phase_at, reserve_component_identity_in,
+        GroupPath, ensure_build_phase_at, reserve_component_identity_in,
         with_replay_scope_in_session,
     },
     session::with_runtime_globals,
@@ -654,18 +654,33 @@ fn take_next_call(calls: &RefCell<PendingCalls>) -> Option<(PendingToken, Option
     Some((id, calls.remove(id)))
 }
 
-struct ParentGuard {
+struct ParentQueueGuard<'a> {
+    session: &'a RuntimeSession,
     queue: Option<Vec<NodeId>>,
+}
+
+impl Drop for ParentQueueGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            self.session
+                .runtime_globals()
+                .with_runtime_mut(|runtime| runtime.component_tree.restore_build_queue(queue));
+        }
+    }
+}
+
+struct NodeStackGuard<'a> {
+    session: &'a RuntimeSession,
     node_stack: Option<Vec<NodeId>>,
 }
 
-impl Drop for ParentGuard {
+impl Drop for NodeStackGuard<'_> {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue.take() {
-            TesseraRuntime::with_mut(|runtime| runtime.component_tree.restore_build_queue(queue));
-        }
         if let Some(node_stack) = self.node_stack.take() {
-            with_execution_context_mut(|context| context.node_context_stack = node_stack);
+            self.session
+                .execution_context()
+                .borrow_mut()
+                .node_context_stack = node_stack;
         }
     }
 }
@@ -706,24 +721,28 @@ fn execute_call(
         key_override,
         context,
     } = declaration;
-    let _parent_guard = ParentGuard {
+    let _parent_queue_guard = ParentQueueGuard {
+        session,
         queue: session
             .runtime_globals()
             .with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent)),
-        node_stack: {
-            let mut exec_ctx = session.execution_context().borrow_mut();
-            if exec_ctx.node_context_stack.last().copied() == execution_parent {
-                None
-            } else {
-                Some(std::mem::replace(
-                    &mut exec_ctx.node_context_stack,
-                    execution_parent.into_iter().collect(),
-                ))
-            }
-        },
     };
     // Pending declarations execute before this build can recycle context slots.
     if !updates.is_empty() {
+        let _node_stack_guard = NodeStackGuard {
+            session,
+            node_stack: {
+                let mut exec_ctx = session.execution_context().borrow_mut();
+                if exec_ctx.node_context_stack.last().copied() == execution_parent {
+                    None
+                } else {
+                    Some(std::mem::replace(
+                        &mut exec_ctx.node_context_stack,
+                        execution_parent.into_iter().collect(),
+                    ))
+                }
+            },
+        };
         with_context_map(context.clone(), || {
             for (property, occurrence, mut update) in updates {
                 let mut hasher = FxHasher::default();
@@ -747,12 +766,64 @@ fn execute_call(
                 update(props.as_any_mut());
             }
         });
+        with_replay_scope_in_session(session, identity, group_path, key_override, context, || {
+            #[cfg(feature = "profiling")]
+            let _callsite = crate::profiler::enter_component_callsite(callsite);
+            props.run();
+        });
+        return;
     }
-    with_replay_scope_in_session(session, identity, group_path, key_override, context, || {
-        #[cfg(feature = "profiling")]
-        let _callsite = crate::profiler::enter_component_callsite(callsite);
-        props.run();
-    });
+    struct FastReplayScopeGuard<'a> {
+        session: &'a RuntimeSession,
+        node_stack: Option<Vec<NodeId>>,
+        group_path: GroupPath,
+        key_override: Option<u64>,
+        logic_id_override: Option<u64>,
+        context_map: Option<ContextMap>,
+    }
+    impl Drop for FastReplayScopeGuard<'_> {
+        fn drop(&mut self) {
+            let mut exec_ctx = self.session.execution_context().borrow_mut();
+            if let Some(node_stack) = self.node_stack.take() {
+                exec_ctx.node_context_stack = node_stack;
+            }
+            exec_ctx.group_path = self.group_path;
+            exec_ctx.instance_key_override = self.key_override;
+            exec_ctx.next_node_instance_logic_id_override = self.logic_id_override;
+            if let Some(previous_map) = self.context_map.take() {
+                exec_ctx.context_map = previous_map;
+            }
+        }
+    }
+    let _scope_guard = {
+        let mut exec_ctx = session.execution_context().borrow_mut();
+        let node_stack = if exec_ctx.node_context_stack.last().copied() == execution_parent {
+            None
+        } else {
+            Some(std::mem::replace(
+                &mut exec_ctx.node_context_stack,
+                execution_parent.into_iter().collect(),
+            ))
+        };
+        let previous_map = if exec_ctx.context_map.ptr_eq(&context) {
+            None
+        } else {
+            Some(std::mem::replace(&mut exec_ctx.context_map, context))
+        };
+        FastReplayScopeGuard {
+            session,
+            node_stack,
+            group_path: std::mem::replace(&mut exec_ctx.group_path, group_path),
+            key_override: std::mem::replace(&mut exec_ctx.instance_key_override, key_override),
+            logic_id_override: exec_ctx
+                .next_node_instance_logic_id_override
+                .replace(identity),
+            context_map: previous_map,
+        }
+    };
+    #[cfg(feature = "profiling")]
+    let _callsite = crate::profiler::enter_component_callsite(callsite);
+    props.run();
 }
 
 pub(crate) fn reset_pending_calls() {
