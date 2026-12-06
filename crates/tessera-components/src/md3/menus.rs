@@ -276,6 +276,7 @@ impl PopupPositionPolicy for MenuPopupPosition {
     }
 }
 
+#[derive(PartialEq)]
 struct MenuScrollClip {
     controller: State<ScrollableController>,
 }

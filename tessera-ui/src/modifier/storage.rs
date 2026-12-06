@@ -303,6 +303,7 @@ mod tests {
         }
     }
 
+    #[derive(PartialEq)]
     #[repr(align(64))]
     struct LargeNode {
         bytes: [u8; 8192],
@@ -347,7 +348,7 @@ mod tests {
         match chain.element.actions().next().unwrap() {
             ModifierAction::Draw(node) => {
                 assert!(std::ptr::addr_eq(first, node.as_ptr()));
-                assert_eq!(node.diagnostic_name(), "large user node");
+                assert_eq!(node.node().diagnostic_name(), "large user node");
             }
             _ => unreachable!(),
         }

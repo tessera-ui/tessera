@@ -1,5 +1,3 @@
-use std::any::Any;
-
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, Modifier, Px,
@@ -51,10 +49,6 @@ pub(crate) struct ShadowModifierNode {
 }
 
 impl DrawModifierNode for ShadowModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();

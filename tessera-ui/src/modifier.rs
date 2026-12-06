@@ -239,15 +239,6 @@ pub trait DrawModifierNode: Any {
     /// For example, a background before padding includes that padding, while a
     /// background after padding covers only the inner content.
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent);
-
-    /// Returns whether this node produces the same drawing output as another.
-    ///
-    /// The default conservatively invalidates paint when the node is replaced.
-    /// Override this for value-based draw modifiers such as backgrounds,
-    /// borders, clips, and opacity.
-    fn equivalent(&self, _other: &dyn DrawModifierNode) -> bool {
-        false
-    }
 }
 
 /// A node-local parent-data modifier.
@@ -407,7 +398,7 @@ pub trait ModifierCapabilityExt {
     /// Appends a draw modifier node to the current modifier chain.
     fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode;
+        N: DrawModifierNode + PartialEq;
 
     /// Appends a parent-data modifier node to the current modifier chain.
     fn push_parent_data<N>(self, node: N) -> Self
@@ -516,6 +507,16 @@ pub(crate) trait ErasedPlacementModifierNode: 'static {
     fn as_any(&self) -> &dyn Any;
 }
 
+pub(crate) trait ErasedDrawModifierNode: 'static {
+    fn node(&self) -> &dyn DrawModifierNode;
+
+    fn eq(&self, other: &dyn ErasedDrawModifierNode) -> bool;
+
+    fn hash_node(&self, state: &mut dyn Hasher);
+
+    fn as_any(&self) -> &dyn Any;
+}
+
 struct ComparableLayoutModifierNode<N>
 where
     N: LayoutModifier + PartialEq,
@@ -600,10 +601,45 @@ where
     }
 }
 
+struct ComparableDrawModifierNode<N>
+where
+    N: DrawModifierNode + PartialEq,
+{
+    node: N,
+}
+
+impl<N> ErasedDrawModifierNode for ComparableDrawModifierNode<N>
+where
+    N: DrawModifierNode + PartialEq,
+{
+    fn node(&self) -> &dyn DrawModifierNode {
+        &self.node
+    }
+
+    fn eq(&self, other: &dyn ErasedDrawModifierNode) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.node == other.node)
+    }
+
+    fn hash_node(&self, state: &mut dyn Hasher) {
+        // Hash by concrete node type. Equal nodes share a type and therefore a
+        // hash, which is all the hash/equality contract requires.
+        let mut concrete = std::collections::hash_map::DefaultHasher::new();
+        TypeId::of::<N>().hash(&mut concrete);
+        state.write_u64(concrete.finish());
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 enum ModifierAction {
     Layout(NodeRef<dyn ErasedLayoutModifierNode>),
     Placement(NodeRef<dyn ErasedPlacementModifierNode>),
-    Draw(NodeRef<dyn DrawModifierNode>),
+    Draw(NodeRef<dyn ErasedDrawModifierNode>),
     ParentData(NodeRef<dyn ParentDataModifierNode>),
     Build(NodeRef<dyn BuildModifierNode>),
     BuildOwner(Modifier),
@@ -933,11 +969,11 @@ impl Modifier {
 
     pub(crate) fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode,
+        N: DrawModifierNode + PartialEq,
     {
         self.push_node(
-            node,
-            |node| node as &dyn DrawModifierNode,
+            ComparableDrawModifierNode { node },
+            |node| node as &dyn ErasedDrawModifierNode,
             ModifierAction::Draw,
         )
     }
@@ -1264,7 +1300,7 @@ impl Modifier {
             let action = match action {
                 ModifierAction::Layout(_) => OrderedModifierAction::Layout,
                 ModifierAction::Placement(node) => OrderedModifierAction::Placement(node.as_ref()),
-                ModifierAction::Draw(node) => OrderedModifierAction::Draw(node.as_ref()),
+                ModifierAction::Draw(node) => OrderedModifierAction::Draw(node.node()),
                 ModifierAction::ParentData(_) => OrderedModifierAction::ParentData,
                 ModifierAction::Cursor(node) => OrderedModifierAction::Cursor(node.as_ref()),
                 ModifierAction::PointerPreviewInput(node) => {
@@ -1444,7 +1480,7 @@ impl Modifier {
             changes.draw = filtered_differs(&current, &previous, ActionKinds::DRAW, |lhs, rhs| {
                 match (lhs, rhs) {
                     (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
-                        !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref())
+                        !NodeRef::ptr_eq(lhs, rhs) && !lhs.eq(rhs.as_ref())
                     }
                     _ => true,
                 }
@@ -1582,7 +1618,7 @@ impl ModifierCapabilityExt for Modifier {
 
     fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode,
+        N: DrawModifierNode + PartialEq,
     {
         Modifier::push_draw(self, node)
     }
@@ -1795,7 +1831,9 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
         (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => lhs == rhs,
         (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.as_ref().eq(rhs.as_ref()),
         (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq(rhs.as_ref()),
-        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => NodeRef::ptr_eq(lhs, rhs),
+        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
+            NodeRef::ptr_eq(lhs, rhs) || lhs.eq(rhs.as_ref())
+        }
         (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs)) => {
             NodeRef::ptr_eq(lhs, rhs)
         }
@@ -1855,7 +1893,7 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
         ModifierAction::BuildOwner(node) => node.hash(state),
         ModifierAction::Layout(node) => node.as_ref().hash_node(state),
         ModifierAction::Placement(node) => node.hash_node(state),
-        ModifierAction::Draw(node) => hash_rc(node, state),
+        ModifierAction::Draw(node) => node.hash_node(state),
         ModifierAction::ParentData(node) => hash_rc(node, state),
         ModifierAction::Build(node) => hash_rc(node, state),
         ModifierAction::Semantics(node) => hash_rc(node, state),
@@ -2133,11 +2171,24 @@ mod tests {
         assert_ne!(left, right.then(flag(false)));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    struct DrawTag(u8);
+
+    impl DrawModifierNode for DrawTag {
+        fn draw(
+            &self,
+            ctx: &mut DrawModifierContext<'_, '_>,
+            content: &mut dyn DrawModifierContent,
+        ) {
+            content.draw(ctx.render_input);
+        }
+    }
+
     #[test]
     fn draw_modifier_changes_are_reported_without_layout_changes() {
-        let old = Modifier::new().push_draw(crate::layout::NoopDrawModifier);
-        let same = old.clone();
-        let next = Modifier::new().push_draw(crate::layout::NoopDrawModifier);
+        let old = Modifier::new().push_draw(DrawTag(1));
+        let same = Modifier::new().push_draw(DrawTag(1));
+        let next = Modifier::new().push_draw(DrawTag(2));
         assert!(!same.changes_from(&old).draw);
         let changes = next.changes_from(&old);
         assert!(changes.draw);
@@ -2177,6 +2228,7 @@ mod tests {
         }
     }
 
+    #[derive(PartialEq)]
     struct LocalDraw(Rc<Cell<u32>>);
 
     impl DrawModifierNode for LocalDraw {
@@ -2240,17 +2292,20 @@ mod tests {
     }
 
     #[test]
-    fn draw_actions_reuse_identity_only_for_clones_and_keep_order() {
-        let original = Modifier::new()
-            .push_layout(Width(24))
-            .push_draw(crate::layout::NoopDrawModifier);
-        let cloned = original.clone();
-        let recreated = Modifier::new()
-            .push_layout(Width(24))
-            .push_draw(crate::layout::NoopDrawModifier);
-        assert!(!cloned.changes_from(&original).draw);
-        assert!(recreated.changes_from(&original).draw);
+    fn draw_values_are_compared_across_new_chains_and_keep_order() {
+        let original = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(1));
+        let recreated = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(1));
+        let changed = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(2));
+        assert_eq!(original, recreated);
+        let mut original_hash = DefaultHasher::new();
+        let mut recreated_hash = DefaultHasher::new();
+        original.hash(&mut original_hash);
+        recreated.hash(&mut recreated_hash);
+        assert_eq!(original_hash.finish(), recreated_hash.finish());
+        assert!(!recreated.changes_from(&original).draw);
         assert!(!recreated.changes_from(&original).measure);
+        assert!(changed.changes_from(&original).draw);
+        assert!(!changed.changes_from(&original).measure);
         assert_eq!(original.ordered_actions().len(), 2);
         assert!(matches!(
             original.ordered_actions()[0],
@@ -2260,7 +2315,7 @@ mod tests {
             original.ordered_actions()[1],
             super::OrderedModifierAction::Draw(_)
         ));
-        assert_ne!(original, recreated);
+        assert_ne!(original, changed);
     }
 
     struct ExpandWidth;

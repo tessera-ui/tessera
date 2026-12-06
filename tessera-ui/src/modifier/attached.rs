@@ -377,7 +377,7 @@ impl ModifierAction {
         let kind = |action: &Self| match action {
             Self::Layout(node) => node.as_any().type_id(),
             Self::Placement(node) => node.as_any().type_id(),
-            Self::Draw(node) => node.as_ref().type_id(),
+            Self::Draw(node) => node.as_any().type_id(),
             Self::ParentData(node) => node.as_ref().type_id(),
             Self::Build(node) => node.as_ref().type_id(),
             Self::BuildOwner(owner) => {
@@ -417,7 +417,7 @@ impl ModifierAction {
             Self::TerminalDraw(node) => call!(node.as_ref()),
             Self::Layout(node) => call!(node.node()),
             Self::Placement(node) => call!(node.node()),
-            Self::Draw(node) => call!(node),
+            Self::Draw(node) => call!(node.node()),
             Self::ParentData(node) => call!(node),
             Self::Build(node) => call!(node),
             Self::BuildOwner(owner) => owner

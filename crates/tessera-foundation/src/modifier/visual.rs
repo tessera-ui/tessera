@@ -1,5 +1,3 @@
-use std::any::Any;
-
 use tessera_ui::{DrawModifierContent, DrawModifierContext, DrawModifierNode, render::ClipShape};
 
 use crate::shape_def::{ResolvedShape, Shape};
@@ -10,10 +8,6 @@ pub(crate) struct AlphaModifierNode {
 }
 
 impl DrawModifierNode for AlphaModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -27,10 +21,6 @@ impl DrawModifierNode for AlphaModifierNode {
 pub(crate) struct ClipModifierNode;
 
 impl DrawModifierNode for ClipModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         ctx.render_input.metadata_mut().set_clips_children(true);
         content.draw(ctx.render_input);
@@ -43,10 +33,6 @@ pub(crate) struct ShapeClipModifierNode {
 }
 
 impl DrawModifierNode for ShapeClipModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         let mut metadata = ctx.render_input.metadata_mut();
         let size = metadata

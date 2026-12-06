@@ -4,8 +4,6 @@
 //!
 //! Apply shape backgrounds and borders.
 
-use std::any::Any;
-
 use tessera_ui::{Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, PxSize};
 
 use crate::{
@@ -53,10 +51,6 @@ pub(crate) struct BackgroundModifierNode {
 }
 
 impl DrawModifierNode for BackgroundModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -83,10 +77,6 @@ pub(crate) struct ScaledBackgroundModifierNode {
 }
 
 impl DrawModifierNode for ScaledBackgroundModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -121,10 +111,6 @@ pub(crate) struct BorderModifierNode {
 }
 
 impl DrawModifierNode for BorderModifierNode {
-    fn equivalent(&self, other: &dyn DrawModifierNode) -> bool {
-        (other as &dyn Any).downcast_ref::<Self>() == Some(self)
-    }
-
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         content.draw(ctx.render_input);
         let mut metadata = ctx.render_input.metadata_mut();
