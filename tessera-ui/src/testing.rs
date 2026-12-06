@@ -52,6 +52,7 @@ pub struct UiTest<'a> {
     session: crate::RuntimeSession,
     viewport: (u32, u32),
     samples: u32,
+    compute_render_graph: bool,
     #[cfg(all(feature = "headless", not(target_family = "wasm")))]
     format: wgpu::TextureFormat,
     frame_step: Duration,
@@ -84,6 +85,7 @@ impl<'a> UiTest<'a> {
             session,
             viewport: (800, 600),
             samples: 1,
+            compute_render_graph: false,
             #[cfg(all(feature = "headless", not(target_family = "wasm")))]
             format: crate::headless::HeadlessConfig::default().format,
             frame_step: Duration::from_nanos(16_666_667),
@@ -168,6 +170,13 @@ impl<'a> UiTest<'a> {
     #[cfg(all(feature = "headless", not(target_family = "wasm")))]
     pub fn render_every_frame(mut self) -> Self {
         self.render_every_frame = true;
+        self
+    }
+
+    /// Runs the full CPU frame (including draw pass and render-graph
+    /// generation) without initializing a GPU renderer.
+    pub fn with_render_graph(mut self) -> Self {
+        self.compute_render_graph = true;
         self
     }
 
@@ -643,7 +652,11 @@ impl<'a> UiTest<'a> {
                             modifiers,
                             layout_dirty_nodes,
                         },
-                        ComputeMode::LayoutOnly,
+                        if self.compute_render_graph {
+                            ComputeMode::Full
+                        } else {
+                            ComputeMode::LayoutOnly
+                        },
                     );
                     (diagnostics, next_move, next_reveal, next_keyboard)
                 });
