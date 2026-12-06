@@ -610,7 +610,7 @@ impl tessera_ui::LayoutPolicy for CarouselLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ItemMask {
     controller: State<CarouselController>,
     index: usize,

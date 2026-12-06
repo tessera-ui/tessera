@@ -41,7 +41,7 @@ impl Default for ShadowArgs {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ShadowModifierNode {
     pub shadow: ShadowLayers,
     pub shape: Shape,

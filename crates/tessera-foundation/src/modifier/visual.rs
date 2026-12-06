@@ -2,7 +2,7 @@ use tessera_ui::{DrawModifierContent, DrawModifierContext, DrawModifierNode, ren
 
 use crate::shape_def::{ResolvedShape, Shape};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct AlphaModifierNode {
     pub alpha: f32,
 }
@@ -17,7 +17,7 @@ impl DrawModifierNode for AlphaModifierNode {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ClipModifierNode;
 
 impl DrawModifierNode for ClipModifierNode {
@@ -27,7 +27,7 @@ impl DrawModifierNode for ClipModifierNode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ShapeClipModifierNode {
     pub shape: Shape,
 }

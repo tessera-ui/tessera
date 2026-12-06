@@ -671,6 +671,7 @@ pub(crate) struct PreviousBuildNode {
     pub(crate) modifier: Modifier,
     pub(crate) policy: LayoutPolicyHandle,
     pub(crate) draw: crate::layout::DrawModifierHandle,
+    pub(crate) draw_reused: bool,
     fn_name: &'static str,
     children_scale: f32,
     same_parent: bool,
@@ -1141,7 +1142,6 @@ impl ComponentTree {
         self.remove_position_observer(id);
         let had_consumers = has_frame_consumers(self.tree[id].get());
         let old = self.tree[id].get_mut();
-        let role = old.role;
         // Attachment repopulates the remaining node-local state.
         let interaction = old.interaction.take();
         old.layout_coordinate_space = false;
@@ -1159,6 +1159,7 @@ impl ComponentTree {
             modifier: std::mem::take(&mut old.modifier),
             policy: previous_policy,
             draw: previous_draw,
+            draw_reused: false,
             fn_name: std::mem::replace(&mut old.fn_name, input.fn_name),
             children_scale: std::mem::replace(&mut old.children_scale, 1.0),
             same_parent,
@@ -1181,17 +1182,7 @@ impl ComponentTree {
         } else {
             self.attach_replayed_node(candidate, false);
         }
-        if role == NodeRole::Layout {
-            self.metadatas.mark_paint_dirty(id);
-        } else {
-            // A rebuilt group can leave retained drawing behind rebuilt
-            // overlays. Even an empty fragment may become drawable.
-            for descendant in id.descendants(&self.tree) {
-                if self.tree[descendant].get().role == NodeRole::Layout {
-                    self.metadatas.mark_paint_dirty(descendant);
-                }
-            }
-        }
+
         drop(interaction);
         (id, Some(previous))
     }
@@ -1202,17 +1193,28 @@ impl ComponentTree {
         previous: &PreviousBuildNode,
         changes: ModifierChanges,
     ) {
-        debug_assert!(
-            !changes.draw
-                || self.tree[id].get().role != NodeRole::Layout
-                || self.metadatas.paint_dirty_nodes.contains(&id),
-            "changed draw modifiers must invalidate paint"
-        );
         let input_changed = changes.input_geometry;
+        let (role, draw_changed, children_scale, fn_name, had_consumers) = {
+            let node = self.tree[id].get();
+            let draw_node_changed =
+                !previous.draw_reused && (previous.draw.has_node() || node.draw_node.has_node());
+            (
+                node.role,
+                changes.draw
+                    || draw_node_changed
+                    || !previous.same_parent
+                    || previous.children_scale != node.children_scale,
+                node.children_scale,
+                node.fn_name,
+                has_frame_consumers(node),
+            )
+        };
+        if draw_changed && role == NodeRole::Layout {
+            self.metadatas.mark_paint_dirty(id);
+        }
         let metadata = self.metadatas.get_mut(&id);
-        let node = self.tree[id].get();
         if previous.defer_consumer_change
-            && (metadata.is_some() || has_frame_consumers(node) || previous.fn_name != node.fn_name)
+            && (metadata.is_some() || had_consumers || previous.fn_name != fn_name)
         {
             self.changed_frame_nodes.insert(id);
         }
@@ -1221,8 +1223,7 @@ impl ComponentTree {
         };
         metadata.finish_accessibility_rebuild();
         metadata.geometry_initialized &= !input_changed;
-        if input_changed || !previous.same_parent || previous.children_scale != node.children_scale
-        {
+        if input_changed || !previous.same_parent || previous.children_scale != children_scale {
             self.metadatas.mark_geometry_dirty(id);
         }
     }
@@ -4692,7 +4693,8 @@ fn populate_layers(
                 let publishes_geometry = metadata.observes_geometry
                     || metadata.accessibility.is_some()
                     || metadata.clips_children
-                    || !metadata.fragment.ops().is_empty();
+                    || !metadata.fragment.ops().is_empty()
+                    || was_hidden != prepared.is_none();
                 let size_changed = metadata.observes_size
                     && (was_placed != prepared.is_some()
                         || previous.map(|layout| layout.size)

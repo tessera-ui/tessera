@@ -510,7 +510,8 @@ impl ComponentTree {
             if let Some(root) = record.node {
                 marked = true;
                 for descendant in root.descendants(tree) {
-                    if tree[descendant].get().role == super::NodeRole::Layout {
+                    let node = tree[descendant].get();
+                    if node.role == super::NodeRole::Layout && node.draw_node.has_node() {
                         metadatas.mark_paint_dirty(descendant);
                     }
                 }
@@ -559,11 +560,14 @@ impl ComponentTree {
             .last_mut()
             .and_then(|call| call.emitted.as_mut())
             .expect("draw configures the node emitted by the current component");
-        let previous = emitted
-            .previous
-            .as_mut()
-            .map(|previous| std::mem::take(&mut previous.draw))
-            .filter(|previous| previous.matches(&draw));
+        let previous = emitted.previous.as_mut().and_then(|previous| {
+            if previous.draw.matches(&draw) {
+                previous.draw_reused = true;
+                Some(std::mem::take(&mut previous.draw))
+            } else {
+                None
+            }
+        });
         self.tree[emitted.id].get_mut().draw_node =
             previous.unwrap_or_else(|| crate::layout::DrawModifierHandle::new(draw));
     }

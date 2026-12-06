@@ -44,7 +44,7 @@ fn shape_border_command(color: Color, width: Dp, shape: Shape, size: PxSize) -> 
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BackgroundModifierNode {
     pub color: Color,
     pub shape: Shape,
@@ -69,7 +69,7 @@ impl DrawModifierNode for BackgroundModifierNode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ScaledBackgroundModifierNode {
     pub color: Color,
     pub shape: Shape,
@@ -103,7 +103,7 @@ impl DrawModifierNode for ScaledBackgroundModifierNode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct BorderModifierNode {
     pub width: Dp,
     pub color: Color,
