@@ -1,7 +1,16 @@
-use std::{mem, ops::Deref, ptr::NonNull, rc::Rc};
+use std::{
+    cell::UnsafeCell,
+    mem::{self, MaybeUninit},
+    ops::Deref,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use bumpalo::Bump;
 use smallvec::SmallVec;
+
+const INLINE_WORDS: usize = 16;
+const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
 
 use super::{ActionKinds, ModifierAction};
 
@@ -49,21 +58,59 @@ enum Entry {
     Chain(Chain),
 }
 
-#[derive(Default)]
 struct Fragment {
     entries: SmallVec<[Entry; 4]>,
     destructors: SmallVec<[Destructor; 4]>,
-    arena: Bump,
+    inline: UnsafeCell<MaybeUninit<[u64; INLINE_WORDS]>>,
+    inline_len: usize,
+    arena: Option<Bump>,
     action_len: usize,
+}
+
+impl Default for Fragment {
+    fn default() -> Self {
+        Self {
+            entries: SmallVec::new(),
+            destructors: SmallVec::new(),
+            inline: UnsafeCell::new(MaybeUninit::uninit()),
+            inline_len: 0,
+            arena: None,
+            action_len: 0,
+        }
+    }
 }
 
 impl Fragment {
     fn allocate<N: 'static, T: ?Sized>(&mut self, node: N, erase: fn(&N) -> &T) -> NodeRef<T> {
+        let size = mem::size_of::<N>();
+        let align = mem::align_of::<N>();
+        // Store small `!needs_drop` nodes in the inline buffer inside `Rc<Fragment>`
+        // to avoid a separate `Bump` chunk allocation for typical modifier chains.
+        // Because `Fragment` is only moved during `Rc::try_unwrap` in `Drop` when no
+        // live `NodeRef` remains and `!needs_drop` nodes register no destructors,
+        // inline pointers remain valid for the entire lifetime of the fragment.
+        if !mem::needs_drop::<N>() && align <= mem::align_of::<u64>() {
+            let alloc_size = size.max(1);
+            let offset = (self.inline_len + align - 1) & !(align - 1);
+            if offset + alloc_size <= INLINE_BYTES {
+                self.inline_len = offset + alloc_size;
+                // SAFETY: `offset` is aligned for `N`, `offset + alloc_size <= INLINE_BYTES`,
+                // and this slice of `self.inline` is unaliased and never reused.
+                unsafe {
+                    let base = self.inline.get().cast::<u8>();
+                    let dst = base.add(offset).cast::<N>();
+                    dst.write(node);
+                    return NodeRef(NonNull::from(erase(&*dst)));
+                }
+            }
+        }
+
+        let arena = self.arena.get_or_insert_with(Bump::new);
         // Zero-sized values still need distinct retained identities.
-        let value = if mem::size_of::<N>() == 0 {
-            &mut self.arena.alloc((0u8, node)).1
+        let value = if size == 0 {
+            &mut arena.alloc((0u8, node)).1
         } else {
-            self.arena.alloc(node)
+            arena.alloc(node)
         };
         let pointer = NonNull::from(&mut *value);
         if mem::needs_drop::<N>() {
@@ -168,14 +215,14 @@ impl Chain {
         erase: fn(&N) -> &T,
         action: fn(NodeRef<T>) -> ModifierAction,
     ) -> Self {
-        let erased = self.writable().allocate(node, erase);
-        let action = action(erased);
-        let kinds = self.kinds.union(action.kind());
         let fragment = self.writable();
+        let erased = fragment.allocate(node, erase);
+        let action = action(erased);
+        let action_kind = action.kind();
         fragment.entries.push(Entry::Action(action));
         fragment.action_len += 1;
         self.len += 1;
-        self.kinds = kinds;
+        self.kinds = self.kinds.union(action_kind);
         self
     }
 
