@@ -44,6 +44,30 @@ fn shape_border_command(color: Color, width: Dp, shape: Shape, size: PxSize) -> 
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct SolidBackgroundModifierNode {
+    pub color: Color,
+}
+
+impl DrawModifierNode for SolidBackgroundModifierNode {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        {
+            let mut metadata = ctx.render_input.metadata_mut();
+            let _ = metadata
+                .computed_data()
+                .expect("background modifier must have computed size before record");
+            metadata
+                .fragment_mut()
+                .push_draw_command(ShapeCommand::Rect {
+                    color: self.color,
+                    corner_radii: [0.0; 4],
+                    corner_g2: [3.0; 4],
+                });
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct BackgroundModifierNode {
     pub color: Color,

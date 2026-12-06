@@ -788,10 +788,10 @@ fn scrollbar_v_bound(
 ) {
     let controller = controller.expect("scrollbar_v_bound requires controller");
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
+    let (total, visible) = controller.with(|c| (c.child_size().height, c.visible_size().height));
     scrollbar_v()
-        .total(controller.with(|c| c.child_size().height))
-        .visible(controller.with(|c| c.visible_size().height))
-        .offset(controller.with(|c| c.child_position().y_px()))
+        .total(total)
+        .visible(visible)
         .thickness_optional(thickness)
         .controller(controller)
         .scrollbar_behavior(scrollbar_behavior)
@@ -815,10 +815,10 @@ fn scrollbar_h_bound(
 ) {
     let controller = controller.expect("scrollbar_h_bound requires controller");
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
+    let (total, visible) = controller.with(|c| (c.child_size().width, c.visible_size().width));
     scrollbar_h()
-        .total(controller.with(|c| c.child_size().width))
-        .visible(controller.with(|c| c.visible_size().width))
-        .offset(controller.with(|c| c.child_position().x_px()))
+        .total(total)
+        .visible(visible)
         .thickness_optional(thickness)
         .controller(controller)
         .scrollbar_behavior(scrollbar_behavior)
