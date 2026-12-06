@@ -1230,7 +1230,7 @@ impl ComponentTree {
     fn attach_replayed_node(&mut self, candidate: replay::ReplayCandidate, retained: bool) {
         let replay::ReplayCandidate { id, keeps_link } = candidate;
         if keeps_link {
-            self.enter_build_node(id, retained, true);
+            self.enter_build_node(id, retained, !retained);
             return;
         }
         self.replay_ancestry.detached_roots.remove(&id);
