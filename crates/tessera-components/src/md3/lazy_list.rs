@@ -1088,12 +1088,14 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
         };
         // Collapsed viewports can wrap text into misleading main-axis sizes.
         let has_cache_updates = cross_limit.is_none_or(|size| size > Px::ZERO)
-            && self.controller.with(|c| {
-                measured_entries
-                    .iter()
-                    .any(|(item_index, _, _, measured_main)| {
-                        c.cache.measurement(*item_index) != Some(*measured_main)
-                    })
+            && input.placement(|| {
+                self.controller.with(|c| {
+                    measured_entries
+                        .iter()
+                        .any(|(item_index, _, _, measured_main)| {
+                            c.cache.measurement(*item_index) != Some(*measured_main)
+                        })
+                })
             });
         if has_cache_updates {
             let scroll_offset = self.axis.scroll_offset(
@@ -1155,33 +1157,39 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             }
         }
 
-        if self.controller.with(|controller| {
-            controller.pending_item.is_some_and(|request| {
-                measured_entries
-                    .iter()
-                    .any(|(index, _, _, _)| *index == request.index)
+        if input.placement(|| {
+            self.controller.with(|controller| {
+                controller.pending_item.is_some_and(|request| {
+                    measured_entries
+                        .iter()
+                        .any(|(index, _, _, _)| *index == request.index)
+                })
             })
         }) {
             self.controller
                 .with_mut(|controller| controller.pending_item = None);
         }
-        let scroll_offset = self.axis.scroll_offset(
-            self.scroll_controller
-                .with(|controller| controller.child_position()),
-        );
+        let scroll_offset = input.placement(|| {
+            self.axis.scroll_offset(
+                self.scroll_controller
+                    .with(|controller| controller.child_position()),
+            )
+        });
 
-        let (item_offsets, total_main) = self.controller.with(|c| {
-            let item_offsets = measured_entries
-                .iter()
-                .map(|(item_index, _, _, _)| {
-                    c.cache
-                        .offset_for(*item_index, self.estimated_item_main, self.item_spacing)
-                })
-                .collect::<Vec<_>>();
-            let total_main = c
-                .cache
-                .total_main_size(self.estimated_item_main, self.item_spacing);
-            (item_offsets, total_main)
+        let (item_offsets, total_main) = input.placement(|| {
+            self.controller.with(|c| {
+                let item_offsets = measured_entries
+                    .iter()
+                    .map(|(item_index, _, _, _)| {
+                        c.cache
+                            .offset_for(*item_index, self.estimated_item_main, self.item_spacing)
+                    })
+                    .collect::<Vec<_>>();
+                let total_main = c
+                    .cache
+                    .total_main_size(self.estimated_item_main, self.item_spacing);
+                (item_offsets, total_main)
+            })
         });
         let mut placements = Vec::with_capacity(measured_entries.len());
         for ((item_index, child_id, child_size, _), offset_main) in
@@ -1196,7 +1204,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             .axis
             .pack_size(total_main_with_padding, cross_with_padding);
         let needs_scroll_child_size_update =
-            self.scroll_controller.with(|c| c.child_size() != size);
+            input.placement(|| self.scroll_controller.with(|c| c.child_size() != size));
         if needs_scroll_child_size_update {
             self.scroll_controller
                 .with_mut(|c| c.override_child_size(size));
