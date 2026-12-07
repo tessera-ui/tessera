@@ -455,6 +455,7 @@ pub struct RenderGraph {
 struct RenderGraphData {
     order_plan: OnceLock<Arc<RenderOrderPlan>>,
     scene: Option<Arc<SceneRope>>,
+    flat_capacity: usize,
     flat: OnceLock<FlatRenderGraph>,
 }
 
@@ -470,7 +471,7 @@ impl RenderGraphData {
             let Some(scene) = &self.scene else {
                 return FlatRenderGraph::default();
             };
-            let mut builder = RenderGraphBuilder::new();
+            let mut builder = RenderGraphBuilder::with_capacity(self.flat_capacity);
             scene.emit(&mut builder, None);
             builder.into_flat()
         })
@@ -536,10 +537,11 @@ impl RenderGraph {
         self.data.flat.get().map(|flat| flat.ops.len())
     }
 
-    pub(crate) fn from_partial_scene(scene: Arc<SceneRope>) -> Self {
+    pub(crate) fn from_partial_scene(scene: Arc<SceneRope>, flat_capacity: usize) -> Self {
         Self {
             data: Arc::new(RenderGraphData {
                 scene: Some(scene),
+                flat_capacity,
                 ..RenderGraphData::default()
             }),
             damage: None,

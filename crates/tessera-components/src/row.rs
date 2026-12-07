@@ -50,6 +50,20 @@ impl tessera_ui::LayoutPolicy for RowLayout {
             == (other.cross_axis_alignment == CrossAxisAlignment::Stretch)
     }
 
+    fn child_size_change_invalidates(
+        &self,
+        constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool {
+        if old_size == new_size {
+            return false;
+        }
+        !(old_size.width == new_size.width
+            && self.cross_axis_alignment == CrossAxisAlignment::Start
+            && constraint.height.max == Some(constraint.height.min))
+    }
+
     fn place(
         &self,
         scope: &PlacementScope<'_>,
@@ -80,7 +94,7 @@ impl tessera_ui::LayoutPolicy for RowLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children = input.children();
+        let children: SmallVec<[LayoutChild; 8]> = input.children_iter().collect();
         let child_weights = collect_child_weights(input, &children);
         let row_parent_constraint = *input.parent_constraint().as_ref();
 

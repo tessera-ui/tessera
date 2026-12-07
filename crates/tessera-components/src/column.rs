@@ -79,6 +79,20 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
             == (other.cross_axis_alignment == CrossAxisAlignment::Stretch)
     }
 
+    fn child_size_change_invalidates(
+        &self,
+        constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool {
+        if old_size == new_size {
+            return false;
+        }
+        !(old_size.height == new_size.height
+            && self.cross_axis_alignment == CrossAxisAlignment::Start
+            && constraint.width.max == Some(constraint.width.min))
+    }
+
     fn place(
         &self,
         scope: &PlacementScope<'_>,
@@ -109,8 +123,8 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
-        let children = input.children();
+        let children: SmallVec<[LayoutChild; 8]> = input.children_iter().collect();
+        let mut result = LayoutResult::with_capacity(ComputedData::ZERO, children.len());
         let child_weights = collect_child_weights(input, &children);
         let n = child_weights.len();
         assert_eq!(

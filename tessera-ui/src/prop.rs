@@ -5,10 +5,10 @@ use std::{any::Any, marker::PhantomData, ptr, rc::Rc};
 use crate::{
     runtime::{
         FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
-        invoke_render_slot_handle, invoke_render_slot_with_handle, remember_callback_handle,
-        remember_callback_with_handle, remember_captured_render_slot_handle,
-        remember_captured_render_slot_with_handle, remember_render_slot_handle,
-        remember_render_slot_with_handle, track_render_slot_read_dependency,
+        invoke_render_slot_with_handle, remember_callback_handle, remember_callback_with_handle,
+        remember_captured_render_slot_handle, remember_captured_render_slot_with_handle,
+        remember_render_slot_handle, remember_render_slot_with_handle,
+        track_render_slot_read_dependency,
     },
     tessera,
 };
@@ -262,8 +262,7 @@ impl RenderSlot {
 
 #[tessera]
 fn render_slot_boundary(handle: FunctorHandle) {
-    track_render_slot_read_dependency(handle);
-    invoke_render_slot_handle(handle);
+    crate::runtime::invoke_render_slot_boundary(handle);
 }
 
 impl<F, Output> From<F> for RenderSlot
@@ -396,6 +395,12 @@ pub trait Prop: Clone + 'static {
     fn prop_eq(&self, other: &Self) -> bool;
     /// Execute the component with these props.
     fn run_component(props: ComponentProps<Self>);
+    /// Execute the component from an owned or shared props slot without moving
+    /// the props back out on a retained skip.
+    #[doc(hidden)]
+    fn run_component_ref(props: &mut Option<ComponentProps<Self>>) {
+        Self::run_component(props.take().expect("component props"));
+    }
 }
 
 /// Props of one component execution.
@@ -447,7 +452,8 @@ where
     }
 
     fn run(self: Rc<Self>) {
-        T::run_component(ComponentProps::Shared(self));
+        let mut props = Some(ComponentProps::Shared(self));
+        T::run_component_ref(&mut props);
     }
 }
 
@@ -456,12 +462,15 @@ pub(crate) trait PendingProps {
     fn run(&mut self);
 }
 
-impl<P: Prop> PendingProps for Option<P> {
+impl<P: Prop> PendingProps for Option<ComponentProps<P>> {
     fn as_any_mut(&mut self) -> &mut dyn Any {
-        self.as_mut().expect("pending props")
+        match self.as_mut().expect("pending props") {
+            ComponentProps::Owned(props) => props,
+            ComponentProps::Shared(_) => unreachable!("pending props are always owned"),
+        }
     }
 
     fn run(&mut self) {
-        P::run_component(ComponentProps::Owned(self.take().expect("pending props")));
+        P::run_component_ref(self);
     }
 }

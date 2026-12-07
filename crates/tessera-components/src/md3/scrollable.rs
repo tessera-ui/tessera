@@ -81,6 +81,27 @@ pub enum ScrollBarLayout {
     Overlay,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct LazyScrollWindow {
+    pub(crate) signal: State<u64>,
+    pub(crate) vertical: bool,
+    pub(crate) valid_min: Px,
+    pub(crate) valid_max: Px,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ScrollableSignals {
+    animation: State<u64>,
+    scrollbar_v: State<u64>,
+    scrollbar_h: State<u64>,
+}
+
+fn bump_signal(signal: State<u64>) {
+    if signal.is_alive() {
+        signal.with_mut(|v| *v = v.wrapping_add(1));
+    }
+}
+
 /// Scroll position and viewport state shared with scroll modifiers.
 #[derive(Clone, PartialEq)]
 pub struct ScrollableController {
@@ -123,6 +144,10 @@ pub struct ScrollableController {
     /// viewport and a viewport scrolled back to the top both report a zero
     /// offset.
     positioned: bool,
+    signals: Option<ScrollableSignals>,
+    last_thumb_v: Option<Px>,
+    last_thumb_h: Option<Px>,
+    lazy_window: Option<LazyScrollWindow>,
 }
 
 impl Default for ScrollableController {
@@ -153,6 +178,93 @@ impl ScrollableController {
             active_inertia: None,
             inertia_last_tick: None,
             positioned: false,
+            signals: None,
+            last_thumb_v: None,
+            last_thumb_h: None,
+            lazy_window: None,
+        }
+    }
+
+    pub(crate) fn scrollbar_signal(&self, vertical: bool) -> Option<State<u64>> {
+        self.signals
+            .map(|s| {
+                if vertical {
+                    s.scrollbar_v
+                } else {
+                    s.scrollbar_h
+                }
+            })
+            .filter(State::is_alive)
+    }
+
+    pub(crate) fn density_differs(&self, density: f64) -> bool {
+        self.density != density
+    }
+
+    pub(crate) fn lazy_window_differs(&self, window: LazyScrollWindow) -> bool {
+        self.lazy_window != Some(window)
+    }
+
+    pub(crate) fn set_lazy_window(&mut self, window: Option<LazyScrollWindow>) {
+        self.lazy_window = window;
+    }
+
+    pub(crate) fn notify_scrollbar_interaction(&self, vertical: bool) {
+        if let Some(sig) = self.scrollbar_signal(vertical) {
+            bump_signal(sig);
+        }
+    }
+
+    fn notify_animation_if_pending(&self) {
+        if self.has_pending_animation_frame()
+            && let Some(signals) = self.signals
+        {
+            bump_signal(signals.animation);
+        }
+    }
+
+    fn notify_extents_changed(&mut self) {
+        self.last_thumb_v = None;
+        self.last_thumb_h = None;
+        if let Some(signals) = self.signals {
+            bump_signal(signals.scrollbar_v);
+            bump_signal(signals.scrollbar_h);
+        }
+        if let Some(window) = self.lazy_window {
+            bump_signal(window.signal);
+        }
+    }
+
+    fn notify_position_changed(&mut self) {
+        if let Some(signals) = self.signals {
+            let thumb_v = scrollbar::thumb_offset_px_for_viewport(
+                self.child_size.height,
+                self.visible_size.height,
+                self.child_position.y_px(),
+            );
+            if self.last_thumb_v != Some(thumb_v) {
+                self.last_thumb_v = Some(thumb_v);
+                bump_signal(signals.scrollbar_v);
+            }
+            let thumb_h = scrollbar::thumb_offset_px_for_viewport(
+                self.child_size.width,
+                self.visible_size.width,
+                self.child_position.x_px(),
+            );
+            if self.last_thumb_h != Some(thumb_h) {
+                self.last_thumb_h = Some(thumb_h);
+                bump_signal(signals.scrollbar_h);
+            }
+        }
+        if let Some(window) = self.lazy_window {
+            let offset = if window.vertical {
+                (-self.child_position.y_px()).max(Px::ZERO)
+            } else {
+                (-self.child_position.x_px()).max(Px::ZERO)
+            };
+            if offset < window.valid_min || offset >= window.valid_max {
+                bump_signal(window.signal);
+            }
         }
     }
 
@@ -181,6 +293,7 @@ impl ScrollableController {
     #[cfg(test)]
     pub(crate) fn set_visible_size_for_test(&mut self, size: ComputedData) {
         self.visible_size = size;
+        self.notify_extents_changed();
     }
 
     pub(crate) fn child_size(&self) -> ComputedData {
@@ -194,6 +307,14 @@ impl ScrollableController {
         self.update_density(tessera_ui::dp::scale_factor());
         self.override_child_size = Some(size);
         self.child_size = size;
+        if let Some((vertical, horizontal)) = self.viewport_axes
+            && self.visible_size != ComputedData::ZERO
+            && self.needs_layout_reconciliation(size, self.visible_size, vertical, horizontal)
+        {
+            self.reconcile_layout_extents(size, self.visible_size, vertical, horizontal);
+        } else {
+            self.notify_extents_changed();
+        }
     }
 
     pub(crate) fn target_position(&self) -> PxPosition {
@@ -207,6 +328,7 @@ impl ScrollableController {
         self.positioned = true;
         self.target_position = target;
         self.target_position_f32 = (target.x, target.y);
+        self.notify_animation_if_pending();
     }
 
     /// Instantly sets the scroll position without animation.
@@ -224,6 +346,7 @@ impl ScrollableController {
         self.child_position_f32 = (position.x, position.y);
         self.animation_position = (position.x as f64, position.y as f64);
         self.target_position_f32 = (position.x, position.y);
+        self.notify_position_changed();
     }
 
     pub(crate) fn translate_scroll_position(&mut self, delta: PxPosition) {
@@ -237,6 +360,7 @@ impl ScrollableController {
         self.target_position_f32.1 += delta.y;
         self.animation_position.0 += f64::from(delta.x);
         self.animation_position.1 += f64::from(delta.y);
+        self.notify_position_changed();
     }
 
     pub(crate) fn update_density(&mut self, density: f64) -> f64 {
@@ -336,6 +460,8 @@ impl ScrollableController {
         if !self.has_pending_animation_frame() {
             self.last_frame = None;
         }
+        self.notify_extents_changed();
+        self.notify_animation_if_pending();
     }
 
     pub(crate) fn update_scroll_position(&mut self, now: Instant, smoothing: f32) -> bool {
@@ -381,6 +507,7 @@ impl ScrollableController {
         }
         if old != self.child_position {
             self.positioned = true;
+            self.notify_position_changed();
         }
         old != self.child_position
     }
@@ -419,6 +546,11 @@ impl ScrollableController {
                 self.child_position_f32.0 as f64,
                 self.child_position_f32.1 as f64,
             );
+        }
+        if immediate {
+            self.notify_position_changed();
+        } else {
+            self.notify_animation_if_pending();
         }
         consumed
     }
@@ -487,6 +619,7 @@ impl ScrollableController {
             tessera_foundation::scroll_physics::ScrollVelocity::new(velocity.x, velocity.y),
             SCROLL_INERTIA_DECAY_CONSTANT,
         ));
+        self.notify_animation_if_pending();
     }
 
     fn has_pending_animation_frame(&self) -> bool {
@@ -571,15 +704,14 @@ struct ScrollLayoutModifierNode {
     vertical: bool,
     horizontal: bool,
     apply_child_offset: bool,
-    has_override: bool,
 }
 
 impl PartialEq for ScrollLayoutModifierNode {
     fn eq(&self, other: &Self) -> bool {
-        self.vertical == other.vertical
+        self.controller == other.controller
+            && self.vertical == other.vertical
             && self.horizontal == other.horizontal
             && self.apply_child_offset == other.apply_child_offset
-            && self.has_override == other.has_override
     }
 }
 
@@ -602,33 +734,51 @@ impl LayoutModifier for ScrollLayoutModifierNode {
         let width = parent.width().clamp(child_measurement.width);
         let height = parent.height().clamp(child_measurement.height);
         let computed_data = ComputedData { width, height };
-        let current_child_position = input.placement(|| {
-            let next_child_size = self
-                .controller
-                .with(|c| c.override_child_size.unwrap_or(child_measurement));
-            if self.controller.with(|c| {
-                c.needs_layout_reconciliation(
+        let current_child_position = if self.apply_child_offset {
+            input.placement(|| {
+                let (next_child_size, needs_reconcile, pos) = self.controller.with(|c| {
+                    let next_child_size = c.override_child_size.unwrap_or(child_measurement);
+                    let needs_reconcile = c.needs_layout_reconciliation(
+                        next_child_size,
+                        computed_data,
+                        self.vertical,
+                        self.horizontal,
+                    );
+                    (next_child_size, needs_reconcile, c.child_position())
+                });
+                if needs_reconcile {
+                    self.controller.with_mut(|c| {
+                        c.reconcile_layout_extents(
+                            next_child_size,
+                            computed_data,
+                            self.vertical,
+                            self.horizontal,
+                        )
+                    });
+                    self.controller.with(|c| c.child_position())
+                } else {
+                    pos
+                }
+            })
+        } else {
+            self.controller.with_mut(|c| {
+                let next_child_size = c.override_child_size.unwrap_or(child_measurement);
+                if c.needs_layout_reconciliation(
                     next_child_size,
                     computed_data,
                     self.vertical,
                     self.horizontal,
-                )
-            }) {
-                self.controller.with_mut(|c| {
+                ) {
                     c.reconcile_layout_extents(
                         next_child_size,
                         computed_data,
                         self.vertical,
                         self.horizontal,
-                    )
-                });
-            }
-            if self.apply_child_offset {
-                self.controller.with(|c| c.child_position())
-            } else {
-                PxPosition::ZERO
-            }
-        });
+                    );
+                }
+            });
+            PxPosition::ZERO
+        };
         child.place(current_child_position);
 
         Ok(LayoutResult::new(computed_data))
@@ -675,7 +825,6 @@ impl BuildModifierNode for ScrollBuild {
                 c.has_pending_animation_frame()
             }));
         }
-        let has_override = controller.with(|c| c.override_child_size.is_some());
         let nested_scroll_connection = context.nested_scroll_parent();
         let modifier = apply_scrollable_viewport_input_modifier(ScrollableViewportInputArgs {
             base: Modifier::new(),
@@ -708,7 +857,6 @@ impl BuildModifierNode for ScrollBuild {
                     vertical,
                     horizontal,
                     apply_child_offset: true,
-                    has_override,
                 }),
         )
     }
@@ -788,10 +936,7 @@ fn scrollbar_v_bound(
 ) {
     let controller = controller.expect("scrollbar_v_bound requires controller");
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
-    let (total, visible) = controller.with(|c| (c.child_size().height, c.visible_size().height));
     scrollbar_v()
-        .total(total)
-        .visible(visible)
         .thickness_optional(thickness)
         .controller(controller)
         .scrollbar_behavior(scrollbar_behavior)
@@ -815,10 +960,7 @@ fn scrollbar_h_bound(
 ) {
     let controller = controller.expect("scrollbar_h_bound requires controller");
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
-    let (total, visible) = controller.with(|c| (c.child_size().width, c.visible_size().width));
     scrollbar_h()
-        .total(total)
-        .visible(visible)
         .thickness_optional(thickness)
         .controller(controller)
         .scrollbar_behavior(scrollbar_behavior)
@@ -1460,20 +1602,26 @@ fn scrollable_viewport(
     let apply_child_offset = apply_child_offset.unwrap_or(true);
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
     let controller = controller.expect("scrollable_viewport requires controller");
-    synchronize_scroll_density(controller);
+    let anim_signal = remember(|| 0_u64);
+    let sb_v_signal = remember(|| 0_u64);
+    let sb_h_signal = remember(|| 0_u64);
+    let signals = ScrollableSignals {
+        animation: anim_signal,
+        scrollbar_v: sb_v_signal,
+        scrollbar_h: sb_h_signal,
+    };
+    if controller.with_untracked(|c| c.signals != Some(signals)) {
+        controller.with_mut(|c| {
+            c.signals = Some(signals);
+            c.last_thumb_v = None;
+            c.last_thumb_h = None;
+        });
+    }
     let scrollbar_state_v =
         scrollbar_state_v.unwrap_or_else(|| ScrollBarController::viewport(controller, true));
     let scrollbar_state_h =
         scrollbar_state_h.unwrap_or_else(|| ScrollBarController::viewport(controller, false));
     let child = child.unwrap_or_else(RenderSlot::empty);
-    if controller.with(|c| c.has_pending_animation_frame()) {
-        let smoothing = scroll_smoothing;
-        launch_once(run_frames(controller, move |c, now| {
-            c.update_scroll_position(now, smoothing);
-            c.has_pending_animation_frame()
-        }));
-    }
-    let has_override = controller.with(|c| c.override_child_size.is_some());
     let nested_scroll_connection = NestedScrollConnection::nearest();
     let modifier = apply_scrollable_viewport_input_modifier(ScrollableViewportInputArgs {
         base: Modifier::new(),
@@ -1508,11 +1656,36 @@ fn scrollable_viewport(
             vertical,
             horizontal,
             apply_child_offset,
-            has_override,
         });
-    layout(Stack)
-        .modifier(modifier)
-        .child(move || child.render());
+    layout(Stack).modifier(modifier).child(move || {
+        scrollable_animation_driver(controller, scroll_smoothing);
+        child.render();
+    });
+}
+
+#[tessera]
+fn scrollable_animation_driver(controller: State<ScrollableController>, scroll_smoothing: f32) {
+    let signal =
+        controller.with_untracked(|c| c.signals.map(|s| s.animation).filter(State::is_alive));
+    let pending = if let Some(signal) = signal {
+        let _ = signal.get();
+        let density = tessera_ui::dp::scale_factor();
+        if controller.with_untracked(|c| c.density != density) {
+            controller.with_mut(|c| {
+                c.update_density(density);
+            });
+        }
+        controller.with_untracked(|c| c.has_pending_animation_frame())
+    } else {
+        synchronize_scroll_density(controller);
+        controller.with(|c| c.has_pending_animation_frame())
+    };
+    if pending {
+        launch_once(run_frames(controller, move |c, now| {
+            c.update_scroll_position(now, scroll_smoothing);
+            c.has_pending_animation_frame()
+        }));
+    }
 }
 
 fn apply_scrollable_focus_reveal_modifier(

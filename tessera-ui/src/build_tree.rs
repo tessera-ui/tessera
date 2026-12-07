@@ -18,7 +18,7 @@ use crate::{
         remove_render_slot_read_dependencies, remove_state_read_dependencies,
         reset_focus_read_dependencies, reset_render_slot_read_dependencies,
         reset_state_read_dependencies, take_build_invalidations, with_build_dirty_instance_keys,
-        with_replay_scope,
+        with_replay_scope_in_session,
     },
     time::Instant,
 };
@@ -192,7 +192,7 @@ fn plan_dirty_replay(dirty_instance_keys: &Arc<HashSet<u64>>) -> ReplayPlan {
     TesseraRuntime::with(|runtime| {
         let component_tree = &runtime.component_tree;
         let mut all_live = true;
-        let mut roots = Vec::new();
+        let mut roots = Vec::with_capacity(dirty_instance_keys.len());
         for &key in dirty_instance_keys.iter() {
             let Some(id) = component_tree.call_id(key) else {
                 all_live = false;
@@ -359,6 +359,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         // Executed boundaries cannot replay again in this frame. Forward slot
         // dependencies may span more rounds than their nesting depth suggests;
         // only backwards writes need to be deferred to the next frame.
+        let mut last_normalized_context: Option<(usize, crate::context::ContextMap)> = None;
         loop {
             let ReplayPlan {
                 live: live_dirty_instance_keys,
@@ -379,8 +380,11 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             #[cfg(feature = "debug-dirty-overlay")]
             replay_roots_for_debug.extend(dirty_roots.iter().map(|&(key, _)| key));
 
+            let replay_session =
+                crate::RuntimeSession::current().expect("a runtime session must be active");
             with_build_dirty_instance_keys(live_dirty_instance_keys, || {
-                crate::session::with_runtime_globals(|globals| {
+                let globals = replay_session.runtime_globals();
+                {
                     let batches = globals.with_runtime(|runtime| {
                         runtime.component_tree.group_replay_roots(dirty_roots)
                     });
@@ -431,11 +435,24 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                     }),
                                 );
                             }
-                            with_replay_scope(
+                            with_replay_scope_in_session(
+                                &replay_session,
                                 replay_snapshot.instance_logic_id,
                                 replay_snapshot.group_path,
                                 replay_snapshot.instance_key_override,
-                                normalize_context_snapshot(&replay_snapshot.context),
+                                {
+                                    let ptr = replay_snapshot.context.ptr_addr();
+                                    if let Some((cached_ptr, cached_map)) = &last_normalized_context
+                                        && *cached_ptr == ptr
+                                    {
+                                        cached_map.clone()
+                                    } else {
+                                        let normalized =
+                                            normalize_context_snapshot(&replay_snapshot.context);
+                                        last_normalized_context = Some((ptr, normalized.clone()));
+                                        normalized
+                                    }
+                                },
                                 || replay_snapshot.replay.run(),
                             );
                         }
@@ -468,7 +485,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         stale_instance_logic_ids
                             .extend(replace_result.removed_instance_logic_ids.iter().copied());
                     }
-                });
+                }
             });
 
             TesseraRuntime::with_mut(|runtime| runtime.component_tree.finish_replay_round());

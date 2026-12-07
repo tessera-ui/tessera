@@ -144,23 +144,32 @@ impl Batch {
 
     fn run(self) {
         let actions: SmallVec<[&ModifierAction; 8]> = self.modifier.element.actions().collect();
-        let resources = crate::local_runtime_resource::<Resources>();
+        let mut resources: Option<Rc<Resources>> = None;
         for invocation in self.invocations {
+            let needs_resources = matches!(invocation.event, Event::Attach | Event::Detach);
+            if needs_resources && resources.is_none() {
+                resources = Some(crate::local_runtime_resource::<Resources>());
+            }
             if matches!(invocation.event, Event::Attach) {
-                resources.0.borrow_mut().live.insert(invocation.context.id);
+                resources
+                    .as_ref()
+                    .expect("resources loaded")
+                    .0
+                    .borrow_mut()
+                    .live
+                    .insert(invocation.context.id);
             }
             struct Detach<'a> {
-                resources: &'a Resources,
+                resources: Option<&'a Resources>,
                 id: ModifierNodeId,
-                remove: bool,
             }
             impl Drop for Detach<'_> {
                 fn drop(&mut self) {
-                    if !self.remove {
+                    let Some(resources) = self.resources else {
                         return;
-                    }
+                    };
                     let removed = {
-                        let mut store = self.resources.0.borrow_mut();
+                        let mut store = resources.0.borrow_mut();
                         store.live.remove(&self.id);
                         store.values.remove(&self.id)
                     };
@@ -168,9 +177,9 @@ impl Batch {
                 }
             }
             let _detach = Detach {
-                resources: &resources,
+                resources: matches!(invocation.event, Event::Detach)
+                    .then(|| resources.as_deref().expect("resources loaded")),
                 id: invocation.context.id,
-                remove: matches!(invocation.event, Event::Detach),
             };
             actions[invocation.index].lifecycle(invocation.event, invocation.context);
         }
@@ -244,6 +253,20 @@ impl AttachedModifierChain {
         }
     }
 
+    #[inline]
+    pub(crate) fn needs_update(
+        &self,
+        modifier: &Modifier,
+        draw: &crate::layout::DrawModifierHandle,
+    ) -> bool {
+        !self.order.is_empty()
+            || modifier
+                .element
+                .kinds()
+                .intersects(super::ActionKinds::NODE_LIFECYCLE)
+            || draw.has_node()
+    }
+
     pub(crate) fn update(
         &mut self,
         owner: u64,
@@ -267,18 +290,37 @@ impl AttachedModifierChain {
         self.session = crate::session::current_session_identity().unwrap_or(0);
         let before: SmallVec<[&ModifierAction; 8]> = self.current.element.actions().collect();
         let after: SmallVec<[&ModifierAction; 8]> = modifier.element.actions().collect();
+        if before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a.same_type(b)) {
+            let mut changed_invocations = SmallVec::<[Invocation; 4]>::new();
+            for (index, (&old_action, &new_action)) in before.iter().zip(&after).enumerate() {
+                let key = self.order[index];
+                self.slots[key].index = index;
+                if !modifier_action_eq(old_action, new_action) {
+                    changed_invocations.push(Invocation {
+                        index,
+                        context: self.context(key),
+                        event: Event::Update,
+                    });
+                }
+            }
+            drop(before);
+            drop(after);
+            self.current = modifier;
+            if !changed_invocations.is_empty() {
+                Batch {
+                    modifier: self.current.clone(),
+                    invocations: changed_invocations,
+                }
+                .enqueue();
+            }
+            return;
+        }
         let mut removed = Batch::new(self.current.clone());
         let mut changed = Batch::new(modifier.clone());
         let mut workspace = mem::take(&mut self.workspace);
-        let edits = if before.len() == after.len()
-            && before.iter().zip(&after).all(|(a, b)| a.same_type(b))
-        {
-            workspace.linear(before.len())
-        } else {
-            workspace.calculate(before.len(), after.len(), |a, b| {
-                before[a].same_type(after[b])
-            })
-        };
+        let edits = workspace.calculate(before.len(), after.len(), |a, b| {
+            before[a].same_type(after[b])
+        });
         let mut old_order = mem::replace(&mut self.order, mem::take(&mut self.spare_order));
         self.order.clear();
         let mut cursor = None;

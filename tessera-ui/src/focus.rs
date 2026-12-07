@@ -1456,10 +1456,24 @@ impl FocusOwner {
             return;
         }
         let mut order = FocusOrderPath::new();
-        for node_id in geometry_changed.union(structure_changed) {
-            let Some(&handle) = self.handles_by_component.get(node_id) else {
-                continue;
-            };
+        let small_handles =
+            self.handles_by_component.len() < geometry_changed.len() + structure_changed.len();
+        let mut handle_nodes = smallvec::SmallVec::<[(NodeId, FocusHandleId); 8]>::new();
+        if small_handles {
+            for (&node_id, &handle) in &self.handles_by_component {
+                if geometry_changed.contains(&node_id) || structure_changed.contains(&node_id) {
+                    handle_nodes.push((node_id, handle));
+                }
+            }
+        } else {
+            for &node_id in geometry_changed.union(structure_changed) {
+                if let Some(&handle) = self.handles_by_component.get(&node_id) {
+                    handle_nodes.push((node_id, handle));
+                }
+            }
+        }
+        for (node_id_val, handle) in handle_nodes {
+            let node_id = &node_id_val;
             let rect = metadatas.get(node_id).and_then(|metadata| {
                 let position = metadata.abs_position?;
                 let size = metadata.computed_data?;

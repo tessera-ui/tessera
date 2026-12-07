@@ -37,8 +37,9 @@ pub fn set_scale_factor(scale_factor: f64) {
 }
 
 /// Returns the active session density, or 1.0 outside a session.
+#[inline]
 pub fn scale_factor() -> f64 {
-    RuntimeSession::current().map_or(1.0, |session| session.density())
+    crate::session::current_density()
 }
 
 /// Density-independent layout units, converted using the active session's scale.

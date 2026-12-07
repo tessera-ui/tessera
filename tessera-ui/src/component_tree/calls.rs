@@ -14,7 +14,7 @@ new_key_type! {
 }
 
 type CallIds = SmallVec<[CallId; 2]>;
-pub(super) type CallOutput = SmallVec<[NodeId; 4]>;
+pub(super) type CallOutput = SmallVec<[NodeId; 16]>;
 const MAX_RECYCLED_CHILDREN_BUFFERS: usize = 64;
 const MAX_RECYCLED_CHILDREN_CAPACITY: usize = 4096;
 
@@ -328,36 +328,87 @@ impl ComponentTree {
         self.calls.id(key)
     }
 
-    pub(crate) fn group_replay_roots(&self, roots: Vec<(u64, CallId)>) -> Vec<Vec<(u64, CallId)>> {
+    pub(crate) fn group_replay_roots(
+        &self,
+        roots: Vec<(u64, CallId)>,
+    ) -> Vec<SmallVec<[(u64, CallId); 2]>> {
         if roots.is_empty() {
             return Vec::new();
         }
         if roots.len() == 1 {
-            return vec![roots];
+            return vec![SmallVec::from_iter(roots)];
         }
+        if roots.len() == 2 {
+            let r0 = roots[0];
+            let r1 = roots[1];
+            let h0 = self.calls.host(r0.1);
+            let h1 = self.calls.host(r1.1);
+            if h0 != h1 || h0.is_none() {
+                return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+            }
+            let host = h0.unwrap();
+            let mut o0 = CallOutput::new();
+            let mut o1 = CallOutput::new();
+            self.calls.output(r0.1, &mut o0);
+            self.calls.output(r1.1, &mut o1);
+            if o0.len() == 1
+                && o1.len() == 1
+                && self.tree[o0[0]].parent() == Some(host)
+                && self.tree[o1[0]].parent() == Some(host)
+            {
+                if o0[0].next_sibling(&self.tree) == Some(o1[0]) {
+                    let mut batch = SmallVec::new();
+                    batch.push(r0);
+                    batch.push(r1);
+                    return vec![batch];
+                }
+                if o1[0].next_sibling(&self.tree) == Some(o0[0]) {
+                    let mut batch = SmallVec::new();
+                    batch.push(r1);
+                    batch.push(r0);
+                    return vec![batch];
+                }
+            }
+            return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+        }
+        let mut batches = Vec::with_capacity(roots.len());
+        let mut host_entries: HashMap<NodeId, (usize, NodeId, (u64, CallId))> = HashMap::default();
+        let mut multi_hosts: SmallVec<[NodeId; 4]> = SmallVec::new();
         let mut by_node = HashMap::default();
-        let mut hosts = Vec::new();
-        let mut seen_hosts = rustc_hash::FxHashSet::default();
-        let mut batches = Vec::new();
         for root @ (_, id) in roots {
             let mut output = CallOutput::new();
             self.calls.output(id, &mut output);
             let Some(host) = self.calls.host(id) else {
-                batches.push(vec![root]);
+                batches.push(SmallVec::from_elem(root, 1));
                 continue;
             };
             // Batched replacement uses one direct child per call to bound the range.
             if output.len() != 1 || self.tree[output[0]].parent() != Some(host) {
-                batches.push(vec![root]);
+                batches.push(SmallVec::from_elem(root, 1));
                 continue;
             }
-            if seen_hosts.insert(host) {
-                hosts.push(host);
+            match host_entries.entry(host) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((1, output[0], root));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (count, first_node, first_root) = *entry.get();
+                    if count == 1 {
+                        multi_hosts.push(host);
+                        by_node.insert(first_node, first_root);
+                    }
+                    entry.get_mut().0 = count + 1;
+                    by_node.insert(output[0], root);
+                }
             }
-            by_node.insert(output[0], root);
         }
-        for host in hosts {
-            let mut adjacent = Vec::new();
+        for (_, (count, _, root)) in host_entries {
+            if count == 1 {
+                batches.push(SmallVec::from_elem(root, 1));
+            }
+        }
+        for host in multi_hosts {
+            let mut adjacent = SmallVec::new();
             for child in host.children(&self.tree) {
                 if let Some(root) = by_node.remove(&child) {
                     adjacent.push(root);
@@ -448,7 +499,7 @@ impl ComponentTree {
                 let record = &self.calls.records[id];
                 let output_paint_marked = if inherited_paint && record.parent == parent {
                     true
-                } else if record.node.is_none() {
+                } else if record.node.is_none() && self.has_emitted_draw_nodes {
                     self.mark_call_output_paint_dirty(id)
                 } else {
                     false
@@ -554,6 +605,7 @@ impl ComponentTree {
     where
         N: crate::modifier::DrawModifierNode + PartialEq,
     {
+        self.has_emitted_draw_nodes = true;
         let emitted = self
             .calls
             .active
@@ -673,7 +725,7 @@ impl ComponentTree {
             if self.replay_range.is_some() {
                 self.replay_insertions
                     .retained
-                    .insert(instance_key, instance_logic_id);
+                    .push((instance_key, instance_logic_id));
             }
         } else {
             self.attach_replayed_node(candidate, true);

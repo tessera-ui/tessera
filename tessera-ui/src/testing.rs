@@ -695,7 +695,8 @@ impl<'a> UiTest<'a> {
         }
 
         self.diagnostics = frame_diagnostics;
-        self.work = crate::work::finish();
+        let prev_work = std::mem::replace(&mut self.work, crate::work::finish());
+        crate::work::recycle(prev_work);
         self.work_totals.record(&self.work);
         self.frame_clock_diagnostics = crate::runtime::frame_clock_diagnostics();
         #[cfg(not(target_family = "wasm"))]
