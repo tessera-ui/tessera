@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 use crate::{
     NodeId, PxRect,
     clipboard::{self, ClipboardInput, ClipboardResponse, QueuedClipboardAction},
-    cursor::{CursorEventContent, MOUSE_POINTER_ID, PointerChange},
+    cursor::{CursorEventContent, MOUSE_POINTER_ID, PointerChange, PressKeyEventType},
     focus::{
         FocusDirection, FocusHandleId, FocusOwner, PendingFocusCallbackInvocation, bind_focus_owner,
     },
@@ -538,7 +538,7 @@ pub struct ComponentTree {
     previous_structure_change_counts: [usize; 2],
     removed_focus_owners: HashSet<u64>,
     active_pointer_paths: HashMap<u64, Vec<u64>>,
-    active_pointer_positions: HashMap<u64, Option<PxPosition>>,
+    active_pointers: HashMap<u64, ActivePointer>,
     pointer_work: (u64, HashSet<u64>),
     focus_owner: FocusOwner,
     pending_focused_input: VecDeque<QueuedFocusedInput>,
@@ -555,6 +555,12 @@ pub struct ComponentTree {
     popups: HashSet<NodeId>,
     popup_sequence: u64,
     popup_layers: PopupLayers,
+}
+
+#[derive(Clone, Copy)]
+struct ActivePointer {
+    position: Option<PxPosition>,
+    button: PressKeyEventType,
 }
 
 /// Popup roots of the current frame in stacking order.
@@ -752,7 +758,7 @@ impl ComponentTree {
             previous_structure_change_counts: [0; 2],
             removed_focus_owners: HashSet::default(),
             active_pointer_paths: HashMap::default(),
-            active_pointer_positions: HashMap::default(),
+            active_pointers: HashMap::default(),
             pointer_work: (0, HashSet::default()),
             focus_owner: FocusOwner::new(),
             pending_focused_input: VecDeque::new(),
@@ -815,11 +821,39 @@ impl ComponentTree {
     pub fn reset(&mut self) {
         self.clear();
         self.active_pointer_paths.clear();
-        self.active_pointer_positions.clear();
+        self.active_pointers.clear();
         self.pointer_work.1.clear();
         self.focus_owner.reset();
         self.pending_focused_input.clear();
         clipboard::clear_requests();
+    }
+
+    pub(crate) fn suspend_window_input(&mut self) {
+        // Retained gesture handlers must see cancellation before the window and
+        // its queued input are discarded. A release could activate a control.
+        if let Some(root) = self.tree.get_node_id_at(NonZero::new(1).unwrap()) {
+            let now = Instant::now();
+            let mut cancellations = self
+                .active_pointers
+                .iter()
+                .map(|(&id, pointer)| {
+                    PointerChange::new(
+                        now,
+                        id,
+                        CursorEventContent::Cancelled(pointer.button),
+                        crate::cursor::GestureState::Dragged,
+                    )
+                    .with_position(pointer.position)
+                })
+                .collect::<Vec<_>>();
+            self.dispatch_pointer_input(root, &mut cancellations, &mut None, Default::default());
+        }
+        self.active_pointer_paths.clear();
+        self.active_pointers.clear();
+        self.pending_focused_input.clear();
+        self.focus_owner.set_owner_focused(false);
+        clipboard::clear_requests();
+        self.stop_accessibility_updates();
     }
 
     pub(crate) fn begin_frame_diagnostics(&mut self) {
@@ -1819,7 +1853,7 @@ impl ComponentTree {
                 })
             })
         });
-        self.active_pointer_positions
+        self.active_pointers
             .retain(|pointer, _| self.active_pointer_paths.contains_key(pointer));
         let dirty = crate::runtime::take_pointer_dirty_nodes();
         let mut selected: HashSet<_> = dirty
@@ -1958,13 +1992,19 @@ impl ComponentTree {
             &mut self.active_pointer_paths,
         );
         for change in pointer_changes.iter() {
-            if self.active_pointer_paths.contains_key(&change.pointer_id) {
-                self.active_pointer_positions.insert(
-                    change.pointer_id,
-                    change.resolved_position(*cursor_position),
+            let id = change.pointer_id;
+            if !self.active_pointer_paths.contains_key(&id) {
+                self.active_pointers.remove(&id);
+            } else if let CursorEventContent::Pressed(button) = change.content {
+                self.active_pointers.insert(
+                    id,
+                    ActivePointer {
+                        position: change.resolved_position(*cursor_position),
+                        button,
+                    },
                 );
-            } else {
-                self.active_pointer_positions.remove(&change.pointer_id);
+            } else if let Some(pointer) = self.active_pointers.get_mut(&id) {
+                pointer.position = change.resolved_position(*cursor_position);
             }
         }
 
@@ -1980,7 +2020,7 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
                 modal: self.popup_layers.modal,
                 popups: &self.popup_layers.ordered,
@@ -2002,7 +2042,7 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
                     modal: self.popup_layers.modal,
                     popups: &self.popup_layers.ordered,
@@ -2030,7 +2070,7 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
                 modal: self.popup_layers.modal,
                 popups: &self.popup_layers.ordered,
@@ -2052,7 +2092,7 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
                     modal: self.popup_layers.modal,
                     popups: &self.popup_layers.ordered,
@@ -2080,7 +2120,7 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
                 modal: self.popup_layers.modal,
                 popups: &self.popup_layers.ordered,
@@ -2102,7 +2142,7 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
                     modal: self.popup_layers.modal,
                     popups: &self.popup_layers.ordered,
@@ -3399,7 +3439,7 @@ struct PointerInputDispatchContext<'a> {
     pointer_change_paths: &'a [Vec<u64>],
     nodes: &'a HashMap<indextree::NodeId, Rc<PointerNodePlan>>,
     active_pointer_paths: &'a HashMap<u64, Vec<u64>>,
-    active_pointer_positions: &'a HashMap<u64, Option<PxPosition>>,
+    active_pointers: &'a HashMap<u64, ActivePointer>,
     modifiers: winit::keyboard::ModifiersState,
     modal: Option<indextree::NodeId>,
     popups: &'a [indextree::NodeId],
@@ -3560,9 +3600,9 @@ fn run_pointer_input_for_node<F>(
                     return None;
                 }
                 dispatch_ctx
-                    .active_pointer_positions
+                    .active_pointers
                     .get(&pointer_id)
-                    .map(|position| (pointer_id, *position))
+                    .map(|pointer| (pointer_id, pointer.position))
             })
             .min_by_key(|(pointer_id, _)| *pointer_id)
             .map(|(_, position)| position)
@@ -6120,22 +6160,86 @@ mod tests {
     }
 
     #[test]
+    fn surface_suspend_cancels_the_captured_pointer_without_releasing_it() {
+        use crate::cursor::GestureState;
+
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut target = node("target", 1, 1);
+        let events = Arc::clone(&log);
+        target
+            .interaction_mut()
+            .pointer_handlers
+            .push(Box::new(move |input| {
+                events.lock().unwrap().extend(
+                    input
+                        .pointer_changes
+                        .iter()
+                        .map(|change| (change.content.clone(), change.gesture_state)),
+                );
+            }));
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(target);
+        tree.pop_node();
+        let metadata = tree.metadatas.get_mut(&root).unwrap();
+        metadata.base_abs_position = Some(PxPosition::ZERO);
+        metadata.abs_position = Some(PxPosition::ZERO);
+        metadata.computed_data = Some(ComputedData {
+            width: Px(100),
+            height: Px(100),
+        });
+        let button = PressKeyEventType::Right;
+        let position = PxPosition::new(Px(20), Px(20));
+        let mut press = [PointerChange::new(
+            Instant::now(),
+            MOUSE_POINTER_ID,
+            CursorEventContent::Pressed(button),
+            GestureState::TapCandidate,
+        )
+        .with_position(position)];
+        tree.dispatch_pointer_input(root, &mut press, &mut Some(position), Default::default());
+
+        tree.suspend_window_input();
+        tree.suspend_window_input();
+
+        assert!(matches!(
+            log.lock().unwrap().as_slice(),
+            [
+                (
+                    CursorEventContent::Pressed(PressKeyEventType::Right),
+                    GestureState::TapCandidate
+                ),
+                (
+                    CursorEventContent::Cancelled(PressKeyEventType::Right),
+                    GestureState::Dragged
+                ),
+            ]
+        ));
+    }
+
+    #[test]
     fn recomposition_preserves_pointer_capture_but_runtime_reset_discards_it() {
         let _runtime_session = crate::RuntimeSession::new();
         let _runtime_scope = _runtime_session.enter();
         let mut tree = ComponentTree::new();
         tree.active_pointer_paths.insert(7, vec![1, 2]);
-        tree.active_pointer_positions
-            .insert(7, Some(PxPosition::ZERO));
+        tree.active_pointers.insert(
+            7,
+            ActivePointer {
+                position: Some(PxPosition::ZERO),
+                button: PressKeyEventType::Left,
+            },
+        );
         tree.clear();
         assert_eq!(tree.active_pointer_paths.get(&7), Some(&vec![1, 2]));
         assert_eq!(
-            tree.active_pointer_positions.get(&7),
-            Some(&Some(PxPosition::ZERO))
+            tree.active_pointers.get(&7).map(|pointer| pointer.position),
+            Some(Some(PxPosition::ZERO))
         );
         tree.reset();
         assert!(tree.active_pointer_paths.is_empty());
-        assert!(tree.active_pointer_positions.is_empty());
+        assert!(tree.active_pointers.is_empty());
     }
 
     fn focus_targets(attach: bool) -> (ComponentTree, Vec<(NodeId, FocusHandleId)>) {
