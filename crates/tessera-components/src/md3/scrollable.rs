@@ -1078,6 +1078,7 @@ struct ScrollableViewportPointerModifierNode {
     scrollbar_state_v: ScrollBarController,
     scrollbar_state_h: ScrollBarController,
     pointer: std::cell::Cell<Option<tessera_ui::PointerId>>,
+    inertia_active: std::cell::Cell<bool>,
     nested_scroll_connection: Option<NestedScrollConnection>,
 }
 
@@ -1118,6 +1119,7 @@ fn apply_scrollable_viewport_input_modifier(args: ScrollableViewportInputArgs) -
         scrollbar_state_v,
         scrollbar_state_h,
         pointer: std::cell::Cell::new(None),
+        inertia_active: std::cell::Cell::new(false),
         nested_scroll_connection,
     });
     let lifecycle = input.clone();
@@ -1130,6 +1132,9 @@ fn apply_scrollable_viewport_input_modifier(args: ScrollableViewportInputArgs) -
                     .await;
                 if event.is_cancelled() {
                     return;
+                }
+                if event.changes.is_empty() && !input.inertia_active.get() {
+                    continue;
                 }
                 let mut changes: Vec<_> = event
                     .changes
@@ -1241,6 +1246,7 @@ impl ScrollableViewportPointerModifierNode {
             * SCROLL_INERTIA_MIN_VELOCITY_DP;
         let active =
             inertia.velocity_x.abs() >= stop_speed || inertia.velocity_y.abs() >= stop_speed;
+        self.inertia_active.set(active);
         self.controller.with_mut(|controller| {
             if active {
                 controller.active_inertia = Some(inertia);
@@ -1261,6 +1267,9 @@ impl ScrollableViewportPointerModifierNode {
         transform: tessera_ui::LocalToWindow,
     ) {
         if pass != tessera_ui::PointerEventPass::Main {
+            return;
+        }
+        if changes.is_empty() && !self.inertia_active.get() {
             return;
         }
         // Inertia advances with the latest pointer sample or, between samples,
@@ -1293,6 +1302,7 @@ impl ScrollableViewportPointerModifierNode {
                 );
             if pressed {
                 self.pointer.set(Some(changes[0].pointer_id));
+                self.inertia_active.set(false);
                 self.controller.with_mut(|c| {
                     c.cancel_inertia();
                     c.target_position_f32 = c.child_position_f32;
@@ -1383,6 +1393,7 @@ impl ScrollableViewportPointerModifierNode {
             });
             if cancelled {
                 self.pointer.set(None);
+                self.inertia_active.set(false);
                 self.controller.with_mut(|c| {
                     c.velocity_tracker = None;
                     c.cancel_inertia();
@@ -1413,12 +1424,12 @@ impl ScrollableViewportPointerModifierNode {
                     .as_ref()
                     .map(|connection| connection.pre_fling(available_velocity))
                     .unwrap_or(ScrollVelocity::ZERO);
-                self.controller.with_mut(|c| {
-                    c.start_inertia(release_timestamp, available_velocity - consumed_velocity)
+                let inertia_started = self.controller.with_mut(|c| {
+                    c.start_inertia(release_timestamp, available_velocity - consumed_velocity);
+                    c.active_inertia.is_some()
                 });
-                if self.controller.with(|c| c.active_inertia.is_none())
-                    && let Some(connection) = &connection
-                {
+                self.inertia_active.set(inertia_started);
+                if !inertia_started && let Some(connection) = &connection {
                     connection.post_fling(ScrollVelocity::ZERO);
                 }
             }
