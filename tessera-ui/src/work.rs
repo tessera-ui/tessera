@@ -199,11 +199,7 @@ pub(crate) use collector::{begin, finish, record, record_policy};
     all(feature = "headless", not(target_family = "wasm"))
 ))]
 pub use collector::WorkExecution;
-#[cfg(any(
-    test,
-    feature = "testing",
-    all(feature = "headless", not(target_family = "wasm"))
-))]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) use collector::recycle;
 
 #[cfg(not(any(
