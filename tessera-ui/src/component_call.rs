@@ -17,8 +17,8 @@ use crate::{
     execution_context::{OrderFrame, with_execution_context_mut},
     prop::{PendingProps, Prop},
     runtime::{
-        GroupPath, TesseraRuntime, ensure_build_phase_at, reserve_component_identity_in,
-        with_replay_scope,
+        GroupPath, ensure_build_phase_at, reserve_component_identity_in,
+        with_replay_scope_in_session,
     },
     session::with_runtime_globals,
 };
@@ -36,15 +36,21 @@ struct PendingCall {
 }
 
 impl PendingCall {
-    fn execute(self) {
+    fn execute(self, session: &RuntimeSession) {
         let PendingConfiguration { props, updates } = self.configuration;
-        (props.execute)(self.declaration, updates, props.index);
+        (props.execute)(
+            session,
+            self.declaration,
+            updates,
+            props.slab_index,
+            props.index,
+        );
     }
 
     fn discard(self) {
         let PendingConfiguration { props, updates } = self.configuration;
         drop(updates);
-        (props.discard)(props.index);
+        (props.discard)(props.slab_index, props.index);
     }
 }
 
@@ -70,18 +76,38 @@ struct PendingConfiguration {
 /// Declared props stored in the per-type slab until execution.
 #[derive(Clone, Copy)]
 struct PropsSlot {
+    slab_index: u32,
     index: u32,
-    execute: fn(PendingDeclaration, PropUpdates, u32),
-    discard: fn(u32),
+    execute: fn(&RuntimeSession, PendingDeclaration, PropUpdates, u32, u32),
+    discard: fn(u32, u32),
 }
 
-fn execute_pending<P: Prop>(declaration: PendingDeclaration, updates: PropUpdates, index: u32) {
-    let props = with_pending_calls(|calls| calls.borrow_mut().props.slab::<P>().take(index));
-    execute_call(declaration, updates, &mut Some(props));
+fn execute_pending<P: Prop>(
+    session: &RuntimeSession,
+    declaration: PendingDeclaration,
+    updates: PropUpdates,
+    slab_index: u32,
+    index: u32,
+) {
+    let props = session
+        .runtime_globals()
+        .component_calls
+        .pending
+        .borrow_mut()
+        .props
+        .slab_at::<P>(slab_index)
+        .take(index);
+    execute_call(session, declaration, updates, &mut Some(props));
 }
 
-fn discard_pending<P: Prop>(index: u32) {
-    let props = with_pending_calls(|calls| calls.borrow_mut().props.slab::<P>().take(index));
+fn discard_pending<P: Prop>(slab_index: u32, index: u32) {
+    let props = with_pending_calls(|calls| {
+        calls
+            .borrow_mut()
+            .props
+            .slab_at::<P>(slab_index)
+            .take(index)
+    });
     drop(props);
 }
 
@@ -131,24 +157,45 @@ impl<P> PropSlab<P> {
 /// Pending props are stored by value so a declaration that is skipped as
 /// unchanged never allocates.
 #[derive(Default)]
-struct PropSlabs(FxHashMap<TypeId, Box<dyn Any>>);
+struct PropSlabs {
+    slabs: Vec<Box<dyn Any>>,
+    indices: FxHashMap<TypeId, u32>,
+    last: Option<(TypeId, u32)>,
+}
 
 impl PropSlabs {
-    fn slab<P: Prop>(&mut self) -> &mut PropSlab<P> {
-        fn create<P: 'static>() -> Box<dyn Any> {
-            Box::new(PropSlab::<P> {
-                values: Vec::new(),
-                free: Vec::new(),
-            })
-        }
-        self.erased(TypeId::of::<P>(), create::<P>)
-            .downcast_mut()
-            .expect("prop slab type")
+    fn insert<P: Prop>(&mut self, props: P) -> (u32, u32) {
+        let type_id = TypeId::of::<P>();
+        let slab_index = if let Some((last_type, last_index)) = self.last
+            && last_type == type_id
+        {
+            last_index
+        } else {
+            self.resolve_slab_index::<P>(type_id)
+        };
+        let index = self.slab_at::<P>(slab_index).insert(props);
+        (slab_index, index)
     }
 
     #[inline(never)]
-    fn erased(&mut self, type_id: TypeId, create: fn() -> Box<dyn Any>) -> &mut dyn Any {
-        self.0.entry(type_id).or_insert_with(create).as_mut()
+    fn resolve_slab_index<P: 'static>(&mut self, type_id: TypeId) -> u32 {
+        let slab_index = *self.indices.entry(type_id).or_insert_with(|| {
+            let index = u32::try_from(self.slabs.len()).expect("prop slab type space exhausted");
+            self.slabs.push(Box::new(PropSlab::<P> {
+                values: Vec::new(),
+                free: Vec::new(),
+            }));
+            index
+        });
+        self.last = Some((type_id, slab_index));
+        slab_index
+    }
+
+    #[inline]
+    fn slab_at<P: Prop>(&mut self, slab_index: u32) -> &mut PropSlab<P> {
+        self.slabs[slab_index as usize]
+            .downcast_mut()
+            .expect("prop slab type")
     }
 }
 
@@ -306,7 +353,11 @@ impl<P: Prop> ComponentCall<P> {
             drop(previous);
             return;
         }
-        let previous = update(props.slab::<P>().get_mut(configuration.props.index));
+        let previous = update(
+            props
+                .slab_at::<P>(configuration.props.slab_index)
+                .get_mut(configuration.props.index),
+        );
         drop(pending);
         drop(previous);
     }
@@ -360,7 +411,7 @@ impl<P: Prop> ComponentCall<P> {
             let (id, call) =
                 take_next_call(calls).expect("render-slot call must belong to the active fragment");
             if let Some(call) = call {
-                call.execute();
+                call.execute(&session);
             }
             if id == self.id {
                 break;
@@ -427,7 +478,9 @@ impl<'a, P: Prop> ConfigurationGuard<'a, P> {
         let configuration = pending_entry(entries, id)
             .and_then(|entry| entry.configuration.take())
             .unwrap_or_else(|| panic!("component call {} is no longer Pending", id.serial));
-        let props = props.slab::<P>().lend(configuration.props.index);
+        let props = props
+            .slab_at::<P>(configuration.props.slab_index)
+            .lend(configuration.props.index);
         Self {
             calls,
             id,
@@ -448,15 +501,16 @@ impl<P: Prop> Drop for ConfigurationGuard<'_, P> {
             ..
         } = &mut *pending;
         let configuration = self.configuration.take().expect("active configuration");
+        let slab_index = configuration.props.slab_index;
         let index = configuration.props.index;
         if let Some(entry) = pending_entry(entries, self.id) {
             entry.configuration = Some(configuration);
             props
-                .slab::<P>()
+                .slab_at::<P>(slab_index)
                 .restore(index, self.props.take().expect("active configuration"));
         } else if *epoch == self.epoch {
             // The call was committed or abandoned while detached.
-            props.slab::<P>().release(index);
+            props.slab_at::<P>(slab_index).release(index);
         }
         drop(pending);
     }
@@ -476,10 +530,15 @@ pub fn register_component_call<P: Prop>(
         .component_calls
         .pending
         .borrow_mut();
-    let index = pending.props.slab::<P>().insert(props);
+    assert!(
+        !pending.scopes.is_empty(),
+        "component declarations require an active build fragment"
+    );
+    let (slab_index, index) = pending.props.insert(props);
     let id = pending.push(
         declaration,
         PropsSlot {
+            slab_index,
             index,
             execute: execute_pending::<P>,
             discard: discard_pending::<P>,
@@ -501,10 +560,7 @@ fn declare_call(
     let mut context = session.execution_context().borrow_mut();
     ensure_build_phase_at(context.phase_stack.last().copied());
     let globals = session.runtime_globals();
-    assert!(
-        !globals.component_calls.pending.borrow().scopes.is_empty(),
-        "component declarations require an active build fragment"
-    );
+
     let identity = reserve_component_identity_in(&mut context, component_type_id);
     let parent = globals.with_runtime(|runtime| runtime.component_tree.current_build_node_id());
     PendingDeclaration {
@@ -579,13 +635,13 @@ fn begin_pending_scope() -> ScopeGuard {
 }
 
 pub(crate) fn commit_pending() {
-    with_pending_calls(|calls| {
-        while let Some((_, call)) = take_next_call(calls) {
-            if let Some(call) = call {
-                call.execute();
-            }
+    let session = RuntimeSession::current().expect("a runtime session must be active");
+    let calls = &session.runtime_globals().component_calls.pending;
+    while let Some((_, call)) = take_next_call(calls) {
+        if let Some(call) = call {
+            call.execute(&session);
         }
-    });
+    }
 }
 
 fn take_next_call(calls: &RefCell<PendingCalls>) -> Option<(PendingToken, Option<PendingCall>)> {
@@ -598,18 +654,33 @@ fn take_next_call(calls: &RefCell<PendingCalls>) -> Option<(PendingToken, Option
     Some((id, calls.remove(id)))
 }
 
-struct ParentGuard {
+struct ParentQueueGuard<'a> {
+    session: &'a RuntimeSession,
     queue: Option<Vec<NodeId>>,
+}
+
+impl Drop for ParentQueueGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            self.session
+                .runtime_globals()
+                .with_runtime_mut(|runtime| runtime.component_tree.restore_build_queue(queue));
+        }
+    }
+}
+
+struct NodeStackGuard<'a> {
+    session: &'a RuntimeSession,
     node_stack: Option<Vec<NodeId>>,
 }
 
-impl Drop for ParentGuard {
+impl Drop for NodeStackGuard<'_> {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue.take() {
-            TesseraRuntime::with_mut(|runtime| runtime.component_tree.restore_build_queue(queue));
-        }
         if let Some(node_stack) = self.node_stack.take() {
-            with_execution_context_mut(|context| context.node_context_stack = node_stack);
+            self.session
+                .execution_context()
+                .borrow_mut()
+                .node_context_stack = node_stack;
         }
     }
 }
@@ -632,6 +703,7 @@ impl Drop for PropScopeGuard {
 }
 
 fn execute_call(
+    session: &RuntimeSession,
     declaration: PendingDeclaration,
     updates: PropUpdates,
     props: &mut dyn PendingProps,
@@ -649,23 +721,28 @@ fn execute_call(
         key_override,
         context,
     } = declaration;
-    let _parent_guard = ParentGuard {
-        queue: TesseraRuntime::with_mut(|runtime| {
-            runtime.component_tree.replace_build_parent(parent)
-        }),
-        node_stack: with_execution_context_mut(|context| {
-            if context.node_context_stack.last().copied() == execution_parent {
-                None
-            } else {
-                Some(std::mem::replace(
-                    &mut context.node_context_stack,
-                    execution_parent.into_iter().collect(),
-                ))
-            }
-        }),
+    let _parent_queue_guard = ParentQueueGuard {
+        session,
+        queue: session
+            .runtime_globals()
+            .with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent)),
     };
     // Pending declarations execute before this build can recycle context slots.
     if !updates.is_empty() {
+        let _node_stack_guard = NodeStackGuard {
+            session,
+            node_stack: {
+                let mut exec_ctx = session.execution_context().borrow_mut();
+                if exec_ctx.node_context_stack.last().copied() == execution_parent {
+                    None
+                } else {
+                    Some(std::mem::replace(
+                        &mut exec_ctx.node_context_stack,
+                        execution_parent.into_iter().collect(),
+                    ))
+                }
+            },
+        };
         with_context_map(context.clone(), || {
             for (property, occurrence, mut update) in updates {
                 let mut hasher = FxHasher::default();
@@ -689,12 +766,64 @@ fn execute_call(
                 update(props.as_any_mut());
             }
         });
+        with_replay_scope_in_session(session, identity, group_path, key_override, context, || {
+            #[cfg(feature = "profiling")]
+            let _callsite = crate::profiler::enter_component_callsite(callsite);
+            props.run();
+        });
+        return;
     }
-    with_replay_scope(identity, group_path, key_override, context, || {
-        #[cfg(feature = "profiling")]
-        let _callsite = crate::profiler::enter_component_callsite(callsite);
-        props.run();
-    });
+    struct FastReplayScopeGuard<'a> {
+        session: &'a RuntimeSession,
+        node_stack: Option<Vec<NodeId>>,
+        group_path: GroupPath,
+        key_override: Option<u64>,
+        logic_id_override: Option<u64>,
+        context_map: Option<ContextMap>,
+    }
+    impl Drop for FastReplayScopeGuard<'_> {
+        fn drop(&mut self) {
+            let mut exec_ctx = self.session.execution_context().borrow_mut();
+            if let Some(node_stack) = self.node_stack.take() {
+                exec_ctx.node_context_stack = node_stack;
+            }
+            exec_ctx.group_path = self.group_path;
+            exec_ctx.instance_key_override = self.key_override;
+            exec_ctx.next_node_instance_logic_id_override = self.logic_id_override;
+            if let Some(previous_map) = self.context_map.take() {
+                exec_ctx.context_map = previous_map;
+            }
+        }
+    }
+    let _scope_guard = {
+        let mut exec_ctx = session.execution_context().borrow_mut();
+        let node_stack = if exec_ctx.node_context_stack.last().copied() == execution_parent {
+            None
+        } else {
+            Some(std::mem::replace(
+                &mut exec_ctx.node_context_stack,
+                execution_parent.into_iter().collect(),
+            ))
+        };
+        let previous_map = if exec_ctx.context_map.ptr_eq(&context) {
+            None
+        } else {
+            Some(std::mem::replace(&mut exec_ctx.context_map, context))
+        };
+        FastReplayScopeGuard {
+            session,
+            node_stack,
+            group_path: std::mem::replace(&mut exec_ctx.group_path, group_path),
+            key_override: std::mem::replace(&mut exec_ctx.instance_key_override, key_override),
+            logic_id_override: exec_ctx
+                .next_node_instance_logic_id_override
+                .replace(identity),
+            context_map: previous_map,
+        }
+    };
+    #[cfg(feature = "profiling")]
+    let _callsite = crate::profiler::enter_component_callsite(callsite);
+    props.run();
 }
 
 pub(crate) fn reset_pending_calls() {

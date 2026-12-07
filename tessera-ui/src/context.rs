@@ -68,6 +68,11 @@ impl ContextMap {
             _ => false,
         }
     }
+
+    #[inline]
+    pub(crate) fn ptr_addr(&self) -> usize {
+        self.0.as_ref().map_or(0, |rc| Rc::as_ptr(rc) as usize)
+    }
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy, Debug)]

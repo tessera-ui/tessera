@@ -1172,8 +1172,11 @@ impl ComponentTree {
             self.tree[parent].get_mut().layout_children_dirty = true;
         }
         let metadata = self.metadatas.get_mut(&id);
+        let had_accessibility = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.accessibility.is_some());
         previous.defer_consumer_change =
-            candidate.keeps_link && metadata.is_none() && !had_consumers;
+            candidate.keeps_link && !had_consumers && !had_accessibility;
         if let Some(metadata) = metadata {
             metadata.begin_accessibility_rebuild();
         }
@@ -1212,16 +1215,31 @@ impl ComponentTree {
         if draw_changed && role == NodeRole::Layout {
             self.metadatas.mark_paint_dirty(id);
         }
-        let metadata = self.metadatas.get_mut(&id);
+        let mut metadata = self.metadatas.get_mut(&id);
+        let has_accessibility = if let Some(metadata) = metadata.as_deref_mut() {
+            metadata.finish_accessibility_rebuild();
+            metadata.accessibility.is_some()
+        } else {
+            false
+        };
         if previous.defer_consumer_change
-            && (metadata.is_some() || had_consumers || previous.fn_name != fn_name)
+            && (draw_changed
+                || input_changed
+                || changes.measure
+                || changes.placement
+                || changes.transform
+                || changes.parent_data
+                || had_consumers
+                || has_accessibility
+                || !previous.same_parent
+                || previous.fn_name != fn_name
+                || previous.children_scale != children_scale)
         {
             self.changed_frame_nodes.insert(id);
         }
         let Some(metadata) = metadata else {
             return;
         };
-        metadata.finish_accessibility_rebuild();
         metadata.geometry_initialized &= !input_changed;
         if input_changed || !previous.same_parent || previous.children_scale != children_scale {
             self.metadatas.mark_geometry_dirty(id);
@@ -1901,7 +1919,9 @@ impl ComponentTree {
                 &mut window_requests,
             );
         }
-        if last_position != Some(final_position) {
+        if last_position != Some(final_position)
+            && !(plan.preorder.is_empty() && self.active_pointer_paths.is_empty())
+        {
             self.dispatch_pointer_sample(
                 root_node,
                 &mut [],
@@ -4162,8 +4182,13 @@ fn record_layout_commands(
         }
     }
 
-    let pending = std::mem::take(&mut metadatas.paint_dirty_nodes);
-    for node_id in pending {
+    let mut pending = std::mem::take(&mut metadatas.paint_dirty_nodes);
+    if pending.is_empty() {
+        metadatas.paint_dirty_nodes = pending;
+        return;
+    }
+    let _phase = push_phase(RuntimePhase::Paint);
+    for node_id in pending.drain() {
         let Some(node) = tree.get(node_id).filter(|node| !node.is_removed()) else {
             continue;
         };
@@ -4177,7 +4202,6 @@ fn record_layout_commands(
         if !visible {
             continue;
         }
-        let _phase = push_phase(RuntimePhase::Paint);
         let _instance = push_current_component_instance_key(node.get().instance_key);
         crate::runtime::clear_phase_state_reads(
             node.get().instance_key,
@@ -4212,7 +4236,7 @@ fn record_layout_commands(
         let node_ref = node.get();
         let mut bounds = Some(input.draw_bounds);
         let mut layer_index = 0;
-        let mut draw_nodes = Vec::new();
+        let mut draw_nodes = SmallVec::<[_; 4]>::new();
         let layers = input.draw_layers();
         for action in node_ref.modifier.ordered_actions() {
             match action {
@@ -4251,6 +4275,9 @@ fn record_layout_commands(
         if previous_visual != next_visual {
             metadatas.mark_geometry_dirty(node_id);
         }
+    }
+    if pending.capacity() <= 512 {
+        metadatas.paint_dirty_nodes = pending;
     }
 }
 
