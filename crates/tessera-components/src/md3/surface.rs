@@ -1309,40 +1309,49 @@ pub fn surface(
             propagate_min_constraints,
         })
         .modifier(modifier)
-        .child(move || {
-            let render_child = || {
+        .child(move || match (provide_elevation, provide_color) {
+            (false, false) => {
                 if let Some(child) = child.as_ref() {
                     child.render();
                 }
-            };
-            match (provide_elevation, provide_color) {
-                (false, false) => render_child(),
-                (true, false) => provide_context(
-                    AbsoluteTonalElevation {
-                        current: absolute_tonal_elevation,
-                    },
-                    render_child,
-                ),
-                (false, true) => provide_context(
-                    ContentColor {
-                        current: resolved_content_color,
-                    },
-                    render_child,
-                ),
-                (true, true) => provide_context(
-                    AbsoluteTonalElevation {
-                        current: absolute_tonal_elevation,
-                    },
-                    || {
-                        provide_context(
-                            ContentColor {
-                                current: resolved_content_color,
-                            },
-                            render_child,
-                        );
-                    },
-                ),
             }
+            (true, false) => provide_context(
+                AbsoluteTonalElevation {
+                    current: absolute_tonal_elevation,
+                },
+                || {
+                    if let Some(child) = child.as_ref() {
+                        child.render();
+                    }
+                },
+            ),
+            (false, true) => provide_context(
+                ContentColor {
+                    current: resolved_content_color,
+                },
+                || {
+                    if let Some(child) = child.as_ref() {
+                        child.render();
+                    }
+                },
+            ),
+            (true, true) => provide_context(
+                AbsoluteTonalElevation {
+                    current: absolute_tonal_elevation,
+                },
+                || {
+                    provide_context(
+                        ContentColor {
+                            current: resolved_content_color,
+                        },
+                        || {
+                            if let Some(child) = child.as_ref() {
+                                child.render();
+                            }
+                        },
+                    );
+                },
+            ),
         });
         return;
     }
