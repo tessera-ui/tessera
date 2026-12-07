@@ -114,12 +114,12 @@ impl RenderFragment {
 
     /// Adds a draw command.
     pub fn push_draw_command<C: DrawCommand + 'static>(&mut self, command: C) -> u32 {
-        self.push_op(Command::Draw(Box::new(command)), TypeId::of::<C>())
+        self.push_op(Command::Draw(Arc::new(command)), TypeId::of::<C>())
     }
 
     /// Adds a compute command.
     pub fn push_compute_command<C: ComputeCommand + 'static>(&mut self, command: C) -> u32 {
-        self.push_op(Command::Compute(Box::new(command)), TypeId::of::<C>())
+        self.push_op(Command::Compute(Arc::new(command)), TypeId::of::<C>())
     }
 
     #[cfg(any(
@@ -792,7 +792,9 @@ impl RenderGraphBuilder {
             if opacity != 1.0
                 && let Command::Draw(ref mut command) = command
             {
-                command.apply_opacity(opacity);
+                let mut cloned = dyn_clone::clone_box(command.as_ref());
+                cloned.apply_opacity(opacity);
+                *command = Arc::from(cloned);
             }
             let mapping = geometry
                 .local_to_window
@@ -1414,7 +1416,7 @@ mod tests {
 
     fn draw_op(id: u32, sequence: usize, x: i32, y: i32, w: i32, h: i32) -> RenderGraphOp {
         RenderGraphOp {
-            command: Command::Draw(Box::new(ProbeDraw { id, sample: None })),
+            command: Command::Draw(Arc::new(ProbeDraw { id, sample: None })),
             type_id: TypeId::of::<ProbeDraw>(),
             geometry: DrawGeometry::from_position_size(
                 PxPosition::new(Px::new(x), Px::new(y)),
@@ -1436,7 +1438,10 @@ mod tests {
     ) -> RenderGraphOp {
         let mut op = draw_op(id, sequence, x, y, w, h);
         if let Command::Draw(command) = &mut op.command {
-            let probe = command.downcast_mut::<ProbeDraw>().expect("probe draw");
+            let probe = Arc::get_mut(command)
+                .expect("unique command")
+                .downcast_mut::<ProbeDraw>()
+                .expect("probe draw");
             probe.sample = Some(SampleRegion::PaddedLocal(PaddingRect::uniform(Px::new(
                 pad,
             ))));

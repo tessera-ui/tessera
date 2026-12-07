@@ -298,14 +298,14 @@ mod tests {
             depth_or_array_layers: 1,
         };
         let ops = vec![
-            op(Command::Draw(Box::new(ProbeDraw(true))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 0, 0),
             op(
                 Command::ClipPush(PxRect::new(Px(0), Px(0), Px(100), Px(100))),
                 1,
                 0,
             ),
             op(Command::ClipPop, 2, 0),
-            op(Command::Draw(Box::new(ProbeDraw(true))), 3, 50),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 3, 50),
         ];
         let plan = RenderPassGraph::build(&ops, target, None);
         assert_eq!(
@@ -328,9 +328,9 @@ mod tests {
         };
         let damage = PxRect::new(Px(48), Px(0), Px(12), Px(10));
         let ops = [
-            op(Command::Draw(Box::new(ProbeDraw(false))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 0, 0),
             op(Command::ClipPush(damage), 1, 0),
-            op(Command::Draw(Box::new(ProbeDraw(false))), 2, 50),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 2, 50),
             op(Command::ClipPop, 3, 0),
         ];
         let plan = RenderPassGraph::build(&ops, target, Some(damage));
@@ -388,7 +388,7 @@ mod tests {
             crate::LocalToWindow::new(0.625, PxPosition::from_f32_xy(10.25, 20.5))
                 .expect("test fixture provides from_f32_xy"),
         );
-        let mut draw = op(Command::Draw(Box::new(ProbeDraw(true))), 1, 0);
+        let mut draw = op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 0);
         draw.geometry = geometry;
         let ops = [
             op(
