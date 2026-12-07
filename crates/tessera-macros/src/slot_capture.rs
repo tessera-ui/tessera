@@ -408,7 +408,73 @@ impl<'a> FreeVarCollector<'a> {
                         self.record_if_outer(ident, Vec::new());
                     }
                 }
+                TokenTree::Literal(lit) => {
+                    if let Ok(lit_str) =
+                        syn::parse2::<syn::LitStr>(TokenTree::Literal(lit.clone()).into())
+                    {
+                        self.scan_format_literal(&lit_str);
+                    }
+                }
                 _ => {}
+            }
+        }
+    }
+    /// Scans Rust 2021+ implicit format arguments (`"{name}"`, `"{name:?}"`,
+    /// `"{:width$}"`) inside string literals passed to macros.
+    fn scan_format_literal(&mut self, lit_str: &syn::LitStr) {
+        let value = lit_str.value();
+        let bytes = value.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let Some(rel_end) = value[start..].find('}') else {
+                    break;
+                };
+                let inside = &value[start..start + rel_end];
+                let (arg, spec) = inside.split_once(':').unwrap_or((inside, ""));
+                if !arg.is_empty()
+                    && !arg.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(mut ident) = syn::parse_str::<Ident>(arg)
+                {
+                    ident.set_span(lit_str.span());
+                    self.record_if_outer(&ident, Vec::new());
+                }
+                // Width/precision parameters in format specifiers: `{:width$}`, `{:.prec$}`.
+                let spec_bytes = spec.as_bytes();
+                let mut j = 0;
+                while j < spec_bytes.len() {
+                    if spec_bytes[j].is_ascii_alphabetic() || spec_bytes[j] == b'_' {
+                        let word_start = j;
+                        while j < spec_bytes.len()
+                            && (spec_bytes[j].is_ascii_alphanumeric() || spec_bytes[j] == b'_')
+                        {
+                            j += 1;
+                        }
+                        if j < spec_bytes.len()
+                            && spec_bytes[j] == b'$'
+                            && let Ok(mut ident) = syn::parse_str::<Ident>(&spec[word_start..j])
+                        {
+                            ident.set_span(lit_str.span());
+                            self.record_if_outer(&ident, Vec::new());
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = start + rel_end + 1;
+            } else if bytes[i] == b'}' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
             }
         }
     }
@@ -936,4 +1002,40 @@ impl VisitMut for SlotCaptureRewriter<'_> {
     }
 
     fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::parse_quote;
+
+    use super::*;
+
+    #[test]
+    fn collects_implicit_format_argument_captures() {
+        let mut scope = ScopeStack::default();
+        scope.frames.push(
+            ["index", "shown", "width", "val", "escaped"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+
+        let closure: ExprClosure = parse_quote! {
+            move || {
+                let _a = format!("Item {index}");
+                let _b = format!("{{escaped}} {shown:?} {:width$}", val);
+                let _c = format!("{0} {unknown}", val);
+            }
+        };
+
+        let mut collector = FreeVarCollector::new(&scope, &[]);
+        collector.visit_expr(&closure.body);
+        let captured_names: Vec<String> = collector
+            .finalize()
+            .into_iter()
+            .map(|spec| spec.key.root)
+            .collect();
+
+        assert_eq!(captured_names, vec!["index", "shown", "width", "val"]);
+    }
 }
