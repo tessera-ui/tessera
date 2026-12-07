@@ -1,0 +1,939 @@
+//! Compile-time `RenderSlot` and `RenderSlotWith` capture rewriting.
+//!
+//! Inside `#[tessera]` component bodies, closures passed to `RenderSlot::new`,
+//! `RenderSlotWith::new`, or known component slot setters are rewritten into
+//! `::__from_captured(captures, move |captures| ...)` calls. This lets the
+//! runtime compare captured values via `PartialEq` before invalidating slot
+//! readers, while keeping user syntax unchanged.
+
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::{format_ident, quote};
+use syn::{
+    Block, Expr, ExprCall, ExprClosure, ExprField, ExprMethodCall, Ident, Member, Pat,
+    Path as SynPath, Stmt, parse_quote, visit::Visit, visit_mut::VisitMut,
+};
+
+const RENDER_SLOTS_MANIFEST_ENV: &str = "TESSERA_RENDER_SLOTS_MANIFEST";
+
+/// Built-in core component slot table used as a fallback when a downstream
+/// crate does not run `tessera_build::build()`.
+const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
+    // tessera-ui
+    ("scaled_box", "opt_slot", "child"),
+    // tessera-components layout & containers
+    ("column", "opt_slot", "children"),
+    ("row", "opt_slot", "children"),
+    ("boxed", "opt_slot", "children"),
+    ("flow_column", "opt_slot", "children"),
+    ("flow_row", "opt_slot", "children"),
+    ("scrollable", "opt_slot", "child"),
+    // tessera-components surfaces & glass
+    ("surface", "opt_slot", "child"),
+    ("fluid_glass", "opt_slot", "child"),
+    ("glass_surface", "opt_slot", "child"),
+    ("card", "opt_slot", "content"),
+    ("card", "opt_slot", "child"),
+    // tessera-components MD3
+    ("material_theme", "opt_slot", "content"),
+    ("app_bar", "opt_slot", "content"),
+    ("app_bar_scroll_provider", "opt_slot", "child"),
+    ("badge_with_content", "opt_slot", "content"),
+    ("badged_box", "opt_slot", "badge"),
+    ("badged_box", "opt_slot", "content"),
+    ("basic_dialog", "opt_slot", "icon"),
+    ("button", "opt_slot", "child"),
+    ("button", "opt_slot", "leading_icon"),
+    ("button", "opt_slot", "trailing_icon"),
+    ("docked_toolbar", "opt_slot", "content"),
+    ("floating_toolbar", "opt_slot", "content"),
+    ("floating_toolbar", "opt_slot", "leading"),
+    ("floating_toolbar", "opt_slot", "trailing"),
+    ("menu_anchor", "opt_slot", "anchor_content"),
+    ("menu_anchor", "opt_slot_with", "menu_content"),
+    (
+        "multi_choice_segmented_button_row",
+        "opt_slot_with",
+        "content",
+    ),
+    ("navigation_bar", "opt_slot_with", "content"),
+    ("navigation_drawer", "opt_slot", "content"),
+    ("navigation_rail", "opt_slot", "header"),
+    ("navigation_rail", "opt_slot_with", "content"),
+    ("pull_refresh", "opt_slot", "child"),
+    ("pull_refresh", "opt_slot", "indicator"),
+    ("scaffold", "opt_slot", "bottom_bar"),
+    ("scaffold", "opt_slot", "content"),
+    ("scaffold", "opt_slot", "floating_action_button"),
+    ("scaffold", "opt_slot", "snackbar_host"),
+    ("scaffold", "opt_slot", "top_bar"),
+    ("side_sheet_body", "opt_slot", "content"),
+    (
+        "single_choice_segmented_button_row",
+        "opt_slot_with",
+        "content",
+    ),
+    ("snackbar_host", "opt_slot_with", "snackbar"),
+    ("split_button_item", "opt_slot", "content"),
+    ("split_button_layout", "opt_slot", "leading_button"),
+    ("split_button_layout", "opt_slot", "trailing_button"),
+    ("tabs", "opt_slot_with", "content"),
+];
+
+#[derive(Default)]
+struct SlotManifest {
+    opt_slots: HashSet<(String, String)>,
+    opt_slot_withs: HashSet<(String, String)>,
+    req_slots: HashSet<(String, usize)>,
+    req_slot_withs: HashSet<(String, usize)>,
+}
+
+impl SlotManifest {
+    fn builtin() -> Self {
+        let mut manifest = Self::default();
+        for &(fn_name, kind, arg) in BUILTIN_SLOTS {
+            manifest.insert_entry(kind, fn_name, arg);
+        }
+        manifest
+    }
+
+    fn insert_entry(&mut self, kind: &str, fn_name: &str, arg: &str) {
+        match kind {
+            "opt_slot" => {
+                self.opt_slots
+                    .insert((fn_name.to_string(), arg.to_string()));
+            }
+            "opt_slot_with" => {
+                self.opt_slot_withs
+                    .insert((fn_name.to_string(), arg.to_string()));
+            }
+            "req_slot" => {
+                if let Ok(index) = arg.parse::<usize>() {
+                    self.req_slots.insert((fn_name.to_string(), index));
+                }
+            }
+            "req_slot_with" => {
+                if let Ok(index) = arg.parse::<usize>() {
+                    self.req_slot_withs.insert((fn_name.to_string(), index));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_for_current_crate() -> Arc<Self> {
+        static CACHE: OnceLock<Mutex<HashMap<String, (Option<SystemTime>, Arc<SlotManifest>)>>> =
+            OnceLock::new();
+        static BUILTIN_ONLY: OnceLock<Arc<SlotManifest>> = OnceLock::new();
+
+        let Ok(manifest_path) = env::var(RENDER_SLOTS_MANIFEST_ENV) else {
+            return Arc::clone(BUILTIN_ONLY.get_or_init(|| Arc::new(Self::builtin())));
+        };
+
+        let mtime = fs::metadata(Path::new(&manifest_path))
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_mtime, cached_manifest)) = guard.get(&manifest_path)
+            && *cached_mtime == mtime
+        {
+            return Arc::clone(cached_manifest);
+        }
+
+        let mut manifest = Self::builtin();
+        if let Ok(content) = fs::read_to_string(&manifest_path) {
+            for line in content.lines() {
+                let mut parts = line.split('\t');
+                if let (Some(kind), Some(fn_name), Some(arg)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    manifest.insert_entry(kind, fn_name, arg);
+                }
+            }
+        }
+
+        let manifest = Arc::new(manifest);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(manifest_path, (mtime, Arc::clone(&manifest)));
+        }
+        manifest
+    }
+}
+
+pub(crate) fn rewrite_render_slot_captures(
+    block: &mut Block,
+    initial_params: &[Ident],
+    crate_path: &SynPath,
+) {
+    let manifest = SlotManifest::load_for_current_crate();
+    let mut scope = ScopeStack::default();
+    let mut initial = HashSet::new();
+    for ident in initial_params {
+        initial.insert(ident.to_string());
+    }
+    scope.frames.push(initial);
+
+    let mut rewriter = SlotCaptureRewriter {
+        manifest: &manifest,
+        crate_path,
+        scope,
+    };
+    rewriter.visit_block_mut(block);
+}
+
+#[derive(Default)]
+struct ScopeStack {
+    frames: Vec<HashSet<String>>,
+}
+
+impl ScopeStack {
+    fn push_frame(&mut self) {
+        self.frames.push(HashSet::new());
+    }
+
+    fn pop_frame(&mut self) {
+        self.frames.pop();
+    }
+
+    fn bind_pat(&mut self, pat: &Pat) {
+        if let Some(frame) = self.frames.last_mut() {
+            collect_pat_bindings(pat, frame);
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.frames.iter().rev().any(|frame| frame.contains(name))
+    }
+}
+
+fn collect_pat_bindings(pat: &Pat, out: &mut HashSet<String>) {
+    match pat {
+        Pat::Ident(pat_ident) => {
+            let name = pat_ident.ident.to_string();
+            let is_unit_variant = pat_ident.by_ref.is_none()
+                && pat_ident.mutability.is_none()
+                && pat_ident.subpat.is_none()
+                && name.starts_with(|c: char| c.is_ascii_uppercase());
+            if name != "_" && !is_unit_variant {
+                out.insert(name);
+            }
+            if let Some((_, subpat)) = &pat_ident.subpat {
+                collect_pat_bindings(subpat, out);
+            }
+        }
+        Pat::Tuple(pat_tuple) => {
+            for elem in &pat_tuple.elems {
+                collect_pat_bindings(elem, out);
+            }
+        }
+        Pat::TupleStruct(pat_ts) => {
+            for elem in &pat_ts.elems {
+                collect_pat_bindings(elem, out);
+            }
+        }
+        Pat::Struct(pat_struct) => {
+            for field in &pat_struct.fields {
+                collect_pat_bindings(&field.pat, out);
+            }
+        }
+        Pat::Slice(pat_slice) => {
+            for elem in &pat_slice.elems {
+                collect_pat_bindings(elem, out);
+            }
+        }
+        Pat::Reference(pat_ref) => collect_pat_bindings(&pat_ref.pat, out),
+        Pat::Or(pat_or) => {
+            for case in &pat_or.cases {
+                collect_pat_bindings(case, out);
+            }
+        }
+        Pat::Type(pat_type) => collect_pat_bindings(&pat_type.pat, out),
+        Pat::Paren(pat_paren) => collect_pat_bindings(&pat_paren.pat, out),
+        _ => {}
+    }
+}
+
+fn collect_cond_let_bindings(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Let(expr_let) => collect_pat_bindings(&expr_let.pat, out),
+        Expr::Binary(expr_bin) => {
+            collect_cond_let_bindings(&expr_bin.left, out);
+            collect_cond_let_bindings(&expr_bin.right, out);
+        }
+        Expr::Paren(expr_paren) => collect_cond_let_bindings(&expr_paren.expr, out),
+        Expr::Group(expr_group) => collect_cond_let_bindings(&expr_group.expr, out),
+        _ => {}
+    }
+}
+
+/// A captured expression path rooted at an outer local variable: either the
+/// bare variable itself (`fields` empty) or a disjoint field chain like
+/// `theme.typography.label_large`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct CaptureKey {
+    root: String,
+    fields: Vec<String>,
+}
+
+impl CaptureKey {
+    fn is_strict_prefix_of(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.fields.len() < other.fields.len()
+            && other.fields.starts_with(&self.fields)
+    }
+}
+
+struct CaptureSpec {
+    key: CaptureKey,
+    expr: TokenStream,
+    binding: Ident,
+}
+
+fn member_key(member: &Member) -> String {
+    match member {
+        Member::Named(ident) => ident.to_string(),
+        Member::Unnamed(index) => index.index.to_string(),
+    }
+}
+
+fn extract_field_chain(expr: &Expr) -> Option<(Ident, Vec<Member>)> {
+    let mut members = Vec::new();
+    let mut current = expr;
+    while let Expr::Field(ef) = current {
+        members.push(ef.member.clone());
+        current = &ef.base;
+    }
+    if let Expr::Path(ep) = current
+        && ep.qself.is_none()
+        && ep.path.leading_colon.is_none()
+        && ep.path.segments.len() == 1
+        && ep.path.segments[0].arguments.is_none()
+    {
+        members.reverse();
+        return Some((ep.path.segments[0].ident.clone(), members));
+    }
+    None
+}
+
+fn field_chain_tokens(root: &Ident, members: &[Member]) -> TokenStream {
+    quote!(#root #(.#members)*)
+}
+
+struct FreeVarCollector<'a> {
+    outer_scope: &'a ScopeStack,
+    inner_scope: ScopeStack,
+    seen: HashSet<CaptureKey>,
+    raw_captures: Vec<(CaptureKey, Ident, Vec<Member>)>,
+}
+
+impl<'a> FreeVarCollector<'a> {
+    fn new(outer_scope: &'a ScopeStack, initial_inner: &[&Pat]) -> Self {
+        let mut inner_scope = ScopeStack::default();
+        inner_scope.push_frame();
+        for pat in initial_inner {
+            inner_scope.bind_pat(pat);
+        }
+        Self {
+            outer_scope,
+            inner_scope,
+            seen: HashSet::new(),
+            raw_captures: Vec::new(),
+        }
+    }
+
+    fn record_if_outer(&mut self, ident: &Ident, members: Vec<Member>) {
+        let name = ident.to_string();
+        if !self.inner_scope.contains(&name) && self.outer_scope.contains(&name) {
+            let fields = members.iter().map(member_key).collect();
+            let key = CaptureKey { root: name, fields };
+            if self.seen.insert(key.clone()) {
+                self.raw_captures.push((key, ident.clone(), members));
+            }
+        }
+    }
+
+    fn finalize(self) -> Vec<CaptureSpec> {
+        // Drop any field path covered by a shorter prefix (including bare root).
+        let keys: Vec<&CaptureKey> = self.raw_captures.iter().map(|(k, _, _)| k).collect();
+        let mut specs = Vec::new();
+        let mut synthetic_index = 0usize;
+        for (key, root_ident, members) in &self.raw_captures {
+            if keys.iter().any(|other| other.is_strict_prefix_of(key)) {
+                continue;
+            }
+            let (expr, binding) = if members.is_empty() {
+                (quote!(#root_ident), root_ident.clone())
+            } else {
+                let expr = field_chain_tokens(root_ident, members);
+                let binding =
+                    format_ident!("__tessera_cap_{synthetic_index}", span = root_ident.span());
+                synthetic_index += 1;
+                (expr, binding)
+            };
+            specs.push(CaptureSpec {
+                key: key.clone(),
+                expr,
+                binding,
+            });
+        }
+        specs
+    }
+
+    fn scan_macro_tokens(&mut self, tokens: TokenStream) {
+        let list: Vec<TokenTree> = tokens.into_iter().collect();
+        for idx in 0..list.len() {
+            match &list[idx] {
+                TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
+                TokenTree::Ident(ident) => {
+                    let prev_is_dot_or_colon = idx > 0
+                        && matches!(
+                            &list[idx - 1],
+                            TokenTree::Punct(p) if p.as_char() == '.' || p.as_char() == ':'
+                        );
+                    let next_is_bang_or_colon = idx + 1 < list.len()
+                        && matches!(
+                            &list[idx + 1],
+                            TokenTree::Punct(p) if p.as_char() == '!' || p.as_char() == ':'
+                        );
+                    if !prev_is_dot_or_colon && !next_is_bang_or_colon {
+                        self.record_if_outer(ident, Vec::new());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
+    fn visit_block(&mut self, block: &'ast Block) {
+        self.inner_scope.push_frame();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    if let Some(init) = &local.init {
+                        self.visit_expr(&init.expr);
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.visit_expr(diverge);
+                        }
+                    }
+                    self.inner_scope.bind_pat(&local.pat);
+                }
+                Stmt::Item(_) => {}
+                Stmt::Expr(expr, _) => self.visit_expr(expr),
+                Stmt::Macro(stmt_macro) => self.scan_macro_tokens(stmt_macro.mac.tokens.clone()),
+            }
+        }
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_field(&mut self, expr_field: &'ast ExprField) {
+        let expr = Expr::Field(expr_field.clone());
+        if let Some((root, members)) = extract_field_chain(&expr)
+            && !self.inner_scope.contains(&root.to_string())
+            && self.outer_scope.contains(&root.to_string())
+        {
+            self.record_if_outer(&root, members);
+            return;
+        }
+        syn::visit::visit_expr_field(self, expr_field);
+    }
+
+    fn visit_expr_path(&mut self, expr_path: &'ast syn::ExprPath) {
+        if expr_path.qself.is_none()
+            && expr_path.path.leading_colon.is_none()
+            && expr_path.path.segments.len() == 1
+            && expr_path.path.segments[0].arguments.is_none()
+        {
+            self.record_if_outer(&expr_path.path.segments[0].ident, Vec::new());
+        }
+        syn::visit::visit_expr_path(self, expr_path);
+    }
+
+    fn visit_expr_macro(&mut self, expr_macro: &'ast syn::ExprMacro) {
+        self.scan_macro_tokens(expr_macro.mac.tokens.clone());
+    }
+
+    fn visit_expr_for_loop(&mut self, for_loop: &'ast syn::ExprForLoop) {
+        self.visit_expr(&for_loop.expr);
+        self.inner_scope.push_frame();
+        self.inner_scope.bind_pat(&for_loop.pat);
+        self.visit_block(&for_loop.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
+        self.visit_expr(&expr_if.cond);
+        self.inner_scope.push_frame();
+        if let Some(frame) = self.inner_scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_if.cond, frame);
+        }
+        self.visit_block(&expr_if.then_branch);
+        self.inner_scope.pop_frame();
+        if let Some((_, else_branch)) = &expr_if.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr_while: &'ast syn::ExprWhile) {
+        self.visit_expr(&expr_while.cond);
+        self.inner_scope.push_frame();
+        if let Some(frame) = self.inner_scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_while.cond, frame);
+        }
+        self.visit_block(&expr_while.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
+        self.visit_expr(&expr_match.expr);
+        for arm in &expr_match.arms {
+            self.inner_scope.push_frame();
+            self.inner_scope.bind_pat(&arm.pat);
+            self.visit_expr(&arm.body);
+            self.inner_scope.pop_frame();
+        }
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast ExprClosure) {
+        self.inner_scope.push_frame();
+        for input in &closure.inputs {
+            self.inner_scope.bind_pat(input);
+        }
+        self.visit_expr(&closure.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
+/// Replaces captured field-chain expressions (`theme.typography.label_large`)
+/// inside the rewritten closure body with their synthetic capture parameter
+/// bindings (`__tessera_cap_0`), respecting inner shadowing.
+struct FieldCaptureReplacer<'a> {
+    replacements: &'a HashMap<CaptureKey, Ident>,
+    inner_scope: ScopeStack,
+}
+
+impl<'a> FieldCaptureReplacer<'a> {
+    fn new(replacements: &'a HashMap<CaptureKey, Ident>, initial_inner: &[&Pat]) -> Self {
+        let mut inner_scope = ScopeStack::default();
+        inner_scope.push_frame();
+        for pat in initial_inner {
+            inner_scope.bind_pat(pat);
+        }
+        Self {
+            replacements,
+            inner_scope,
+        }
+    }
+}
+
+impl VisitMut for FieldCaptureReplacer<'_> {
+    fn visit_block_mut(&mut self, block: &mut Block) {
+        self.inner_scope.push_frame();
+        for stmt in &mut block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    if let Some(init) = &mut local.init {
+                        self.visit_expr_mut(&mut init.expr);
+                        if let Some((_, diverge)) = &mut init.diverge {
+                            self.visit_expr_mut(diverge);
+                        }
+                    }
+                    self.inner_scope.bind_pat(&local.pat);
+                }
+                Stmt::Item(_) => {}
+                Stmt::Expr(expr, _) => self.visit_expr_mut(expr),
+                Stmt::Macro(_) => {}
+            }
+        }
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Field(_))
+            && let Some((root, members)) = extract_field_chain(expr)
+        {
+            let root_name = root.to_string();
+            if !self.inner_scope.contains(&root_name) {
+                let fields: Vec<String> = members.iter().map(member_key).collect();
+                let key = CaptureKey {
+                    root: root_name,
+                    fields,
+                };
+                if let Some(binding) = self.replacements.get(&key) {
+                    *expr = parse_quote!(#binding);
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_expr_mut(self, expr);
+    }
+
+    fn visit_expr_for_loop_mut(&mut self, for_loop: &mut syn::ExprForLoop) {
+        self.visit_expr_mut(&mut for_loop.expr);
+        self.inner_scope.push_frame();
+        self.inner_scope.bind_pat(&for_loop.pat);
+        self.visit_block_mut(&mut for_loop.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_if_mut(&mut self, expr_if: &mut syn::ExprIf) {
+        self.visit_expr_mut(&mut expr_if.cond);
+        self.inner_scope.push_frame();
+        if let Some(frame) = self.inner_scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_if.cond, frame);
+        }
+        self.visit_block_mut(&mut expr_if.then_branch);
+        self.inner_scope.pop_frame();
+        if let Some((_, else_branch)) = &mut expr_if.else_branch {
+            self.visit_expr_mut(else_branch);
+        }
+    }
+
+    fn visit_expr_while_mut(&mut self, expr_while: &mut syn::ExprWhile) {
+        self.visit_expr_mut(&mut expr_while.cond);
+        self.inner_scope.push_frame();
+        if let Some(frame) = self.inner_scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_while.cond, frame);
+        }
+        self.visit_block_mut(&mut expr_while.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_expr_match_mut(&mut self, expr_match: &mut syn::ExprMatch) {
+        self.visit_expr_mut(&mut expr_match.expr);
+        for arm in &mut expr_match.arms {
+            self.inner_scope.push_frame();
+            self.inner_scope.bind_pat(&arm.pat);
+            self.visit_expr_mut(&mut arm.body);
+            self.inner_scope.pop_frame();
+        }
+    }
+
+    fn visit_expr_closure_mut(&mut self, closure: &mut ExprClosure) {
+        self.inner_scope.push_frame();
+        for input in &closure.inputs {
+            self.inner_scope.bind_pat(input);
+        }
+        self.visit_expr_mut(&mut closure.body);
+        self.inner_scope.pop_frame();
+    }
+
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+}
+
+/// Builds a nested tuple of at most 8 elements per level so `Clone` and
+/// `PartialEq` hold for arbitrary numbers of captured values.
+fn chunked_tuple_tokens(items: &[TokenStream]) -> TokenStream {
+    if items.len() <= 8 {
+        quote!((#(#items,)*))
+    } else {
+        let chunks: Vec<TokenStream> = items.chunks(8).map(chunked_tuple_tokens).collect();
+        quote!((#(#chunks,)*))
+    }
+}
+
+struct SlotCaptureRewriter<'a> {
+    manifest: &'a SlotManifest,
+    crate_path: &'a SynPath,
+    scope: ScopeStack,
+}
+
+impl SlotCaptureRewriter<'_> {
+    fn prepare_slot_closure(&self, closure: &ExprClosure, is_with: bool) -> Option<(Expr, Expr)> {
+        if closure.asyncness.is_some() || closure.capture.is_none() {
+            return None;
+        }
+        if !is_with && !closure.inputs.is_empty() {
+            return None;
+        }
+        if is_with && closure.inputs.len() != 1 {
+            return None;
+        }
+
+        let initial_inner: Vec<&Pat> = closure.inputs.iter().collect();
+        let mut collector = FreeVarCollector::new(&self.scope, &initial_inner);
+        collector.visit_expr(&closure.body);
+        let specs = collector.finalize();
+        if specs.is_empty() {
+            return None;
+        }
+
+        let mut body = (*closure.body).clone();
+
+        // Replace disjoint field-chain captures inside `body` with their
+        // synthetic parameter bindings.
+        let mut field_replacements = HashMap::new();
+        for spec in &specs {
+            if !spec.key.fields.is_empty() {
+                field_replacements.insert(spec.key.clone(), spec.binding.clone());
+            }
+        }
+        if !field_replacements.is_empty() {
+            let mut replacer = FieldCaptureReplacer::new(&field_replacements, &initial_inner);
+            replacer.visit_expr_mut(&mut body);
+        }
+
+        // Recursively rewrite nested RenderSlot closures inside this closure's body.
+        let mut nested_scope = ScopeStack::default();
+        let mut frame = HashSet::new();
+        for spec in &specs {
+            frame.insert(spec.binding.to_string());
+        }
+        for pat in &closure.inputs {
+            collect_pat_bindings(pat, &mut frame);
+        }
+        nested_scope.frames.push(frame);
+        let mut nested_rewriter = SlotCaptureRewriter {
+            manifest: self.manifest,
+            crate_path: self.crate_path,
+            scope: nested_scope,
+        };
+        nested_rewriter.visit_expr_mut(&mut body);
+
+        let expr_items: Vec<TokenStream> = specs.iter().map(|s| s.expr.clone()).collect();
+        let pat_items: Vec<TokenStream> = specs
+            .iter()
+            .map(|s| {
+                let b = &s.binding;
+                quote!(#b)
+            })
+            .collect();
+        let expr_tuple = chunked_tuple_tokens(&expr_items);
+        let pat_tuple = chunked_tuple_tokens(&pat_items);
+        let output = &closure.output;
+
+        let captures_expr: Expr = parse_quote!(#expr_tuple);
+        let closure_expr: Expr = if is_with {
+            let Some(arg_pat) = closure.inputs.first() else {
+                return None;
+            };
+            parse_quote!(move |#pat_tuple, #arg_pat| #output #body)
+        } else {
+            parse_quote!(move |#pat_tuple| #output #body)
+        };
+        Some((captures_expr, closure_expr))
+    }
+
+    fn rewrite_slot_closure(
+        &self,
+        closure: &ExprClosure,
+        ctor_path: TokenStream,
+        is_with: bool,
+    ) -> Option<Expr> {
+        let (captures_expr, closure_expr) = self.prepare_slot_closure(closure, is_with)?;
+        Some(parse_quote! {
+            #ctor_path::__from_captured(#captures_expr, #closure_expr)
+        })
+    }
+
+    fn try_rewrite_explicit_ctor_call(&mut self, call: &mut ExprCall) -> Option<Expr> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let Expr::Path(func_path) = call.func.as_ref() else {
+            return None;
+        };
+        let segs = &func_path.path.segments;
+        if segs.len() < 2 {
+            return None;
+        }
+        let last = &segs[segs.len() - 1];
+        let prev = &segs[segs.len() - 2];
+        if last.ident != "new" {
+            return None;
+        }
+        let is_with = if prev.ident == "RenderSlot" {
+            false
+        } else if prev.ident == "RenderSlotWith" {
+            true
+        } else {
+            return None;
+        };
+
+        let Expr::Closure(closure) = &call.args[0] else {
+            return None;
+        };
+
+        let mut prefix = func_path.path.clone();
+        prefix.segments.pop();
+        prefix.segments.pop_punct();
+        let ctor_path = quote!(#prefix);
+        self.rewrite_slot_closure(closure, ctor_path, is_with)
+    }
+}
+
+fn root_call_fn_name(mut expr: &Expr) -> Option<String> {
+    loop {
+        match expr {
+            Expr::MethodCall(mc) => expr = &mc.receiver,
+            Expr::Call(call) => {
+                if let Expr::Path(path) = call.func.as_ref() {
+                    return path.path.segments.last().map(|s| s.ident.to_string());
+                }
+                return None;
+            }
+            Expr::Paren(paren) => expr = &paren.expr,
+            Expr::Group(group) => expr = &group.expr,
+            _ => return None,
+        }
+    }
+}
+
+impl VisitMut for SlotCaptureRewriter<'_> {
+    fn visit_block_mut(&mut self, block: &mut Block) {
+        self.scope.push_frame();
+        for stmt in &mut block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    if let Some(init) = &mut local.init {
+                        self.visit_expr_mut(&mut init.expr);
+                        if let Some((_, diverge)) = &mut init.diverge {
+                            self.visit_expr_mut(diverge);
+                        }
+                    }
+                    self.scope.bind_pat(&local.pat);
+                }
+                Stmt::Item(_) => {}
+                Stmt::Expr(expr, _) => self.visit_expr_mut(expr),
+                Stmt::Macro(_) => {}
+            }
+        }
+        self.scope.pop_frame();
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Expr::Call(call) = expr
+            && let Some(rewritten) = self.try_rewrite_explicit_ctor_call(call)
+        {
+            *expr = rewritten;
+            return;
+        }
+        syn::visit_mut::visit_expr_mut(self, expr);
+    }
+
+    fn visit_expr_call_mut(&mut self, call: &mut ExprCall) {
+        self.visit_expr_mut(&mut call.func);
+        let fn_name = match call.func.as_ref() {
+            Expr::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
+            _ => None,
+        };
+        let crate_path = self.crate_path;
+        for (idx, arg) in call.args.iter_mut().enumerate() {
+            if let Some(ref name) = fn_name {
+                let key = (name.clone(), idx);
+                let is_req_slot = self.manifest.req_slots.contains(&key);
+                let is_req_slot_with = !is_req_slot && self.manifest.req_slot_withs.contains(&key);
+                if (is_req_slot || is_req_slot_with)
+                    && let Expr::Closure(closure) = arg
+                {
+                    let ctor_path = if is_req_slot_with {
+                        quote!(#crate_path::RenderSlotWith)
+                    } else {
+                        quote!(#crate_path::RenderSlot)
+                    };
+                    if let Some(rewritten) =
+                        self.rewrite_slot_closure(closure, ctor_path, is_req_slot_with)
+                    {
+                        *arg = rewritten;
+                        continue;
+                    }
+                }
+            }
+            self.visit_expr_mut(arg);
+        }
+    }
+
+    fn visit_expr_method_call_mut(&mut self, mc: &mut ExprMethodCall) {
+        self.visit_expr_mut(&mut mc.receiver);
+
+        if mc.args.len() == 1
+            && let Some(root_fn) = root_call_fn_name(&mc.receiver)
+        {
+            let method_name = mc.method.to_string();
+            let key = (root_fn, method_name);
+            let is_opt_slot = self.manifest.opt_slots.contains(&key);
+            let is_opt_slot_with = !is_opt_slot && self.manifest.opt_slot_withs.contains(&key);
+
+            if (is_opt_slot || is_opt_slot_with)
+                && let Expr::Closure(closure) = &mc.args[0]
+                && let Some((captures_expr, closure_expr)) =
+                    self.prepare_slot_closure(closure, is_opt_slot_with)
+            {
+                let span: Span = mc.method.span();
+                mc.method = format_ident!("__tessera_captured_{}", mc.method, span = span);
+                mc.args.clear();
+                mc.args.push(captures_expr);
+                mc.args.push(closure_expr);
+                return;
+            }
+        }
+
+        for arg in &mut mc.args {
+            self.visit_expr_mut(arg);
+        }
+    }
+
+    fn visit_expr_for_loop_mut(&mut self, for_loop: &mut syn::ExprForLoop) {
+        self.visit_expr_mut(&mut for_loop.expr);
+        self.scope.push_frame();
+        self.scope.bind_pat(&for_loop.pat);
+        self.visit_block_mut(&mut for_loop.body);
+        self.scope.pop_frame();
+    }
+
+    fn visit_expr_if_mut(&mut self, expr_if: &mut syn::ExprIf) {
+        self.visit_expr_mut(&mut expr_if.cond);
+        self.scope.push_frame();
+        if let Some(frame) = self.scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_if.cond, frame);
+        }
+        self.visit_block_mut(&mut expr_if.then_branch);
+        self.scope.pop_frame();
+        if let Some((_, else_branch)) = &mut expr_if.else_branch {
+            self.visit_expr_mut(else_branch);
+        }
+    }
+
+    fn visit_expr_while_mut(&mut self, expr_while: &mut syn::ExprWhile) {
+        self.visit_expr_mut(&mut expr_while.cond);
+        self.scope.push_frame();
+        if let Some(frame) = self.scope.frames.last_mut() {
+            collect_cond_let_bindings(&expr_while.cond, frame);
+        }
+        self.visit_block_mut(&mut expr_while.body);
+        self.scope.pop_frame();
+    }
+
+    fn visit_expr_match_mut(&mut self, expr_match: &mut syn::ExprMatch) {
+        self.visit_expr_mut(&mut expr_match.expr);
+        for arm in &mut expr_match.arms {
+            self.scope.push_frame();
+            self.scope.bind_pat(&arm.pat);
+            self.visit_expr_mut(&mut arm.body);
+            self.scope.pop_frame();
+        }
+    }
+
+    fn visit_expr_closure_mut(&mut self, closure: &mut ExprClosure) {
+        self.scope.push_frame();
+        for input in &closure.inputs {
+            self.scope.bind_pat(input);
+        }
+        self.visit_expr_mut(&mut closure.body);
+        self.scope.pop_frame();
+    }
+
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+}

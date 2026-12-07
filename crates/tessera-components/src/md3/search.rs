@@ -541,7 +541,7 @@ struct SearchBarRenderArgs {
     content: RenderSlot,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SearchResultsSurfaceArgs {
     kind: SearchBarLayoutKind,
     container_color: Color,

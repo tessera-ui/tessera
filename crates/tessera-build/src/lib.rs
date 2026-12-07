@@ -27,6 +27,9 @@ use sha2::{Digest, Sha256};
 
 pub mod application;
 mod localization;
+mod slots;
+
+pub use slots::{GENERATED_SLOTS_MANIFEST_FILE, RENDER_SLOTS_MANIFEST_ENV};
 
 /// Environment variable selecting the asset backend (`embed` or `platform`).
 pub const ASSET_BACKEND_ENV: &str = "TESSERA_ASSET_BACKEND";
@@ -354,6 +357,7 @@ pub fn build() -> Result<()> {
     generated.push_str(&prettyplease::unparse(&syn::parse2::<syn::File>(catalogs)?));
     fs::write(out_dir.join(GENERATED_ASSET_FILE), generated)
         .with_context(|| "Failed to write generated asset file")?;
+    slots::generate(&manifest_dir, &out_dir)?;
     Ok(())
 }
 

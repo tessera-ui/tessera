@@ -401,6 +401,16 @@ impl<T> Clone for Context<T> {
     }
 }
 
+impl<T> PartialEq for Context<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.slot == other.slot
+            && self.generation == other.generation
+    }
+}
+
+impl<T> Eq for Context<T> {}
+
 impl<T> Context<T> {
     fn new(slot: u32, generation: u64) -> Self {
         Self {
