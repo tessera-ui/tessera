@@ -1364,16 +1364,33 @@ fn mock_item(
     let compact = baseline && !show_label;
     let round = compact && active;
     let glyph = glyph(set, index, active && !outlined_active);
-    let pill = move |modifier: Modifier| {
-        let mut modifier = modifier.background_with_shape(indicator, Shape::CAPSULE);
-        if layer_alpha > 0.0 {
-            modifier =
-                modifier.background_with_shape(layer.with_alpha(layer_alpha), Shape::CAPSULE);
+    #[derive(Clone, Copy, PartialEq)]
+    struct PillStyle {
+        indicator: Color,
+        layer: Color,
+        layer_alpha: f32,
+        focus_ring: bool,
+        secondary: Color,
+    }
+    impl PillStyle {
+        fn apply(self, modifier: Modifier) -> Modifier {
+            let mut modifier = modifier.background_with_shape(self.indicator, Shape::CAPSULE);
+            if self.layer_alpha > 0.0 {
+                modifier = modifier
+                    .background_with_shape(self.layer.with_alpha(self.layer_alpha), Shape::CAPSULE);
+            }
+            if self.focus_ring {
+                modifier = modifier.border_with_shape(Dp(3.0), self.secondary, Shape::CAPSULE);
+            }
+            modifier
         }
-        if focus_ring {
-            modifier = modifier.border_with_shape(Dp(3.0), scheme.secondary, Shape::CAPSULE);
-        }
-        modifier
+    }
+    let pill = PillStyle {
+        indicator,
+        layer,
+        layer_alpha,
+        focus_ring,
+        secondary: scheme.secondary,
     };
     let marks = RenderSlot::new(move || {
         if touch {
@@ -1448,7 +1465,7 @@ fn mock_item(
                 row()
                     .cross_axis_alignment(CrossAxisAlignment::Center)
                     .modifier(
-                        pill(if fill_indicator {
+                        pill.apply(if fill_indicator {
                             Modifier::new().width(Dp(180.0)).height(Dp(56.0))
                         } else {
                             Modifier::new().height(Dp(56.0))
@@ -1496,7 +1513,7 @@ fn mock_item(
                     boxed().children(move || {
                         boxed()
                             .alignment(Alignment::Center)
-                            .modifier(pill(
+                            .modifier(pill.apply(
                                 Modifier::new().size(Dp(56.0), Dp(if round { 56.0 } else { 32.0 })),
                             ))
                             .children(move || {

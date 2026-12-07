@@ -15,7 +15,7 @@ use crate::res::I18N;
 
 use super::{INK, PANEL, gap, type_style};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct PageMedia {
     pub title: &'static str,
     pub description: &'static str,

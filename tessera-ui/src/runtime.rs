@@ -572,10 +572,68 @@ struct FunctorCell<D: ?Sized, K> {
     kind: PhantomData<fn() -> K>,
 }
 
+pub(crate) trait InvokeRenderSlot {
+    fn invoke(&self);
+}
+
+impl<F: Fn()> InvokeRenderSlot for F {
+    fn invoke(&self) {
+        self();
+    }
+}
+
+struct CapturedRenderSlot<C, F, Output> {
+    captures: C,
+    render: F,
+    output: PhantomData<fn() -> Output>,
+}
+
+impl<C: PartialEq, F, Output> PartialEq for CapturedRenderSlot<C, F, Output> {
+    fn eq(&self, other: &Self) -> bool {
+        self.captures == other.captures
+    }
+}
+
+impl<C: Clone, F: Fn(C) -> Output, Output> InvokeRenderSlot for CapturedRenderSlot<C, F, Output> {
+    fn invoke(&self) {
+        (self.render)(self.captures.clone());
+    }
+}
+
+pub(crate) trait InvokeRenderSlotWith<T> {
+    fn invoke(&self, value: T);
+}
+
+impl<T, F: Fn(T)> InvokeRenderSlotWith<T> for F {
+    fn invoke(&self, value: T) {
+        self(value);
+    }
+}
+
+struct CapturedRenderSlotWith<C, F, Output> {
+    captures: C,
+    render: F,
+    output: PhantomData<fn() -> Output>,
+}
+
+impl<C: PartialEq, F, Output> PartialEq for CapturedRenderSlotWith<C, F, Output> {
+    fn eq(&self, other: &Self) -> bool {
+        self.captures == other.captures
+    }
+}
+
+impl<C: Clone, T, F: Fn(C, T) -> Output, Output> InvokeRenderSlotWith<T>
+    for CapturedRenderSlotWith<C, F, Output>
+{
+    fn invoke(&self, value: T) {
+        (self.render)(self.captures.clone(), value);
+    }
+}
+
 type CallbackCell = FunctorCell<dyn Fn(), crate::Callback>;
 type CallbackWithCell<T, R> = FunctorCell<dyn Fn(T) -> R, crate::CallbackWith<T, R>>;
-type RenderSlotCell = FunctorCell<dyn Fn(), crate::RenderSlot>;
-type RenderSlotWithCell<T> = FunctorCell<dyn Fn(T), crate::RenderSlotWith<T>>;
+type RenderSlotCell = FunctorCell<dyn InvokeRenderSlot, crate::RenderSlot>;
+type RenderSlotWithCell<T> = FunctorCell<dyn InvokeRenderSlotWith<T>, crate::RenderSlotWith<T>>;
 
 // Callback and slot closures are distinct types at every call site, so the
 // per-closure generic parts stay minimal and delegate to erased helpers.
@@ -601,6 +659,43 @@ impl<D: ?Sized, K> FunctorCell<D, K> {
             // and nothing can share it before this write.
             drop(unsafe { std::ptr::replace(stored.cast::<F>(), next) });
             return true;
+        }
+        self.replace(erase(Rc::new(next)), type_id);
+        true
+    }
+
+    /// Installs `next`, returning whether the comparable payload changed.
+    ///
+    /// When the stored payload has the same concrete type `F` and compares
+    /// equal, no update or reader invalidation occurs.
+    fn update_comparable<F: PartialEq + 'static>(
+        &self,
+        next: F,
+        erase: fn(Rc<F>) -> Rc<D>,
+    ) -> bool {
+        let type_id = TypeId::of::<F>();
+        if std::mem::size_of::<F>() == 0 {
+            if self.current.borrow().1 == type_id {
+                return false;
+            }
+        } else if let Some(stored) = self.unique(type_id) {
+            // SAFETY: the type id proves the uniquely held value is an `F`,
+            // and nothing can share it before this read/write.
+            let stored_ref = unsafe { &mut *stored.cast::<F>() };
+            if *stored_ref == next {
+                return false;
+            }
+            *stored_ref = next;
+            return true;
+        } else {
+            let current = self.current.borrow();
+            if current.1 == type_id {
+                let stored_ptr = Rc::as_ptr(&current.0).cast::<F>();
+                // SAFETY: the type id proves the stored value is an `F`.
+                if unsafe { &*stored_ptr } == &next {
+                    return false;
+                }
+            }
         }
         self.replace(erase(Rc::new(next)), type_id);
         true
@@ -3592,9 +3687,35 @@ where
     handle
 }
 
+pub(crate) fn remember_captured_render_slot_handle<C, F, Output>(
+    captures: C,
+    render: F,
+) -> FunctorHandle
+where
+    C: Clone + PartialEq + 'static,
+    F: Fn(C) -> Output + 'static,
+    Output: 'static,
+{
+    let (cell, handle, creator_instance_key) = remember_render_slot_cell();
+    let slot = CapturedRenderSlot {
+        captures,
+        render,
+        output: PhantomData,
+    };
+    let changed = if std::mem::size_of::<F>() == 0 {
+        cell.update_comparable(slot, |f| f)
+    } else {
+        cell.update(slot, |f| f)
+    };
+    if changed {
+        invalidate_render_slot_readers(handle, creator_instance_key);
+    }
+    handle
+}
+
 pub(crate) fn invoke_render_slot_handle(handle: FunctorHandle) {
     let render = load_functor_cell::<RenderSlotCell>(handle).shared();
-    render();
+    render.invoke();
 }
 
 pub(crate) fn remember_render_slot_with_handle<T, F>(render: F) -> FunctorHandle
@@ -3615,12 +3736,45 @@ where
     handle
 }
 
+pub(crate) fn remember_captured_render_slot_with_handle<C, T, F, Output>(
+    captures: C,
+    render: F,
+) -> FunctorHandle
+where
+    C: Clone + PartialEq + 'static,
+    T: 'static,
+    F: Fn(C, T) -> Output + 'static,
+    Output: 'static,
+{
+    let creator_instance_key =
+        current_replay_boundary_instance_key_from_scope().unwrap_or_else(|| {
+            panic!("RenderSlotWith handles must be created during a component build")
+        });
+    let (cell, handle) = remember_functor_cell(&mut || {
+        RenderSlotWithCell::<T>::new(Rc::new(|_: T| {}), TypeId::of::<()>())
+    });
+    let slot = CapturedRenderSlotWith {
+        captures,
+        render,
+        output: PhantomData,
+    };
+    let changed = if std::mem::size_of::<F>() == 0 {
+        cell.update_comparable(slot, |f| f)
+    } else {
+        cell.update(slot, |f| f)
+    };
+    if changed {
+        invalidate_render_slot_readers(handle, creator_instance_key);
+    }
+    handle
+}
+
 pub(crate) fn invoke_render_slot_with_handle<T>(handle: FunctorHandle, value: T)
 where
     T: 'static,
 {
     let render = load_functor_cell::<RenderSlotWithCell<T>>(handle).shared();
-    render(value)
+    render.invoke(value)
 }
 
 pub(crate) fn remember_callback_with_handle<T, R, F>(handler: F) -> FunctorHandle
@@ -4952,6 +5106,69 @@ mod tests {
             local_slot_component().children(move || slot_value.set(9));
         });
         assert_eq!(slot_value.get(), 9);
+    }
+
+    #[test]
+    fn captured_render_slot_skips_invalidation_when_captures_match() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        reset_slots();
+        release_retired_replay_snapshots();
+        reset_render_slot_read_dependencies();
+        reset_build_invalidations();
+
+        let observed = crate::testing::TestProbe::new(0u32);
+        let reader_boundary_key = crate::testing::TestProbe::new(0u64);
+
+        let make_slot =
+            |value: u32,
+             observed: crate::testing::TestProbe<u32>,
+             reader_boundary_key: crate::testing::TestProbe<u64>| {
+                RenderSlot::__from_captured(
+                    (value, observed, reader_boundary_key),
+                    |(v, obs, key)| {
+                        let instance_key = current_replay_boundary_instance_key_from_scope()
+                            .expect("slot render must run inside replay boundary");
+                        key.set(instance_key);
+                        obs.set(v);
+                    },
+                )
+            };
+
+        begin_recompose_slot_epoch();
+        let first = with_test_component_scope(13002, || {
+            make_slot(7, observed.clone(), reader_boundary_key.clone())
+        });
+        with_test_component_scope(13003, || {
+            first.render();
+        });
+        assert_eq!(observed.get(), 7);
+        let reader_key = reader_boundary_key.get();
+        assert_ne!(reader_key, 0);
+        assert!(!has_pending_build_invalidations());
+
+        // Equal captures must NOT invalidate the reader.
+        begin_recompose_slot_epoch();
+        let second = with_test_component_scope(13002, || {
+            make_slot(7, observed.clone(), reader_boundary_key.clone())
+        });
+        assert!(first == second);
+        assert!(!has_pending_build_invalidations());
+
+        // Changed captures MUST invalidate the reader and update on invoke.
+        begin_recompose_slot_epoch();
+        let third = with_test_component_scope(13002, || {
+            make_slot(42, observed.clone(), reader_boundary_key.clone())
+        });
+        assert!(first == third);
+        assert!(has_pending_build_invalidations());
+        let invalidations = take_build_invalidations();
+        assert!(invalidations.dirty_instance_keys.contains(&reader_key));
+
+        with_test_component_scope(13003, || {
+            third.render();
+        });
+        assert_eq!(observed.get(), 42);
     }
 
     #[test]

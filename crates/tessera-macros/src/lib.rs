@@ -11,6 +11,8 @@
     rustdoc::invalid_html_tags
 )]
 
+mod slot_capture;
+
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
@@ -686,6 +688,45 @@ fn generate_builder_methods(
                     Self { props: self.props }
                 }
             });
+            match helper {
+                PropHelperKind::RenderSlot => {
+                    let captured = format_ident!("__tessera_captured_{}", ident);
+                    methods.push(quote! {
+                        #[doc(hidden)]
+                        #[track_caller]
+                        pub fn #captured<C, F, Output>(&self, captures: C, value: F) -> Self
+                        where
+                            C: ::core::clone::Clone + ::core::cmp::PartialEq + 'static,
+                            F: Fn(C) -> Output + 'static,
+                            Output: 'static,
+                        {
+                            self.props.configure_deferred(stringify!(#ident), move |props| {
+                                props.#ident = Some(#crate_path::RenderSlot::__from_captured(captures, value));
+                            });
+                            Self { props: self.props }
+                        }
+                    });
+                }
+                PropHelperKind::RenderSlotWith { arg } if !is_unit_type(arg) => {
+                    let captured = format_ident!("__tessera_captured_{}", ident);
+                    methods.push(quote! {
+                        #[doc(hidden)]
+                        #[track_caller]
+                        pub fn #captured<C, F, Output>(&self, captures: C, value: F) -> Self
+                        where
+                            C: ::core::clone::Clone + ::core::cmp::PartialEq + 'static,
+                            F: Fn(C, #arg) -> Output + 'static,
+                            Output: 'static,
+                        {
+                            self.props.configure_deferred(stringify!(#ident), move |props| {
+                                props.#ident = Some(#crate_path::RenderSlotWith::__from_captured(captures, value));
+                            });
+                            Self { props: self.props }
+                        }
+                    });
+                }
+                _ => {}
+            }
         } else {
             let parameter = if field.attrs.into {
                 quote!(impl Into<#ty>)
@@ -924,6 +965,18 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(v) => v,
         Err(err) => return err.to_compile_error().into(),
     };
+
+    let initial_param_idents: Vec<Ident> = match &prop_signature {
+        ComponentPropSignature::Unit => Vec::new(),
+        ComponentPropSignature::Params(fields) => {
+            fields.iter().map(|field| field.ident.clone()).collect()
+        }
+    };
+    slot_capture::rewrite_render_slot_captures(
+        &mut input_fn.block,
+        &initial_param_idents,
+        &crate_path,
+    );
 
     let mut instrumenter = ControlFlowInstrumenter::new();
     instrumenter.visit_block_mut(&mut input_fn.block);

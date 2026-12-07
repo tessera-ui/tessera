@@ -6,7 +6,8 @@ use crate::{
     runtime::{
         FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
         invoke_render_slot_handle, invoke_render_slot_with_handle, remember_callback_handle,
-        remember_callback_with_handle, remember_render_slot_handle,
+        remember_callback_with_handle, remember_captured_render_slot_handle,
+        remember_captured_render_slot_with_handle, remember_render_slot_handle,
         remember_render_slot_with_handle, track_render_slot_read_dependency,
     },
     tessera,
@@ -224,6 +225,21 @@ impl RenderSlot {
         }
     }
 
+    /// Internal macro-generated constructor that compares captured values
+    /// before invalidating readers of this slot.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn __from_captured<C, F, Output>(captures: C, render: F) -> Self
+    where
+        C: Clone + PartialEq + 'static,
+        F: Fn(C) -> Output + 'static,
+        Output: 'static,
+    {
+        Self {
+            repr: RenderSlotRepr::Handle(remember_captured_render_slot_handle(captures, render)),
+        }
+    }
+
     /// Create an empty render slot.
     pub const fn empty() -> Self {
         Self {
@@ -294,6 +310,23 @@ impl<T> RenderSlotWith<T> {
             handle: remember_render_slot_with_handle(move |value| {
                 render(value);
             }),
+            marker: PhantomData,
+        }
+    }
+
+    /// Internal macro-generated constructor that compares captured values
+    /// before invalidating readers of this slot.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn __from_captured<C, F, Output>(captures: C, render: F) -> Self
+    where
+        C: Clone + PartialEq + 'static,
+        T: 'static,
+        F: Fn(C, T) -> Output + 'static,
+        Output: 'static,
+    {
+        Self {
+            handle: remember_captured_render_slot_with_handle(captures, render),
             marker: PhantomData,
         }
     }

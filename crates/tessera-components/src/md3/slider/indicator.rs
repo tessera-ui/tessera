@@ -195,11 +195,13 @@ pub(super) fn value_indicator(
         .map(|theme| theme.get())
         .unwrap_or_default();
     let label = indicator.label;
-    let dp = move |value| Dp(value * f64::from(scale));
+    fn scale_dp(value: f64, scale: f32) -> Dp {
+        Dp(value * f64::from(scale))
+    }
     let mut style = theme.typography.label_large;
-    style.font_size = dp(style.font_size.0);
-    style.line_height = style.line_height.map(|height| dp(height.0));
-    style.letter_spacing = dp(style.letter_spacing.0);
+    style.font_size = scale_dp(style.font_size.0, scale);
+    style.line_height = style.line_height.map(|height| scale_dp(height.0, scale));
+    style.letter_spacing = scale_dp(style.letter_spacing.0, scale);
     let foreground = theme.color_scheme.inverse_on_surface;
     let background = theme.color_scheme.inverse_surface;
     popup(IndicatorPosition { orientation, scale })
@@ -209,8 +211,8 @@ pub(super) fn value_indicator(
         }))
         .child(move || {
             let modifier = Modifier::new().alpha(scale).constrain(
-                Some(AxisConstraint::new(dp(48.0).to_px(), None)),
-                Some(AxisConstraint::new(dp(44.0).to_px(), None)),
+                Some(AxisConstraint::new(scale_dp(48.0, scale).to_px(), None)),
+                Some(AxisConstraint::new(scale_dp(44.0, scale).to_px(), None)),
             );
             #[cfg(test)]
             let modifier = modifier.semantics(SemanticsArgs {
@@ -226,7 +228,10 @@ pub(super) fn value_indicator(
                 .child(move || {
                     let label = label.clone();
                     boxed()
-                        .modifier(Modifier::new().padding(Padding::symmetric(dp(16.0), dp(12.0))))
+                        .modifier(Modifier::new().padding(Padding::symmetric(
+                            scale_dp(16.0, scale),
+                            scale_dp(12.0, scale),
+                        )))
                         .alignment(Alignment::Center)
                         .children(move || text(label.clone()).color(foreground).style(style));
                 });

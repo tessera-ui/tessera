@@ -741,6 +741,9 @@ impl<'db> CallAnalyzer<'db> {
         {
             self.diagnostics.push(diagnostic);
         }
+        if let Some(diagnostic) = self.untracked_render_slot(&closure) {
+            self.diagnostics.push(diagnostic);
+        }
         if let Some(call) = ast::CallExpr::cast(body.syntax().clone()) {
             self.analyze_call(call, color, false);
         } else if let Some(call) = ast::MethodCallExpr::cast(body.syntax().clone()) {
@@ -783,6 +786,15 @@ impl<'db> CallAnalyzer<'db> {
         allow_entry_point_new: bool,
     ) {
         self.check_model_state(&call);
+        if let Some(arg_list) = call.arg_list() {
+            for (index, arg) in arg_list.args().enumerate() {
+                if self.call_takes_render_slot_at(&call, index)
+                    && let Some(diagnostic) = self.untracked_render_slot_arg(&arg)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         let Some(target) = self.resolve_call_target(&call) else {
             return;
         };
@@ -814,6 +826,16 @@ impl<'db> CallAnalyzer<'db> {
         let function = self
             .method_call_variants(&call)
             .find_map(|call| self.sema.resolve_method_call(&call));
+        if let Some(arg_list) = call.arg_list() {
+            for (index, arg) in arg_list.args().enumerate() {
+                if (self.method_call_takes_render_slot_setter_at(&call, index)
+                    || self.method_call_takes_render_slot_closure_at(&call, index))
+                    && let Some(diagnostic) = self.untracked_render_slot_arg(&arg)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         if let Some(function) = function {
             let diagnostics = self.remembered_state_in_model(&call, function);
             self.diagnostics.extend(diagnostics);
@@ -1052,16 +1074,24 @@ impl<'db> CallAnalyzer<'db> {
             "new" if self.is_method_of_type(function, CALLBACK_WITH_TYPE_PATH) => {
                 Some(TesseraRuntimeApi::CallbackWithNew)
             }
-            "new" if self.is_method_of_type(function, RENDER_SLOT_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, RENDER_SLOT_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotNew)
             }
-            "new" if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotNew)
             }
-            "new" if self.is_method_of_type(function, RENDER_SLOT_WITH_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, RENDER_SLOT_WITH_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotWithNew)
             }
-            "new" if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_WITH_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_WITH_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotWithNew)
             }
             "render"
@@ -1233,18 +1263,85 @@ impl<'db> CallAnalyzer<'db> {
         None
     }
 
+    pub(super) fn is_render_slot_closure(&self, closure: &ast::ClosureExpr) -> bool {
+        let closure_range = closure.syntax().text_range();
+        let mut current = closure.syntax().parent();
+        while let Some(node) = current {
+            if let Some(call) = ast::CallExpr::cast(node.clone()) {
+                let Some(index) = call.arg_list().and_then(|arg_list| {
+                    arg_list
+                        .args()
+                        .position(|arg| arg.syntax().text_range().contains_range(closure_range))
+                }) else {
+                    return false;
+                };
+                return self.call_takes_render_slot_at(&call, index);
+            }
+            if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+                let Some(index) = call.arg_list().and_then(|arg_list| {
+                    arg_list
+                        .args()
+                        .position(|arg| arg.syntax().text_range().contains_range(closure_range))
+                }) else {
+                    return false;
+                };
+                return self.method_call_takes_render_slot_setter_at(&call, index)
+                    || self.method_call_takes_render_slot_closure_at(&call, index);
+            }
+            current = node.parent();
+        }
+        false
+    }
+
+    fn call_takes_render_slot_at(&self, call: &ast::CallExpr, index: usize) -> bool {
+        match self.resolve_call_target(call) {
+            Some(CallTarget::Resolved {
+                path,
+                kind:
+                    CallKind::RuntimeApi(
+                        TesseraRuntimeApi::RenderSlotNew | TesseraRuntimeApi::RenderSlotWithNew,
+                    ),
+            }) => {
+                if path.ends_with("::__from_captured") {
+                    index == 1
+                        || (index == 0
+                            && call.arg_list().is_some_and(|args| args.args().count() == 1))
+                } else {
+                    index == 0
+                }
+            }
+            Some(CallTarget::Resolved {
+                path,
+                kind: CallKind::TesseraFunction,
+            }) => self
+                .index
+                .render_slot_constructor_indexes_by_function_path
+                .get(&path)
+                .is_some_and(|indexes| indexes.contains(&index)),
+            _ => false,
+        }
+    }
+
     fn call_takes_tessera_carrier_closure_at(&self, call: &ast::CallExpr, index: usize) -> bool {
         if index == 0 && self.call_is_build_entry(call) {
             return true;
         }
         match self.resolve_call_target(call) {
             Some(CallTarget::Resolved {
+                path,
                 kind:
                     CallKind::RuntimeApi(
                         TesseraRuntimeApi::RenderSlotNew | TesseraRuntimeApi::RenderSlotWithNew,
                     ),
-                ..
-            }) => index == 0,
+            }) => {
+                if path.ends_with("::__from_captured") {
+                    index == 1
+                        || (index == 0
+                            && call.arg_list().is_some_and(|args| args.args().count() == 1))
+                } else {
+                    index == 0
+                }
+            }
             Some(CallTarget::Resolved {
                 kind:
                     CallKind::RuntimeApi(TesseraRuntimeApi::ProvideContext | TesseraRuntimeApi::Key),
@@ -1396,6 +1493,9 @@ impl<'db> CallAnalyzer<'db> {
         name: &str,
         index: usize,
     ) -> bool {
+        if let Some(orig) = name.strip_prefix("__tessera_captured_") {
+            return index == 1 && self.setter_accepts_render_slot_at(receiver_type_path, orig, 0);
+        }
         self.index
             .render_slot_setter_indexes_by_type_path
             .get(receiver_type_path)
@@ -1756,6 +1856,63 @@ fn plain() { foreign_component(); }
     }
 
     #[test]
+    fn untracked_render_slot_lint_flags_fallback_captures_only() {
+        with_analyzer(
+            r#"
+use tessera_ui::RenderSlot;
+
+#[tessera_ui::tessera]
+fn box_host(child: Option<RenderSlot>) {
+    if let Some(child) = child {
+        child.render();
+    }
+}
+
+fn plain_helper(value: u32) -> RenderSlot {
+    RenderSlot::new(move || {
+        let _x = value + 1;
+    })
+}
+
+#[tessera_ui::tessera]
+fn caller(value: u32) {
+    // Capture-free closure: no warning.
+    box_host().child(|| {});
+    // Rewritten by #[tessera] into RenderSlot::__from_captured: no warning.
+    let _tracked = RenderSlot::new(move || {
+        let _x = value + 1;
+    });
+    // Closure stored in a variable before passing to a slot setter: warns.
+    let stored = move || {
+        let _x = value + 1;
+    };
+    box_host().child(stored);
+}
+"#,
+            |analyzer| {
+                let all: Vec<_> = analyzer
+                    .diagnostics
+                    .iter()
+                    .map(|d| (d.code, d.message.as_str(), d.label.as_str()))
+                    .collect();
+                let untracked: Vec<_> = analyzer
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.code
+                            == super::super::error_codes::DiagnosticCode::Lint(
+                                super::super::error_codes::Lint::UntrackedRenderSlot,
+                            )
+                    })
+                    .map(|d| d.label.as_str())
+                    .collect();
+                assert_eq!(untracked.len(), 2, "all={all:?} untracked={untracked:?}");
+                assert!(untracked.iter().all(|label| label.contains("value")));
+            },
+        );
+    }
+
+    #[test]
     fn pointer_input_detectors_cannot_compose_or_create_remembered_state() {
         with_analyzer(
             r#"
@@ -1949,7 +2106,7 @@ pub fn root() {
     });
     required_host(1, {
         let content = RenderSlotWith::new(|_: ()| child());
-        move |value| content.render({ let _ = value; () })
+        move |value| content.render({ let _x = value + 1; () })
     });
 }
 
@@ -2499,7 +2656,7 @@ fn cfg_fragment(value: usize) {
     { native::helper(); }
     #[cfg(any())]
     { missing::control(); }
-    let _ = value;
+    let _x = value + 1;
     });
 }
 
