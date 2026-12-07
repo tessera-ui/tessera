@@ -116,8 +116,30 @@ fn collect_items(items: &[Item], entries: &mut BTreeSet<String>) {
                     collect_items(nested, entries);
                 }
             }
+            Item::Use(item_use) => {
+                collect_use_aliases(&item_use.tree, entries);
+            }
             _ => {}
         }
+    }
+}
+
+fn collect_use_aliases(tree: &syn::UseTree, entries: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Path(path) => collect_use_aliases(&path.tree, entries),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_aliases(item, entries);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let orig = rename.ident.to_string();
+            let alias = rename.rename.to_string();
+            if alias != "_" && alias != orig {
+                entries.insert(format!("alias\t{alias}\t{orig}"));
+            }
+        }
+        _ => {}
     }
 }
 

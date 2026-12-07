@@ -27,6 +27,7 @@ const RENDER_SLOTS_MANIFEST_ENV: &str = "TESSERA_RENDER_SLOTS_MANIFEST";
 /// crate does not run `tessera_build::build()`.
 const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     // tessera-ui
+    ("layout", "into_slot", "child"),
     ("scaled_box", "opt_slot", "child"),
     // tessera-components layout & containers
     ("column", "opt_slot", "children"),
@@ -91,8 +92,10 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
 struct SlotManifest {
     opt_slots: HashSet<(String, String)>,
     opt_slot_withs: HashSet<(String, String)>,
+    into_slots: HashSet<(String, String)>,
     req_slots: HashSet<(String, usize)>,
     req_slot_withs: HashSet<(String, usize)>,
+    aliases: HashMap<String, String>,
 }
 
 impl SlotManifest {
@@ -113,6 +116,13 @@ impl SlotManifest {
             "opt_slot_with" => {
                 self.opt_slot_withs
                     .insert((fn_name.to_string(), arg.to_string()));
+            }
+            "into_slot" => {
+                self.into_slots
+                    .insert((fn_name.to_string(), arg.to_string()));
+            }
+            "alias" => {
+                self.aliases.insert(fn_name.to_string(), arg.to_string());
             }
             "req_slot" => {
                 if let Ok(index) = arg.parse::<usize>() {
@@ -176,11 +186,12 @@ pub(crate) fn rewrite_render_slot_captures(
 ) {
     let manifest = SlotManifest::load_for_current_crate();
     let mut scope = ScopeStack::default();
-    let mut initial = HashSet::new();
-    for ident in initial_params {
-        initial.insert(ident.to_string());
+    scope.push_frame();
+    if let Some(initial) = scope.frames.last_mut() {
+        for ident in initial_params {
+            initial.insert(ident.to_string());
+        }
     }
-    scope.frames.push(initial);
 
     let mut rewriter = SlotCaptureRewriter {
         manifest: &manifest,
@@ -193,21 +204,67 @@ pub(crate) fn rewrite_render_slot_captures(
 #[derive(Default)]
 struct ScopeStack {
     frames: Vec<HashSet<String>>,
+    builder_frames: Vec<HashMap<String, String>>,
+    alias_frames: Vec<HashMap<String, String>>,
 }
 
 impl ScopeStack {
     fn push_frame(&mut self) {
         self.frames.push(HashSet::new());
+        self.builder_frames.push(HashMap::new());
+        self.alias_frames.push(HashMap::new());
     }
 
     fn pop_frame(&mut self) {
         self.frames.pop();
+        self.builder_frames.pop();
+        self.alias_frames.pop();
     }
 
     fn bind_pat(&mut self, pat: &Pat) {
         if let Some(frame) = self.frames.last_mut() {
             collect_pat_bindings(pat, frame);
         }
+    }
+
+    fn bind_builder(&mut self, var: String, component: String) {
+        if let Some(frame) = self.builder_frames.last_mut() {
+            frame.insert(var, component);
+        }
+    }
+
+    fn clear_builder(&mut self, var: &str) {
+        if let Some(frame) = self.builder_frames.last_mut() {
+            frame.remove(var);
+        }
+    }
+
+    fn builder_component(&self, var: &str) -> Option<&str> {
+        for frame in self.builder_frames.iter().rev() {
+            if let Some(comp) = frame.get(var) {
+                return Some(comp.as_str());
+            }
+        }
+        None
+    }
+
+    fn bind_alias(&mut self, alias: String, orig: String) {
+        if let Some(frame) = self.alias_frames.last_mut() {
+            frame.insert(alias, orig);
+        }
+    }
+
+    fn resolve_alias<'a>(&'a self, name: &'a str, manifest: &'a SlotManifest) -> &'a str {
+        for frame in self.alias_frames.iter().rev() {
+            if let Some(orig) = frame.get(name) {
+                return orig.as_str();
+            }
+        }
+        manifest
+            .aliases
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -753,14 +810,15 @@ impl SlotCaptureRewriter<'_> {
 
         // Recursively rewrite nested RenderSlot closures inside this closure's body.
         let mut nested_scope = ScopeStack::default();
-        let mut frame = HashSet::new();
-        for spec in &specs {
-            frame.insert(spec.binding.to_string());
+        nested_scope.push_frame();
+        if let Some(frame) = nested_scope.frames.last_mut() {
+            for spec in &specs {
+                frame.insert(spec.binding.to_string());
+            }
+            for pat in &closure.inputs {
+                collect_pat_bindings(pat, frame);
+            }
         }
-        for pat in &closure.inputs {
-            collect_pat_bindings(pat, &mut frame);
-        }
-        nested_scope.frames.push(frame);
         let mut nested_rewriter = SlotCaptureRewriter {
             manifest: self.manifest,
             crate_path: self.crate_path,
@@ -840,15 +898,62 @@ impl SlotCaptureRewriter<'_> {
     }
 }
 
-fn root_call_fn_name(mut expr: &Expr) -> Option<String> {
+fn collect_local_use_aliases(tree: &syn::UseTree, scope: &mut ScopeStack) {
+    match tree {
+        syn::UseTree::Path(path) => collect_local_use_aliases(&path.tree, scope),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_local_use_aliases(item, scope);
+            }
+        }
+        syn::UseTree::Rename(rename) => {
+            let orig = rename.ident.to_string();
+            let alias = rename.rename.to_string();
+            if alias != "_" && alias != orig {
+                scope.bind_alias(alias, orig);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn root_call_fn_name(
+    mut expr: &Expr,
+    scope: &ScopeStack,
+    manifest: &SlotManifest,
+) -> Option<String> {
     loop {
         match expr {
             Expr::MethodCall(mc) => expr = &mc.receiver,
             Expr::Call(call) => {
                 if let Expr::Path(path) = call.func.as_ref() {
-                    return path.path.segments.last().map(|s| s.ident.to_string());
+                    let raw = path.path.segments.last()?.ident.to_string();
+                    return Some(scope.resolve_alias(&raw, manifest).to_string());
                 }
                 return None;
+            }
+            Expr::Path(path)
+                if path.qself.is_none()
+                    && path.path.leading_colon.is_none()
+                    && path.path.segments.len() == 1
+                    && path.path.segments[0].arguments.is_none() =>
+            {
+                let var = path.path.segments[0].ident.to_string();
+                return scope.builder_component(&var).map(str::to_string);
+            }
+            Expr::If(expr_if) => {
+                if let Some(Stmt::Expr(tail, None)) = expr_if.then_branch.stmts.last() {
+                    expr = tail;
+                } else {
+                    return None;
+                }
+            }
+            Expr::Block(expr_block) => {
+                if let Some(Stmt::Expr(tail, None)) = expr_block.block.stmts.last() {
+                    expr = tail;
+                } else {
+                    return None;
+                }
             }
             Expr::Paren(paren) => expr = &paren.expr,
             Expr::Group(group) => expr = &group.expr,
@@ -863,13 +968,28 @@ impl VisitMut for SlotCaptureRewriter<'_> {
         for stmt in &mut block.stmts {
             match stmt {
                 Stmt::Local(local) => {
+                    let mut bound_component = None;
                     if let Some(init) = &mut local.init {
                         self.visit_expr_mut(&mut init.expr);
+                        bound_component = root_call_fn_name(&init.expr, &self.scope, self.manifest);
                         if let Some((_, diverge)) = &mut init.diverge {
                             self.visit_expr_mut(diverge);
                         }
                     }
                     self.scope.bind_pat(&local.pat);
+                    if let Pat::Ident(pat_ident) = &local.pat {
+                        let var_name = pat_ident.ident.to_string();
+                        if var_name != "_" {
+                            if let Some(component) = bound_component {
+                                self.scope.bind_builder(var_name, component);
+                            } else {
+                                self.scope.clear_builder(&var_name);
+                            }
+                        }
+                    }
+                }
+                Stmt::Item(syn::Item::Use(item_use)) => {
+                    collect_local_use_aliases(&item_use.tree, &mut self.scope);
                 }
                 Stmt::Item(_) => {}
                 Stmt::Expr(expr, _) => self.visit_expr_mut(expr),
@@ -892,7 +1012,11 @@ impl VisitMut for SlotCaptureRewriter<'_> {
     fn visit_expr_call_mut(&mut self, call: &mut ExprCall) {
         self.visit_expr_mut(&mut call.func);
         let fn_name = match call.func.as_ref() {
-            Expr::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
+            Expr::Path(path) => path.path.segments.last().map(|s| {
+                self.scope
+                    .resolve_alias(&s.ident.to_string(), self.manifest)
+                    .to_string()
+            }),
             _ => None,
         };
         let crate_path = self.crate_path;
@@ -925,12 +1049,14 @@ impl VisitMut for SlotCaptureRewriter<'_> {
         self.visit_expr_mut(&mut mc.receiver);
 
         if mc.args.len() == 1
-            && let Some(root_fn) = root_call_fn_name(&mc.receiver)
+            && let Some(root_fn) = root_call_fn_name(&mc.receiver, &self.scope, self.manifest)
         {
             let method_name = mc.method.to_string();
             let key = (root_fn, method_name);
             let is_opt_slot = self.manifest.opt_slots.contains(&key);
             let is_opt_slot_with = !is_opt_slot && self.manifest.opt_slot_withs.contains(&key);
+            let is_into_slot =
+                !is_opt_slot && !is_opt_slot_with && self.manifest.into_slots.contains(&key);
 
             if (is_opt_slot || is_opt_slot_with)
                 && let Expr::Closure(closure) = &mc.args[0]
@@ -942,6 +1068,20 @@ impl VisitMut for SlotCaptureRewriter<'_> {
                 mc.args.clear();
                 mc.args.push(captures_expr);
                 mc.args.push(closure_expr);
+                return;
+            }
+            if is_into_slot
+                && let Expr::Closure(closure) = &mc.args[0]
+                && let Some(rewritten) = self.rewrite_slot_closure(
+                    closure,
+                    {
+                        let crate_path = self.crate_path;
+                        quote!(#crate_path::RenderSlot)
+                    },
+                    false,
+                )
+            {
+                mc.args[0] = rewritten;
                 return;
             }
         }
@@ -1037,5 +1177,31 @@ mod tests {
             .collect();
 
         assert_eq!(captured_names, vec!["index", "shown", "width", "val"]);
+    }
+
+    #[test]
+    fn rewrites_let_bound_builder_layout_child_and_use_alias() {
+        let mut block: Block = parse_quote! {
+            {
+                use md3::surface as my_card;
+                let value = 42u32;
+                let card = my_card().modifier(m);
+                card.child(move || {
+                    let _ = value;
+                });
+                let node = layout(Stack);
+                node.child(move || {
+                    let _ = value;
+                });
+            }
+        };
+        let crate_path: SynPath = parse_quote!(::tessera_ui);
+        rewrite_render_slot_captures(&mut block, &[], &crate_path);
+        let rendered = quote!(#block).to_string();
+        assert!(rendered.contains("__tessera_captured_child"), "{rendered}");
+        assert!(
+            rendered.contains("RenderSlot :: __from_captured"),
+            "{rendered}"
+        );
     }
 }

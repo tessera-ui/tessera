@@ -102,7 +102,11 @@ pub(super) fn route_display(controller: State<RouterController>) {
         });
     }
     let gesture = gesture.filter(|gesture| gesture.progress > 0.0);
-    let previous = gesture.and_then(|_| controller.with(|router| router.route_at_depth(1)));
+    let previous = gesture
+        .and_then(|_| controller.with(|router| router.route_at_depth(1)))
+        .map(|(id, prev_route, prev_models)| (id, PtrRc(prev_route), PtrRc(prev_models)));
+    let route = PtrRc(route);
+    let models = PtrRc(models);
     let mut foreground = Modifier::new();
     if let Some(gesture) = gesture {
         let direction = match gesture.edge {
@@ -115,7 +119,7 @@ pub(super) fn route_display(controller: State<RouterController>) {
     layout(Stack).child(move || {
         if let Some((id, previous, previous_models)) = &previous {
             key(*id, || {
-                route_layer(previous_models.clone(), previous.clone())
+                route_layer(previous_models.get().clone(), previous.get().clone())
                     .preview(true)
                     .modifier(
                         Modifier::new()
@@ -125,9 +129,29 @@ pub(super) fn route_display(controller: State<RouterController>) {
             });
         }
         key(route_id, || {
-            route_layer(models.clone(), route.clone()).modifier(foreground.clone());
+            route_layer(models.get().clone(), route.get().clone()).modifier(foreground.clone());
         });
     });
+}
+
+struct PtrRc<T: ?Sized>(Rc<T>);
+
+impl<T: ?Sized> PtrRc<T> {
+    fn get(&self) -> &Rc<T> {
+        &self.0
+    }
+}
+
+impl<T: ?Sized> Clone for PtrRc<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> PartialEq for PtrRc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 #[tessera]
@@ -139,11 +163,13 @@ fn route_layer(
 ) {
     let preview = preview.unwrap_or(false)
         || use_context::<BackPreviewScope>().is_some_and(|scope| scope.get().0);
+    let models = PtrRc(models);
+    let route = PtrRc(route);
     layout(Stack)
         .modifier(modifier.unwrap_or_default())
         .child(move || {
-            provide_context(models.scope(), || {
-                provide_context(BackPreviewScope(preview), || route.render());
+            provide_context(models.get().scope(), || {
+                provide_context(BackPreviewScope(preview), || route.get().render());
             });
         });
 }
