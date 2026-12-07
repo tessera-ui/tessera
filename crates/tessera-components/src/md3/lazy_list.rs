@@ -934,31 +934,46 @@ fn lazy_list_view(
     if focus_args.with(|args| args != &next_focus) {
         focus_args.set(next_focus);
     }
+    let viewport_limit = viewport_span + padding_main + padding_main;
+    lazy_list_layout_node(
+        LazyListLayout {
+            axis,
+            cross_axis_alignment,
+            item_spacing,
+            estimated_item_main,
+            max_viewport_main,
+            padding_main,
+            padding_cross,
+            viewport_limit,
+            visible_item_indices,
+            composed_item_indices,
+            sticky_indices,
+            controller,
+            scroll_controller,
+        },
+        focus_args,
+        children,
+        controller,
+        keep_composed_items,
+    );
+}
+
+#[tessera]
+fn lazy_list_layout_node(
+    policy: LazyListLayout,
+    focus_args: State<LazyListFocusArgs>,
+    children: VisibleChildren,
+    controller: State<LazyListController>,
+    keep_composed_items: bool,
+) {
     let focus_modifier = Modifier::new().focus_beyond_bounds_handler(move |direction| {
         lazy_list_focus_beyond_bounds(focus_args, direction)
     });
-
-    let viewport_limit = viewport_span + padding_main + padding_main;
-    tessera_ui::layout::layout(LazyListLayout {
-        axis,
-        cross_axis_alignment,
-        item_spacing,
-        estimated_item_main,
-        max_viewport_main,
-        padding_main,
-        padding_cross,
-        viewport_limit,
-        visible_item_indices,
-        composed_item_indices,
-        sticky_indices,
-        scroll_offset,
-        controller,
-        scroll_controller,
-    })
-    .modifier(focus_modifier)
-    .child(move || {
-        lazy_list_items(children.clone(), controller, keep_composed_items);
-    });
+    tessera_ui::layout::layout(policy)
+        .modifier(focus_modifier)
+        .child(move || {
+            lazy_list_items(children.clone(), controller, keep_composed_items);
+        });
 }
 
 #[derive(Clone)]
@@ -1029,7 +1044,6 @@ struct LazyListLayout {
     visible_item_indices: SharedIndices,
     composed_item_indices: SharedIndices,
     sticky_indices: SharedIndices,
-    scroll_offset: Px,
     controller: State<LazyListController>,
     scroll_controller: State<ScrollableController>,
 }
@@ -1240,7 +1254,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
     }
 
     fn placement_eq(&self, other: &Self) -> bool {
-        self.measure_eq(other) && self.scroll_offset == other.scroll_offset
+        self.measure_eq(other)
     }
 
     fn place(
