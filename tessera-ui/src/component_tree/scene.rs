@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use im::OrdMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
@@ -21,6 +20,7 @@ enum SceneClip {
     Rect(PxRect),
 }
 
+#[derive(Clone)]
 struct SceneDraw {
     fragment: RenderFragment,
     geometry: DrawGeometry,
@@ -30,8 +30,19 @@ struct SceneDraw {
     partial_redraw: bool,
 }
 
+impl SceneDraw {
+    fn same_as(&self, other: &Self) -> bool {
+        self.fragment.shares_ops(&other.fragment)
+            && self.geometry == other.geometry
+            && self.opacity == other.opacity
+            && self.visible == other.visible
+            && self.bounds == other.bounds
+            && self.partial_redraw == other.partial_redraw
+    }
+}
+
 pub(crate) struct SceneRope {
-    draw: Option<Arc<SceneDraw>>,
+    draw: Option<SceneDraw>,
     clip: Option<Arc<SceneClip>>,
     children: SceneChildren,
     bounds: Option<PxRect>,
@@ -41,25 +52,27 @@ pub(crate) struct SceneRope {
 enum SceneChildren {
     Empty,
     One(Arc<SceneRope>),
-    Many(OrdMap<usize, Arc<SceneRope>>),
+    Many(Arc<[Arc<SceneRope>]>),
 }
 
 impl SceneChildren {
-    fn values(&self) -> impl Iterator<Item = &Arc<SceneRope>> {
-        let (one, many) = match self {
-            Self::Empty => (None, None),
-            Self::One(child) => (Some(child), None),
-            Self::Many(children) => (None, Some(children)),
-        };
-        one.into_iter()
-            .chain(many.into_iter().flat_map(OrdMap::values))
+    fn as_slice(&self) -> &[Arc<SceneRope>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(child) => std::slice::from_ref(child),
+            Self::Many(children) => children,
+        }
+    }
+
+    fn values(&self) -> std::slice::Iter<'_, Arc<SceneRope>> {
+        self.as_slice().iter()
     }
 
     fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
             (Self::One(a), Self::One(b)) => Arc::ptr_eq(a, b),
-            (Self::Many(a), Self::Many(b)) => a.ptr_eq(b),
+            (Self::Many(a), Self::Many(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -79,7 +92,9 @@ enum BranchChildren {
 #[derive(Default)]
 struct WideBranchChildren {
     indices: HashMap<NodeId, usize>,
-    outputs: OrdMap<usize, Arc<SceneRope>>,
+    outputs: Vec<Option<Arc<SceneRope>>>,
+    present_count: usize,
+    snapshot: Option<Arc<[Arc<SceneRope>]>>,
 }
 
 impl BranchChildren {
@@ -103,15 +118,19 @@ impl BranchChildren {
             Self::Many(mut many) => {
                 many.indices.clear();
                 many.outputs.clear();
+                many.present_count = 0;
+                many.snapshot = None;
                 many
             }
             _ => Box::<WideBranchChildren>::default(),
         };
         for (index, id) in [first, second].into_iter().chain(ids).enumerate() {
             many.indices.insert(id, index);
-            if let Some(rope) = output(id) {
-                many.outputs.insert(index, rope);
+            let rope = output(id);
+            if rope.is_some() {
+                many.present_count += 1;
             }
+            many.outputs.push(rope);
         }
         *self = Self::Many(many);
     }
@@ -135,37 +154,54 @@ impl BranchChildren {
                 let Some(&index) = many.indices.get(&id) else {
                     return;
                 };
-                match output {
-                    Some(output)
-                        if many
-                            .outputs
-                            .get(&index)
-                            .is_none_or(|previous| !Arc::ptr_eq(previous, output)) =>
-                    {
-                        many.outputs.insert(index, Arc::clone(output));
+                let slot = &mut many.outputs[index];
+                match (slot.as_ref(), output) {
+                    (Some(previous), Some(next)) if Arc::ptr_eq(previous, next) => {}
+                    (None, None) => {}
+                    (None, Some(next)) => {
+                        *slot = Some(Arc::clone(next));
+                        many.present_count += 1;
+                        many.snapshot = None;
                     }
-                    None if many.outputs.contains_key(&index) => {
-                        many.outputs.remove(&index);
+                    (Some(_), Some(next)) => {
+                        *slot = Some(Arc::clone(next));
+                        many.snapshot = None;
                     }
-                    _ => {}
+                    (Some(_), None) => {
+                        *slot = None;
+                        many.present_count -= 1;
+                        many.snapshot = None;
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn snapshot(&self) -> SceneChildren {
+    fn snapshot(&mut self) -> SceneChildren {
         match self {
             Self::Empty | Self::One { output: None, .. } => SceneChildren::Empty,
             Self::One {
                 output: Some(rope), ..
             } => SceneChildren::One(Arc::clone(rope)),
-            Self::Many(many) => match many.outputs.len() {
+            Self::Many(many) => match many.present_count {
                 0 => SceneChildren::Empty,
                 1 => SceneChildren::One(Arc::clone(
-                    many.outputs.values().next().expect("one output is present"),
+                    many.outputs
+                        .iter()
+                        .flatten()
+                        .next()
+                        .expect("one output is present"),
                 )),
-                _ => SceneChildren::Many(many.outputs.clone()),
+                _ => {
+                    if let Some(cached) = &many.snapshot {
+                        return SceneChildren::Many(Arc::clone(cached));
+                    }
+                    let slice: Arc<[Arc<SceneRope>]> =
+                        many.outputs.iter().flatten().cloned().collect();
+                    many.snapshot = Some(Arc::clone(&slice));
+                    SceneChildren::Many(slice)
+                }
             },
         }
     }
@@ -175,7 +211,7 @@ impl BranchChildren {
 struct SceneBranch {
     parent: Option<NodeId>,
     children: BranchChildren,
-    draw: Option<Arc<SceneDraw>>,
+    draw: Option<SceneDraw>,
     clip: Option<Arc<SceneClip>>,
     output: Option<Arc<SceneRope>>,
     culled: bool,
@@ -267,14 +303,13 @@ impl FrameScene {
         if self.popups.is_empty() {
             return main;
         }
-        let layers: OrdMap<usize, Arc<SceneRope>> = main
+        let layers: Arc<[Arc<SceneRope>]> = main
             .into_iter()
             .chain(self.popups.iter().filter_map(|&popup| self.output(popup)))
-            .enumerate()
             .collect();
         let children = match layers.len() {
             0 => return None,
-            1 => return layers.values().next().cloned(),
+            1 => return Some(Arc::clone(&layers[0])),
             _ => SceneChildren::Many(layers),
         };
         if let Some(previous) = &self.root
@@ -519,16 +554,7 @@ impl FrameScene {
                                 .outward()
                                 .is_orthogonal(&viewport_rect);
                         let bounds = fragment_bounds(&fragment, geometry, viewport_rect);
-                        if let Some(draw) = &branch.draw
-                            && draw.fragment.shares_ops(&fragment)
-                            && draw.geometry == geometry
-                            && draw.opacity == prepared.cumulative_opacity
-                            && draw.visible == visible
-                            && draw.bounds == bounds
-                        {
-                            return Arc::clone(draw);
-                        }
-                        Arc::new(SceneDraw {
+                        SceneDraw {
                             partial_redraw: prepared.cumulative_opacity == 1.0
                                 && fragment.supports_partial_redraw(),
                             bounds,
@@ -536,7 +562,7 @@ impl FrameScene {
                             geometry,
                             opacity: prepared.cumulative_opacity,
                             visible,
-                        })
+                        }
                     })
                 });
                 let clip = prepared
@@ -592,7 +618,7 @@ impl FrameScene {
             } else if let Some(previous) = &branch.output
                 && previous.clip == branch.clip
                 && match (&previous.draw, &branch.draw) {
-                    (Some(previous), Some(next)) => Arc::ptr_eq(previous, next),
+                    (Some(previous), Some(next)) => previous.same_as(next),
                     (None, None) => true,
                     _ => false,
                 }
