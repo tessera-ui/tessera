@@ -854,11 +854,13 @@ impl SlotCaptureRewriter<'_> {
         &self,
         closure: &ExprClosure,
         ctor_path: TokenStream,
+        ctor_method_span: Span,
         is_with: bool,
     ) -> Option<Expr> {
         let (captures_expr, closure_expr) = self.prepare_slot_closure(closure, is_with)?;
+        let from_captured = Ident::new("__from_captured", ctor_method_span);
         Some(parse_quote! {
-            #ctor_path::__from_captured(#captures_expr, #closure_expr)
+            #ctor_path::#from_captured(#captures_expr, #closure_expr)
         })
     }
 
@@ -894,7 +896,7 @@ impl SlotCaptureRewriter<'_> {
         prefix.segments.pop();
         prefix.segments.pop_punct();
         let ctor_path = quote!(#prefix);
-        self.rewrite_slot_closure(closure, ctor_path, is_with)
+        self.rewrite_slot_closure(closure, ctor_path, last.ident.span(), is_with)
     }
 }
 
@@ -1033,9 +1035,12 @@ impl VisitMut for SlotCaptureRewriter<'_> {
                     } else {
                         quote!(#crate_path::RenderSlot)
                     };
-                    if let Some(rewritten) =
-                        self.rewrite_slot_closure(closure, ctor_path, is_req_slot_with)
-                    {
+                    if let Some(rewritten) = self.rewrite_slot_closure(
+                        closure,
+                        ctor_path,
+                        Span::call_site(),
+                        is_req_slot_with,
+                    ) {
                         *arg = rewritten;
                         continue;
                     }
@@ -1078,6 +1083,7 @@ impl VisitMut for SlotCaptureRewriter<'_> {
                         let crate_path = self.crate_path;
                         quote!(#crate_path::RenderSlot)
                     },
+                    mc.method.span(),
                     false,
                 )
             {
