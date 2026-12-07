@@ -887,9 +887,10 @@ fn scrollbar(
         scrollbar_controller,
     };
     let thumb_offset_px = Px::from_f32(thumb_offset_for(&args, current_offset));
-    let resolved_state = args
-        .scrollbar_controller
-        .unwrap_or_else(|| ScrollBarController::new(remember(ScrollBarInteractionState::default)));
+    let resolved_state = match args.scrollbar_controller {
+        Some(controller) => controller,
+        None => ScrollBarController::new(remember(ScrollBarInteractionState::default)),
+    };
     let mut interaction = if viewport_signal.is_some() {
         resolved_state.read_untracked()
     } else {
