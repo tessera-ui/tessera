@@ -2428,6 +2428,13 @@ where
             }
 
             self.app = Some(render_core);
+            #[cfg(target_os = "android")]
+            TesseraRuntime::with_mut(|runtime| {
+                runtime
+                    .component_tree
+                    .focus_owner_mut()
+                    .set_owner_focused(window.has_focus());
+            });
             self.apply_pending_window_size();
             self.install_runtime_redraw_waker();
             #[cfg(feature = "profiling")]
@@ -2478,24 +2485,9 @@ where
             self.pending_web_inits.borrow_mut().clear();
         }
 
-        TesseraRuntime::with_mut(|runtime| {
-            runtime.component_tree.reset();
-            runtime.cursor_icon_request = None;
-            runtime.window_minimized = false;
-            runtime.window_size = [0, 0];
-        });
-        clear_layout_snapshots();
-        reset_layout_dirty_tracking();
-        release_retired_replay_snapshots();
-        reset_focus_read_dependencies();
-        reset_render_slot_read_dependencies();
-        reset_state_read_dependencies();
-        reset_context_read_dependencies();
-        reset_build_invalidations();
-        reset_frame_clock();
-        clear_redraw_waker();
-        clear_persistent_focus_handles();
-        crate::runtime::reset_component_slots();
+        // Android can replace its native window surface without ending the UI
+        // session. The next RenderCore starts with no previous render graph.
+        suspend_ui(cfg!(target_os = "android"));
         #[cfg(feature = "profiling")]
         self.pending_redraw_reasons.clear();
     }
@@ -2883,6 +2875,35 @@ where
     }
 }
 
+fn suspend_ui(retain_composition: bool) {
+    TesseraRuntime::with_mut(|runtime| {
+        if retain_composition {
+            runtime.component_tree.suspend_window_input();
+        } else {
+            runtime.component_tree.reset();
+        }
+        runtime.cursor_icon_request = None;
+        runtime.window_minimized = false;
+        runtime.window_size = [0, 0];
+    });
+    clear_redraw_waker();
+    if retain_composition {
+        flush_pending_focus_callbacks();
+        return;
+    }
+    clear_layout_snapshots();
+    reset_layout_dirty_tracking();
+    release_retired_replay_snapshots();
+    reset_focus_read_dependencies();
+    reset_render_slot_read_dependencies();
+    reset_state_read_dependencies();
+    reset_context_read_dependencies();
+    reset_build_invalidations();
+    reset_frame_clock();
+    clear_persistent_focus_handles();
+    crate::runtime::reset_component_slots();
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2891,19 +2912,48 @@ mod tests {
 
     use crate::{
         FocusRequester, Modifier, PxRect, State,
+        build_tree::build_component_tree,
         component_tree::dispatch_pending_focus_reveal_request,
         focus::flush_pending_focus_callbacks,
         layout::{LayoutResult, MeasureScope, Stack, layout},
         modifier::{FocusModifierExt as _, LayoutPolicy},
         remember,
         runtime::{TesseraRuntime, prune_persistent_focus_handles},
-        testing::UiTest,
+        testing::{TestProbe, UiTest},
     };
 
     use super::{
         RendererImeBridgeState, RendererImeBridgeUpdate, RuntimePendingWork, canvas_physical_size,
-        resolve_startup_window_size,
+        resolve_startup_window_size, suspend_ui,
     };
+
+    #[crate::tessera]
+    fn surface_suspend_fixture(probe: TestProbe<Option<(State<i32>, i32)>>) {
+        let state = remember(|| 1);
+        probe.set(Some((state, state.get())));
+        layout(Stack);
+    }
+
+    #[test]
+    fn surface_suspend_preserves_remembered_state_and_pending_recomposition() {
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let probe = TestProbe::default();
+        let entry = || surface_suspend_fixture(probe.clone());
+
+        build_component_tree(&entry);
+        let (state, rendered) = probe.get().unwrap();
+        assert_eq!(rendered, 1);
+        state.set(2);
+
+        suspend_ui(true);
+        assert!(state.is_alive());
+        crate::runtime::begin_frame_build_invalidations();
+        build_component_tree(&entry);
+        let (resumed_state, rendered) = probe.get().unwrap();
+        assert!(resumed_state == state);
+        assert_eq!(rendered, 2);
+    }
 
     #[derive(Clone, Default, PartialEq)]
     struct FrameEndProbe {
