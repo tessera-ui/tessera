@@ -11,7 +11,6 @@ use std::{
     rc::Rc,
 };
 
-use im::HashMap as ImHashMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
@@ -32,7 +31,7 @@ struct ContextSnapshotEntry {
     key: SlotKey,
 }
 
-type ContextBindings = ImHashMap<TypeId, ContextSnapshotEntry>;
+type ContextBindings = [(TypeId, ContextSnapshotEntry)];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ContextMap(Option<Rc<ContextBindings>>);
@@ -42,18 +41,33 @@ impl ContextMap {
         Self(None)
     }
 
-    fn from_bindings(bindings: ContextBindings) -> Self {
-        Self((!bindings.is_empty()).then(|| Rc::new(bindings)))
-    }
-
     fn get(&self, type_id: &TypeId) -> Option<&ContextSnapshotEntry> {
-        self.0.as_deref()?.get(type_id)
+        let entries = self.0.as_deref()?;
+        entries
+            .iter()
+            .find_map(|(id, entry)| (id == type_id).then_some(entry))
     }
 
     fn update(&self, type_id: TypeId, entry: ContextSnapshotEntry) -> Self {
-        let mut bindings = self.0.as_deref().cloned().unwrap_or_default();
-        bindings.insert(type_id, entry);
-        Self::from_bindings(bindings)
+        match self.0.as_deref() {
+            None => Self(Some(Rc::from([(type_id, entry)]))),
+            Some(entries) => {
+                if let Some(pos) = entries.iter().position(|(id, _)| *id == type_id) {
+                    if entries[pos].1 == entry {
+                        return self.clone();
+                    }
+                    let mut next = Vec::with_capacity(entries.len());
+                    next.extend_from_slice(entries);
+                    next[pos].1 = entry;
+                    Self(Some(Rc::from(next)))
+                } else {
+                    let mut next = Vec::with_capacity(entries.len() + 1);
+                    next.extend_from_slice(entries);
+                    next.push((type_id, entry));
+                    Self(Some(Rc::from(next)))
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -71,7 +85,9 @@ impl ContextMap {
 
     #[inline]
     pub(crate) fn ptr_addr(&self) -> usize {
-        self.0.as_ref().map_or(0, |rc| Rc::as_ptr(rc) as usize)
+        self.0
+            .as_ref()
+            .map_or(0, |rc| Rc::as_ptr(rc) as *const () as usize)
     }
 }
 
@@ -209,22 +225,29 @@ pub(crate) fn normalize_context_snapshot(snapshot: &ContextMap) -> ContextMap {
         return ContextMap::new();
     };
     let normalized = with_slot_table(|table| {
-        let mut updated = None;
-        for (&type_id, &entry) in bindings {
+        let mut updated: Option<Vec<(TypeId, ContextSnapshotEntry)>> = None;
+        for (idx, &(type_id, entry)) in bindings.iter().enumerate() {
             let resolved = resolve_snapshot_entry(table, entry);
-            if resolved == Some(entry) {
-                continue;
-            }
-            let next = updated.get_or_insert_with(|| bindings.clone());
-            if let Some(resolved) = resolved {
-                next.insert(type_id, resolved);
-            } else {
-                next.remove(&type_id);
+            if let Some(next) = updated.as_mut() {
+                if let Some(resolved) = resolved {
+                    next.push((type_id, resolved));
+                }
+            } else if resolved != Some(entry) {
+                let mut next = Vec::with_capacity(bindings.len());
+                next.extend_from_slice(&bindings[..idx]);
+                if let Some(resolved) = resolved {
+                    next.push((type_id, resolved));
+                }
+                updated = Some(next);
             }
         }
         updated
     });
-    normalized.map_or_else(|| snapshot.clone(), ContextMap::from_bindings)
+    match normalized {
+        None => snapshot.clone(),
+        Some(next) if next.is_empty() => ContextMap::new(),
+        Some(next) => ContextMap(Some(Rc::from(next))),
+    }
 }
 
 pub(crate) fn context_from_previous_snapshot_for_instance<T>(

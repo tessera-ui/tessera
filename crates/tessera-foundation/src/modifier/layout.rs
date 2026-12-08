@@ -64,15 +64,20 @@ pub(crate) struct PaddingModifierNode {
 }
 
 impl LayoutModifier for PaddingModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
         child: &mut dyn LayoutModifierChild,
     ) -> Result<LayoutResult, MeasurementError> {
-        let left_px: Px = self.padding.left.into();
-        let top_px: Px = self.padding.top.into();
-        let right_px: Px = self.padding.right.into();
-        let bottom_px: Px = self.padding.bottom.into();
+        let scale = tessera_ui::dp::scale_factor();
+        let left_px = Px::saturating_from_f32((self.padding.left.0 * scale) as f32);
+        let top_px = Px::saturating_from_f32((self.padding.top.0 * scale) as f32);
+        let right_px = Px::saturating_from_f32((self.padding.right.0 * scale) as f32);
+        let bottom_px = Px::saturating_from_f32((self.padding.bottom.0 * scale) as f32);
 
         let parent_constraint = input.layout_input.parent_constraint();
         let constraint = Constraint::new(
@@ -110,6 +115,10 @@ pub(crate) struct ConstraintModifierNode {
 }
 
 impl LayoutModifier for ConstraintModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -144,6 +153,10 @@ pub(crate) struct RequiredSizeModifierNode {
 }
 
 impl LayoutModifier for RequiredSizeModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -169,6 +182,10 @@ pub(crate) struct DefaultMinSizeModifierNode {
 }
 
 impl LayoutModifier for DefaultMinSizeModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -199,6 +216,10 @@ fn default_min_axis(parent: AxisConstraint, default_min: Dp) -> AxisConstraint {
 pub(crate) struct MinimumInteractiveModifierNode;
 
 impl LayoutModifier for MinimumInteractiveModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -239,6 +260,10 @@ pub(crate) struct WeightParentDataModifierNode {
 }
 
 impl ParentDataModifierNode for WeightParentDataModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn equivalent(&self, other: &dyn ParentDataModifierNode) -> bool {
         (other as &dyn std::any::Any)
             .downcast_ref::<Self>()
@@ -268,6 +293,10 @@ pub(crate) struct AlignmentParentDataModifierNode {
 }
 
 impl ParentDataModifierNode for AlignmentParentDataModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn equivalent(&self, other: &dyn ParentDataModifierNode) -> bool {
         (other as &dyn std::any::Any)
             .downcast_ref::<Self>()

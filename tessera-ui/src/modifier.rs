@@ -37,6 +37,12 @@ macro_rules! modifier_lifecycle {
 
         /// Called after this node is removed from its component.
         fn on_detach(&self, _context: $crate::modifier::ModifierNodeContext) {}
+
+        /// Returns whether this modifier node overrides any lifecycle hook.
+        #[doc(hidden)]
+        fn has_lifecycle_hooks(&self) -> bool {
+            true
+        }
     };
 }
 
@@ -52,7 +58,7 @@ use crate::{
         LayoutInput, LayoutResult, MeasureScope, PlacementResult, PlacementScope, RenderInput,
     },
     prop::CallbackWith,
-    runtime::{TesseraRuntime, ensure_build_phase},
+    runtime::TesseraRuntime,
     winit::window::CursorIcon,
 };
 
@@ -140,6 +146,22 @@ pub trait LayoutPolicy: Any {
         _measured: &PlacementResult,
     ) -> Option<PlacementResult> {
         None
+    }
+
+    /// Returns whether a child changing size from `old_size` to `new_size`
+    /// invalidates this node's cached measurement or child placements under
+    /// `constraint`.
+    ///
+    /// By default, any size change invalidates the cached layout. Policies
+    /// whose own size and child placements are unaffected along an axis can
+    /// override this to return `false` and preserve boundary cache hits.
+    fn child_size_change_invalidates(
+        &self,
+        _constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool {
+        old_size != new_size
     }
 }
 
@@ -661,25 +683,43 @@ enum ModifierAction {
 impl ModifierAction {
     fn kind(&self) -> ActionKinds {
         match self {
-            Self::Layout(_) => ActionKinds::LAYOUT,
-            Self::Placement(_) => ActionKinds::PLACEMENT,
-            Self::Draw(_) => ActionKinds::DRAW,
-            Self::ParentData(_) => ActionKinds::PARENT_DATA,
-            Self::Build(_) => ActionKinds::BUILD,
-            Self::Semantics(_) => ActionKinds::SEMANTICS,
+            Self::Layout(node) => {
+                if node.node().has_lifecycle_hooks() {
+                    ActionKinds::LAYOUT.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::LAYOUT
+                }
+            }
+            Self::Placement(_) => ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Draw(node) => {
+                if node.node().has_lifecycle_hooks() {
+                    ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::DRAW
+                }
+            }
+            Self::ParentData(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::PARENT_DATA.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::PARENT_DATA
+                }
+            }
+            Self::Build(_) => ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Semantics(_) => ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
             Self::Cursor(_)
             | Self::PointerPreviewInput(_)
             | Self::PointerInput(_)
-            | Self::PointerFinalInput(_) => ActionKinds::POINTER,
+            | Self::PointerFinalInput(_) => ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
             Self::KeyboardPreviewInput(_)
             | Self::KeyboardInput(_)
             | Self::ImePreviewInput(_)
-            | Self::ImeInput(_) => ActionKinds::KEY_INPUT,
-            Self::ClipboardInput(_) => ActionKinds::CLIPBOARD,
+            | Self::ImeInput(_) => ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            Self::ClipboardInput(_) => ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
             Self::Focus(_) => ActionKinds::FOCUS,
             Self::GloballyPositioned(_) => ActionKinds::POSITIONED,
-            Self::BuildOwner(_) => ActionKinds::LIFECYCLE,
-            Self::TerminalDraw(_) => ActionKinds::default(),
+            Self::BuildOwner(_) => ActionKinds::LIFECYCLE.union(ActionKinds::NODE_LIFECYCLE),
+            Self::TerminalDraw(_) => ActionKinds::NODE_LIFECYCLE,
         }
     }
 }
@@ -702,6 +742,7 @@ impl ActionKinds {
     const FOCUS: Self = Self(1 << 9);
     const POSITIONED: Self = Self(1 << 10);
     const LIFECYCLE: Self = Self(1 << 11);
+    const NODE_LIFECYCLE: Self = Self(1 << 12);
     const INPUT_GEOMETRY: Self = Self(Self::POINTER.0 | Self::KEY_INPUT.0);
     const ATTACH_EFFECTS: Self = Self(
         Self::BUILD.0 | Self::SEMANTICS.0 | Self::FOCUS.0 | Self::POSITIONED.0 | Self::LIFECYCLE.0,
@@ -1226,9 +1267,48 @@ impl Modifier {
     }
     /// Attaches this modifier chain to the current component node.
     pub fn attach(self) {
-        ensure_build_phase();
+        let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+        crate::runtime::ensure_build_phase_at(
+            session
+                .execution_context()
+                .borrow()
+                .phase_stack
+                .last()
+                .copied(),
+        );
 
-        let instance = TesseraRuntime::with(|runtime| {
+        let needs_build = self.contains(ActionKinds::BUILD);
+        let needs_effects = self.contains(ActionKinds::ATTACH_EFFECTS);
+        if !needs_build && !needs_effects {
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                let tree = &mut runtime.component_tree;
+                let id = tree
+                    .executing_call_node()
+                    .filter(|&id| tree.current_build_node_id() == Some(id))
+                    .expect(
+                        "modifiers attach to a node emitted by the current component; \
+                         emit one with `layout(Stack)` or `group()`",
+                    );
+                let node = tree.get_mut(id).expect(
+                    "modifiers attach to a node emitted by the current component; \
+                     emit one with `layout(Stack)` or `group()`",
+                );
+                if node.modifier.is_empty() {
+                    node.modifier = self;
+                } else {
+                    node.modifier = std::mem::take(&mut node.modifier).then(self);
+                }
+                if let Some(metadata) = tree.metadatas_mut().get_mut(&id) {
+                    metadata.set_accessibility(None, None);
+                }
+            });
+            if session.runtime_globals().has_nested_scroll_owners.get() {
+                crate::nested_scroll::attachment_changed();
+            }
+            return;
+        }
+
+        let instance = session.runtime_globals().with_runtime(|runtime| {
             let tree = &runtime.component_tree;
             let node = tree
                 .executing_call_node()
@@ -1240,44 +1320,58 @@ impl Modifier {
                 );
             node.instance_logic_id
         });
-        let materialized = self.materialize(instance, &crate::runtime::modifier_attachment_path());
-        let effects = materialized.clone();
+        let materialized = if needs_build {
+            self.materialize(instance, &crate::runtime::modifier_attachment_path())
+        } else {
+            self
+        };
+        let has_effects = materialized.contains(ActionKinds::ATTACH_EFFECTS);
+        let effects = has_effects.then(|| materialized.clone());
 
-        TesseraRuntime::with_mut(|runtime| {
+        session.runtime_globals().with_runtime_mut(|runtime| {
             runtime.append_current_modifier(materialized);
         });
-        crate::nested_scroll::attachment_changed();
+        if needs_build {
+            crate::nested_scroll::attachment_changed();
+        }
 
-        let mut accessibility = AccessibilityNode::new();
-        let mut action_handler = None;
-        let mut has_semantics = false;
-        if effects.contains(ActionKinds::ATTACH_EFFECTS) {
+        if let Some(effects) = effects {
+            let mut accessibility = AccessibilityNode::new();
+            let mut action_handler = None;
+            let mut has_semantics = false;
             effects.element.fold_actions(&mut |effect| match effect {
                 ModifierAction::Build(node) => {
-                    TesseraRuntime::with_mut(|runtime| node.apply(runtime));
+                    session
+                        .runtime_globals()
+                        .with_runtime_mut(|runtime| node.apply(runtime));
                 }
                 ModifierAction::Semantics(node) => {
                     has_semantics = true;
                     node.apply(&mut accessibility, &mut action_handler);
                 }
                 ModifierAction::Focus(op) => {
-                    TesseraRuntime::with_mut(|runtime| {
+                    session.runtime_globals().with_runtime_mut(|runtime| {
                         apply_focus_op(runtime::FocusModifierRuntime::new(runtime), op.clone());
                     });
                 }
                 ModifierAction::GloballyPositioned(handler) => {
-                    TesseraRuntime::with_mut(|runtime| {
+                    session.runtime_globals().with_runtime_mut(|runtime| {
                         runtime.push_current_globally_positioned_handler(*handler);
                     });
                 }
                 _ => {}
             });
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                runtime.set_current_accessibility(
+                    has_semantics.then_some(accessibility),
+                    action_handler,
+                );
+            });
+        } else {
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                runtime.set_current_accessibility(None, None);
+            });
         }
-
-        TesseraRuntime::with_mut(|runtime| {
-            runtime
-                .set_current_accessibility(has_semantics.then_some(accessibility), action_handler);
-        });
     }
 
     /// Attaches this modifier chain to the current node and then runs `child`.
@@ -1520,6 +1614,11 @@ impl Modifier {
 
     pub(crate) fn has_input_geometry(&self) -> bool {
         self.contains(ActionKinds::INPUT_GEOMETRY)
+    }
+
+    #[inline]
+    pub(crate) fn has_placement_or_pointer(&self) -> bool {
+        self.has_pointer_input() || self.contains(ActionKinds::PLACEMENT)
     }
 
     pub(crate) fn resolve_placement(
@@ -1978,15 +2077,7 @@ impl PartialEq for Modifier {
         if self.element.kinds() != other.element.kinds() {
             return false;
         }
-        let mut lhs = self.element.actions();
-        let mut rhs = other.element.actions();
-        loop {
-            match (lhs.next(), rhs.next()) {
-                (Some(lhs), Some(rhs)) if modifier_action_eq(lhs, rhs) => {}
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
+        self.element.actions_eq(&other.element, modifier_action_eq)
     }
 }
 

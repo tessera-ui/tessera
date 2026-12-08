@@ -74,11 +74,48 @@ pub(crate) struct DrawLayoutBounds {
     pub size: ComputedData,
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum DrawLayoutLayers {
+    #[default]
+    Empty,
+    Inline(SmallVec<[Option<DrawLayoutBounds>; 2]>),
+    Wide(Arc<[Option<DrawLayoutBounds>]>),
+}
+
+impl DrawLayoutLayers {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Option<DrawLayoutBounds>] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline(layers) => layers.as_slice(),
+            Self::Wide(layers) => layers.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(layers: &[Option<DrawLayoutBounds>], previous: Option<&Self>) -> Self {
+        if layers.is_empty() {
+            return Self::Empty;
+        }
+        if layers.len() <= 2 {
+            let mut inline = SmallVec::new();
+            inline.extend_from_slice(layers);
+            return Self::Inline(inline);
+        }
+        if let Some(Self::Wide(prev)) = previous
+            && prev.as_ref() == layers
+        {
+            return Self::Wide(Arc::clone(prev));
+        }
+        Self::Wide(Arc::from(layers))
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct NodeDrawLayout {
-    // Cached frames share immutable layer bounds instead of allocating a copy
-    // for every restored node.
-    pub layers: Option<Arc<[Option<DrawLayoutBounds>]>>,
+    // Typical 1-2 modifier chains stay inline; wider chains share an immutable
+    // Arc slice across cached frames.
+    pub layers: DrawLayoutLayers,
     pub base_constraint: Constraint,
     pub base_size: ComputedData,
 }
@@ -86,7 +123,7 @@ pub(crate) struct NodeDrawLayout {
 impl Default for NodeDrawLayout {
     fn default() -> Self {
         Self {
-            layers: None,
+            layers: DrawLayoutLayers::Empty,
             base_constraint: Constraint::NONE,
             base_size: ComputedData::ZERO,
         }
@@ -117,17 +154,32 @@ impl LayoutSnapshotMap {
         self.entries.remove(instance_key)
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        instance_key: u64,
-        entry: LayoutSnapshotEntry,
-    ) -> Option<Arc<LayoutSnapshotEntry>> {
+    pub(crate) fn insert(&mut self, instance_key: u64, entry: LayoutSnapshotEntry) {
         self.deferred.remove(&instance_key);
-        self.entries.insert(instance_key, Arc::new(entry))
+        if let Some(existing) = self.entries.get_mut(&instance_key)
+            && let Some(slot) = Arc::get_mut(existing)
+        {
+            *slot = entry;
+            return;
+        }
+        self.entries.insert(instance_key, Arc::new(entry));
     }
 
     pub(crate) fn get_cloned(&self, instance_key: &u64) -> Option<Arc<LayoutSnapshotEntry>> {
         self.entries.get(instance_key).cloned()
+    }
+
+    pub(crate) fn update_child_sizes(
+        &mut self,
+        instance_key: u64,
+        updates: &[(usize, ComputedData)],
+    ) {
+        if let Some(existing) = self.entries.get_mut(&instance_key) {
+            let slot = Arc::make_mut(existing);
+            for &(index, size) in updates {
+                slot.children.update_child_size(index, size);
+            }
+        }
     }
 }
 
@@ -358,19 +410,38 @@ impl LayoutContext<'_> {
     }
 
     #[inline]
+    pub(crate) fn update_snapshot_child_sizes(
+        &self,
+        instance_key: u64,
+        updates: &[(usize, ComputedData)],
+    ) {
+        // SAFETY: See `snapshot`.
+        unsafe { (*self.snapshots).update_child_sizes(instance_key, updates) }
+    }
+
+    #[inline]
     pub(crate) fn deferred_invalidation(
         &self,
         instance_key: u64,
     ) -> Option<DeferredLayoutInvalidation> {
         // SAFETY: See `snapshot`.
-        unsafe { (*self.snapshots).deferred.get(&instance_key).cloned() }
+        unsafe {
+            let deferred = &(*self.snapshots).deferred;
+            if deferred.is_empty() {
+                return None;
+            }
+            deferred.get(&instance_key).cloned()
+        }
     }
 
     #[inline]
     pub(crate) fn acknowledge_deferred_invalidation(&self, instance_key: u64) {
         // SAFETY: See `snapshot`.
         unsafe {
-            (*self.snapshots).deferred.remove(&instance_key);
+            let deferred = &mut (*self.snapshots).deferred;
+            if !deferred.is_empty() {
+                deferred.remove(&instance_key);
+            }
         }
     }
 
@@ -528,6 +599,7 @@ pub struct ComponentTree {
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
     recycled_replace_result: ReplayReplaceResult,
+    dirty_layout_paths: HashMap<NodeId, DirtyLayoutPath>,
     previous_replay_retained_count: usize,
     replay_ancestry: replay::ReplayAncestry,
     replay_changed_parents: HashSet<NodeId>,
@@ -554,6 +626,7 @@ pub struct ComponentTree {
     /// Nodes configured as popup roots; stale entries are pruned per frame.
     popups: HashSet<NodeId>,
     popup_sequence: u64,
+    has_emitted_draw_nodes: bool,
     popup_layers: PopupLayers,
 }
 
@@ -604,7 +677,7 @@ impl ReplayReplaceResult {
     }
 
     pub(crate) fn retained_count(&self) -> usize {
-        self.insertions.retained.keys.len()
+        self.insertions.retained.len()
     }
 
     pub(crate) fn inserted_count(&self) -> usize {
@@ -644,7 +717,7 @@ impl ReplayIdentities {
 #[derive(Default)]
 struct ReplayInsertions {
     rebuilt: SmallVec<[(u64, u64); INLINE_REPLAY_INSERTIONS]>,
-    retained: ReplayIdentities,
+    retained: SmallVec<[(u64, u64); INLINE_REPLAY_INSERTIONS]>,
 }
 
 impl ReplayInsertions {
@@ -658,8 +731,11 @@ impl ReplayInsertions {
         } else {
             self.rebuilt.clear();
         }
-        clear_replay_set_with_limit(&mut self.retained.keys, retained_limit);
-        clear_replay_set_with_limit(&mut self.retained.logic_ids, retained_limit);
+        if self.retained.capacity() > retained_limit {
+            self.retained = SmallVec::new();
+        } else {
+            self.retained.clear();
+        }
     }
 }
 
@@ -675,7 +751,7 @@ pub(crate) struct ReplayReplaceContext {
 
 pub(crate) struct PreviousBuildNode {
     pub(crate) modifier: Modifier,
-    pub(crate) policy: LayoutPolicyHandle,
+    pub(crate) policy: Option<LayoutPolicyHandle>,
     pub(crate) draw: crate::layout::DrawModifierHandle,
     pub(crate) draw_reused: bool,
     fn_name: &'static str,
@@ -748,6 +824,7 @@ impl ComponentTree {
             replay_range: None,
             replay_insertions: ReplayInsertions::default(),
             recycled_replace_result: ReplayReplaceResult::default(),
+            dirty_layout_paths: HashMap::default(),
             previous_replay_retained_count: 0,
             replay_ancestry: replay::ReplayAncestry::default(),
             replay_changed_parents: HashSet::default(),
@@ -772,6 +849,7 @@ impl ComponentTree {
             pending_globally_positioned_invocations: Vec::new(),
             popups: HashSet::default(),
             popup_sequence: 0,
+            has_emitted_draw_nodes: false,
             popup_layers: PopupLayers::default(),
         }
     }
@@ -791,6 +869,7 @@ impl ComponentTree {
             self.profiler_nodes_cache.clear();
             self.profiler_dirty_nodes.clear();
         }
+        self.has_emitted_draw_nodes = false;
         self.tree.clear();
         self.metadatas.clear();
         self.layout_snapshots.clear();
@@ -929,16 +1008,14 @@ impl ComponentTree {
 
     pub(crate) fn take_replay_replace_result(&mut self) -> ReplayReplaceResult {
         let mut result = std::mem::take(&mut self.recycled_replace_result);
-        if self.replay_insertions.retained.keys.capacity()
-            < result.insertions.retained.keys.capacity()
-        {
+        if self.replay_insertions.retained.capacity() < result.insertions.retained.capacity() {
             std::mem::swap(&mut self.replay_insertions, &mut result.insertions);
         }
         result
     }
 
     pub(crate) fn recycle_replay_replace_result(&mut self, mut result: ReplayReplaceResult) {
-        let retained_count = result.insertions.retained.keys.len();
+        let retained_count = result.insertions.retained.len();
         let live_nodes = self.node_ids_by_instance_key.len();
         // Retain large replay sets only when similar-sized replays recur.
         let recent_count = retained_count.min(std::mem::replace(
@@ -980,127 +1057,151 @@ impl ComponentTree {
             executed_calls,
             insertions,
         } = result;
-        removed_instance_keys.extend(self.calls.removed_keys.drain());
-        removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain());
+        if !self.calls.removed_keys.is_empty() {
+            removed_instance_keys.extend(self.calls.removed_keys.drain());
+        }
+        if !self.calls.removed_logic_ids.is_empty() {
+            removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain());
+        }
         executed_calls.append(&mut self.calls.executed);
-        let rebuilt = &insertions.rebuilt;
-        let retained = &insertions.retained;
-        let rebuilt_index = (!self.replay_ancestry.detached_roots.is_empty()
-            && rebuilt.len() > INLINE_REPLAY_INSERTIONS)
-            .then(|| {
+        if !self.replay_ancestry.detached_roots.is_empty() {
+            let rebuilt = &insertions.rebuilt;
+            let retained = &insertions.retained;
+            let rebuilt_index = (rebuilt.len() > INLINE_REPLAY_INSERTIONS).then(|| {
                 let mut identities = ReplayIdentities::default();
                 for &(key, logic_id) in rebuilt {
                     identities.insert(key, logic_id);
                 }
                 identities
             });
-
-        let mut detached_node_ids = SmallVec::<[_; 8]>::new();
-        for &root in self.replay_ancestry.detached_roots.keys() {
-            detached_node_ids.extend(root.descendants(&self.tree));
-        }
-        for &old_id in &detached_node_ids {
-            let old = &self.tree[old_id];
-            let instance_key = old.get().instance_key;
-            let instance_logic_id = old.get().instance_logic_id;
-            let previous = self.metadatas.remove(&old_id);
-            // A live call that now emits no node keeps its identity and state.
-            let call_survives = self.calls.live_logic_id(instance_key) == Some(instance_logic_id);
-            let logic_id_survives = call_survives
-                || retained.logic_ids.contains(&instance_logic_id)
-                || rebuilt_index.as_ref().map_or_else(
-                    || rebuilt.iter().any(|&(_, id)| id == instance_logic_id),
-                    |index| index.logic_ids.contains(&instance_logic_id),
-                );
-            let key_survives = call_survives
-                || retained.keys.contains(&instance_key)
-                || rebuilt_index.as_ref().map_or_else(
-                    || rebuilt.iter().any(|&(key, _)| key == instance_key),
-                    |index| index.keys.contains(&instance_key),
-                );
-            if !logic_id_survives {
-                removed_instance_logic_ids.insert(instance_logic_id);
-            }
-            if !key_survives {
-                removed_instance_keys.insert(instance_key);
-            } else if self.node_ids_by_instance_key.get(&instance_key) == Some(&old_id) {
-                self.node_ids_by_instance_key.remove(&instance_key);
-            } else if instance_key != 0
-                && let Some(previous) = previous
-                && let Some(&new_id) = self.node_ids_by_instance_key.get(&instance_key)
-            {
-                let new = &self.tree[new_id];
-                let input_geometry_changed =
-                    !old.get().modifier.input_geometry_eq(&new.get().modifier);
-                let old_parent = old
-                    .parent()
-                    .or_else(|| self.replay_ancestry.detached_roots.get(&old_id).copied());
-                let parent_key = |id: NodeId| self.tree[id].get().instance_key;
-                let same_parent = old_parent.map(parent_key) == new.parent().map(parent_key);
-                let metadata = self.metadatas.entry_or_default(new_id);
-                metadata.computed_data = previous.computed_data;
-                metadata.draw_layout = previous.draw_layout;
-                metadata.rel_position = previous.rel_position;
-                metadata.placement_order = previous.placement_order;
-                metadata.base_abs_position = previous.base_abs_position;
-                metadata.local_to_window = previous.local_to_window;
-                metadata.input_transforms = previous.input_transforms;
-                metadata.event_clip_bounds = previous.event_clip_bounds;
-                metadata.abs_position = previous.abs_position;
-                metadata.prepared_layout = previous.prepared_layout;
-                metadata.clip_regions = previous.clip_regions;
-                metadata.geometry_initialized =
-                    previous.geometry_initialized && !input_geometry_changed;
-                metadata.clips_children = previous.clips_children;
-                metadata.opacity = previous.opacity;
-                metadata.has_shape_clipping = previous.has_shape_clipping;
-                if same_parent && metadata.geometry_initialized {
-                    self.metadatas.geometry_dirty.remove(&new_id);
+            let retained_index = (retained.len() > INLINE_REPLAY_INSERTIONS).then(|| {
+                let mut identities = ReplayIdentities::default();
+                for &(key, logic_id) in retained {
+                    identities.insert(key, logic_id);
                 }
+                identities
+            });
+
+            let mut detached_node_ids = SmallVec::<[_; 8]>::new();
+            for &root in self.replay_ancestry.detached_roots.keys() {
+                detached_node_ids.extend(root.descendants(&self.tree));
             }
-            self.remove_position_observer(old_id);
-            self.removed_frame_nodes.insert(old_id);
-            self.changed_frame_nodes.remove(&old_id);
+            for &old_id in &detached_node_ids {
+                let old = &self.tree[old_id];
+                let instance_key = old.get().instance_key;
+                let instance_logic_id = old.get().instance_logic_id;
+                let previous = self.metadatas.remove(&old_id);
+                // A live call that now emits no node keeps its identity and state.
+                let call_survives =
+                    self.calls.live_logic_id(instance_key) == Some(instance_logic_id);
+                let logic_id_survives = call_survives
+                    || retained_index.as_ref().map_or_else(
+                        || retained.iter().any(|&(_, id)| id == instance_logic_id),
+                        |index| index.logic_ids.contains(&instance_logic_id),
+                    )
+                    || rebuilt_index.as_ref().map_or_else(
+                        || rebuilt.iter().any(|&(_, id)| id == instance_logic_id),
+                        |index| index.logic_ids.contains(&instance_logic_id),
+                    );
+                let key_survives = call_survives
+                    || retained_index.as_ref().map_or_else(
+                        || retained.iter().any(|&(key, _)| key == instance_key),
+                        |index| index.keys.contains(&instance_key),
+                    )
+                    || rebuilt_index.as_ref().map_or_else(
+                        || rebuilt.iter().any(|&(key, _)| key == instance_key),
+                        |index| index.keys.contains(&instance_key),
+                    );
+                if !logic_id_survives {
+                    removed_instance_logic_ids.insert(instance_logic_id);
+                }
+                if !key_survives {
+                    removed_instance_keys.insert(instance_key);
+                } else if self.node_ids_by_instance_key.get(&instance_key) == Some(&old_id) {
+                    self.node_ids_by_instance_key.remove(&instance_key);
+                } else if instance_key != 0
+                    && let Some(previous) = previous
+                    && let Some(&new_id) = self.node_ids_by_instance_key.get(&instance_key)
+                {
+                    let new = &self.tree[new_id];
+                    let input_geometry_changed =
+                        !old.get().modifier.input_geometry_eq(&new.get().modifier);
+                    let old_parent = old
+                        .parent()
+                        .or_else(|| self.replay_ancestry.detached_roots.get(&old_id).copied());
+                    let parent_key = |id: NodeId| self.tree[id].get().instance_key;
+                    let same_parent = old_parent.map(parent_key) == new.parent().map(parent_key);
+                    let metadata = self.metadatas.entry_or_default(new_id);
+                    metadata.computed_data = previous.computed_data;
+                    metadata.draw_layout = previous.draw_layout;
+                    metadata.rel_position = previous.rel_position;
+                    metadata.placement_order = previous.placement_order;
+                    metadata.base_abs_position = previous.base_abs_position;
+                    metadata.local_to_window = previous.local_to_window;
+                    metadata.input_transforms = previous.input_transforms;
+                    metadata.event_clip_bounds = previous.event_clip_bounds;
+                    metadata.abs_position = previous.abs_position;
+                    metadata.prepared_layout = previous.prepared_layout;
+                    metadata.clip_regions = previous.clip_regions;
+                    metadata.geometry_initialized =
+                        previous.geometry_initialized && !input_geometry_changed;
+                    metadata.clips_children = previous.clips_children;
+                    metadata.opacity = previous.opacity;
+                    metadata.has_shape_clipping = previous.has_shape_clipping;
+                    if same_parent && metadata.geometry_initialized {
+                        self.metadatas.geometry_dirty.remove(&new_id);
+                    }
+                }
+                self.remove_position_observer(old_id);
+                self.removed_frame_nodes.insert(old_id);
+                self.changed_frame_nodes.remove(&old_id);
+            }
+            for &root in self.replay_ancestry.detached_roots.keys() {
+                root.remove_subtree(&mut self.tree);
+            }
         }
-        for key in removed_instance_keys.iter() {
-            self.last_global_rects.remove(key);
-            self.node_ids_by_instance_key.remove(key);
-        }
-        self.removed_focus_owners
-            .extend(removed_instance_keys.iter().copied());
-        crate::runtime::remove_layout_structure(removed_instance_keys);
-        for &root in self.replay_ancestry.detached_roots.keys() {
-            root.remove_subtree(&mut self.tree);
+        if !removed_instance_keys.is_empty() {
+            for key in removed_instance_keys.iter() {
+                self.last_global_rects.remove(key);
+                self.node_ids_by_instance_key.remove(key);
+            }
+            self.removed_focus_owners
+                .extend(removed_instance_keys.iter().copied());
+            crate::runtime::remove_layout_structure(removed_instance_keys);
         }
         self.replay_ancestry.clear_detached();
 
-        self.replay_changed_parents.insert(parent_id);
+        if self.tree[parent_id].get().layout_children_dirty {
+            self.replay_changed_parents.insert(parent_id);
+        }
     }
 
     pub(crate) fn finish_replay_round(&mut self) {
-        let mut scheduled = std::mem::take(&mut self.replay_changed_parents);
-        // Flattened layout children must be current before refreshing their parent.
-        let mut pending: BinaryHeap<_> = scheduled
-            .iter()
-            .map(|&id| (id.ancestors(&self.tree).count(), id))
-            .collect();
-        while let Some((depth, id)) = pending.pop() {
-            #[cfg(feature = "profiling")]
-            let previous_len = self.tree[id].get().subtree_len;
-            let changed = self.refresh_changed_layout_children(id);
-            let node = &self.tree[id];
-            let propagate = changed && node.get().role == NodeRole::Group;
-            #[cfg(feature = "profiling")]
-            let propagate = propagate || previous_len != node.get().subtree_len;
-            if propagate
-                && let Some(parent) = node.parent()
-                && scheduled.insert(parent)
-            {
-                pending.push((depth - 1, parent));
+        if !self.replay_changed_parents.is_empty() {
+            let mut scheduled = std::mem::take(&mut self.replay_changed_parents);
+            // Flattened layout children must be current before refreshing their parent.
+            let mut pending: BinaryHeap<_> = scheduled
+                .iter()
+                .map(|&id| (id.ancestors(&self.tree).count(), id))
+                .collect();
+            while let Some((depth, id)) = pending.pop() {
+                #[cfg(feature = "profiling")]
+                let previous_len = self.tree[id].get().subtree_len;
+                let changed = self.refresh_changed_layout_children(id);
+                let node = &self.tree[id];
+                let propagate = changed && node.get().role == NodeRole::Group;
+                #[cfg(feature = "profiling")]
+                let propagate = propagate || previous_len != node.get().subtree_len;
+                if propagate
+                    && let Some(parent) = node.parent()
+                    && scheduled.insert(parent)
+                {
+                    pending.push((depth - 1, parent));
+                }
             }
+            scheduled.clear();
+            self.replay_changed_parents = scheduled;
         }
-        scheduled.clear();
-        self.replay_changed_parents = scheduled;
         self.finish_replay_ancestry();
     }
 
@@ -1135,6 +1236,7 @@ impl ComponentTree {
     }
 
     pub(crate) fn add_node(&mut self, node_component: ComponentNode) -> indextree::NodeId {
+        self.mark_replay_round_mutated();
         let instance_key = node_component.instance_key;
         let needs_geometry = node_component.role == NodeRole::Layout || self.node_queue.is_empty();
         let new_node_id = self.tree.new_node(node_component);
@@ -1181,14 +1283,18 @@ impl ComponentTree {
         old.layout_coordinate_space = false;
         let previous_draw = std::mem::take(&mut old.draw_node);
         let popup_sequence = old.popup.take().map(|popup| popup.sequence);
-        let previous_policy = old.layout_policy_input.clone();
-        if old.layout_policy_input.update_if_changed(input.policy) {
+        let previous_policy = if !old.layout_policy_input.matches(input.policy) {
+            let prev = old.layout_policy_input.clone();
+            old.layout_policy_input.update_if_changed(input.policy);
             old.layout_node = old
                 .layout_policy_input
                 .as_policy()
                 .isolate_measurement_state()
                 .then(|| old.layout_policy_input.as_policy().clone_box());
-        }
+            Some(prev)
+        } else {
+            None
+        };
         let mut previous = PreviousBuildNode {
             modifier: std::mem::take(&mut old.modifier),
             policy: previous_policy,
@@ -1230,6 +1336,7 @@ impl ComponentTree {
         previous: &PreviousBuildNode,
         changes: ModifierChanges,
     ) {
+        self.mark_replay_round_mutated();
         let input_changed = changes.input_geometry;
         let (role, draw_changed, children_scale, fn_name, had_consumers) = {
             let node = self.tree[id].get();
@@ -1280,6 +1387,7 @@ impl ComponentTree {
         }
     }
     fn attach_replayed_node(&mut self, candidate: replay::ReplayCandidate, retained: bool) {
+        self.mark_replay_round_mutated();
         let replay::ReplayCandidate { id, keeps_link } = candidate;
         if keeps_link {
             self.enter_build_node(id, retained, !retained);
@@ -1317,7 +1425,7 @@ impl ComponentTree {
             if retained {
                 self.replay_insertions
                     .retained
-                    .insert(node.instance_key, node.instance_logic_id);
+                    .push((node.instance_key, node.instance_logic_id));
             } else {
                 self.replay_insertions
                     .rebuilt
@@ -2492,6 +2600,7 @@ impl ComponentTree {
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
+        self.metadatas.advance_measure_pass();
         self.metadatas.geometry_visits = 0;
         self.metadatas.geometry_changed.clear();
         self.metadatas.size_changed.clear();
@@ -2570,11 +2679,14 @@ impl ComponentTree {
         let dirty_prepare_start = Instant::now();
         // Remeasure structural changes so placements use the current child set.
         measure_self_nodes.extend(structural_dirty_nodes);
-        let dirty_paths = collect_dirty_layout_paths(
+        let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
+        dirty_paths.clear();
+        collect_dirty_layout_paths(
             &self.tree,
             &self.node_ids_by_instance_key,
             &measure_self_nodes,
             &layout_dirty_nodes.placement_self_nodes,
+            &mut dirty_paths,
         );
         let dirty_expand_ns = dirty_prepare_start.elapsed().as_nanos() as u64;
         record_frame_stage(&mut stage_timer, "layout_dirty_paths");
@@ -2660,10 +2772,15 @@ impl ComponentTree {
         }
 
         record_frame_stage(&mut stage_timer, "measure");
+        let dirty_paths_len = dirty_paths.len() as u64;
+        if dirty_paths.capacity() <= 512 {
+            dirty_paths.clear();
+            self.dirty_layout_paths = dirty_paths;
+        }
         let mut diagnostics_snapshot = diagnostics.snapshot(
             dirty_nodes_param,
             dirty_nodes_structural,
-            dirty_paths.len() as u64,
+            dirty_paths_len,
             dirty_expand_ns,
         );
         diagnostics_snapshot.geometry_nodes_updated = populate_layers(
@@ -3017,6 +3134,9 @@ impl ComponentTree {
         target_os = "linux"
     ))]
     fn platform_view_order_paths(&self, root_node: indextree::NodeId) -> Vec<(u64, Vec<usize>)> {
+        if self.metadatas.platform_view_nodes.is_empty() {
+            return Vec::new();
+        }
         let mut views = Vec::new();
         for node_id in root_node.descendants(&self.tree) {
             let Some(metadata) = self.metadatas.get(&node_id) else {
@@ -4116,10 +4236,9 @@ fn collect_dirty_layout_paths(
     node_ids: &HashMap<u64, indextree::NodeId>,
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
-) -> HashMap<NodeId, DirtyLayoutPath> {
+    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+) {
     use std::collections::hash_map::Entry;
-
-    let mut paths: HashMap<_, DirtyLayoutPath> = HashMap::default();
     for dirty_key in measure_self
         .iter()
         .chain(placement_self.difference(measure_self))
@@ -4156,7 +4275,6 @@ fn collect_dirty_layout_paths(
             layout_child = Some(node_id);
         }
     }
-    paths
 }
 
 fn record_layout_commands(
@@ -4302,6 +4420,17 @@ fn record_layout_commands(
         };
         content.draw(&mut input);
         metadatas.paint_changed.insert(node_id);
+        let has_platform_view = metadatas.get(&node_id).is_some_and(|meta| {
+            meta.fragment
+                .ops()
+                .iter()
+                .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)))
+        });
+        if has_platform_view {
+            metadatas.platform_view_nodes.insert(node_id);
+        } else {
+            metadatas.platform_view_nodes.remove(&node_id);
+        }
         if let Some(metadata) = metadatas.get_mut(&node_id) {
             metadata.paint_dirty = false;
         }
@@ -4540,7 +4669,20 @@ fn prepare_layout_metadata_for_node(
             transforms.parent = parent.transform;
         }
         position
+    } else if !node.modifier.has_placement_or_pointer() {
+        if metadata.has_placement_reads {
+            crate::runtime::clear_phase_state_reads(
+                node.instance_key,
+                crate::runtime::ReadPhase::Transform,
+            );
+            metadata.has_placement_reads = false;
+        }
+        if metadata.input_transforms.is_some() {
+            metadata.set_input_transforms(parent.transform, Vec::new());
+        }
+        rel_pos
     } else {
+        metadata.has_placement_reads = true;
         let _phase = push_phase(RuntimePhase::Place);
         let _instance = push_current_component_instance_key(node.instance_key);
         crate::runtime::clear_phase_state_reads(
@@ -4692,26 +4834,37 @@ fn populate_layers(
             .filter(|node| !node.is_removed())
             .is_some_and(|node| node.get().role == NodeRole::Layout || id == root_node)
     });
-    let mut dirty_children: HashMap<NodeId, SmallVec<[NodeId; 4]>> = HashMap::default();
+    let mut dirty_children = std::mem::take(&mut metadatas.geometry_dirty_children);
+    if dirty_children.len() <= 64 {
+        for children in dirty_children.values_mut() {
+            children.clear();
+        }
+    } else {
+        dirty_children.clear();
+    }
     if !dirty.is_empty() {
-        let seeds: Vec<_> = dirty.iter().copied().collect();
-        for mut id in seeds {
+        let mut routed = std::mem::take(&mut metadatas.geometry_routed);
+        routed.clear();
+        for &seed in &dirty {
+            let mut id = seed;
             while let Some(parent) = geometry_parent(tree, id) {
-                // `dirty.insert(parent)` stops at the first already-dirty ancestor,
-                // so each `(parent, id)` edge is recorded at most once.
                 dirty_children.entry(parent).or_default().push(id);
-                if !dirty.insert(parent) {
+                if dirty.contains(&parent) || !routed.insert(parent) {
                     break;
                 }
                 id = parent;
             }
+        }
+        if routed.capacity() <= 512 {
+            routed.clear();
+            metadatas.geometry_routed = routed;
         }
     }
     struct LayoutVisit<'a> {
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
         dirty: &'a mut HashSet<NodeId>,
-        dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 4]>>,
+        dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 8]>>,
         root: NodeId,
         updates: u64,
     }
@@ -4732,6 +4885,27 @@ fn populate_layers(
                 return;
             };
             let self_dirty = self.dirty.contains(&node_id);
+            if !inherited_changed && !self_dirty {
+                if let Some(metadata) = metadatas.get(&node_id)
+                    && metadata.geometry_initialized
+                {
+                    if let Some(children) = self.dirty_children.get(&node_id) {
+                        let child_geometry =
+                            metadata
+                                .prepared_layout
+                                .map_or(parent, |prepared| InheritedGeometry {
+                                    transform: prepared.child_local_to_window,
+                                    clip_bounds: prepared.child_clip_bounds,
+                                    opacity: prepared.cumulative_opacity,
+                                    has_shape_clipping: prepared.has_shape_clipping,
+                                });
+                        for &child in children {
+                            self.visit(child, child_geometry, false, false, false);
+                        }
+                    }
+                    return;
+                }
+            }
             let (
                 previous,
                 was_hidden,
@@ -4786,7 +4960,8 @@ fn populate_layers(
             if initialized && was_hidden && prepared.is_none() && !self_dirty {
                 return;
             }
-            let order_changed = metadatas.placement_order_dirty.remove(&node_id);
+            let order_changed = !metadatas.placement_order_dirty.is_empty()
+                && metadatas.placement_order_dirty.remove(&node_id);
             let order_changed = order_changed || inherited_order_changed;
             if order_changed {
                 metadatas.placement_order_changed.insert(node_id);
@@ -4908,7 +5083,12 @@ fn populate_layers(
             false,
         );
     }
-    visit.updates
+    let updates = visit.updates;
+    if dirty_children.capacity() <= 512 {
+        dirty_children.clear();
+        metadatas.geometry_dirty_children = dirty_children;
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -5660,10 +5840,11 @@ mod tests {
                 &HashSet::default(),
                 viewport,
             );
+            let expected_clones = if opacity == 1.0 { 0 } else { 1 };
             assert_eq!(
                 clones.get(),
-                1,
-                "translation must copy the command only into the frame output"
+                expected_clones,
+                "translation must share unchanged commands and only copy when applying opacity"
             );
             let op = graph
                 .ops()
@@ -7157,7 +7338,13 @@ mod tests {
         tree.pop_node();
         let host = host(&tree, 3);
         let roots = [(3, tree.call_id(3).unwrap()), (4, tree.call_id(4).unwrap())];
-        assert_eq!(tree.group_replay_roots(roots.to_vec()), [roots.to_vec()]);
+        assert_eq!(
+            tree.group_replay_roots(roots.to_vec())
+                .into_iter()
+                .map(|batch| batch.into_vec())
+                .collect::<Vec<_>>(),
+            [roots.to_vec()]
+        );
         assert_eq!(
             tree.group_replay_roots(vec![roots[0], (5, tree.call_id(5).unwrap())])
                 .len(),

@@ -27,10 +27,7 @@ use crate::{
     px::{PxPosition, PxRect, PxSize},
     render::ClipRegion,
     render_graph::RenderFragment,
-    runtime::{
-        RuntimePhase, push_current_component_instance_key,
-        push_current_node_with_instance_logic_id, push_measured_node_instance_key, push_phase,
-    },
+    runtime::{RuntimePhase, push_phase},
     time::Instant,
 };
 
@@ -189,6 +186,7 @@ pub(crate) struct ComponentNodeMetaData {
     pub(super) prepared_layout: Option<super::PreparedLayoutMetadata>,
     pub(super) clip_regions: Option<Box<ClipRegions>>,
     pub(super) geometry_initialized: bool,
+    pub(super) has_placement_reads: bool,
     pub(super) observes_geometry: bool,
     pub(super) observes_size: bool,
     pub(super) paint_dirty: bool,
@@ -196,6 +194,7 @@ pub(crate) struct ComponentNodeMetaData {
     pub computed_data: Option<ComputedData>,
     pub draw_layout: NodeDrawLayout,
     pub layout_cache_hit: bool,
+    pub(super) measured_pass_epoch: u64,
     pub placement_order: Option<u64>,
     pub rel_position: Option<PxPosition>,
     pub base_abs_position: Option<PxPosition>,
@@ -223,6 +222,7 @@ impl ComponentNodeMetaData {
             prepared_layout: None,
             clip_regions: None,
             geometry_initialized: false,
+            has_placement_reads: false,
             observes_geometry: false,
             observes_size: false,
             paint_dirty: true,
@@ -230,6 +230,7 @@ impl ComponentNodeMetaData {
             computed_data: None,
             draw_layout: NodeDrawLayout::default(),
             layout_cache_hit: false,
+            measured_pass_epoch: 0,
             placement_order: None,
             rel_position: None,
             base_abs_position: None,
@@ -410,11 +411,8 @@ fn reset_frame_metadata(
     node_id: NodeId,
     component_node_metadatas: &mut ComponentNodeMetaDatas,
 ) -> Option<ComputedData> {
-    component_node_metadatas.mark_paint_dirty(node_id);
     let metadata = component_node_metadatas.entry_or_default(node_id);
-    metadata.draw_layout = NodeDrawLayout::default();
     metadata.layout_cache_hit = false;
-    metadata.paint_dirty = true;
     metadata.computed_data.take()
 }
 
@@ -425,14 +423,18 @@ pub(crate) struct ComponentNodeMetaDatas {
     nodes: DenseNodeMap<ComponentNodeMetaData>,
     #[cfg(feature = "profiling")]
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
+    pub(super) measure_pass_epoch: u64,
     pub(super) geometry_visits: u64,
     pub(super) geometry_dirty: rustc_hash::FxHashSet<NodeId>,
+    pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
+    pub(super) geometry_routed: rustc_hash::FxHashSet<NodeId>,
     pub(super) geometry_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) size_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) paint_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) placement_order_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) paint_dirty_nodes: rustc_hash::FxHashSet<NodeId>,
+    pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl ComponentNodeMetaDatas {
@@ -451,6 +453,7 @@ impl ComponentNodeMetaDatas {
         self.paint_changed.clear();
         self.placement_order_dirty.clear();
         self.placement_order_changed.clear();
+        self.platform_view_nodes.clear();
     }
 
     pub(crate) fn remove(&mut self, node_id: &NodeId) -> Option<ComponentNodeMetaData> {
@@ -463,6 +466,7 @@ impl ComponentNodeMetaDatas {
         self.paint_changed.remove(node_id);
         self.placement_order_dirty.remove(node_id);
         self.placement_order_changed.remove(node_id);
+        self.platform_view_nodes.remove(node_id);
         self.nodes.remove(*node_id)
     }
 
@@ -472,6 +476,28 @@ impl ComponentNodeMetaDatas {
 
     pub(crate) fn get_mut(&mut self, node_id: &NodeId) -> Option<&mut ComponentNodeMetaData> {
         self.nodes.get_mut(*node_id)
+    }
+
+    pub(super) fn advance_measure_pass(&mut self) {
+        self.measure_pass_epoch = self.measure_pass_epoch.wrapping_add(1);
+        if self.measure_pass_epoch == 0 {
+            self.measure_pass_epoch = 1;
+        }
+    }
+
+    pub(super) fn was_measured_this_pass(&self, node_id: NodeId) -> bool {
+        self.measure_pass_epoch != 0
+            && self
+                .nodes
+                .get(node_id)
+                .is_some_and(|meta| meta.measured_pass_epoch == self.measure_pass_epoch)
+    }
+
+    pub(super) fn mark_measured_this_pass(&mut self, node_id: NodeId) {
+        let epoch = self.measure_pass_epoch;
+        if epoch != 0 {
+            self.entry_or_default(node_id).measured_pass_epoch = epoch;
+        }
     }
 
     pub(crate) fn entry_or_default(&mut self, node_id: NodeId) -> &mut ComponentNodeMetaData {
@@ -827,6 +853,47 @@ fn apply_layout_placements(
     children: &[NodeId],
     component_node_metadatas: &mut ComponentNodeMetaDatas,
 ) {
+    if placements.len() == children.len()
+        && placements
+            .iter()
+            .zip(children.iter())
+            .all(|(&(key, _), &child_id)| {
+                tree.get(child_id)
+                    .is_some_and(|child| child.get().instance_key == key)
+            })
+    {
+        for (order, (&(_, position), &child_id)) in
+            placements.iter().zip(children.iter()).enumerate()
+        {
+            place_node(child_id, position, order as u64, component_node_metadatas);
+        }
+        return;
+    }
+    if placements.len() <= 4 {
+        for &child_id in children {
+            let placement = tree.get(child_id).and_then(|child| {
+                let key = child.get().instance_key;
+                placements
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, (k, _))| *k == key)
+                    .map(|(order, (_, pos))| (*pos, order as u64))
+            });
+            if let Some((position, order)) = placement {
+                place_node(child_id, position, order, component_node_metadatas);
+                continue;
+            }
+            let metadata = component_node_metadatas.entry_or_default(child_id);
+            let changed = metadata.rel_position.is_some();
+            metadata.rel_position = None;
+            metadata.placement_order = None;
+            if changed {
+                component_node_metadatas.mark_geometry_dirty(child_id);
+            }
+        }
+        return;
+    }
     let positions: HashMap<_, _> = placements
         .iter()
         .enumerate()
@@ -852,17 +919,27 @@ fn apply_layout_placements(
 }
 
 #[derive(Clone, Default)]
-pub(super) struct CachedLayoutChildren(Option<Arc<CachedLayoutChildList>>);
+pub(super) enum CachedLayoutChildren {
+    #[default]
+    Empty,
+    Inline(SmallVec<[(u64, ChildMeasure); 2]>),
+    Wide(Arc<CachedLayoutChildList>),
+}
 
-struct CachedLayoutChildList {
+pub(super) struct CachedLayoutChildList {
     entries: Box<[(u64, ChildMeasure)]>,
     indices: HashMap<u64, usize>,
 }
 
 impl CachedLayoutChildren {
-    fn new(entries: Vec<(u64, ChildMeasure)>) -> Self {
+    fn new(entries: SmallVec<[(u64, ChildMeasure); 4]>) -> Self {
         if entries.is_empty() {
-            return Self::default();
+            return Self::Empty;
+        }
+        if entries.len() <= 2 {
+            let mut inline = SmallVec::new();
+            inline.extend(entries);
+            return Self::Inline(inline);
         }
         let indices = if entries.len() <= 4 {
             HashMap::default()
@@ -873,28 +950,75 @@ impl CachedLayoutChildren {
                 .map(|(index, &(key, _))| (key, index))
                 .collect()
         };
-        Self(Some(Arc::new(CachedLayoutChildList {
-            entries: entries.into_boxed_slice(),
+        Self::Wide(Arc::new(CachedLayoutChildList {
+            entries: entries.into_vec().into_boxed_slice(),
             indices,
-        })))
+        }))
     }
 
     fn entries(&self) -> &[(u64, ChildMeasure)] {
-        self.0.as_deref().map_or(&[], |list| &list.entries)
+        match self {
+            Self::Empty => &[],
+            Self::Inline(entries) => entries.as_slice(),
+            Self::Wide(list) => &list.entries,
+        }
+    }
+
+    pub(super) fn update_child_size(&mut self, index: usize, size: ComputedData) {
+        match self {
+            Self::Empty => {}
+            Self::Inline(entries) => {
+                if let Some((_, child)) = entries.get_mut(index) {
+                    child.size = size;
+                }
+            }
+            Self::Wide(list) => {
+                if let Some(list) = Arc::get_mut(list) {
+                    if let Some((_, child)) = list.entries.get_mut(index) {
+                        child.size = size;
+                    }
+                } else {
+                    let mut cloned = CachedLayoutChildList {
+                        entries: list.entries.clone(),
+                        indices: list.indices.clone(),
+                    };
+                    if let Some((_, child)) = cloned.entries.get_mut(index) {
+                        child.size = size;
+                    }
+                    *list = Arc::new(cloned);
+                }
+            }
+        }
     }
 
     fn index_of(&self, key: u64) -> Option<usize> {
-        let list = self.0.as_ref()?;
-        if list.indices.is_empty() {
-            list.entries.iter().position(|&(entry, _)| entry == key)
-        } else {
-            list.indices.get(&key).copied()
+        match self {
+            Self::Empty => None,
+            Self::Inline(entries) => entries.iter().position(|&(entry, _)| entry == key),
+            Self::Wide(list) => {
+                if list.indices.is_empty() {
+                    list.entries.iter().position(|&(entry, _)| entry == key)
+                } else {
+                    list.indices.get(&key).copied()
+                }
+            }
         }
     }
 }
 
-fn share_placements(placements: &[(u64, PxPosition)]) -> Option<Arc<[(u64, PxPosition)]>> {
-    (!placements.is_empty()).then(|| Arc::from(placements))
+fn share_placements(
+    placements: &[(u64, PxPosition)],
+    previous: Option<&Arc<[(u64, PxPosition)]>>,
+) -> Option<Arc<[(u64, PxPosition)]>> {
+    if placements.is_empty() {
+        return None;
+    }
+    if let Some(prev) = previous
+        && prev.as_ref() == placements
+    {
+        return Some(Arc::clone(prev));
+    }
+    Some(Arc::from(placements))
 }
 
 #[derive(Clone)]
@@ -902,7 +1026,7 @@ struct MeasuredNodeLayout {
     size: ComputedData,
     placements: Vec<(u64, PxPosition)>,
     base_placements: Option<Arc<[(u64, PxPosition)]>>,
-    measured_children: HashMap<NodeId, crate::layout::ChildMeasure>,
+    measured_children: crate::layout::MeasuredChildren,
     intrinsic_dependencies: bool,
     draw_layout: NodeDrawLayout,
 }
@@ -918,6 +1042,7 @@ fn measure_base_layout(
     layout_ctx: &MeasureLayoutContext<'_, '_>,
     metadatas: &mut ComponentNodeMetaDatas,
     constraint: &Constraint,
+    previous_base_placements: Option<&Arc<[(u64, PxPosition)]>>,
 ) -> Result<MeasuredNodeLayout, MeasurementError> {
     let mut input = LayoutInput::new(
         layout_ctx.tree,
@@ -931,12 +1056,12 @@ fn measure_base_layout(
     };
     Ok(MeasuredNodeLayout {
         size: layout_result.size,
-        base_placements: share_placements(&layout_result.placements),
+        base_placements: share_placements(&layout_result.placements, previous_base_placements),
         placements: layout_result.placements,
         intrinsic_dependencies: input.has_intrinsic_dependencies(),
         measured_children: input.take_measured_children(),
         draw_layout: NodeDrawLayout {
-            layers: None,
+            layers: super::DrawLayoutLayers::Empty,
             base_constraint: *constraint,
             base_size: layout_result.size,
         },
@@ -947,47 +1072,93 @@ fn measure_with_layout_modifiers(
     modifiers: &[&dyn LayoutModifier],
     layout_ctx: &MeasureLayoutContext<'_, '_>,
     constraint: &Constraint,
+    previous_layers: Option<&super::DrawLayoutLayers>,
     base: &mut dyn FnMut(&Constraint) -> Result<MeasuredNodeLayout, MeasurementError>,
+) -> Result<MeasuredNodeLayout, MeasurementError> {
+    if modifiers.is_empty() {
+        return base(constraint);
+    }
+    let mut layers = SmallVec::<[Option<DrawLayoutBounds>; 4]>::new();
+    let mut measured =
+        measure_with_layout_modifiers_inner(modifiers, layout_ctx, constraint, base, &mut layers)?;
+    measured.draw_layout.layers =
+        super::DrawLayoutLayers::from_slice(layers.as_slice(), previous_layers);
+    Ok(measured)
+}
+
+fn measure_with_layout_modifiers_inner(
+    modifiers: &[&dyn LayoutModifier],
+    layout_ctx: &MeasureLayoutContext<'_, '_>,
+    constraint: &Constraint,
+    base: &mut dyn FnMut(&Constraint) -> Result<MeasuredNodeLayout, MeasurementError>,
+    layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
 ) -> Result<MeasuredNodeLayout, MeasurementError> {
     if modifiers.is_empty() {
         return base(constraint);
     }
 
     struct ModifierChildRunner<'a, 'b> {
-        next: &'b mut dyn FnMut(&Constraint) -> Result<MeasuredNodeLayout, MeasurementError>,
+        next: &'b mut dyn FnMut(
+            &Constraint,
+            &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+        ) -> Result<MeasuredNodeLayout, MeasurementError>,
+        layers: &'b mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+        tail_start: usize,
         last: Option<MeasuredNodeLayout>,
         placements: Vec<(u64, PxPosition)>,
         position: Option<PxPosition>,
+        place_count: usize,
         _marker: std::marker::PhantomData<&'a ()>,
     }
 
     impl LayoutModifierChild for ModifierChildRunner<'_, '_> {
         fn measure(&mut self, constraint: &Constraint) -> Result<ComputedData, MeasurementError> {
-            let measured = (self.next)(constraint)?;
+            self.layers.truncate(self.tail_start);
+            let measured = (self.next)(constraint, self.layers)?;
             let size = measured.size;
             self.last = Some(measured);
             self.placements.clear();
             self.position = None;
+            self.place_count = 0;
             Ok(size)
         }
 
         fn place(&mut self, position: PxPosition) {
-            self.position = Some(position);
             let measured = self
                 .last
                 .as_ref()
                 .expect("layout modifier child must be measured before placement");
-            for (instance_key, child_position) in &measured.placements {
-                self.placements
-                    .push((*instance_key, position + *child_position));
+            if self.place_count == 0 {
+                self.position = Some(position);
+                self.place_count = 1;
+            } else {
+                if self.place_count == 1
+                    && let Some(first_position) = self.position
+                {
+                    self.placements.reserve(measured.placements.len() * 2);
+                    for &(instance_key, child_position) in &measured.placements {
+                        self.placements
+                            .push((instance_key, first_position + child_position));
+                    }
+                }
+                self.position = Some(position);
+                self.place_count += 1;
+                for &(instance_key, child_position) in &measured.placements {
+                    self.placements
+                        .push((instance_key, position + child_position));
+                }
             }
         }
     }
 
     let head = &modifiers[0];
     let tail = &modifiers[1..];
-    let mut next = |next_constraint: &Constraint| {
-        measure_with_layout_modifiers(tail, layout_ctx, next_constraint, base)
+    let slot_index = layers.len();
+    layers.push(None);
+    let tail_start = layers.len();
+    let mut next = |next_constraint: &Constraint,
+                    tail_layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>| {
+        measure_with_layout_modifiers_inner(tail, layout_ctx, next_constraint, base, tail_layers)
     };
     let mut input = LayoutInput::new(
         layout_ctx.tree,
@@ -1000,49 +1171,72 @@ fn measure_with_layout_modifiers(
     };
     let mut child = ModifierChildRunner {
         next: &mut next,
+        layers,
+        tail_start,
         last: None,
         placements: Vec::new(),
         position: None,
+        place_count: 0,
         _marker: std::marker::PhantomData,
     };
     let size = head.measure(&modifier_input, &mut child)?.size;
-    if let Some(measured) = child.last.as_ref() {
-        input.extend_measured_children(measured.measured_children.clone());
-    }
-    let mut draw_layout = child
-        .last
-        .as_ref()
-        .map(|measured| measured.draw_layout.clone())
-        .unwrap_or_default();
-    let bounds = child
-        .position
-        .zip(child.last.as_ref())
+    let ModifierChildRunner {
+        last,
+        mut placements,
+        position,
+        place_count,
+        ..
+    } = child;
+    let bounds = position
+        .zip(last.as_ref())
         .map(|(position, measured)| DrawLayoutBounds {
             position,
             size: measured.size,
         });
-    let mut layers = draw_layout.layers.as_deref().unwrap_or_default().to_vec();
-    for layer in &mut layers {
-        *layer = layer.zip(child.position).map(|(mut layer, position)| {
+    for layer in &mut layers[tail_start..] {
+        *layer = layer.zip(position).map(|(mut layer, position)| {
             layer.position = layer.position + position;
             layer
         });
     }
-    layers.insert(0, bounds);
-    draw_layout.layers = Some(layers.into());
+    layers[slot_index] = bounds;
+    let (draw_layout, base_placements, child_intrinsic, child_measured_children) = match last {
+        Some(mut measured) => {
+            if place_count == 1
+                && let Some(offset) = position
+            {
+                if offset != PxPosition::ZERO {
+                    for (_, child_position) in &mut measured.placements {
+                        *child_position = offset + *child_position;
+                    }
+                }
+                placements = measured.placements;
+            }
+            (
+                measured.draw_layout,
+                measured.base_placements,
+                measured.intrinsic_dependencies,
+                Some(measured.measured_children),
+            )
+        }
+        None => (NodeDrawLayout::default(), None, false, None),
+    };
+    let has_own_intrinsic = input.has_intrinsic_dependencies();
+    let mut own_measured = input.take_measured_children();
+    let measured_children = match child_measured_children {
+        Some(child_map) if own_measured.is_empty() => child_map,
+        Some(child_map) => {
+            own_measured.extend_from(child_map);
+            own_measured
+        }
+        None => own_measured,
+    };
     Ok(MeasuredNodeLayout {
         size,
-        placements: child.placements,
-        base_placements: child
-            .last
-            .as_ref()
-            .and_then(|measured| measured.base_placements.clone()),
-        intrinsic_dependencies: input.has_intrinsic_dependencies()
-            || child
-                .last
-                .as_ref()
-                .is_some_and(|measured| measured.intrinsic_dependencies),
-        measured_children: input.take_measured_children(),
+        placements,
+        base_placements,
+        intrinsic_dependencies: has_own_intrinsic || child_intrinsic,
+        measured_children,
         draw_layout,
     })
 }
@@ -1061,22 +1255,12 @@ fn relayout_base_layout(
         return None;
     }
 
-    let child_sizes: HashMap<NodeId, ComputedData> = children
-        .iter()
-        .copied()
-        .zip(
-            entry
-                .children
-                .entries()
-                .iter()
-                .map(|(_, measure)| measure.size),
-        )
-        .collect();
+    let child_entries = entry.children.entries();
     let scope = PlacementScope::new(
         layout_ctx.tree,
         ParentConstraint::new(&entry.draw_layout.base_constraint),
         children,
-        &child_sizes,
+        child_entries,
         entry.draw_layout.base_size,
     );
     let placements = if update_placements {
@@ -1087,22 +1271,34 @@ fn relayout_base_layout(
         entry
             .base_placements
             .as_deref()
-            .unwrap_or_default()
+            .unwrap_or(&entry.layout_result.placements)
             .to_vec()
     };
-    let measured_children = children
-        .iter()
-        .copied()
-        .zip(entry.children.entries().iter().map(|&(_, measure)| measure))
-        .collect();
+    if modifiers.is_empty() {
+        if *parent_constraint != entry.draw_layout.base_constraint {
+            return None;
+        }
+        return Some(MeasuredNodeLayout {
+            size: entry.draw_layout.base_size,
+            base_placements: None,
+            placements,
+            measured_children: crate::layout::MeasuredChildren::Empty,
+            intrinsic_dependencies: entry.intrinsic_dependencies,
+            draw_layout: NodeDrawLayout {
+                layers: super::DrawLayoutLayers::Empty,
+                base_constraint: entry.draw_layout.base_constraint,
+                base_size: entry.draw_layout.base_size,
+            },
+        });
+    }
     let base_layout = MeasuredNodeLayout {
         size: entry.draw_layout.base_size,
-        base_placements: share_placements(&placements),
+        base_placements: share_placements(&placements, entry.base_placements.as_ref()),
         placements,
-        measured_children,
+        measured_children: crate::layout::MeasuredChildren::Empty,
         intrinsic_dependencies: entry.intrinsic_dependencies,
         draw_layout: NodeDrawLayout {
-            layers: None,
+            layers: super::DrawLayoutLayers::Empty,
             base_constraint: entry.draw_layout.base_constraint,
             base_size: entry.draw_layout.base_size,
         },
@@ -1117,8 +1313,14 @@ fn relayout_base_layout(
         }
         Ok(base_layout.clone())
     };
-    let measured =
-        measure_with_layout_modifiers(modifiers, layout_ctx, parent_constraint, &mut base).ok()?;
+    let measured = measure_with_layout_modifiers(
+        modifiers,
+        layout_ctx,
+        parent_constraint,
+        Some(&entry.draw_layout.layers),
+        &mut base,
+    )
+    .ok()?;
     (measured.size == entry.layout_result.size).then_some(measured)
 }
 
@@ -1126,7 +1328,7 @@ fn save_measured_snapshot(
     instance_key: u64,
     constraint: &Constraint,
     layout: &MeasureLayoutContext<'_, '_>,
-    previous: Option<&LayoutSnapshotEntry>,
+    previous: Option<Arc<LayoutSnapshotEntry>>,
     measured: MeasuredNodeLayout,
 ) {
     let Some(layout_ctx) = layout.layout_ctx else {
@@ -1139,7 +1341,7 @@ fn save_measured_snapshot(
             .consistent
             .then(|| (layout.tree[*id].get().instance_key, *measurement))
     });
-    let unchanged = previous.is_some_and(|previous| {
+    let unchanged = previous.as_deref().is_some_and(|previous| {
         previous.constraint_key == *constraint
             && previous.consumed_insets == consumed_insets
             && previous.layout_result.size == measured.size
@@ -1153,7 +1355,12 @@ fn save_measured_snapshot(
     });
     if unchanged {
         layout_ctx.acknowledge_deferred_invalidation(instance_key);
-    } else if let Some(children) = child_measurements.collect::<Option<Vec<_>>>() {
+        return;
+    }
+    let collected: Option<SmallVec<[(u64, ChildMeasure); 4]>> = child_measurements.collect();
+    // Release our local Arc reference so `LayoutSnapshots::insert` can overwrite in place.
+    drop(previous);
+    if let Some(children) = collected {
         layout_ctx.insert_snapshot(
             instance_key,
             LayoutSnapshotEntry {
@@ -1199,45 +1406,43 @@ pub(crate) fn measure_node(
     if !layout_ctx.is_some_and(|context| context.intrinsic) {
         component_node_metadatas.profiling_dirty.insert(node_id);
     }
-    let children = direct_layout_children(node_id, tree);
-    let timer = Instant::now();
+    let timer = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+    let layout_node = node_data.layout_policy();
+    let mut snapshot = layout_ctx.and_then(|context| context.snapshot(node_data.instance_key));
+    if let Some(layout_ctx) = layout_ctx {
+        layout_ctx.inc_measure_node_calls();
+        if let Some(entry) = snapshot.as_deref()
+            && !layout_ctx.intrinsic
+            && entry.constraint_key == *parent_constraint
+            && entry.consumed_insets == layout_ctx.consumed_insets.get()
+            && component_node_metadatas.was_measured_this_pass(node_id)
+        {
+            component_node_metadatas
+                .entry_or_default(node_id)
+                .layout_cache_hit = true;
+            layout_ctx.inc_cache_hit_direct();
+            return Ok(entry.layout_result.size);
+        }
+    }
 
-    debug!(
-        "Measuring node {} with {} children, parent constraint: {:?}",
-        node_data.fn_name,
-        children.len(),
-        parent_constraint
-    );
-
+    let mut children_cache = None;
     let prepare_measurement = || {
-        let node = push_current_node_with_instance_logic_id(
+        let guard = crate::runtime::push_measure_scope(
             node_id,
             node_data.instance_logic_id,
-            node_data.fn_name,
-        );
-        let instance = push_current_component_instance_key(nearest_replay_boundary_instance_key(
-            node_id, tree,
-        ));
-        let measured = push_measured_node_instance_key(
+            nearest_replay_boundary_instance_key(node_id, tree),
             layout_ctx
                 .and_then(|context| context.state_reader_instance_key)
                 .unwrap_or(node_data.instance_key),
         );
-        let phase = push_phase(RuntimePhase::Measure);
-        (
-            (phase, measured, instance, node),
-            node_data.modifier.layout_modifiers(),
-        )
+        (guard, node_data.modifier.layout_modifiers())
     };
     let mut measurement = None;
-    let layout_node = node_data.layout_policy();
-    let snapshot = layout_ctx.and_then(|context| context.snapshot(node_data.instance_key));
     if let Some(layout_ctx) = layout_ctx {
-        layout_ctx.inc_measure_node_calls();
         if let Some(entry) = snapshot.as_deref() {
+            let same_constraint = entry.constraint_key == *parent_constraint;
             let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(&node_id));
             let deferred = layout_ctx.deferred_invalidation(node_data.instance_key);
-            let same_constraint = entry.constraint_key == *parent_constraint;
             let node_self_measure_dirty = entry.consumed_insets != layout_ctx.consumed_insets.get()
                 || path.is_some_and(|path| path.measure)
                 || deferred.as_ref().is_some_and(|pending| pending.measure);
@@ -1247,26 +1452,31 @@ pub(crate) fn measure_node(
                 || deferred
                     .as_ref()
                     .is_some_and(|pending| !pending.children.is_empty());
+            if same_constraint
+                && !node_self_measure_dirty
+                && !node_self_placement_dirty
+                && !node_effective_dirty
+                && component_node_metadatas
+                    .get(&node_id)
+                    .is_some_and(|metadata| {
+                        metadata.computed_data == Some(entry.layout_result.size)
+                    })
+            {
+                component_node_metadatas
+                    .entry_or_default(node_id)
+                    .layout_cache_hit = true;
+                layout_ctx.inc_cache_hit_direct();
+                return Ok(entry.layout_result.size);
+            }
             let cached_children = entry.children.entries();
             let can_try_reuse = !node_self_measure_dirty
                 && (!node_effective_dirty || !entry.intrinsic_dependencies)
-                && cached_children.len() == children.len();
+                && children_cache
+                    .get_or_insert_with(|| direct_layout_children(node_id, tree))
+                    .len()
+                    == cached_children.len();
             if can_try_reuse {
-                if same_constraint
-                    && !node_self_placement_dirty
-                    && !node_effective_dirty
-                    && component_node_metadatas
-                        .get(&node_id)
-                        .is_some_and(|metadata| {
-                            metadata.computed_data == Some(entry.layout_result.size)
-                        })
-                {
-                    component_node_metadatas
-                        .entry_or_default(node_id)
-                        .layout_cache_hit = true;
-                    layout_ctx.inc_cache_hit_direct();
-                    return Ok(entry.layout_result.size);
-                }
+                let children = children_cache.as_ref().expect("children populated");
                 let dirty_children = path
                     .map(|path| path.children.as_slice())
                     .into_iter()
@@ -1296,6 +1506,7 @@ pub(crate) fn measure_node(
                     );
 
                 let mut child_size_changed = false;
+                let mut updated_child_sizes = SmallVec::<[(usize, ComputedData); 2]>::new();
                 for (index, child_id) in dirty_children {
                     let (_, previous) = cached_children[index];
                     let size = layout_ctx.with_consumed_insets(previous.consumed_insets, || {
@@ -1308,28 +1519,50 @@ pub(crate) fn measure_node(
                         )
                     })?;
                     if size != previous.size {
-                        child_size_changed = true;
-                        break;
+                        if layout_node.child_size_change_invalidates(
+                            &entry.draw_layout.base_constraint,
+                            previous.size,
+                            size,
+                        ) {
+                            child_size_changed = true;
+                            break;
+                        }
+                        updated_child_sizes.push((index, size));
                     }
                 }
-                if child_size_changed {
-                    layout_ctx.inc_cache_miss_child_size();
-                } else {
+                if !child_size_changed {
+                    let cached_size = entry.layout_result.size;
                     if same_constraint
                         && !node_self_placement_dirty
                         && component_node_metadatas
                             .get(&node_id)
-                            .is_some_and(|metadata| {
-                                metadata.computed_data == Some(entry.layout_result.size)
-                            })
+                            .is_some_and(|metadata| metadata.computed_data == Some(cached_size))
                     {
+                        if !updated_child_sizes.is_empty() {
+                            drop(snapshot);
+                            layout_ctx.update_snapshot_child_sizes(
+                                node_data.instance_key,
+                                &updated_child_sizes,
+                            );
+                        }
                         component_node_metadatas
                             .entry_or_default(node_id)
                             .layout_cache_hit = true;
                         layout_ctx.acknowledge_deferred_invalidation(node_data.instance_key);
                         layout_ctx.inc_cache_hit_boundary();
-                        return Ok(entry.layout_result.size);
+                        return Ok(cached_size);
                     }
+                    let entry = if !updated_child_sizes.is_empty() {
+                        drop(snapshot);
+                        layout_ctx.update_snapshot_child_sizes(
+                            node_data.instance_key,
+                            &updated_child_sizes,
+                        );
+                        snapshot = layout_ctx.snapshot(node_data.instance_key);
+                        snapshot.as_deref().unwrap()
+                    } else {
+                        entry
+                    };
                     let cached_result = &entry.layout_result;
                     let needs_relayout = node_self_placement_dirty || !same_constraint;
                     let relayout = if needs_relayout {
@@ -1344,7 +1577,7 @@ pub(crate) fn measure_node(
                             layout_modifiers,
                             &MeasureLayoutContext {
                                 tree,
-                                children: &children,
+                                children: &**children,
                                 layout_ctx: Some(layout_ctx),
                             },
                             entry,
@@ -1359,65 +1592,79 @@ pub(crate) fn measure_node(
                             layout_ctx.inc_cache_miss_dirty_self();
                         }
                     } else {
-                        let (placements, draw_layout, base_placements) = relayout
-                            .map(|measured| {
-                                (
-                                    measured.placements,
-                                    measured.draw_layout,
-                                    measured.base_placements,
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                (
-                                    cached_result.placements.clone(),
-                                    entry.draw_layout.clone(),
-                                    entry.base_placements.clone(),
-                                )
-                            });
-                        apply_layout_placements(
-                            &placements,
-                            tree,
-                            &children,
-                            component_node_metadatas,
-                        );
-                        if component_node_metadatas
-                            .get(&node_id)
-                            .is_some_and(|metadata| metadata.draw_layout != draw_layout)
-                        {
-                            component_node_metadatas.mark_paint_dirty(node_id);
-                        }
-                        if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
-                            metadata.computed_data = Some(cached_result.size);
-                            metadata.paint_dirty |= metadata.draw_layout != draw_layout;
-                            metadata.draw_layout = draw_layout.clone();
-                            metadata.layout_cache_hit = true;
-                        }
-                        if needs_relayout
-                            && (!same_constraint
+                        let cached_size = cached_result.size;
+                        if let Some(measured) = relayout {
+                            let placements = measured.placements;
+                            let draw_layout = measured.draw_layout;
+                            let base_placements = measured.base_placements;
+                            apply_layout_placements(
+                                &placements,
+                                tree,
+                                &**children,
+                                component_node_metadatas,
+                            );
+                            if component_node_metadatas
+                                .get(&node_id)
+                                .is_some_and(|metadata| metadata.draw_layout != draw_layout)
+                            {
+                                component_node_metadatas.mark_paint_dirty(node_id);
+                            }
+                            if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
+                                metadata.computed_data = Some(cached_size);
+                                metadata.paint_dirty |= metadata.draw_layout != draw_layout;
+                                metadata.draw_layout = draw_layout.clone();
+                                metadata.layout_cache_hit = true;
+                            }
+                            let should_store = !same_constraint
                                 || placements != cached_result.placements
                                 || draw_layout != entry.draw_layout
-                                || base_placements != entry.base_placements)
-                        {
-                            layout_ctx.insert_snapshot(
-                                node_data.instance_key,
-                                LayoutSnapshotEntry {
-                                    constraint_key: *parent_constraint,
-                                    consumed_insets: layout_ctx.consumed_insets.get(),
-                                    children: entry.children.clone(),
-                                    layout_result: LayoutResult {
-                                        size: cached_result.size,
-                                        placements,
+                                || base_placements != entry.base_placements;
+                            if should_store {
+                                let cached_children_clone = entry.children.clone();
+                                let intrinsic_dependencies = entry.intrinsic_dependencies;
+                                drop(snapshot);
+                                layout_ctx.insert_snapshot(
+                                    node_data.instance_key,
+                                    LayoutSnapshotEntry {
+                                        constraint_key: *parent_constraint,
+                                        consumed_insets: layout_ctx.consumed_insets.get(),
+                                        children: cached_children_clone,
+                                        layout_result: LayoutResult {
+                                            size: cached_size,
+                                            placements,
+                                        },
+                                        base_placements,
+                                        intrinsic_dependencies,
+                                        draw_layout,
                                     },
-                                    base_placements,
-                                    intrinsic_dependencies: entry.intrinsic_dependencies,
-                                    draw_layout,
-                                },
+                                );
+                                layout_ctx.inc_cache_store_count();
+                            }
+                        } else {
+                            apply_layout_placements(
+                                &cached_result.placements,
+                                tree,
+                                &**children,
+                                component_node_metadatas,
                             );
-                            layout_ctx.inc_cache_store_count();
+                            if component_node_metadatas
+                                .get(&node_id)
+                                .is_some_and(|metadata| metadata.draw_layout != entry.draw_layout)
+                            {
+                                component_node_metadatas.mark_paint_dirty(node_id);
+                            }
+                            if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
+                                metadata.computed_data = Some(cached_size);
+                                metadata.paint_dirty |= metadata.draw_layout != entry.draw_layout;
+                                if metadata.draw_layout != entry.draw_layout {
+                                    metadata.draw_layout = entry.draw_layout.clone();
+                                }
+                                metadata.layout_cache_hit = true;
+                            }
                         }
                         layout_ctx.acknowledge_deferred_invalidation(node_data.instance_key);
                         layout_ctx.inc_cache_hit_boundary();
-                        return Ok(cached_result.size);
+                        return Ok(cached_size);
                     }
                 }
             }
@@ -1435,16 +1682,10 @@ pub(crate) fn measure_node(
         }
     }
 
+    let children = children_cache.unwrap_or_else(|| direct_layout_children(node_id, tree));
     let (_, layout_modifiers) = measurement.get_or_insert_with(prepare_measurement);
     if !layout_ctx.is_some_and(|context| context.intrinsic) {
-        crate::runtime::clear_phase_state_reads(
-            node_data.instance_key,
-            crate::runtime::ReadPhase::Measure,
-        );
-        crate::runtime::clear_phase_state_reads(
-            node_data.instance_key,
-            crate::runtime::ReadPhase::Place,
-        );
+        crate::runtime::clear_measure_and_place_state_reads(node_data.instance_key);
     }
     let previous_size = reset_frame_metadata(node_id, component_node_metadatas);
     let measure_layout_ctx = MeasureLayoutContext {
@@ -1456,12 +1697,16 @@ pub(crate) fn measure_node(
         layout_modifiers,
         &measure_layout_ctx,
         parent_constraint,
+        snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
         &mut |constraint| {
             measure_base_layout(
                 layout_node,
                 &measure_layout_ctx,
                 component_node_metadatas,
                 constraint,
+                snapshot
+                    .as_deref()
+                    .and_then(|entry| entry.base_placements.as_ref()),
             )
         },
     )
@@ -1474,12 +1719,23 @@ pub(crate) fn measure_node(
         component_node_metadatas,
     );
 
-    if previous_size != Some(size) {
+    let size_changed = previous_size != Some(size);
+    if size_changed {
         component_node_metadatas.mark_geometry_dirty(node_id);
     }
-    let metadata = component_node_metadatas.entry_or_default(node_id);
-    metadata.computed_data = Some(size);
-    metadata.draw_layout = measured.draw_layout.clone();
+    let draw_layout_changed = {
+        let metadata = component_node_metadatas.entry_or_default(node_id);
+        metadata.computed_data = Some(size);
+        if metadata.draw_layout != measured.draw_layout {
+            metadata.draw_layout = measured.draw_layout.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if size_changed || draw_layout_changed {
+        component_node_metadatas.mark_paint_dirty(node_id);
+    }
 
     #[cfg(feature = "profiling")]
     if let Some(guard) = &mut profiler_guard {
@@ -1490,16 +1746,23 @@ pub(crate) fn measure_node(
         node_data.instance_key,
         parent_constraint,
         &measure_layout_ctx,
-        snapshot.as_deref(),
+        snapshot,
         measured,
     );
+    if let Some(layout_ctx) = layout_ctx
+        && !layout_ctx.intrinsic
+    {
+        component_node_metadatas.mark_measured_this_pass(node_id);
+    }
 
-    debug!(
-        "Measured node {} in {:?} with size {:?}",
-        node_data.fn_name,
-        timer.elapsed(),
-        size
-    );
+    if let Some(timer) = timer {
+        debug!(
+            "Measured node {} in {:?} with size {:?}",
+            node_data.fn_name,
+            timer.elapsed(),
+            size
+        );
+    }
 
     #[cfg(feature = "profiling")]
     if let Some(guard) = &mut profiler_guard {

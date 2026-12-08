@@ -26,9 +26,7 @@ use crate::{
         FenwickTree, LazyAxis, LazyItemsSlot, MeasuredMain, ZeroLayout, clamp_reported_main,
         hash_key,
     },
-    md3::scrollable::{
-        ScrollBarBehavior, ScrollableController, scrollable, synchronize_scroll_density,
-    },
+    md3::scrollable::{LazyScrollWindow, ScrollBarBehavior, ScrollableController, scrollable},
 };
 
 const DEFAULT_VIEWPORT_ITEMS: usize = 8;
@@ -66,6 +64,7 @@ pub struct LazyListController {
     composed: BTreeMap<usize, u64>,
     focused_item: Option<usize>,
     retains_composition: bool,
+    window_signal: Option<State<u64>>,
 }
 
 struct ListAttachment {
@@ -86,7 +85,12 @@ impl Drop for ListAttachment {
                 controller.retains_composition = false;
                 controller.viewport = None;
                 controller.geometry = None;
+                controller.window_signal = None;
             });
+            if self.viewport.is_alive() {
+                self.viewport
+                    .with_mut(|viewport| viewport.set_lazy_window(None));
+            }
         }
     }
 }
@@ -125,6 +129,13 @@ impl LazyListController {
             composed: BTreeMap::new(),
             focused_item: None,
             retains_composition: false,
+            window_signal: None,
+        }
+    }
+
+    fn notify_window_changed(&self) {
+        if let Some(signal) = self.window_signal.filter(State::is_alive) {
+            signal.with_mut(|v| *v = v.wrapping_add(1));
         }
     }
 
@@ -135,6 +146,7 @@ impl LazyListController {
 
     /// Returns a mutable reference to the underlying scroll controller.
     pub fn scroll_controller_mut(&mut self) -> &mut ScrollableController {
+        self.notify_window_changed();
         &mut self.scroll
     }
 
@@ -146,13 +158,17 @@ impl LazyListController {
     pub fn scroll_to(&mut self, x: Dp, y: Dp) {
         let position = PxPosition::new(-Dp(x.0.max(0.0)).to_px(), -Dp(y.0.max(0.0)).to_px());
         self.scroll.set_scroll_position(position);
+        let had_pending_item = self.pending_item.take().is_some();
         if let Some(viewport) = self.viewport.filter(State::is_alive) {
             viewport.with_mut(|viewport| viewport.set_scroll_position(position));
             self.pending_position = None;
+            if had_pending_item {
+                self.notify_window_changed();
+            }
         } else {
             self.pending_position = Some(position);
+            self.notify_window_changed();
         }
-        self.pending_item = None;
     }
 
     /// Reveals an item at an offset from the viewport start.
@@ -189,6 +205,7 @@ impl LazyListController {
         }
         self.pending_position = None;
         self.pending_item = Some(request);
+        self.notify_window_changed();
     }
 }
 
@@ -197,7 +214,7 @@ fn restore_scroll_position(
     viewport: State<ScrollableController>,
 ) {
     let density = tessera_ui::dp::scale_factor();
-    if controller.with(|controller| controller.cache.density != density) {
+    if controller.with_untracked(|controller| controller.cache.density != density) {
         controller.with_mut(|controller| {
             let ratio = controller.scroll.update_density(density);
             if let Some(position) = &mut controller.pending_position {
@@ -214,13 +231,22 @@ fn restore_scroll_position(
             }
         });
     }
-    synchronize_scroll_density(viewport);
-    let request = controller.with(|controller| controller.pending_position);
+    if viewport.with_untracked(|viewport| viewport.density_differs(density)) {
+        viewport.with_mut(|viewport| {
+            viewport.update_density(density);
+        });
+    }
+    let (request, saved) = controller.with_untracked(|controller| {
+        (
+            controller.pending_position,
+            controller.scroll.child_position(),
+        )
+    });
     if request.is_some() {
         controller.with_mut(|controller| controller.pending_position = None);
     }
-    let saved = controller.with(|controller| controller.scroll.child_position());
-    let restore = saved != PxPosition::ZERO && !viewport.with(|viewport| viewport.is_positioned());
+    let restore =
+        saved != PxPosition::ZERO && !viewport.with_untracked(|viewport| viewport.is_positioned());
     if let Some(position) = request.or_else(|| restore.then_some(saved)) {
         viewport.with_mut(|viewport| viewport.set_scroll_position(position));
     }
@@ -385,7 +411,7 @@ fn lazy_column_slots(parameters: State<LazyListSlotsArgs>) {
                 .overscan(args.overscan)
                 .padding_main(padding_main)
                 .padding_cross(padding_cross)
-                .slots(args.slots.clone())
+                .slots(SharedSlots(Rc::from(args.slots.clone())))
                 .controller(args.controller)
                 .scroll_controller(scroll_controller)
                 .keep_composed_items(args.keep_composed_items)
@@ -629,7 +655,7 @@ fn lazy_row_slots(parameters: State<LazyListSlotsArgs>) {
                 .overscan(args.overscan)
                 .padding_main(padding_main)
                 .padding_cross(padding_cross)
-                .slots(args.slots.clone())
+                .slots(SharedSlots(Rc::from(args.slots.clone())))
                 .controller(args.controller)
                 .scroll_controller(scroll_controller)
                 .keep_composed_items(args.keep_composed_items)
@@ -648,7 +674,7 @@ fn lazy_list_view(
     padding_main: Option<Px>,
     padding_cross: Option<Px>,
     controller: Option<State<LazyListController>>,
-    slots: Option<Vec<LazySlot>>,
+    slots: Option<SharedSlots>,
     scroll_controller: Option<State<ScrollableController>>,
     keep_composed_items: Option<bool>,
 ) {
@@ -667,23 +693,17 @@ fn lazy_list_view(
         controller,
         viewport: scroll_controller,
     });
+    let window_signal = remember(|| 0_u64);
+    let _ = window_signal.get();
     restore_scroll_position(controller, scroll_controller);
-    let current_pos = scroll_controller.with(|sc| sc.child_position());
-    let should_sync_position = controller.with(|c| c.scroll.child_position() != current_pos);
+    let current_pos = scroll_controller.with_untracked(|sc| sc.child_position());
+    let should_sync_position =
+        controller.with_untracked(|c| c.scroll.child_position() != current_pos);
     if should_sync_position {
         controller.with_mut(|c| c.scroll.set_scroll_position(current_pos));
     }
     let cached_window = remember(|| Option::<CachedVisibleWindow>::None);
     let total_count = slots.iter().map(LazySlot::item_count).sum();
-
-    let cache_config_changed = controller.with(|c| {
-        c.cache.total_items != total_count
-            || c.cache.estimated_main != estimated_item_main
-            || c.cache.density != tessera_ui::dp::scale_factor()
-    });
-    if cache_config_changed {
-        controller.with_mut(|c| c.cache.configure(total_count, estimated_item_main));
-    }
 
     let geometry = ListScrollGeometry {
         axis,
@@ -691,32 +711,43 @@ fn lazy_list_view(
         spacing: item_spacing,
         padding: padding_main,
     };
-    if controller.with(|controller| {
-        controller.viewport != Some(scroll_controller)
-            || controller.geometry != Some(geometry)
-            || controller.retains_composition != keep_composed_items
-    }) {
-        controller.with_mut(|controller| {
-            controller.viewport = Some(scroll_controller);
-            controller.geometry = Some(geometry);
-            controller.retains_composition = keep_composed_items;
+    let scale = tessera_ui::dp::scale_factor();
+    let (cache_config_changed, meta_changed, clear_composed, request) =
+        controller.with_untracked(|c| {
+            (
+                c.cache.total_items != total_count
+                    || c.cache.estimated_main != estimated_item_main
+                    || c.cache.density != scale,
+                c.viewport != Some(scroll_controller)
+                    || c.geometry != Some(geometry)
+                    || c.retains_composition != keep_composed_items
+                    || c.window_signal != Some(window_signal),
+                !keep_composed_items && (!c.composed.is_empty() || c.focused_item.is_some()),
+                c.pending_item,
+            )
+        });
+    if cache_config_changed || meta_changed || clear_composed {
+        controller.with_mut(|c| {
+            if cache_config_changed {
+                c.cache.configure(total_count, estimated_item_main);
+            }
+            if meta_changed {
+                c.viewport = Some(scroll_controller);
+                c.geometry = Some(geometry);
+                c.retains_composition = keep_composed_items;
+                c.window_signal = Some(window_signal);
+            }
+            if clear_composed {
+                c.composed.clear();
+                c.focused_item = None;
+            }
         });
     }
-    if !keep_composed_items
-        && controller
-            .with(|controller| !controller.composed.is_empty() || controller.focused_item.is_some())
-    {
-        controller.with_mut(|controller| {
-            controller.composed.clear();
-            controller.focused_item = None;
-        });
-    }
-    let request = controller.with(|controller| controller.pending_item);
     if let Some(mut request) = request {
         if request.index >= total_count {
             controller.with_mut(|controller| controller.pending_item = None);
         } else {
-            let main = controller.with(|controller| {
+            let main = controller.with_untracked(|controller| {
                 controller
                     .cache
                     .offset_for(request.index, estimated_item_main, item_spacing)
@@ -735,8 +766,8 @@ fn lazy_list_view(
             controller.with_mut(|controller| controller.pending_item = Some(request));
         }
     }
-    let (scroll_pos, visible_size, child_size) =
-        scroll_controller.with(|s| (s.child_position(), s.visible_size(), s.child_size()));
+    let (scroll_pos, visible_size, child_size) = scroll_controller
+        .with_untracked(|s| (s.child_position(), s.visible_size(), s.child_size()));
     let scroll_offset = axis.scroll_offset(scroll_pos);
     let viewport_span =
         resolve_viewport_span(axis.main(&visible_size), estimated_item_main, item_spacing);
@@ -745,7 +776,7 @@ fn lazy_list_view(
         .unwrap_or(viewport_span);
     let viewport_span = (viewport_span - (padding_main * 2)).max(Px::ZERO);
     let total_main =
-        controller.with(|c| c.cache.total_main_size(estimated_item_main, item_spacing));
+        controller.with_untracked(|c| c.cache.total_main_size(estimated_item_main, item_spacing));
     let total_main_with_padding = total_main + padding_main + padding_main;
     let visible_cross = axis.cross(&visible_size);
     // Only the main axis affects lazy-list scroll extents. Cross-axis size is
@@ -762,29 +793,31 @@ fn lazy_list_view(
         scroll_controller.with_mut(|c| c.override_child_size(scroll_child_size));
     }
 
-    let (visible_range, pending_index, focused_index) = controller.with(|c| {
+    let (cache_version, pending_index, focused_index) = controller.with_untracked(|c| {
         (
-            compute_visible_range(
-                &c.cache,
-                total_count,
-                scroll_offset,
-                viewport_span,
-                overscan,
-                estimated_item_main,
-                item_spacing,
-            ),
+            c.cache.version,
             c.pending_item.map(|request| request.index),
             c.focused_item,
         )
     });
-
-    let reused = if !keep_composed_items && pending_index.is_none() && focused_index.is_none() {
+    let fast_reused = if !keep_composed_items && pending_index.is_none() && focused_index.is_none()
+    {
         cached_window.with(|cached| {
             cached
                 .as_ref()
-                .filter(|window| window.range == visible_range && window.slots == slots)
+                .filter(|window| {
+                    window.cache_version == cache_version
+                        && window.viewport_span == viewport_span
+                        && window.overscan == overscan
+                        && window.estimated_item_main == estimated_item_main
+                        && window.item_spacing == item_spacing
+                        && scroll_offset >= window.valid_scroll_min
+                        && scroll_offset < window.valid_scroll_max
+                        && window.slots == slots
+                })
                 .map(|window| {
                     (
+                        window.range.clone(),
                         window.children.clone(),
                         window.visible_item_indices.clone(),
                         window.composed_item_indices.clone(),
@@ -796,15 +829,65 @@ fn lazy_list_view(
         None
     };
 
+    let (visible_range, valid_scroll_bounds, reused) = if let Some((
+        range,
+        children,
+        visible_item_indices,
+        composed_item_indices,
+        sticky_indices,
+    )) = fast_reused
+    {
+        (
+            range,
+            (Px::ZERO, Px::ZERO),
+            Some((
+                children,
+                visible_item_indices,
+                composed_item_indices,
+                sticky_indices,
+            )),
+        )
+    } else {
+        let (visible_range, bounds) = controller.with_untracked(|c| {
+            compute_visible_range_with_bounds(
+                &c.cache,
+                total_count,
+                scroll_offset,
+                viewport_span,
+                overscan,
+                estimated_item_main,
+                item_spacing,
+            )
+        });
+        let reused = if !keep_composed_items && pending_index.is_none() && focused_index.is_none() {
+            cached_window.with(|cached| {
+                cached
+                    .as_ref()
+                    .filter(|window| window.range == visible_range && window.slots == slots)
+                    .map(|window| {
+                        (
+                            window.children.clone(),
+                            window.visible_item_indices.clone(),
+                            window.composed_item_indices.clone(),
+                            window.sticky_indices.clone(),
+                        )
+                    })
+            })
+        } else {
+            None
+        };
+        (visible_range, bounds, reused)
+    };
+
     let (children, visible_item_indices, composed_item_indices, sticky_indices) =
         if let Some(reused) = reused {
             reused
         } else {
-            let plan = LazySlotPlan::new(slots.clone());
+            let plan = LazySlotPlan::new(slots.0.to_vec());
             let mut visible_children =
                 compute_visible_children_for_range(&plan, visible_range.clone());
 
-            let invalid_focus = controller.with(|controller| {
+            let invalid_focus = controller.with_untracked(|controller| {
                 controller.focused_item.is_some_and(|index| {
                     plan.visible_child(index).is_none_or(|child| {
                         controller.composed.get(&index) != Some(&child.key_hash)
@@ -815,7 +898,7 @@ fn lazy_list_view(
                 controller.with_mut(|controller| controller.focused_item = None);
             }
             for index in controller
-                .with(|controller| {
+                .with_untracked(|controller| {
                     [
                         controller.pending_item.map(|request| request.index),
                         controller.focused_item,
@@ -837,7 +920,7 @@ fn lazy_list_view(
                 .children
                 .sort_unstable_by_key(|child| child.item_index);
             if visible_children.children.is_empty() {
-                if controller.with(|controller| {
+                if controller.with_untracked(|controller| {
                     !controller.composed.is_empty() || controller.focused_item.is_some()
                 }) {
                     controller.with_mut(|controller| {
@@ -861,7 +944,8 @@ fn lazy_list_view(
             let sticky_indices = SharedIndices(Rc::from(plan.sticky_indices()));
 
             let mut children = if keep_composed_items {
-                let mut history = controller.with(|controller| controller.composed.clone());
+                let mut history =
+                    controller.with_untracked(|controller| controller.composed.clone());
                 history.retain(|index, key| {
                     plan.visible_child(*index)
                         .is_some_and(|child| child.key_hash == *key)
@@ -869,7 +953,7 @@ fn lazy_list_view(
                 for child in &visible_children.children {
                     history.insert(child.item_index, child.key_hash);
                 }
-                if controller.with(|controller| controller.composed != history) {
+                if controller.with_untracked(|controller| controller.composed != history) {
                     controller.with_mut(|controller| controller.composed = history.clone());
                 }
                 history
@@ -905,6 +989,13 @@ fn lazy_list_view(
                 cached_window.set(Some(CachedVisibleWindow {
                     range: visible_range.clone(),
                     slots,
+                    valid_scroll_min: valid_scroll_bounds.0,
+                    valid_scroll_max: valid_scroll_bounds.1,
+                    viewport_span,
+                    overscan,
+                    estimated_item_main,
+                    item_spacing,
+                    cache_version,
                     children: children.clone(),
                     visible_item_indices: visible_item_indices.clone(),
                     composed_item_indices: composed_item_indices.clone(),
@@ -933,6 +1024,31 @@ fn lazy_list_view(
     let focus_args = remember(|| next_focus.clone());
     if focus_args.with(|args| args != &next_focus) {
         focus_args.set(next_focus);
+    }
+    let next_lazy_window = if !keep_composed_items
+        && pending_index.is_none()
+        && focused_index.is_none()
+        && let Some((vmin, vmax)) = cached_window.with_untracked(|cached| {
+            cached
+                .as_ref()
+                .map(|w| (w.valid_scroll_min, w.valid_scroll_max))
+        }) {
+        LazyScrollWindow {
+            signal: window_signal,
+            vertical: axis == LazyAxis::Vertical,
+            valid_min: vmin,
+            valid_max: vmax,
+        }
+    } else {
+        LazyScrollWindow {
+            signal: window_signal,
+            vertical: axis == LazyAxis::Vertical,
+            valid_min: Px::MAX,
+            valid_max: Px(i32::MIN),
+        }
+    };
+    if scroll_controller.with_untracked(|sc| sc.lazy_window_differs(next_lazy_window)) {
+        scroll_controller.with_mut(|sc| sc.set_lazy_window(Some(next_lazy_window)));
     }
     let viewport_limit = viewport_span + padding_main + padding_main;
     lazy_list_layout_node(
@@ -1002,9 +1118,33 @@ impl PartialEq for VisibleChildren {
     }
 }
 
+#[derive(Clone, Default)]
+struct SharedSlots(Rc<[LazySlot]>);
+
+impl PartialEq for SharedSlots {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Deref for SharedSlots {
+    type Target = [LazySlot];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct CachedVisibleWindow {
     range: Range<usize>,
-    slots: Vec<LazySlot>,
+    slots: SharedSlots,
+    valid_scroll_min: Px,
+    valid_scroll_max: Px,
+    viewport_span: Px,
+    overscan: usize,
+    estimated_item_main: Px,
+    item_spacing: Px,
+    cache_version: u64,
     children: VisibleChildren,
     visible_item_indices: SharedIndices,
     composed_item_indices: SharedIndices,
@@ -1017,18 +1157,35 @@ fn lazy_list_items(
     controller: State<LazyListController>,
     keep_composed_items: bool,
 ) {
-    for child in children.0.iter() {
-        let child = child.clone();
-        key(child.key_hash, || {
-            retained_lazy_item(
-                child.item_index,
-                child.local_index,
-                child.builder,
-                controller,
-                keep_composed_items,
-            );
-        });
+    if keep_composed_items {
+        for child in children.0.iter() {
+            let child = child.clone();
+            key(child.key_hash, || {
+                retained_lazy_item(
+                    child.item_index,
+                    child.local_index,
+                    child.builder,
+                    controller,
+                    true,
+                );
+            });
+        }
+    } else {
+        for child in children.0.iter() {
+            let local_index = child.local_index;
+            let builder = child.builder;
+            key(child.key_hash, || {
+                lazy_item_slot(local_index, builder);
+            });
+        }
     }
+}
+
+#[tessera]
+fn lazy_item_slot(local_index: usize, builder: RenderSlotWith<usize>) {
+    layout(Stack).child(move || {
+        builder.render(local_index);
+    });
 }
 
 #[derive(Clone, PartialEq)]
@@ -1137,12 +1294,16 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
                     c.cache
                         .offset_for(anchor_index, self.estimated_item_main, self.item_spacing)
                 });
+                let prev_version = c.cache.version;
                 for (item_index, _, _, measured_main) in &measured_entries {
                     c.cache.record_measurement(
                         *item_index,
                         *measured_main,
                         self.estimated_item_main,
                     );
+                }
+                if c.cache.version != prev_version {
+                    c.notify_window_changed();
                 }
                 anchor_offset.map_or(Px::ZERO, |previous| {
                     c.cache
@@ -1166,8 +1327,10 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
                 })
             })
         }) {
-            self.controller
-                .with_mut(|controller| controller.pending_item = None);
+            self.controller.with_mut(|controller| {
+                controller.pending_item = None;
+                controller.notify_window_changed();
+            });
         }
         let scroll_offset = input.placement(|| {
             self.axis.scroll_offset(
@@ -1270,11 +1433,14 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
         input: &PlacementScope<'_>,
         _inner: &PlacementResult,
     ) -> Option<PlacementResult> {
-        let mut result = LayoutResult::default();
-        let children = input.children();
-        if children.len() != self.composed_item_indices.len() {
+        let child_count = input.child_count();
+        if child_count != self.composed_item_indices.len() {
             return None;
         }
+        let mut result = LayoutResult::with_capacity(
+            tessera_ui::ComputedData::ZERO,
+            self.visible_item_indices.len(),
+        );
 
         let scroll_offset = self.axis.scroll_offset(
             self.scroll_controller
@@ -1283,21 +1449,47 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
         if self.sticky_indices.is_empty()
             && self.composed_item_indices.len() == self.visible_item_indices.len()
         {
-            let mut inner_cross = Px::ZERO;
-            for &child in children.iter() {
-                inner_cross = inner_cross.max(self.axis.cross(&child.size()));
-            }
+            let inner_cross = if matches!(self.cross_axis_alignment, CrossAxisAlignment::Start) {
+                Px::ZERO
+            } else {
+                let mut max_cross = Px::ZERO;
+                for child in input.children_iter() {
+                    max_cross = max_cross.max(self.axis.cross(&child.size()));
+                }
+                max_cross
+            };
             self.controller.with(|c| {
-                for (&item_index, &child) in self.composed_item_indices.iter().zip(children.iter())
+                let mut prev_index: Option<usize> = None;
+                let mut running_offset = Px::ZERO;
+                for (&item_index, child) in
+                    self.composed_item_indices.iter().zip(input.children_iter())
                 {
-                    let offset_main =
-                        c.cache
-                            .offset_for(item_index, self.estimated_item_main, self.item_spacing);
-                    let cross_offset = compute_cross_offset(
-                        inner_cross,
-                        self.axis.cross(&child.size()),
-                        self.cross_axis_alignment,
-                    );
+                    let offset_main = match prev_index {
+                        Some(prev) if item_index == prev + 1 => {
+                            let prev_main = c
+                                .cache
+                                .measurement(prev)
+                                .unwrap_or(self.estimated_item_main);
+                            running_offset + prev_main + self.item_spacing
+                        }
+                        _ => c.cache.offset_for(
+                            item_index,
+                            self.estimated_item_main,
+                            self.item_spacing,
+                        ),
+                    };
+                    prev_index = Some(item_index);
+                    running_offset = offset_main;
+                    let cross_offset =
+                        if matches!(self.cross_axis_alignment, CrossAxisAlignment::Start) {
+                            Px::ZERO
+                        } else {
+                            compute_cross_offset(
+                                inner_cross,
+                                self.axis.cross(&child.size()),
+                                self.cross_axis_alignment,
+                            )
+                        };
                     let main_offset = offset_main + self.padding_main - scroll_offset;
                     let position = self
                         .axis
@@ -1307,6 +1499,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             });
             return Some(result.into_placement_result());
         }
+        let children = input.children();
 
         let mut placements = Vec::with_capacity(self.visible_item_indices.len());
         let mut inner_cross = Px::ZERO;
@@ -1387,7 +1580,7 @@ fn resolve_viewport_span(current: Px, estimated: Px, spacing: Px) -> Px {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_visible_range(
+fn compute_visible_range_with_bounds(
     cache: &LazyListCache,
     total_count: usize,
     scroll_offset: Px,
@@ -1395,23 +1588,50 @@ fn compute_visible_range(
     overscan: usize,
     estimated_main: Px,
     spacing: Px,
-) -> Range<usize> {
+) -> (Range<usize>, (Px, Px)) {
     if total_count == 0 {
-        return 0..0;
+        return (0..0, (Px(i32::MIN), Px::MAX));
     }
 
-    let mut start_index = cache.index_for_offset(scroll_offset, estimated_main, spacing);
+    let raw_start = cache.index_for_offset(scroll_offset, estimated_main, spacing);
     let end_target = scroll_offset + viewport_span;
-    let mut end_index = cache.index_for_offset(end_target, estimated_main, spacing) + 1;
+    let raw_end = cache.index_for_offset(end_target, estimated_main, spacing);
 
-    start_index = start_index.saturating_sub(overscan);
-    end_index = (end_index + overscan).min(total_count);
+    let start_min = if raw_start == 0 {
+        Px(i32::MIN)
+    } else {
+        cache.offset_for(raw_start, estimated_main, spacing)
+    };
+    let start_max = if raw_start + 1 >= total_count {
+        Px::MAX
+    } else {
+        cache.offset_for(raw_start + 1, estimated_main, spacing)
+    };
+    let end_min = if raw_end == 0 {
+        Px(i32::MIN)
+    } else {
+        cache
+            .offset_for(raw_end, estimated_main, spacing)
+            .saturating_sub(viewport_span)
+    };
+    let end_max = if raw_end + 1 >= total_count {
+        Px::MAX
+    } else {
+        cache
+            .offset_for(raw_end + 1, estimated_main, spacing)
+            .saturating_sub(viewport_span)
+    };
+    let valid_min = start_min.max(end_min);
+    let valid_max = start_max.min(end_max);
+
+    let mut start_index = raw_start.saturating_sub(overscan);
+    let mut end_index = (raw_end + 1 + overscan).min(total_count);
     if start_index >= end_index {
         end_index = (start_index + 1).min(total_count);
         start_index = start_index.saturating_sub(1);
     }
 
-    start_index..end_index
+    (start_index..end_index, (valid_min, valid_max))
 }
 
 fn compute_visible_children_for_range(
@@ -1467,7 +1687,10 @@ fn retained_lazy_item(
             && scope.has_focus()
             && controller.with(|controller| controller.focused_item != Some(index))
         {
-            controller.with_mut(|controller| controller.focused_item = Some(index));
+            controller.with_mut(|controller| {
+                controller.focused_item = Some(index);
+                controller.notify_window_changed();
+            });
         }
         binding.set((index, local_index, builder, controller, retain_focus));
     }
@@ -1492,7 +1715,10 @@ fn retained_lazy_item(
                 previous
             };
             if previous != next {
-                controller.with_mut(|controller| controller.focused_item = next);
+                controller.with_mut(|controller| {
+                    controller.focused_item = next;
+                    controller.notify_window_changed();
+                });
             }
         })
     } else {
@@ -1778,6 +2004,7 @@ struct LazyListCache {
     density: f64,
     measured_main: Vec<Option<MeasuredMain>>,
     fenwick: FenwickTree,
+    version: u64,
 }
 
 impl LazyListCache {
@@ -1802,6 +2029,7 @@ impl LazyListCache {
                 }
             }
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     fn measurement(&self, index: usize) -> Option<Px> {
@@ -1826,6 +2054,7 @@ impl LazyListCache {
         let delta_change = new_delta - prev_delta;
         self.measured_main[index] = Some(MeasuredMain::new(actual, self.density));
         self.fenwick.update(index, delta_change);
+        self.version = self.version.wrapping_add(1);
     }
 
     fn offset_for(&self, index: usize, estimated: Px, spacing: Px) -> Px {

@@ -23,6 +23,7 @@ pub(super) struct ReplayAncestry {
     prev_parent_cache: HashMap<NodeId, ConsumerAncestry>,
     curr_parent_cache: HashMap<NodeId, ConsumerAncestry>,
     same_parent_diff: HashMap<NodeId, (bool, bool)>,
+    pub(super) round_mutated: bool,
 }
 
 struct ReusedNode {
@@ -91,6 +92,7 @@ impl ComponentTree {
         if let Some(first) = self.tree[id].first_child() {
             // Retained descendants need the ancestor's old inherited metadata
             // even when the ancestor keeps its arena ID.
+            self.mark_replay_round_mutated();
             let previous = self.ancestor(id, true);
             self.replay_ancestry.replaced.insert(id, previous);
             self.queue_replay_children(id, first, None);
@@ -111,6 +113,7 @@ impl ComponentTree {
             return;
         };
         let (_, pending) = children.remove(index);
+        self.mark_replay_round_mutated();
         self.tree[parent].get_mut().layout_children_dirty = true;
         let mut next = Some(pending.first);
         while let Some(child) = next.filter(|&child| Some(child) != pending.end) {
@@ -180,16 +183,21 @@ impl ComponentTree {
         let prev_parent = entry
             .parent()
             .or_else(|| self.replay_ancestry.detached_roots.get(&root).copied());
-        let prev_order = match self.replay_ancestry.last_captured {
-            Some((last_parent, last_node, last_order))
-                if last_parent == prev_parent && entry.previous_sibling() == Some(last_node) =>
-            {
-                last_order + 1
-            }
-            _ => sibling_index(root, &self.tree),
+        let (prev_order, same_parent_as_last) = match self.replay_ancestry.last_captured {
+            Some((last_parent, last_node, last_order)) if last_parent == prev_parent => (
+                if entry.previous_sibling() == Some(last_node) {
+                    last_order + 1
+                } else {
+                    sibling_index(root, &self.tree)
+                },
+                true,
+            ),
+            _ => (sibling_index(root, &self.tree), false),
         };
         self.replay_ancestry.last_captured = Some((prev_parent, root, prev_order));
-        if let Some(parent) = prev_parent
+        if self.replay_ancestry.round_mutated
+            && !same_parent_as_last
+            && let Some(parent) = prev_parent
             && !self.replay_ancestry.prev_parent_cache.contains_key(&parent)
         {
             let computed = self.consumer_ancestry(parent, true);
@@ -258,9 +266,54 @@ impl ComponentTree {
         result
     }
 
+    pub(super) fn mark_replay_round_mutated(&mut self) {
+        if self.replay_ancestry.round_mutated {
+            return;
+        }
+        self.replay_ancestry.round_mutated = true;
+        if self.replay_ancestry.reused.is_empty() {
+            return;
+        }
+        let mut last_parent: Option<NodeId> = None;
+        let parents: SmallVec<[NodeId; 16]> = self
+            .replay_ancestry
+            .reused
+            .iter()
+            .filter_map(|entry| {
+                let parent = entry.prev_parent?;
+                if last_parent == Some(parent) {
+                    return None;
+                }
+                last_parent = Some(parent);
+                Some(parent)
+            })
+            .collect();
+        for parent in parents {
+            if !self.replay_ancestry.prev_parent_cache.contains_key(&parent) {
+                let computed = self.consumer_ancestry(parent, true);
+                self.replay_ancestry
+                    .prev_parent_cache
+                    .insert(parent, computed);
+            }
+        }
+    }
+
     pub(super) fn finish_replay_ancestry(&mut self) {
-        self.replay_ancestry.curr_parent_cache.clear();
+        let round_mutated = std::mem::take(&mut self.replay_ancestry.round_mutated);
         self.replay_ancestry.last_captured = None;
+        if !round_mutated {
+            self.replay_ancestry.reused.clear();
+            if self.replay_ancestry.reused.capacity() > 512 {
+                self.replay_ancestry.reused.shrink_to(512);
+            }
+            if self.replay_ancestry.prev_parent_cache.capacity() > 256 {
+                self.replay_ancestry.prev_parent_cache = HashMap::default();
+            } else {
+                self.replay_ancestry.prev_parent_cache.clear();
+            }
+            return;
+        }
+        self.replay_ancestry.curr_parent_cache.clear();
         let mut reused = std::mem::take(&mut self.replay_ancestry.reused);
         let mut same_parent_diff = std::mem::take(&mut self.replay_ancestry.same_parent_diff);
         same_parent_diff.clear();

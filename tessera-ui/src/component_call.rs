@@ -1,6 +1,6 @@
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     collections::VecDeque,
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -8,23 +8,20 @@ use std::{
 
 use rustc_hash::{FxHashMap, FxHasher};
 use slotmap::{SlotMap, new_key_type};
-use smallbox::{SmallBox, smallbox, space::S4};
+use smallbox::{SmallBox, smallbox, space::S8};
 use smallvec::SmallVec;
 
 use crate::{
     NodeId, RuntimeSession, RuntimeSessionId,
-    context::{ContextMap, with_context_map},
+    context::ContextMap,
     execution_context::{OrderFrame, with_execution_context_mut},
-    prop::{PendingProps, Prop},
-    runtime::{
-        GroupPath, ensure_build_phase_at, reserve_component_identity_in,
-        with_replay_scope_in_session,
-    },
-    session::with_runtime_globals,
+    prop::{ComponentProps, PendingProps, Prop},
+    runtime::{GroupPath, ensure_build_phase_at, reserve_component_identity_in},
+    session::{with_current_session_state, with_runtime_globals},
 };
 
 // Typical callback and content captures stay inline.
-type PropUpdate = SmallBox<dyn FnMut(&mut dyn Any), S4>;
+type PropUpdate = SmallBox<dyn FnMut(&mut dyn Any), S8>;
 // Most declarations configure at most a couple of content or callback props.
 type PropUpdates = SmallVec<[(&'static str, usize, PropUpdate); 2]>;
 
@@ -36,10 +33,11 @@ struct PendingCall {
 }
 
 impl PendingCall {
-    fn execute(self, session: &RuntimeSession) {
+    fn execute(self, session: &RuntimeSession, pending: RefMut<'_, PendingCalls>) {
         let PendingConfiguration { props, updates } = self.configuration;
         (props.execute)(
             session,
+            pending,
             self.declaration,
             updates,
             props.slab_index,
@@ -78,26 +76,22 @@ struct PendingConfiguration {
 struct PropsSlot {
     slab_index: u32,
     index: u32,
-    execute: fn(&RuntimeSession, PendingDeclaration, PropUpdates, u32, u32),
+    execute:
+        fn(&RuntimeSession, RefMut<'_, PendingCalls>, PendingDeclaration, PropUpdates, u32, u32),
     discard: fn(u32, u32),
 }
 
 fn execute_pending<P: Prop>(
     session: &RuntimeSession,
+    mut pending: RefMut<'_, PendingCalls>,
     declaration: PendingDeclaration,
     updates: PropUpdates,
     slab_index: u32,
     index: u32,
 ) {
-    let props = session
-        .runtime_globals()
-        .component_calls
-        .pending
-        .borrow_mut()
-        .props
-        .slab_at::<P>(slab_index)
-        .take(index);
-    execute_call(session, declaration, updates, &mut Some(props));
+    let mut props = pending.props.slab_at::<P>(slab_index).take_option(index);
+    drop(pending);
+    execute_call(session, declaration, updates, &mut props);
 }
 
 fn discard_pending<P: Prop>(slab_index: u32, index: u32) {
@@ -106,40 +100,59 @@ fn discard_pending<P: Prop>(slab_index: u32, index: u32) {
             .borrow_mut()
             .props
             .slab_at::<P>(slab_index)
-            .take(index)
+            .take_option(index)
     });
     drop(props);
 }
 
-struct PropSlab<P> {
-    values: Vec<Option<P>>,
+struct PropSlab<P: Prop> {
+    values: Vec<Option<ComponentProps<P>>>,
     free: Vec<u32>,
 }
 
-impl<P> PropSlab<P> {
+impl<P: Prop> PropSlab<P> {
     fn insert(&mut self, props: P) -> u32 {
+        let entry = Some(ComponentProps::Owned(props));
         if let Some(index) = self.free.pop() {
-            self.values[index as usize] = Some(props);
+            self.values[index as usize] = entry;
             return index;
         }
         let index = u32::try_from(self.values.len()).expect("pending props capacity exhausted");
-        self.values.push(Some(props));
+        self.values.push(entry);
+        index
+    }
+
+    fn insert_default(&mut self) -> u32
+    where
+        P: Default,
+    {
+        let entry = Some(ComponentProps::Owned(P::default()));
+        if let Some(index) = self.free.pop() {
+            self.values[index as usize] = entry;
+            return index;
+        }
+        let index = u32::try_from(self.values.len()).expect("pending props capacity exhausted");
+        self.values.push(entry);
         index
     }
 
     fn get_mut(&mut self, index: u32) -> &mut P {
-        self.values[index as usize]
+        match self.values[index as usize]
             .as_mut()
             .expect("pending props are present")
+        {
+            ComponentProps::Owned(props) => props,
+            ComponentProps::Shared(_) => unreachable!("pending props are uniquely owned"),
+        }
     }
 
-    fn lend(&mut self, index: u32) -> P {
+    fn lend(&mut self, index: u32) -> ComponentProps<P> {
         self.values[index as usize]
             .take()
             .expect("pending props are present")
     }
 
-    fn restore(&mut self, index: u32, props: P) {
+    fn restore(&mut self, index: u32, props: ComponentProps<P>) {
         self.values[index as usize] = Some(props);
     }
 
@@ -147,8 +160,8 @@ impl<P> PropSlab<P> {
         self.free.push(index);
     }
 
-    fn take(&mut self, index: u32) -> P {
-        let props = self.lend(index);
+    fn take_option(&mut self, index: u32) -> Option<ComponentProps<P>> {
+        let props = self.values[index as usize].take();
         self.release(index);
         props
     }
@@ -164,21 +177,31 @@ struct PropSlabs {
 }
 
 impl PropSlabs {
-    fn insert<P: Prop>(&mut self, props: P) -> (u32, u32) {
+    fn slab_index<P: Prop>(&mut self) -> u32 {
         let type_id = TypeId::of::<P>();
-        let slab_index = if let Some((last_type, last_index)) = self.last
+        if let Some((last_type, last_index)) = self.last
             && last_type == type_id
         {
             last_index
         } else {
             self.resolve_slab_index::<P>(type_id)
-        };
+        }
+    }
+
+    fn insert<P: Prop>(&mut self, props: P) -> (u32, u32) {
+        let slab_index = self.slab_index::<P>();
         let index = self.slab_at::<P>(slab_index).insert(props);
         (slab_index, index)
     }
 
+    fn insert_default<P: Prop + Default>(&mut self) -> (u32, u32) {
+        let slab_index = self.slab_index::<P>();
+        let index = self.slab_at::<P>(slab_index).insert_default();
+        (slab_index, index)
+    }
+
     #[inline(never)]
-    fn resolve_slab_index<P: 'static>(&mut self, type_id: TypeId) -> u32 {
+    fn resolve_slab_index<P: Prop>(&mut self, type_id: TypeId) -> u32 {
         let slab_index = *self.indices.entry(type_id).or_insert_with(|| {
             let index = u32::try_from(self.slabs.len()).expect("prop slab type space exhausted");
             self.slabs.push(Box::new(PropSlab::<P> {
@@ -282,6 +305,17 @@ pub(crate) struct ComponentCalls {
     pending: RefCell<PendingCalls>,
 }
 
+impl ComponentCalls {
+    #[inline]
+    pub(crate) fn has_pending_in_current_scope(&self) -> bool {
+        self.pending
+            .borrow()
+            .scopes
+            .last()
+            .is_some_and(|scope| !scope.is_empty())
+    }
+}
+
 fn with_pending_calls<R>(access: impl FnOnce(&RefCell<PendingCalls>) -> R) -> R {
     with_runtime_globals(|globals| access(&globals.component_calls.pending))
 }
@@ -324,7 +358,11 @@ impl<P: Prop> ComponentCall<P> {
         );
         let configuration = guard.configuration.as_mut().expect("active configuration");
         configuration.updates.retain(|entry| entry.0 != property);
-        update(guard.props.as_mut().expect("active configuration"));
+        let props = match guard.props.as_mut().expect("active configuration") {
+            ComponentProps::Owned(props) => props,
+            ComponentProps::Shared(_) => unreachable!("pending props are uniquely owned"),
+        };
+        update(props);
     }
 
     /// Assign a generated value property without detaching its pending call.
@@ -333,33 +371,47 @@ impl<P: Prop> ComponentCall<P> {
     #[doc(hidden)]
     #[track_caller]
     pub fn configure_value<T>(&self, property: &'static str, update: impl FnOnce(&mut P) -> T) {
-        let session = self.owning_session();
-        let calls = &session.runtime_globals().component_calls.pending;
-        let mut pending = calls.borrow_mut();
-        let PendingCalls {
-            calls: entries,
-            props,
-            ..
-        } = &mut *pending;
-        let configuration = pending_configuration(entries, self.id);
-        if configuration
-            .updates
-            .iter()
-            .any(|entry| entry.0 == property)
-        {
-            drop(pending);
-            let mut previous = None;
-            self.configure(property, |props| previous = Some(update(props)));
-            drop(previous);
-            return;
+        enum Outcome<T> {
+            Updated(T),
+            NeedsConfigure,
         }
-        let previous = update(
-            props
-                .slab_at::<P>(configuration.props.slab_index)
-                .get_mut(configuration.props.index),
-        );
-        drop(pending);
-        drop(previous);
+        let mut update = Some(update);
+        let outcome = with_current_session_state(|session| {
+            assert_eq!(
+                session.identity(),
+                self.session,
+                "component handle belongs to a different runtime session"
+            );
+            let calls = &session.runtime_globals().component_calls.pending;
+            let mut pending = calls.borrow_mut();
+            let PendingCalls {
+                calls: entries,
+                props,
+                ..
+            } = &mut *pending;
+            let configuration = pending_configuration(entries, self.id);
+            if configuration
+                .updates
+                .iter()
+                .any(|entry| entry.0 == property)
+            {
+                return Outcome::NeedsConfigure;
+            }
+            Outcome::Updated((update.take().expect("update"))(
+                props
+                    .slab_at::<P>(configuration.props.slab_index)
+                    .get_mut(configuration.props.index),
+            ))
+        });
+        match outcome {
+            Outcome::Updated(previous) => drop(previous),
+            Outcome::NeedsConfigure => {
+                let mut previous = None;
+                let update = update.take().expect("update");
+                self.configure(property, |props| previous = Some(update(props)));
+                drop(previous);
+            }
+        }
     }
 
     /// Materialize a property in this call's declaration scope before execution.
@@ -385,7 +437,6 @@ impl<P: Prop> ComponentCall<P> {
     where
         F: FnOnce(&mut P) + 'static,
     {
-        let session = self.owning_session();
         // `SmallBox` cannot call `dyn FnOnce` by value; each update runs once.
         let mut update = Some(update);
         let update: PropUpdate = smallbox!(move |props: &mut dyn Any| {
@@ -395,24 +446,29 @@ impl<P: Prop> ComponentCall<P> {
                     .expect("registered component props type"),
             );
         });
-        store_update(
-            &session.runtime_globals().component_calls.pending,
-            self.id,
-            property,
-            append,
-            update,
-        );
+        let previous = with_current_session_state(|session| {
+            assert_eq!(
+                session.identity(),
+                self.session,
+                "component handle belongs to a different runtime session"
+            );
+            store_update_inner(
+                &session.runtime_globals().component_calls.pending,
+                self.id,
+                property,
+                append,
+                update,
+            )
+        });
+        drop(previous);
     }
 
     pub(crate) fn execute_now(self) {
         let session = self.owning_session();
         let calls = &session.runtime_globals().component_calls.pending;
         loop {
-            let (id, call) =
-                take_next_call(calls).expect("render-slot call must belong to the active fragment");
-            if let Some(call) = call {
-                call.execute(&session);
-            }
+            let id = take_and_execute_next(&session, calls)
+                .expect("render-slot call must belong to the active fragment");
             if id == self.id {
                 break;
             }
@@ -421,39 +477,36 @@ impl<P: Prop> ComponentCall<P> {
 }
 
 #[track_caller]
-fn store_update(
+fn store_update_inner(
     calls: &RefCell<PendingCalls>,
     id: PendingToken,
     property: &'static str,
     append: bool,
     update: PropUpdate,
-) {
-    let previous = {
-        let mut calls = calls.borrow_mut();
-        let configuration = pending_configuration(&mut calls.calls, id);
-        if append {
-            let occurrence = configuration
-                .updates
-                .iter()
-                .filter(|entry| entry.0 == property)
-                .count();
-            configuration.updates.push((property, occurrence, update));
-            Vec::new()
-        } else {
-            let mut previous = Vec::new();
-            let mut index = 0;
-            while index < configuration.updates.len() {
-                if configuration.updates[index].0 == property {
-                    previous.push(configuration.updates.remove(index));
-                } else {
-                    index += 1;
-                }
+) -> Vec<(&'static str, usize, PropUpdate)> {
+    let mut calls = calls.borrow_mut();
+    let configuration = pending_configuration(&mut calls.calls, id);
+    if append {
+        let occurrence = configuration
+            .updates
+            .iter()
+            .filter(|entry| entry.0 == property)
+            .count();
+        configuration.updates.push((property, occurrence, update));
+        Vec::new()
+    } else {
+        let mut previous = Vec::new();
+        let mut index = 0;
+        while index < configuration.updates.len() {
+            if configuration.updates[index].0 == property {
+                previous.push(configuration.updates.remove(index));
+            } else {
+                index += 1;
             }
-            configuration.updates.push((property, 0, update));
-            previous
         }
-    };
-    drop(previous);
+        configuration.updates.push((property, 0, update));
+        previous
+    }
 }
 
 // Detach the configuration and props so the update can register more calls.
@@ -462,7 +515,7 @@ struct ConfigurationGuard<'a, P: Prop> {
     id: PendingToken,
     epoch: u64,
     configuration: Option<PendingConfiguration>,
-    props: Option<P>,
+    props: Option<ComponentProps<P>>,
 }
 
 impl<'a, P: Prop> ConfigurationGuard<'a, P> {
@@ -523,43 +576,84 @@ pub fn register_component_call<P: Prop>(
     component_type_id: u64,
     props: P,
 ) -> ComponentCall<P> {
-    let session = RuntimeSession::current().expect("a runtime session must be active");
-    let declaration = declare_call(&session, name, component_type_id);
-    let mut pending = session
-        .runtime_globals()
-        .component_calls
-        .pending
-        .borrow_mut();
-    assert!(
-        !pending.scopes.is_empty(),
-        "component declarations require an active build fragment"
-    );
-    let (slab_index, index) = pending.props.insert(props);
-    let id = pending.push(
-        declaration,
-        PropsSlot {
-            slab_index,
-            index,
-            execute: execute_pending::<P>,
-            discard: discard_pending::<P>,
-        },
-    );
-    ComponentCall {
-        session: session.identity(),
-        id,
-        marker: PhantomData,
-    }
+    with_current_session_state(|session| {
+        let globals = session.runtime_globals();
+        let declaration = declare_call(
+            session.execution_context(),
+            globals,
+            name,
+            component_type_id,
+        );
+        let mut pending = globals.component_calls.pending.borrow_mut();
+        assert!(
+            !pending.scopes.is_empty(),
+            "component declarations require an active build fragment"
+        );
+        let (slab_index, index) = pending.props.insert(props);
+        let id = pending.push(
+            declaration,
+            PropsSlot {
+                slab_index,
+                index,
+                execute: execute_pending::<P>,
+                discard: discard_pending::<P>,
+            },
+        );
+        ComponentCall {
+            session: session.identity(),
+            id,
+            marker: PhantomData,
+        }
+    })
+}
+
+/// Register a component use with default-initialized props in the active build fragment.
+#[doc(hidden)]
+#[track_caller]
+pub fn register_component_call_default<P: Prop + Default>(
+    name: &'static str,
+    component_type_id: u64,
+) -> ComponentCall<P> {
+    with_current_session_state(|session| {
+        let globals = session.runtime_globals();
+        let declaration = declare_call(
+            session.execution_context(),
+            globals,
+            name,
+            component_type_id,
+        );
+        let mut pending = globals.component_calls.pending.borrow_mut();
+        assert!(
+            !pending.scopes.is_empty(),
+            "component declarations require an active build fragment"
+        );
+        let (slab_index, index) = pending.props.insert_default::<P>();
+        let id = pending.push(
+            declaration,
+            PropsSlot {
+                slab_index,
+                index,
+                execute: execute_pending::<P>,
+                discard: discard_pending::<P>,
+            },
+        );
+        ComponentCall {
+            session: session.identity(),
+            id,
+            marker: PhantomData,
+        }
+    })
 }
 
 #[track_caller]
 fn declare_call(
-    session: &RuntimeSession,
+    exec_ctx: &RefCell<crate::execution_context::ExecutionContext>,
+    globals: &crate::runtime::RuntimeGlobals,
     name: &'static str,
     component_type_id: u64,
 ) -> PendingDeclaration {
-    let mut context = session.execution_context().borrow_mut();
+    let mut context = exec_ctx.borrow_mut();
     ensure_build_phase_at(context.phase_stack.last().copied());
-    let globals = session.runtime_globals();
 
     let identity = reserve_component_identity_in(&mut context, component_type_id);
     let parent = globals.with_runtime(|runtime| runtime.component_tree.current_build_node_id());
@@ -635,23 +729,33 @@ fn begin_pending_scope() -> ScopeGuard {
 }
 
 pub(crate) fn commit_pending() {
+    if !with_current_session_state(|session| {
+        session
+            .runtime_globals()
+            .component_calls
+            .has_pending_in_current_scope()
+    }) {
+        return;
+    }
     let session = RuntimeSession::current().expect("a runtime session must be active");
     let calls = &session.runtime_globals().component_calls.pending;
-    while let Some((_, call)) = take_next_call(calls) {
-        if let Some(call) = call {
-            call.execute(&session);
-        }
-    }
+    while take_and_execute_next(&session, calls).is_some() {}
 }
 
-fn take_next_call(calls: &RefCell<PendingCalls>) -> Option<(PendingToken, Option<PendingCall>)> {
-    let mut calls = calls.borrow_mut();
-    let id = calls
+fn take_and_execute_next(
+    session: &RuntimeSession,
+    calls: &RefCell<PendingCalls>,
+) -> Option<PendingToken> {
+    let mut pending = calls.borrow_mut();
+    let id = pending
         .scopes
         .last_mut()
         .expect("active build fragment")
         .pop_front()?;
-    Some((id, calls.remove(id)))
+    if let Some(call) = pending.remove(id) {
+        call.execute(session, pending);
+    }
+    Some(id)
 }
 
 struct ParentQueueGuard<'a> {
@@ -669,36 +773,33 @@ impl Drop for ParentQueueGuard<'_> {
     }
 }
 
-struct NodeStackGuard<'a> {
+struct CallScopeGuard<'a> {
     session: &'a RuntimeSession,
     node_stack: Option<Vec<NodeId>>,
-}
-
-impl Drop for NodeStackGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(node_stack) = self.node_stack.take() {
-            self.session
-                .execution_context()
-                .borrow_mut()
-                .node_context_stack = node_stack;
-        }
-    }
-}
-
-struct PropScopeGuard {
     group_path: GroupPath,
     key_override: Option<u64>,
+    logic_id_override: Option<u64>,
+    context_map: Option<ContextMap>,
+    prop_stacks_pushed: bool,
 }
 
-impl Drop for PropScopeGuard {
+impl Drop for CallScopeGuard<'_> {
     fn drop(&mut self) {
-        with_execution_context_mut(|context| {
-            context.group_path = self.group_path;
-            context.instance_key_override = self.key_override;
-            context.instance_logic_id_stack.pop();
-            context.current_component_instance_stack.pop();
-            context.order_frame_stack.pop();
-        });
+        let mut exec_ctx = self.session.execution_context().borrow_mut();
+        if self.prop_stacks_pushed {
+            exec_ctx.instance_logic_id_stack.pop();
+            exec_ctx.current_component_instance_stack.pop();
+            exec_ctx.order_frame_stack.pop();
+        }
+        if let Some(node_stack) = self.node_stack.take() {
+            exec_ctx.node_context_stack = node_stack;
+        }
+        exec_ctx.group_path = self.group_path;
+        exec_ctx.instance_key_override = self.key_override;
+        exec_ctx.next_node_instance_logic_id_override = self.logic_id_override;
+        if let Some(previous_map) = self.context_map.take() {
+            exec_ctx.context_map = previous_map;
+        }
     }
 }
 
@@ -727,75 +828,12 @@ fn execute_call(
             .runtime_globals()
             .with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent)),
     };
-    // Pending declarations execute before this build can recycle context slots.
-    if !updates.is_empty() {
-        let _node_stack_guard = NodeStackGuard {
-            session,
-            node_stack: {
-                let mut exec_ctx = session.execution_context().borrow_mut();
-                if exec_ctx.node_context_stack.last().copied() == execution_parent {
-                    None
-                } else {
-                    Some(std::mem::replace(
-                        &mut exec_ctx.node_context_stack,
-                        execution_parent.into_iter().collect(),
-                    ))
-                }
-            },
-        };
-        with_context_map(context.clone(), || {
-            for (property, occurrence, mut update) in updates {
-                let mut hasher = FxHasher::default();
-                (identity, name, property, occurrence).hash(&mut hasher);
-                let (group_path, key_override) = with_execution_context_mut(|context| {
-                    context.instance_logic_id_stack.push(prop_owner);
-                    context.current_component_instance_stack.push(creator);
-                    context.order_frame_stack.push(OrderFrame::default());
-                    (
-                        std::mem::replace(
-                            &mut context.group_path,
-                            GroupPath::default().extend(hasher.finish()),
-                        ),
-                        std::mem::replace(&mut context.instance_key_override, key_override),
-                    )
-                });
-                let _guard = PropScopeGuard {
-                    group_path,
-                    key_override,
-                };
-                update(props.as_any_mut());
-            }
-        });
-        with_replay_scope_in_session(session, identity, group_path, key_override, context, || {
-            #[cfg(feature = "profiling")]
-            let _callsite = crate::profiler::enter_component_callsite(callsite);
-            props.run();
-        });
-        return;
-    }
-    struct FastReplayScopeGuard<'a> {
-        session: &'a RuntimeSession,
-        node_stack: Option<Vec<NodeId>>,
-        group_path: GroupPath,
-        key_override: Option<u64>,
-        logic_id_override: Option<u64>,
-        context_map: Option<ContextMap>,
-    }
-    impl Drop for FastReplayScopeGuard<'_> {
-        fn drop(&mut self) {
-            let mut exec_ctx = self.session.execution_context().borrow_mut();
-            if let Some(node_stack) = self.node_stack.take() {
-                exec_ctx.node_context_stack = node_stack;
-            }
-            exec_ctx.group_path = self.group_path;
-            exec_ctx.instance_key_override = self.key_override;
-            exec_ctx.next_node_instance_logic_id_override = self.logic_id_override;
-            if let Some(previous_map) = self.context_map.take() {
-                exec_ctx.context_map = previous_map;
-            }
-        }
-    }
-    let _scope_guard = {
+    let first_prop_group_path = updates.first().map(|(property, occurrence, _)| {
+        let mut hasher = FxHasher::default();
+        (identity, name, property, occurrence).hash(&mut hasher);
+        GroupPath::default().extend(hasher.finish())
+    });
+    let mut scope_guard = {
         let mut exec_ctx = session.execution_context().borrow_mut();
         let node_stack = if exec_ctx.node_context_stack.last().copied() == execution_parent {
             None
@@ -810,17 +848,58 @@ fn execute_call(
         } else {
             Some(std::mem::replace(&mut exec_ctx.context_map, context))
         };
-        FastReplayScopeGuard {
+        let saved_group_path = exec_ctx.group_path;
+        let saved_key_override =
+            std::mem::replace(&mut exec_ctx.instance_key_override, key_override);
+        let saved_logic_id_override = if let Some(first_group_path) = first_prop_group_path {
+            exec_ctx.instance_logic_id_stack.push(prop_owner);
+            exec_ctx.current_component_instance_stack.push(creator);
+            exec_ctx.order_frame_stack.push(OrderFrame::default());
+            exec_ctx.group_path = first_group_path;
+            exec_ctx.next_node_instance_logic_id_override
+        } else {
+            exec_ctx.group_path = group_path;
+            exec_ctx
+                .next_node_instance_logic_id_override
+                .replace(identity)
+        };
+        CallScopeGuard {
             session,
             node_stack,
-            group_path: std::mem::replace(&mut exec_ctx.group_path, group_path),
-            key_override: std::mem::replace(&mut exec_ctx.instance_key_override, key_override),
-            logic_id_override: exec_ctx
-                .next_node_instance_logic_id_override
-                .replace(identity),
+            group_path: saved_group_path,
+            key_override: saved_key_override,
+            logic_id_override: saved_logic_id_override,
             context_map: previous_map,
+            prop_stacks_pushed: first_prop_group_path.is_some(),
         }
     };
+    if first_prop_group_path.is_some() {
+        for (index, (property, occurrence, mut update)) in updates.into_iter().enumerate() {
+            if index > 0 {
+                let mut hasher = FxHasher::default();
+                (identity, name, property, occurrence).hash(&mut hasher);
+                let prop_group_path = GroupPath::default().extend(hasher.finish());
+                let mut exec_ctx = session.execution_context().borrow_mut();
+                *exec_ctx
+                    .order_frame_stack
+                    .last_mut()
+                    .expect("prop order frame") = OrderFrame::default();
+                exec_ctx.group_path = prop_group_path;
+                exec_ctx.instance_key_override = key_override;
+            }
+            update(props.as_any_mut());
+        }
+        {
+            let mut exec_ctx = session.execution_context().borrow_mut();
+            exec_ctx.instance_logic_id_stack.pop();
+            exec_ctx.current_component_instance_stack.pop();
+            exec_ctx.order_frame_stack.pop();
+            scope_guard.prop_stacks_pushed = false;
+            exec_ctx.group_path = group_path;
+            exec_ctx.instance_key_override = key_override;
+            exec_ctx.next_node_instance_logic_id_override = Some(identity);
+        }
+    }
     #[cfg(feature = "profiling")]
     let _callsite = crate::profiler::enter_component_callsite(callsite);
     props.run();

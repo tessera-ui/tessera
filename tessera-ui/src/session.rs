@@ -181,6 +181,57 @@ fn active_session_state() -> Option<Rc<SessionState>> {
         .flatten()
 }
 
+impl SessionState {
+    #[inline]
+    pub(crate) fn identity(&self) -> RuntimeSessionId {
+        RuntimeSessionId(self.identity)
+    }
+
+    #[inline]
+    pub(crate) fn execution_context(&self) -> &RefCell<ExecutionContext> {
+        self.execution_context.get_or_init(RefCell::default)
+    }
+
+    #[inline]
+    pub(crate) fn runtime_globals(&self) -> &RuntimeGlobals {
+        self.runtime_globals.get_or_init(Box::default)
+    }
+}
+
+#[inline]
+pub(crate) fn with_current_session_state<R>(access: impl FnOnce(&SessionState) -> R) -> R {
+    ACTIVE_SESSION.with(|active| {
+        let selected = active.borrow();
+        if let Some(state) = selected.scoped.as_deref() {
+            access(state)
+        } else {
+            let state = selected
+                .state
+                .upgrade()
+                .expect("a runtime session must be active");
+            drop(selected);
+            access(&state)
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn current_density() -> f64 {
+    ACTIVE_SESSION
+        .try_with(|active| {
+            let selected = active.borrow();
+            if let Some(state) = selected.scoped.as_deref() {
+                state.density.get()
+            } else {
+                selected
+                    .state
+                    .upgrade()
+                    .map_or(1.0, |state| state.density.get())
+            }
+        })
+        .unwrap_or(1.0)
+}
+
 /// An owner for the resources of one UI session.
 #[derive(Clone)]
 pub struct RuntimeSession(Rc<SessionState>);
@@ -202,6 +253,13 @@ impl WeakRuntimeSession {
 /// The identity shared by observations from one runtime session.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RuntimeSessionId(u128);
+
+impl RuntimeSessionId {
+    #[allow(dead_code)]
+    pub(crate) const fn raw(self) -> u128 {
+        self.0
+    }
+}
 
 impl Default for RuntimeSession {
     fn default() -> Self {
@@ -316,6 +374,7 @@ impl RuntimeSession {
         self.0.runtime_globals.get_or_init(Box::default)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn density(&self) -> f64 {
         self.0.density.get()
     }

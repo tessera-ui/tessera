@@ -32,6 +32,9 @@ impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
     }
 
     pub(crate) fn remove_reader(&mut self, reader: &R) {
+        if self.keys_by_reader.is_empty() {
+            return;
+        }
         let Some(keys) = self.keys_by_reader.remove(reader) else {
             return;
         };

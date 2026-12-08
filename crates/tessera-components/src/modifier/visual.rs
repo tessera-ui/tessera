@@ -50,6 +50,10 @@ pub(crate) struct SolidBackgroundModifierNode {
 }
 
 impl DrawModifierNode for SolidBackgroundModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -75,6 +79,10 @@ pub(crate) struct BackgroundModifierNode {
 }
 
 impl DrawModifierNode for BackgroundModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -101,6 +109,10 @@ pub(crate) struct ScaledBackgroundModifierNode {
 }
 
 impl DrawModifierNode for ScaledBackgroundModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -135,6 +147,10 @@ pub(crate) struct BorderModifierNode {
 }
 
 impl DrawModifierNode for BorderModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         content.draw(ctx.render_input);
         let mut metadata = ctx.render_input.metadata_mut();

@@ -8,6 +8,10 @@ pub(crate) struct AlphaModifierNode {
 }
 
 impl DrawModifierNode for AlphaModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();
@@ -21,6 +25,10 @@ impl DrawModifierNode for AlphaModifierNode {
 pub(crate) struct ClipModifierNode;
 
 impl DrawModifierNode for ClipModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         ctx.render_input.metadata_mut().set_clips_children(true);
         content.draw(ctx.render_input);
@@ -33,6 +41,10 @@ pub(crate) struct ShapeClipModifierNode {
 }
 
 impl DrawModifierNode for ShapeClipModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         let mut metadata = ctx.render_input.metadata_mut();
         let size = metadata

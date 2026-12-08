@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 const INLINE_WORDS: usize = 32;
 const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
-const MAX_POOLED_FRAGMENTS: usize = 64;
+const MAX_POOLED_FRAGMENTS: usize = 128;
 
 thread_local! {
     static FRAGMENT_POOL: RefCell<Vec<Rc<Fragment>>> = const { RefCell::new(Vec::new()) };
@@ -25,7 +25,33 @@ fn acquire_fragment() -> Rc<Fragment> {
         .unwrap_or_else(|| Rc::new(Fragment::default()))
 }
 
-fn recycle_fragment(root: Rc<Fragment>) {
+fn recycle_fragment(mut root: Rc<Fragment>) {
+    if let Some(fragment) = Rc::get_mut(&mut root) {
+        let has_nested = fragment
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Chain(_)));
+        if !has_nested {
+            fragment.entries.clear();
+            fragment.destructors.clear();
+            if fragment.arena.is_none()
+                && fragment.entries.capacity() <= 8
+                && fragment.destructors.capacity() <= 8
+            {
+                fragment.inline_len = 0;
+                fragment.action_len = 0;
+                let _ = FRAGMENT_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_FRAGMENTS {
+                        pool.push(root);
+                    }
+                });
+            }
+            return;
+        }
+    } else {
+        return;
+    }
     let mut pending = SmallVec::<[Rc<Fragment>; 4]>::new();
     pending.push(root);
     while let Some(mut current) = pending.pop() {
@@ -229,6 +255,52 @@ impl Chain {
 
     pub(super) fn kinds(&self) -> ActionKinds {
         self.kinds
+    }
+
+    pub(super) fn actions_eq(
+        &self,
+        other: &Self,
+        mut eq: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
+    ) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        if self.start == 0
+            && other.start == 0
+            && let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root)
+            && lhs_root.entries.len() == self.len
+            && rhs_root.entries.len() == other.len
+        {
+            let mut all_flat = true;
+            for (lhs_entry, rhs_entry) in lhs_root.entries.iter().zip(rhs_root.entries.iter()) {
+                match (lhs_entry, rhs_entry) {
+                    (Entry::Action(lhs), Entry::Action(rhs)) => {
+                        if !eq(lhs, rhs) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        all_flat = false;
+                        break;
+                    }
+                }
+            }
+            if all_flat {
+                return true;
+            }
+        }
+        let mut lhs = self.actions();
+        let mut rhs = other.actions();
+        loop {
+            match (lhs.next(), rhs.next()) {
+                (Some(lhs), Some(rhs)) if eq(lhs, rhs) => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
     }
 
     fn writable(&mut self) -> &mut Fragment {

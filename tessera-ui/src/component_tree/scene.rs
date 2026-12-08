@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use im::OrdMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::{
@@ -21,6 +20,7 @@ enum SceneClip {
     Rect(PxRect),
 }
 
+#[derive(Clone)]
 struct SceneDraw {
     fragment: RenderFragment,
     geometry: DrawGeometry,
@@ -30,8 +30,19 @@ struct SceneDraw {
     partial_redraw: bool,
 }
 
+impl SceneDraw {
+    fn same_as(&self, other: &Self) -> bool {
+        self.fragment.shares_ops(&other.fragment)
+            && self.geometry == other.geometry
+            && self.opacity == other.opacity
+            && self.visible == other.visible
+            && self.bounds == other.bounds
+            && self.partial_redraw == other.partial_redraw
+    }
+}
+
 pub(crate) struct SceneRope {
-    draw: Option<Arc<SceneDraw>>,
+    draw: Option<SceneDraw>,
     clip: Option<Arc<SceneClip>>,
     children: SceneChildren,
     bounds: Option<PxRect>,
@@ -41,25 +52,32 @@ pub(crate) struct SceneRope {
 enum SceneChildren {
     Empty,
     One(Arc<SceneRope>),
-    Many(OrdMap<usize, Arc<SceneRope>>),
+    Two([Arc<SceneRope>; 2]),
+    Many(Arc<[Arc<SceneRope>]>),
 }
 
 impl SceneChildren {
-    fn values(&self) -> impl Iterator<Item = &Arc<SceneRope>> {
-        let (one, many) = match self {
-            Self::Empty => (None, None),
-            Self::One(child) => (Some(child), None),
-            Self::Many(children) => (None, Some(children)),
-        };
-        one.into_iter()
-            .chain(many.into_iter().flat_map(OrdMap::values))
+    fn as_slice(&self) -> &[Arc<SceneRope>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(child) => std::slice::from_ref(child),
+            Self::Two(children) => children.as_slice(),
+            Self::Many(children) => children,
+        }
+    }
+
+    fn values(&self) -> std::slice::Iter<'_, Arc<SceneRope>> {
+        self.as_slice().iter()
     }
 
     fn ptr_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
             (Self::One(a), Self::One(b)) => Arc::ptr_eq(a, b),
-            (Self::Many(a), Self::Many(b)) => a.ptr_eq(b),
+            (Self::Two([a0, a1]), Self::Two([b0, b1])) => {
+                Arc::ptr_eq(a0, b0) && Arc::ptr_eq(a1, b1)
+            }
+            (Self::Many(a), Self::Many(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -73,13 +91,19 @@ enum BranchChildren {
         id: NodeId,
         output: Option<Arc<SceneRope>>,
     },
+    Two {
+        ids: [NodeId; 2],
+        outputs: [Option<Arc<SceneRope>>; 2],
+    },
     Many(Box<WideBranchChildren>),
 }
 
 #[derive(Default)]
 struct WideBranchChildren {
     indices: HashMap<NodeId, usize>,
-    outputs: OrdMap<usize, Arc<SceneRope>>,
+    outputs: Vec<Option<Arc<SceneRope>>>,
+    present_count: usize,
+    snapshot: Option<Arc<[Arc<SceneRope>]>>,
 }
 
 impl BranchChildren {
@@ -99,19 +123,30 @@ impl BranchChildren {
             };
             return;
         };
+        let Some(third) = ids.next() else {
+            *self = Self::Two {
+                ids: [first, second],
+                outputs: [output(first), output(second)],
+            };
+            return;
+        };
         let mut many = match std::mem::take(self) {
             Self::Many(mut many) => {
                 many.indices.clear();
                 many.outputs.clear();
+                many.present_count = 0;
+                many.snapshot = None;
                 many
             }
             _ => Box::<WideBranchChildren>::default(),
         };
-        for (index, id) in [first, second].into_iter().chain(ids).enumerate() {
+        for (index, id) in [first, second, third].into_iter().chain(ids).enumerate() {
             many.indices.insert(id, index);
-            if let Some(rope) = output(id) {
-                many.outputs.insert(index, rope);
+            let rope = output(id);
+            if rope.is_some() {
+                many.present_count += 1;
             }
+            many.outputs.push(rope);
         }
         *self = Self::Many(many);
     }
@@ -131,41 +166,86 @@ impl BranchChildren {
             } if *child == id => {
                 *previous = output.cloned();
             }
+            Self::Two { ids, outputs } => {
+                if ids[0] == id {
+                    outputs[0] = output.cloned();
+                } else if ids[1] == id {
+                    outputs[1] = output.cloned();
+                }
+            }
             Self::Many(many) => {
                 let Some(&index) = many.indices.get(&id) else {
                     return;
                 };
-                match output {
-                    Some(output)
-                        if many
-                            .outputs
-                            .get(&index)
-                            .is_none_or(|previous| !Arc::ptr_eq(previous, output)) =>
-                    {
-                        many.outputs.insert(index, Arc::clone(output));
+                let slot = &mut many.outputs[index];
+                match (slot.as_ref(), output) {
+                    (Some(previous), Some(next)) if Arc::ptr_eq(previous, next) => {}
+                    (None, None) => {}
+                    (None, Some(next)) => {
+                        *slot = Some(Arc::clone(next));
+                        many.present_count += 1;
+                        many.snapshot = None;
                     }
-                    None if many.outputs.contains_key(&index) => {
-                        many.outputs.remove(&index);
+                    (Some(_), Some(next)) => {
+                        *slot = Some(Arc::clone(next));
+                        many.snapshot = None;
                     }
-                    _ => {}
+                    (Some(_), None) => {
+                        *slot = None;
+                        many.present_count -= 1;
+                        many.snapshot = None;
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn snapshot(&self) -> SceneChildren {
+    fn snapshot(&mut self) -> SceneChildren {
         match self {
             Self::Empty | Self::One { output: None, .. } => SceneChildren::Empty,
             Self::One {
                 output: Some(rope), ..
             } => SceneChildren::One(Arc::clone(rope)),
-            Self::Many(many) => match many.outputs.len() {
+            Self::Two { outputs, .. } => match (&outputs[0], &outputs[1]) {
+                (None, None) => SceneChildren::Empty,
+                (Some(rope), None) | (None, Some(rope)) => SceneChildren::One(Arc::clone(rope)),
+                (Some(first), Some(second)) => {
+                    SceneChildren::Two([Arc::clone(first), Arc::clone(second)])
+                }
+            },
+            Self::Many(many) => match many.present_count {
                 0 => SceneChildren::Empty,
                 1 => SceneChildren::One(Arc::clone(
-                    many.outputs.values().next().expect("one output is present"),
+                    many.outputs
+                        .iter()
+                        .flatten()
+                        .next()
+                        .expect("one output is present"),
                 )),
-                _ => SceneChildren::Many(many.outputs.clone()),
+                2 => {
+                    let mut present = many.outputs.iter().flatten();
+                    let first = Arc::clone(present.next().expect("first output is present"));
+                    let second = Arc::clone(present.next().expect("second output is present"));
+                    SceneChildren::Two([first, second])
+                }
+                _ => {
+                    if let Some(cached) = &many.snapshot {
+                        return SceneChildren::Many(Arc::clone(cached));
+                    }
+                    let slice: Arc<[Arc<SceneRope>]> = if many.present_count == many.outputs.len() {
+                        many.outputs
+                            .iter()
+                            .map(|slot| Arc::clone(slot.as_ref().expect("all outputs present")))
+                            .collect()
+                    } else {
+                        let mut vec = Vec::with_capacity(many.present_count);
+                        vec.extend(many.outputs.iter().flatten().cloned());
+                        Arc::from(vec)
+                    };
+                    many.snapshot = Some(Arc::clone(&slice));
+                    SceneChildren::Many(slice)
+                }
             },
         }
     }
@@ -175,7 +255,7 @@ impl BranchChildren {
 struct SceneBranch {
     parent: Option<NodeId>,
     children: BranchChildren,
-    draw: Option<Arc<SceneDraw>>,
+    draw: Option<SceneDraw>,
     clip: Option<Arc<SceneClip>>,
     output: Option<Arc<SceneRope>>,
     culled: bool,
@@ -267,14 +347,13 @@ impl FrameScene {
         if self.popups.is_empty() {
             return main;
         }
-        let layers: OrdMap<usize, Arc<SceneRope>> = main
+        let layers: Arc<[Arc<SceneRope>]> = main
             .into_iter()
             .chain(self.popups.iter().filter_map(|&popup| self.output(popup)))
-            .enumerate()
             .collect();
         let children = match layers.len() {
             0 => return None,
-            1 => return layers.values().next().cloned(),
+            1 => return Some(Arc::clone(&layers[0])),
             _ => SceneChildren::Many(layers),
         };
         if let Some(previous) = &self.root
@@ -445,14 +524,19 @@ impl FrameScene {
                 if std::mem::replace(&mut change.visited, true) {
                     break;
                 }
+                let existing_branch = self.branches.get(id);
                 change.dirty = change.dirty
                     || change.affects_pixels()
-                    || self
-                        .branches
-                        .get(id)
+                    || existing_branch
                         .and_then(SceneBranch::transparent_child)
                         .is_none();
-                ancestor = geometry_parent(tree, id);
+                ancestor = if !change.structure
+                    && let Some(branch) = existing_branch
+                {
+                    branch.parent
+                } else {
+                    geometry_parent(tree, id)
+                };
                 if change.dirty {
                     ordered.push((id, ancestor));
                 }
@@ -497,9 +581,11 @@ impl FrameScene {
                 );
             }
             let was_transparent = branch.transparent_child().is_some();
+            let was_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
             if change.own {
-                let fragment_changed =
-                    changed.contains(&node_id) || metadata.paint_changed.contains(&node_id);
+                let fragment_changed = (!changed.is_empty() && changed.contains(&node_id))
+                    || (!metadata.paint_changed.is_empty()
+                        && metadata.paint_changed.contains(&node_id));
                 let node_metadata = metadata.get(&node_id);
                 let prepared = node_metadata.and_then(|metadata| metadata.prepared_layout);
                 branch.draw = prepared.and_then(|prepared| {
@@ -512,23 +598,21 @@ impl FrameScene {
                             .map(|draw| draw.fragment.clone())
                             .unwrap_or_else(|| metadata.fragment.clone());
                         let geometry = DrawGeometry::new(prepared.size, prepared.local_to_window);
+                        let window_bounds = geometry.window_bounds().outward();
                         let visible = geometry.local_size.width.0 > 0
                             && geometry.local_size.height.0 > 0
-                            && !geometry
-                                .window_bounds()
-                                .outward()
-                                .is_orthogonal(&viewport_rect);
-                        let bounds = fragment_bounds(&fragment, geometry, viewport_rect);
-                        if let Some(draw) = &branch.draw
-                            && draw.fragment.shares_ops(&fragment)
-                            && draw.geometry == geometry
-                            && draw.opacity == prepared.cumulative_opacity
-                            && draw.visible == visible
-                            && draw.bounds == bounds
-                        {
-                            return Arc::clone(draw);
-                        }
-                        Arc::new(SceneDraw {
+                            && !window_bounds.is_orthogonal(&viewport_rect);
+                        let bounds = if visible {
+                            fragment_bounds_with_window_bounds(
+                                &fragment,
+                                geometry,
+                                window_bounds,
+                                viewport_rect,
+                            )
+                        } else {
+                            None
+                        };
+                        SceneDraw {
                             partial_redraw: prepared.cumulative_opacity == 1.0
                                 && fragment.supports_partial_redraw(),
                             bounds,
@@ -536,7 +620,7 @@ impl FrameScene {
                             geometry,
                             opacity: prepared.cumulative_opacity,
                             visible,
-                        })
+                        }
                     })
                 });
                 let clip = prepared
@@ -562,6 +646,14 @@ impl FrameScene {
                 }
             }
             branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
+            let is_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
+            if is_consumer != was_consumer {
+                if is_consumer {
+                    self.geometry_consumers.insert(node_id);
+                } else {
+                    self.geometry_consumers.remove(&node_id);
+                }
+            }
             let is_transparent = branch.transparent_child().is_some();
             if was_transparent != is_transparent
                 && let Some(child) = branch.children.single()
@@ -572,11 +664,6 @@ impl FrameScene {
                 branch
                     .children
                     .update_output(child, self.output(child).as_ref());
-            }
-            if branch.draw.is_some() || branch.clip.is_some() || branch.culled {
-                self.geometry_consumers.insert(node_id);
-            } else {
-                self.geometry_consumers.remove(&node_id);
             }
             let children = branch.children.snapshot();
             branch.output = if branch.culled
@@ -592,7 +679,7 @@ impl FrameScene {
             } else if let Some(previous) = &branch.output
                 && previous.clip == branch.clip
                 && match (&previous.draw, &branch.draw) {
-                    (Some(previous), Some(next)) => Arc::ptr_eq(previous, next),
+                    (Some(previous), Some(next)) => previous.same_as(next),
                     (None, None) => true,
                     _ => false,
                 }
@@ -601,23 +688,30 @@ impl FrameScene {
                 Some(Arc::clone(previous))
             } else {
                 let visible_draw = branch.draw.as_ref().filter(|draw| draw.visible);
-                let (bounds, partial_redraw) = children.values().fold(
-                    (
-                        visible_draw.and_then(|draw| draw.bounds),
-                        visible_draw.is_none_or(|draw| draw.partial_redraw),
-                    ),
-                    |(bounds, partial_redraw), child| {
+                let (bounds, partial_redraw) =
+                    if matches!(children, SceneChildren::Empty) {
                         (
-                            child.bounds.map_or(bounds, |child_bounds| {
-                                Some(
-                                    bounds
-                                        .map_or(child_bounds, |bounds| bounds.union(&child_bounds)),
-                                )
-                            }),
-                            partial_redraw && child.partial_redraw,
+                            visible_draw.and_then(|draw| draw.bounds),
+                            visible_draw.is_none_or(|draw| draw.partial_redraw),
                         )
-                    },
-                );
+                    } else {
+                        children.values().fold(
+                            (
+                                visible_draw.and_then(|draw| draw.bounds),
+                                visible_draw.is_none_or(|draw| draw.partial_redraw),
+                            ),
+                            |(bounds, partial_redraw), child| {
+                                (
+                                    child.bounds.map_or(bounds, |child_bounds| {
+                                        Some(bounds.map_or(child_bounds, |bounds| {
+                                            bounds.union(&child_bounds)
+                                        }))
+                                    }),
+                                    partial_redraw && child.partial_redraw,
+                                )
+                            },
+                        )
+                    };
                 Some(Arc::new(SceneRope {
                     bounds,
                     partial_redraw,
@@ -636,7 +730,11 @@ impl FrameScene {
             while let Some(id) = parent {
                 if changes.get(&id).is_none_or(|change| !change.dirty) {
                     child = id;
-                    parent = geometry_parent(tree, id);
+                    parent = self
+                        .branches
+                        .get(id)
+                        .map(|branch| branch.parent)
+                        .unwrap_or_else(|| geometry_parent(tree, id));
                     continue;
                 }
                 if let Some(parent) = self.branches.get_mut(id) {
@@ -665,16 +763,17 @@ impl FrameScene {
                 i64::from(rect.width.0) * i64::from(rect.height.0)
                     < i64::from(viewport_rect.width.0) * i64::from(viewport_rect.height.0) / 2
             });
+            let flat_capacity = self
+                .graph
+                .as_ref()
+                .and_then(RenderGraph::cached_op_count)
+                .unwrap_or(metadata.paint_changed.len());
             self.graph = Some(match &next_root {
                 Some(root) if !full && local_damage && root.partial_redraw => {
-                    RenderGraph::from_partial_scene(Arc::clone(root))
+                    RenderGraph::from_partial_scene(Arc::clone(root), flat_capacity)
                 }
                 root => {
-                    let capacity = self
-                        .graph
-                        .as_ref()
-                        .and_then(RenderGraph::cached_op_count)
-                        .unwrap_or(metadata.paint_changed.len());
+                    let capacity = flat_capacity;
                     let mut builder = RenderGraphBuilder::with_capacity(capacity);
                     if let Some(root) = root {
                         root.emit(&mut builder, None);
@@ -709,35 +808,82 @@ impl FrameScene {
     }
 }
 
-fn fragment_bounds(
-    fragment: &RenderFragment,
+#[inline]
+fn op_bounds(
+    op: &crate::render_graph::RenderFragmentOp,
     geometry: DrawGeometry,
     viewport: PxRect,
 ) -> Option<PxRect> {
-    fragment
-        .ops()
-        .iter()
-        .filter_map(|op| {
-            let geometry = DrawGeometry::new(
-                op.size_override.unwrap_or(geometry.local_size),
-                geometry
-                    .local_to_window
-                    .with_local_origin(op.position_override.unwrap_or(PxPosition::ZERO)),
-            );
-            let bounds = match &op.command {
-                Command::Draw(command) => match command.draw_region() {
-                    DrawRegion::Global => viewport,
-                    DrawRegion::Absolute(rect) => rect,
-                    DrawRegion::PaddedLocal(padding) => {
+    let geometry = if op.size_override.is_none() && op.position_override.is_none() {
+        geometry
+    } else {
+        DrawGeometry::new(
+            op.size_override.unwrap_or(geometry.local_size),
+            op.position_override
+                .map_or(geometry.local_to_window, |pos| {
+                    geometry.local_to_window.with_local_origin(pos)
+                }),
+        )
+    };
+    let bounds = match &op.command {
+        Command::Draw(command) => match command.draw_region() {
+            DrawRegion::Global => viewport,
+            DrawRegion::Absolute(rect) => rect,
+            DrawRegion::PaddedLocal(padding) => geometry.padded_window_bounds(padding).outward(),
+        },
+        Command::Compute(_) => geometry.window_bounds().outward(),
+        Command::PlatformView(_) => geometry.window_bounds().outward(),
+        _ => return None,
+    };
+    bounds.intersection(&viewport)
+}
+
+#[inline]
+fn op_bounds_with_window_bounds(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> Option<PxRect> {
+    let has_override = op.size_override.is_some() || op.position_override.is_some();
+    if !has_override {
+        let bounds = match &op.command {
+            Command::Draw(command) => match command.draw_region() {
+                DrawRegion::Global => viewport,
+                DrawRegion::Absolute(rect) => rect,
+                DrawRegion::PaddedLocal(padding) => {
+                    if padding.top.0 == 0
+                        && padding.bottom.0 == 0
+                        && padding.left.0 == 0
+                        && padding.right.0 == 0
+                    {
+                        window_bounds
+                    } else {
                         geometry.padded_window_bounds(padding).outward()
                     }
-                },
-                Command::Compute(_) => geometry.window_bounds().outward(),
-                Command::PlatformView(_) => geometry.window_bounds().outward(),
-                _ => return None,
-            };
-            bounds.intersection(&viewport)
-        })
+                }
+            },
+            Command::Compute(_) | Command::PlatformView(_) => window_bounds,
+            _ => return None,
+        };
+        return bounds.intersection(&viewport);
+    }
+    op_bounds(op, geometry, viewport)
+}
+
+#[inline]
+fn fragment_bounds_with_window_bounds(
+    fragment: &RenderFragment,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> Option<PxRect> {
+    let ops = fragment.ops();
+    if ops.len() == 1 {
+        return op_bounds_with_window_bounds(&ops[0], geometry, window_bounds, viewport);
+    }
+    ops.iter()
+        .filter_map(|op| op_bounds_with_window_bounds(op, geometry, window_bounds, viewport))
         .reduce(|a, b| a.union(&b))
 }
 

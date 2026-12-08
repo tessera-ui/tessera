@@ -12,6 +12,10 @@ pub(super) struct InsetPadding {
 }
 
 impl LayoutModifier for InsetPadding {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -38,6 +42,10 @@ pub(super) struct InsetSize {
 }
 
 impl LayoutModifier for InsetSize {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
