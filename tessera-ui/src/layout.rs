@@ -35,9 +35,13 @@ pub(crate) struct ChildMeasure {
 }
 
 const MAX_POOLED_MEASURED_MAPS: usize = 8;
+const MAX_POOLED_PLACEMENTS_VECS: usize = 8;
+const MAX_POOLED_PLACEMENTS_CAP: usize = 512;
 
 thread_local! {
     static MEASURED_MAP_POOL: std::cell::RefCell<Vec<HashMap<crate::NodeId, ChildMeasure>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PLACEMENTS_POOL: std::cell::RefCell<Vec<Vec<(u64, PxPosition)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -47,6 +51,41 @@ pub(crate) fn clear_measured_map_pool() {
         pool.clear();
         pool.shrink_to_fit();
     });
+    let _ = PLACEMENTS_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+}
+
+pub(crate) fn acquire_placements(capacity: usize) -> Vec<(u64, PxPosition)> {
+    if capacity == 0 {
+        return Vec::new();
+    }
+    if let Some(mut vec) = PLACEMENTS_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        vec.clear();
+        if vec.capacity() < capacity {
+            vec.reserve(capacity);
+        }
+        return vec;
+    }
+    Vec::with_capacity(capacity)
+}
+
+pub(crate) fn recycle_placements(mut vec: Vec<(u64, PxPosition)>) {
+    if vec.capacity() > 0 && vec.capacity() <= MAX_POOLED_PLACEMENTS_CAP {
+        vec.clear();
+        let _ = PLACEMENTS_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_PLACEMENTS_VECS {
+                pool.push(vec);
+            }
+        });
+    }
 }
 
 fn acquire_measured_map(capacity_hint: usize) -> HashMap<crate::NodeId, ChildMeasure> {
@@ -726,7 +765,7 @@ impl LayoutResult {
     pub fn with_capacity(size: ComputedData, capacity: usize) -> Self {
         Self {
             size,
-            placements: Vec::with_capacity(capacity),
+            placements: acquire_placements(capacity),
         }
     }
 

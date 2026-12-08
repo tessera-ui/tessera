@@ -123,7 +123,7 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children: SmallVec<[LayoutChild; 16]> = input.children_iter().collect();
+        let children = crate::layout_flex::PooledLayoutChildren::from_iter(input.children_iter());
         let n = children.len();
         let mut result = LayoutResult::with_capacity(ComputedData::ZERO, n);
         let column_parent_constraint = *input.parent_constraint().as_ref();

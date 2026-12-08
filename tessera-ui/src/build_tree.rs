@@ -33,7 +33,8 @@ use crate::{
         remove_focus_read_dependencies, remove_layout_state_read_dependencies,
         remove_render_slot_read_dependencies, remove_state_read_dependencies,
         reset_focus_read_dependencies, reset_render_slot_read_dependencies,
-        reset_state_read_dependencies, take_build_invalidations, with_build_dirty_instance_keys,
+        recycle_build_invalidation_set, reset_state_read_dependencies, take_build_invalidations,
+        with_build_dirty_instance_keys,
         with_replay_scope_in_session,
     },
     time::Instant,
@@ -300,6 +301,10 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         // Build-time feedback must not become layout-settling work in this frame.
         let deferred = take_build_invalidations();
         crate::runtime::defer_build_invalidations(&deferred.dirty_instance_keys);
+        recycle_build_invalidation_set(
+            deferred.dirty_instance_keys,
+            deferred.cross_instance_dirty_instance_keys,
+        );
         crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
             &recomposed_state_instance_logic_ids,
         );
@@ -315,10 +320,15 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         let density_changed = runtime.component_tree.refresh_scale_factor();
         (runtime.component_tree.tree().is_empty(), density_changed)
     });
-    let dirty_instance_keys = Arc::new(take_build_invalidations().dirty_instance_keys);
+    let initial_invalidations = take_build_invalidations();
+    recycle_build_invalidation_set(
+        Default::default(),
+        initial_invalidations.cross_instance_dirty_instance_keys,
+    );
+    let dirty_instance_keys = Arc::new(initial_invalidations.dirty_instance_keys);
     #[cfg(feature = "debug-dirty-overlay")]
     let had_invalidations = !dirty_instance_keys.is_empty();
-    with_build_dirty_instance_keys(Arc::clone(&dirty_instance_keys), || {
+    let result = with_build_dirty_instance_keys(Arc::clone(&dirty_instance_keys), || {
         // Density affects values resolved during build as well as cached
         // measurements.
         if tree_is_empty || density_changed {
@@ -517,7 +527,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
 
             TesseraRuntime::with_mut(|runtime| runtime.component_tree.finish_replay_round());
             crate::nested_scroll::flush_attachment_changes();
-            let round_invalidations = take_build_invalidations();
+            let mut round_invalidations = take_build_invalidations();
             // A write from another component after an instance was rebuilt in
             // this frame means that instance observed a stale value. It cannot
             // be replayed again in this frame (its replay snapshot
@@ -526,8 +536,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             deferred_backwards_instance_keys.extend(
                 round_invalidations
                     .cross_instance_dirty_instance_keys
-                    .iter()
-                    .copied()
+                    .drain()
                     .filter(|instance_key| executed_instance_keys.contains(instance_key)),
             );
             let still_pending = |instance_key: &u64| {
@@ -541,12 +550,27 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                 let mut next = round_invalidations.dirty_instance_keys;
                 next.retain(still_pending);
                 if next.is_empty() {
+                    recycle_build_invalidation_set(
+                        next,
+                        round_invalidations.cross_instance_dirty_instance_keys,
+                    );
                     break;
                 }
-                pending_dirty_instance_keys = Arc::new(next);
+                recycle_build_invalidation_set(
+                    Default::default(),
+                    round_invalidations.cross_instance_dirty_instance_keys,
+                );
+                let prev = std::mem::replace(&mut pending_dirty_instance_keys, Arc::new(next));
+                if let Ok(prev_set) = Arc::try_unwrap(prev) {
+                    recycle_build_invalidation_set(prev_set, Default::default());
+                }
             } else {
                 let pending = Arc::make_mut(&mut pending_dirty_instance_keys);
-                pending.extend(round_invalidations.dirty_instance_keys);
+                pending.extend(round_invalidations.dirty_instance_keys.drain());
+                recycle_build_invalidation_set(
+                    round_invalidations.dirty_instance_keys,
+                    round_invalidations.cross_instance_dirty_instance_keys,
+                );
                 pending.retain(still_pending);
                 if pending.is_empty() {
                     break;
@@ -597,6 +621,9 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                 );
             });
         }
+        if let Ok(pending_set) = Arc::try_unwrap(pending_dirty_instance_keys) {
+            recycle_build_invalidation_set(pending_set, Default::default());
+        }
         let build_tree_cost = tree_timer.elapsed();
         debug!("Dirty subtree replay finished in {build_tree_cost:?}");
         #[cfg(feature = "profiling")]
@@ -619,5 +646,9 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                 result.with_dirty_replay_info(had_invalidations, replay_roots_for_debug.clone());
             result
         }
-    })
+    });
+    if let Ok(dirty_set) = Arc::try_unwrap(dirty_instance_keys) {
+        recycle_build_invalidation_set(dirty_set, Default::default());
+    }
+    result
 }

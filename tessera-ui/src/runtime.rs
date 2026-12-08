@@ -729,10 +729,12 @@ struct LayoutDirtyTracker {
     ready_placement_self_dirty_nodes: HashSet<u64>,
     previous_children_by_node: HashMap<u64, Box<[u64]>>,
     structural_changes: StructureReconcileResult,
+    recycled_structural_changes: StructureReconcileResult,
     pending_parent_data_dirty_nodes: HashSet<u64>,
     pending_transform_dirty_nodes: HashSet<u64>,
     pending_paint_dirty_nodes: HashSet<u64>,
     pending_pointer_dirty_nodes: HashSet<u64>,
+    recycled_dirty_nodes: LayoutDirtyNodes,
     state_reads: ReadDependencies<StateReadDependencyKey, PhaseReader>,
 }
 
@@ -798,6 +800,8 @@ struct BuildInvalidationTracker {
     dirty_instance_keys: HashSet<u64>,
     cross_instance_dirty_instance_keys: HashSet<u64>,
     deferred_instance_keys: HashSet<u64>,
+    recycled_dirty_instance_keys: HashSet<u64>,
+    recycled_cross_instance_dirty_instance_keys: HashSet<u64>,
 }
 
 impl BuildInvalidationTracker {
@@ -1440,13 +1444,49 @@ pub(crate) fn reset_render_slot_read_dependencies() {
     });
 }
 
+const MAX_RECYCLED_DIRTY_SET_CAPACITY: usize = 16_384;
+
 pub(crate) fn take_build_invalidations() -> BuildInvalidationSet {
-    with_build_invalidation_tracker_mut(|tracker| BuildInvalidationSet {
-        dirty_instance_keys: std::mem::take(&mut tracker.dirty_instance_keys),
-        cross_instance_dirty_instance_keys: std::mem::take(
+    with_build_invalidation_tracker_mut(|tracker| {
+        let mut dirty_instance_keys = std::mem::take(&mut tracker.recycled_dirty_instance_keys);
+        dirty_instance_keys.clear();
+        std::mem::swap(&mut tracker.dirty_instance_keys, &mut dirty_instance_keys);
+        let mut cross_instance_dirty_instance_keys =
+            std::mem::take(&mut tracker.recycled_cross_instance_dirty_instance_keys);
+        cross_instance_dirty_instance_keys.clear();
+        std::mem::swap(
             &mut tracker.cross_instance_dirty_instance_keys,
-        ),
+            &mut cross_instance_dirty_instance_keys,
+        );
+        BuildInvalidationSet {
+            dirty_instance_keys,
+            cross_instance_dirty_instance_keys,
+        }
     })
+}
+
+pub(crate) fn recycle_build_invalidation_set(
+    mut dirty_instance_keys: HashSet<u64>,
+    mut cross_instance_dirty_instance_keys: HashSet<u64>,
+) {
+    with_build_invalidation_tracker_mut(|tracker| {
+        if dirty_instance_keys.capacity() > 0
+            && dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+            && dirty_instance_keys.capacity() >= tracker.recycled_dirty_instance_keys.capacity()
+        {
+            dirty_instance_keys.clear();
+            tracker.recycled_dirty_instance_keys = dirty_instance_keys;
+        }
+        if cross_instance_dirty_instance_keys.capacity() > 0
+            && cross_instance_dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+            && cross_instance_dirty_instance_keys.capacity()
+                >= tracker.recycled_cross_instance_dirty_instance_keys.capacity()
+        {
+            cross_instance_dirty_instance_keys.clear();
+            tracker.recycled_cross_instance_dirty_instance_keys =
+                cross_instance_dirty_instance_keys;
+        }
+    });
 }
 
 pub(crate) fn begin_frame_build_invalidations() {
@@ -1661,56 +1701,115 @@ pub(crate) fn begin_frame_layout_dirty_tracking() {
     with_layout_dirty_tracker_mut(|tracker| {
         // Marks queued outside the build (input handlers, frame callbacks,
         // external state writes) live in the pending sets until the next
-        // layout pass. Carry them into the ready sets instead of dropping them.
-        tracker
-            .ready_measure_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_measure_self_dirty_nodes,
-            ));
-        tracker
-            .ready_placement_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_placement_self_dirty_nodes,
-            ));
+        // layout pass. Carry them into the ready sets while keeping capacity.
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_measure_self_dirty_nodes
+                .extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_placement_self_dirty_nodes
+                .extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
     });
 }
 
 pub(crate) fn finalize_frame_layout_dirty_tracking() {
     with_layout_dirty_tracker_mut(|tracker| {
-        tracker
-            .ready_measure_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_measure_self_dirty_nodes,
-            ));
-        tracker
-            .ready_placement_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_placement_self_dirty_nodes,
-            ));
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_measure_self_dirty_nodes
+                .extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_placement_self_dirty_nodes
+                .extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
     });
+}
+
+fn swap_with_recycled(source: &mut HashSet<u64>, recycled: &mut HashSet<u64>) -> HashSet<u64> {
+    let mut out = std::mem::take(recycled);
+    out.clear();
+    std::mem::swap(source, &mut out);
+    out
+}
+
+fn store_recycled(mut set: HashSet<u64>, slot: &mut HashSet<u64>) {
+    if set.capacity() > 0
+        && set.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+        && set.capacity() >= slot.capacity()
+    {
+        set.clear();
+        *slot = set;
+    }
 }
 
 pub(crate) fn take_layout_dirty_nodes() -> LayoutDirtyNodes {
     with_layout_dirty_tracker_mut(|tracker| {
         // Layout-only writes must reach layout even when no component build
         // runs.
-        let mut measure_self_nodes = std::mem::take(&mut tracker.ready_measure_self_dirty_nodes);
-        measure_self_nodes.extend(std::mem::take(
-            &mut tracker.pending_measure_self_dirty_nodes,
-        ));
-        let mut placement_self_nodes =
-            std::mem::take(&mut tracker.ready_placement_self_dirty_nodes);
-        placement_self_nodes.extend(std::mem::take(
-            &mut tracker.pending_placement_self_dirty_nodes,
-        ));
+        let mut measure_self_nodes = swap_with_recycled(
+            &mut tracker.ready_measure_self_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.measure_self_nodes,
+        );
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            measure_self_nodes.extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        let mut placement_self_nodes = swap_with_recycled(
+            &mut tracker.ready_placement_self_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.placement_self_nodes,
+        );
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            placement_self_nodes.extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
+        let parent_data_nodes = swap_with_recycled(
+            &mut tracker.pending_parent_data_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.parent_data_nodes,
+        );
+        let transform_nodes = swap_with_recycled(
+            &mut tracker.pending_transform_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.transform_nodes,
+        );
+        let paint_nodes = swap_with_recycled(
+            &mut tracker.pending_paint_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.paint_nodes,
+        );
         LayoutDirtyNodes {
             measure_self_nodes,
             placement_self_nodes,
-            parent_data_nodes: std::mem::take(&mut tracker.pending_parent_data_dirty_nodes),
-            transform_nodes: std::mem::take(&mut tracker.pending_transform_dirty_nodes),
-            paint_nodes: std::mem::take(&mut tracker.pending_paint_dirty_nodes),
+            parent_data_nodes,
+            transform_nodes,
+            paint_nodes,
         }
     })
+}
+
+pub(crate) fn recycle_layout_dirty_nodes(nodes: LayoutDirtyNodes) {
+    with_layout_dirty_tracker_mut(|tracker| {
+        store_recycled(
+            nodes.measure_self_nodes,
+            &mut tracker.recycled_dirty_nodes.measure_self_nodes,
+        );
+        store_recycled(
+            nodes.placement_self_nodes,
+            &mut tracker.recycled_dirty_nodes.placement_self_nodes,
+        );
+        store_recycled(
+            nodes.parent_data_nodes,
+            &mut tracker.recycled_dirty_nodes.parent_data_nodes,
+        );
+        store_recycled(
+            nodes.transform_nodes,
+            &mut tracker.recycled_dirty_nodes.transform_nodes,
+        );
+        store_recycled(
+            nodes.paint_nodes,
+            &mut tracker.recycled_dirty_nodes.paint_nodes,
+        );
+    });
 }
 
 pub(crate) fn has_pending_layout_invalidations() -> bool {
@@ -1773,7 +1872,32 @@ pub(crate) fn remove_layout_structure(instance_keys: &HashSet<u64>) {
 }
 
 pub(crate) fn take_layout_structure_changes() -> StructureReconcileResult {
-    with_layout_dirty_tracker_mut(|tracker| std::mem::take(&mut tracker.structural_changes))
+    with_layout_dirty_tracker_mut(|tracker| StructureReconcileResult {
+        changed_nodes: swap_with_recycled(
+            &mut tracker.structural_changes.changed_nodes,
+            &mut tracker.recycled_structural_changes.changed_nodes,
+        ),
+        removed_nodes: swap_with_recycled(
+            &mut tracker.structural_changes.removed_nodes,
+            &mut tracker.recycled_structural_changes.removed_nodes,
+        ),
+    })
+}
+
+pub(crate) fn recycle_layout_structure_changes(
+    changed_nodes: HashSet<u64>,
+    removed_nodes: HashSet<u64>,
+) {
+    with_layout_dirty_tracker_mut(|tracker| {
+        store_recycled(
+            changed_nodes,
+            &mut tracker.recycled_structural_changes.changed_nodes,
+        );
+        store_recycled(
+            removed_nodes,
+            &mut tracker.recycled_structural_changes.removed_nodes,
+        );
+    });
 }
 
 /// Reactive state handle created by [`remember`], [`remember_with_key`], or

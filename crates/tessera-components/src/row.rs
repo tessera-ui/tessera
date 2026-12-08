@@ -94,7 +94,7 @@ impl tessera_ui::LayoutPolicy for RowLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children: SmallVec<[LayoutChild; 16]> = input.children_iter().collect();
+        let children = crate::layout_flex::PooledLayoutChildren::from_iter(input.children_iter());
         let row_parent_constraint = *input.parent_constraint().as_ref();
 
         let has_weighted_children = row_parent_constraint.width.resolve_max().is_some()

@@ -2766,7 +2766,9 @@ impl ComponentTree {
         let dirty_nodes_structural = structural_dirty_nodes.len() as u64;
         let dirty_prepare_start = Instant::now();
         // Remeasure structural changes so placements use the current child set.
-        measure_self_nodes.extend(structural_dirty_nodes);
+        let mut structural_dirty_nodes = structural_dirty_nodes;
+        measure_self_nodes.extend(structural_dirty_nodes.drain());
+        crate::runtime::recycle_layout_structure_changes(structural_dirty_nodes, removed_nodes);
         let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
         dirty_paths.clear();
         let can_use_relayout_boundaries = self.popup_layers.ordered.is_empty()
@@ -2966,6 +2968,13 @@ impl ComponentTree {
                 metadata.geometry_initialized = false;
             }
         }
+        crate::runtime::recycle_layout_dirty_nodes(crate::runtime::LayoutDirtyNodes {
+            measure_self_nodes,
+            placement_self_nodes: layout_dirty_nodes.placement_self_nodes,
+            parent_data_nodes: layout_dirty_nodes.parent_data_nodes,
+            transform_nodes: layout_dirty_nodes.transform_nodes,
+            paint_nodes: layout_dirty_nodes.paint_nodes,
+        });
         record_frame_stage(&mut stage_timer, "geometry");
 
         match mode {
@@ -5113,17 +5122,19 @@ fn populate_layers(
     tree: &ComponentNodeTree,
     metadatas: &mut ComponentNodeMetaDatas,
 ) -> u64 {
-    let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
-    for id in order_dirty {
-        if let Some(node) = tree.get(id).filter(|node| !node.is_removed()) {
-            let id = if node.get().role == NodeRole::Layout || id == root_node {
-                Some(id)
-            } else {
-                geometry_parent(tree, id)
-            };
-            if let Some(id) = id {
-                metadatas.placement_order_dirty.insert(id);
-                metadatas.geometry_dirty.insert(id);
+    if !metadatas.placement_order_dirty.is_empty() {
+        let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
+        for id in order_dirty {
+            if let Some(node) = tree.get(id).filter(|node| !node.is_removed()) {
+                let id = if node.get().role == NodeRole::Layout || id == root_node {
+                    Some(id)
+                } else {
+                    geometry_parent(tree, id)
+                };
+                if let Some(id) = id {
+                    metadatas.placement_order_dirty.insert(id);
+                    metadatas.geometry_dirty.insert(id);
+                }
             }
         }
     }
@@ -5386,6 +5397,10 @@ fn populate_layers(
         );
     }
     let updates = visit.updates;
+    if metadatas.geometry_dirty.is_empty() && dirty.capacity() <= 16_384 {
+        dirty.clear();
+        metadatas.geometry_dirty = dirty;
+    }
     if dirty_children.capacity() <= 16_384 {
         for (_, mut list) in dirty_children.drain() {
             if list.spilled() && list.capacity() <= 512 {

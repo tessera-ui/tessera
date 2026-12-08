@@ -1568,6 +1568,8 @@ fn save_measured_snapshot(
                 .eq(previous.children.entries().iter().copied().map(Some))
     });
     if unchanged {
+        crate::layout::recycle_placements(measured.placements);
+        crate::layout::recycle_placements(measured.base_placements);
         layout_ctx.acknowledge_deferred_invalidation(instance_key);
         return;
     }
@@ -1589,11 +1591,15 @@ fn save_measured_snapshot(
             &mut measured.draw_layout,
         ) {
             Some(true) => {
+                crate::layout::recycle_placements(measured.placements);
+                crate::layout::recycle_placements(measured.base_placements);
                 layout_ctx.acknowledge_deferred_invalidation(instance_key);
                 layout_ctx.inc_cache_store_count();
                 return;
             }
             None => {
+                crate::layout::recycle_placements(measured.placements);
+                crate::layout::recycle_placements(measured.base_placements);
                 layout_ctx.remove_snapshot(instance_key);
                 layout_ctx.inc_cache_drop_non_cacheable_count();
                 return;
