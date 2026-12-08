@@ -1302,6 +1302,7 @@ impl Modifier {
                     metadata.set_accessibility(None, None);
                 }
             });
+            crate::nested_scroll::attachment_changed();
             return;
         }
 

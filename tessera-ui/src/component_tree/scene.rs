@@ -581,8 +581,8 @@ impl FrameScene {
                 );
             }
             let was_transparent = branch.transparent_child().is_some();
+            let was_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
             if change.own {
-                let was_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
                 let fragment_changed = (!changed.is_empty() && changed.contains(&node_id))
                     || (!metadata.paint_changed.is_empty()
                         && metadata.paint_changed.contains(&node_id));
@@ -644,14 +644,14 @@ impl FrameScene {
                 if branch.clip.as_deref() != clip.as_ref() {
                     branch.clip = clip.map(Arc::new);
                 }
-                branch.culled = fully_clipped(node.get().role, node_metadata, viewport_rect);
-                let is_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
-                if is_consumer != was_consumer {
-                    if is_consumer {
-                        self.geometry_consumers.insert(node_id);
-                    } else {
-                        self.geometry_consumers.remove(&node_id);
-                    }
+            }
+            branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
+            let is_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
+            if is_consumer != was_consumer {
+                if is_consumer {
+                    self.geometry_consumers.insert(node_id);
+                } else {
+                    self.geometry_consumers.remove(&node_id);
                 }
             }
             let is_transparent = branch.transparent_child().is_some();

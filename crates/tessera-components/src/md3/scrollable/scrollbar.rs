@@ -903,6 +903,7 @@ fn scrollbar(
         orientation,
         args,
         thumb_offset_px,
+        current_offset,
         resolved_state,
         interaction,
     );
@@ -913,6 +914,7 @@ fn scrollbar_rendered(
     orientation: ScrollOrientation,
     args: ScrollBarConfig,
     thumb_offset_px: Px,
+    current_offset: Px,
     state: ScrollBarController,
     interaction: ScrollBarInteractionState,
 ) {
@@ -1099,9 +1101,9 @@ fn scrollbar_rendered(
     } else {
         modifier
     };
-    let max_thumb_travel = (track_extent - thumb_extent).max(Px::ZERO);
-    let thumb_progress = if max_thumb_travel > Px::ZERO {
-        (thumb_offset_px.to_f32() / max_thumb_travel.to_f32()).clamp(0.0, 1.0)
+    let max_scroll = (args.total - args.visible).max(Px::ZERO).to_f32();
+    let scroll_progress = if max_scroll > 0.0 {
+        (-current_offset.to_f32() / max_scroll).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -1109,7 +1111,7 @@ fn scrollbar_rendered(
         args: args.clone(),
         state,
         orientation,
-        progress: thumb_progress,
+        progress: scroll_progress,
     });
 
     let thumb_color = if has_overflow {

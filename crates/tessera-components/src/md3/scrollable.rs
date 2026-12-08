@@ -579,6 +579,7 @@ impl ScrollableController {
         );
         self.target_position_f32 = next;
         self.target_position = PxPosition::from_f32_xy(next.0, next.1);
+        self.notify_animation_if_pending();
         ScrollDelta::new(next.0 - current_target.0, next.1 - current_target.1)
     }
 
@@ -1683,7 +1684,11 @@ fn scrollable_animation_driver(controller: State<ScrollableController>, scroll_s
     if pending {
         launch_once(run_frames(controller, move |c, now| {
             c.update_scroll_position(now, scroll_smoothing);
-            c.has_pending_animation_frame()
+            let still_pending = c.has_pending_animation_frame();
+            if !still_pending && let Some(signals) = c.signals {
+                bump_signal(signals.animation);
+            }
+            still_pending
         }));
     }
 }
