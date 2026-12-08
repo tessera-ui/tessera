@@ -1,230 +1,103 @@
 use std::{
-    cell::UnsafeCell,
-    marker::PhantomData,
+    cell::{RefCell, UnsafeCell},
     mem::{self, MaybeUninit},
-    num::NonZeroU32,
     ops::Deref,
     ptr::NonNull,
+    rc::Rc,
 };
 
 use bumpalo::Bump;
 use smallvec::SmallVec;
 
-use super::{ActionKinds, ModifierAction};
-
-const INLINE_WORDS: usize = 24;
+const INLINE_WORDS: usize = 16;
 const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
-const CHUNK_SHIFT: u32 = 8;
-const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
-const CHUNK_MASK: usize = CHUNK_SIZE - 1;
-const MAX_RETAINED_ARENA_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FragmentHandle(NonZeroU32);
-
-impl FragmentHandle {
-    #[inline]
-    fn from_index(index: u32) -> Self {
-        Self(NonZeroU32::new(index + 1).expect("fragment slab index overflow"))
-    }
-
-    #[inline]
-    fn index(self) -> usize {
-        (self.0.get() - 1) as usize
-    }
-}
-
-struct FragmentSlab {
-    chunks: Vec<Box<[UnsafeCell<Fragment>; CHUNK_SIZE]>>,
-    free: Vec<u32>,
-    next_index: u32,
-    live_count: usize,
-}
-
-impl FragmentSlab {
-    const fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            free: Vec::new(),
-            next_index: 0,
-            live_count: 0,
-        }
-    }
-
-    #[inline]
-    fn slot_ptr(&self, handle: FragmentHandle) -> *mut Fragment {
-        let idx = handle.index();
-        let chunk_idx = idx >> CHUNK_SHIFT;
-        let offset = idx & CHUNK_MASK;
-        self.chunks[chunk_idx][offset].get()
-    }
-
-    fn acquire(&mut self) -> FragmentHandle {
-        let index = if let Some(idx) = self.free.pop() {
-            idx
-        } else {
-            let idx = self.next_index;
-            let chunk_idx = (idx as usize) >> CHUNK_SHIFT;
-            if chunk_idx >= self.chunks.len() {
-                let chunk: Box<[UnsafeCell<Fragment>; CHUNK_SIZE]> =
-                    Box::new(std::array::from_fn(|_| UnsafeCell::new(Fragment::default())));
-                self.chunks.push(chunk);
-            }
-            self.next_index = idx.checked_add(1).expect("modifier fragment slab exhausted");
-            idx
-        };
-        let handle = FragmentHandle::from_index(index);
-        // SAFETY: slot is unreferenced (fresh or popped from `free`).
-        unsafe {
-            let frag = &mut *self.slot_ptr(handle);
-            frag.refcount = 1;
-        }
-        self.live_count += 1;
-        handle
-    }
-
-    #[inline]
-    fn clone_handle(&mut self, handle: FragmentHandle) -> FragmentHandle {
-        // SAFETY: `handle` is live; only refcount is updated.
-        unsafe {
-            let frag = &mut *self.slot_ptr(handle);
-            frag.refcount = frag
-                .refcount
-                .checked_add(1)
-                .expect("modifier fragment refcount overflow");
-        }
-        handle
-    }
-
-    #[inline]
-    fn is_unique(&self, handle: FragmentHandle) -> bool {
-        // SAFETY: `handle` is live.
-        unsafe { (*self.slot_ptr(handle)).refcount == 1 }
-    }
-
-    fn release(&mut self, root: FragmentHandle) {
-        // Decrement refcount; if still shared, return immediately.
-        let became_zero = unsafe {
-            let frag = &mut *self.slot_ptr(root);
-            frag.refcount -= 1;
-            frag.refcount == 0
-        };
-        if !became_zero {
-            return;
-        }
-        let mut pending = SmallVec::<[FragmentHandle; 8]>::new();
-        pending.push(root);
-        while let Some(handle) = pending.pop() {
-            // SAFETY: `refcount == 0`, so no live `Chain` or `&Fragment` points here.
-            // Extract nested chains & destructors before resetting inline/arena storage.
-            let (nested, destructors) = unsafe {
-                let frag = &mut *self.slot_ptr(handle);
-                let mut nested = SmallVec::<[FragmentHandle; 4]>::new();
-                for entry in frag.entries.drain(..) {
-                    if let Entry::Chain(mut child) = entry
-                        && let Some(child_handle) = child.root.take()
-                    {
-                        nested.push(child_handle);
-                    }
-                }
-                let destructors = if frag.destructors.is_empty() {
-                    Vec::new()
-                } else {
-                    mem::take(&mut frag.destructors)
-                };
-                (nested, destructors)
-            };
-            // Drop destructors while `inline` / `arena` memory is still valid.
-            drop(destructors);
-            // Reset fragment storage and return slot to free list.
-            unsafe {
-                let frag = &mut *self.slot_ptr(handle);
-                frag.inline_len = 0;
-                frag.action_len = 0;
-                if let Some(arena) = frag.arena.as_mut() {
-                    if arena.allocated_bytes() > MAX_RETAINED_ARENA_BYTES {
-                        frag.arena = None;
-                    } else {
-                        arena.reset();
-                    }
-                }
-                if frag.entries.capacity() > 8 {
-                    frag.entries = SmallVec::new();
-                }
-            }
-            self.free.push(handle.index() as u32);
-            self.live_count -= 1;
-            for child_handle in nested {
-                let child_zero = unsafe {
-                    let child = &mut *self.slot_ptr(child_handle);
-                    child.refcount -= 1;
-                    child.refcount == 0
-                };
-                if child_zero {
-                    pending.push(child_handle);
-                }
-            }
-        }
-    }
-
-    fn clear_if_idle(&mut self) {
-        if self.live_count == 0 {
-            self.chunks.clear();
-            self.chunks.shrink_to_fit();
-            self.free.clear();
-            self.free.shrink_to_fit();
-            self.next_index = 0;
-        }
-    }
-}
+const MAX_POOLED_FRAGMENTS: usize = 2048;
 
 thread_local! {
-    static FRAGMENT_SLAB: UnsafeCell<FragmentSlab> = const { UnsafeCell::new(FragmentSlab::new()) };
+    static FRAGMENT_POOL: RefCell<Vec<Rc<Fragment>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn clear_fragment_pool() {
-    let _ = FRAGMENT_SLAB.try_with(|slab| {
-        // SAFETY: single-threaded TLS, non-reentrant housekeeping.
-        unsafe { (*slab.get()).clear_if_idle() };
+    let _ = FRAGMENT_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
     });
 }
 
-#[inline]
-fn slab_acquire() -> FragmentHandle {
-    FRAGMENT_SLAB.with(|slab| unsafe { (*slab.get()).acquire() })
+fn acquire_fragment() -> Rc<Fragment> {
+    FRAGMENT_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Rc::new(Fragment::default()))
 }
 
-#[inline]
-fn slab_clone(handle: FragmentHandle) -> FragmentHandle {
-    FRAGMENT_SLAB.with(|slab| unsafe { (*slab.get()).clone_handle(handle) })
+fn recycle_fragment(mut root: Rc<Fragment>) {
+    if let Some(fragment) = Rc::get_mut(&mut root) {
+        let has_nested = fragment
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Chain(_)));
+        if !has_nested {
+            fragment.entries.clear();
+            fragment.destructors.clear();
+            if fragment.arena.is_none()
+                && fragment.entries.capacity() <= 8
+                && fragment.destructors.capacity() <= 8
+            {
+                fragment.inline_len = 0;
+                fragment.action_len = 0;
+                let _ = FRAGMENT_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_FRAGMENTS {
+                        pool.push(root);
+                    }
+                });
+            }
+            return;
+        }
+    } else {
+        return;
+    }
+    let mut pending = SmallVec::<[Rc<Fragment>; 4]>::new();
+    pending.push(root);
+    while let Some(mut current) = pending.pop() {
+        let Some(fragment) = Rc::get_mut(&mut current) else {
+            continue;
+        };
+        for entry in fragment.entries.drain(..) {
+            if let Entry::Chain(mut child) = entry
+                && let Some(child_root) = child.root.take()
+            {
+                pending.push(child_root);
+            }
+        }
+        fragment.destructors.clear();
+        if fragment.arena.is_none()
+            && fragment.entries.capacity() <= 8
+            && fragment.destructors.capacity() <= 8
+        {
+            fragment.inline_len = 0;
+            fragment.action_len = 0;
+            let _ = FRAGMENT_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_FRAGMENTS {
+                    pool.push(current);
+                }
+            });
+        }
+    }
 }
 
-#[inline]
-fn slab_release(handle: FragmentHandle) {
-    let _ = FRAGMENT_SLAB.try_with(|slab| unsafe { (*slab.get()).release(handle) });
-}
-
-#[inline]
-fn slab_is_unique(handle: FragmentHandle) -> bool {
-    FRAGMENT_SLAB.with(|slab| unsafe { (*slab.get()).is_unique(handle) })
-}
-
-#[inline]
-unsafe fn slab_fragment_ref<'a>(handle: FragmentHandle) -> &'a Fragment {
-    FRAGMENT_SLAB.with(|slab| unsafe { &*(*slab.get()).slot_ptr(handle) })
-}
-
-#[inline]
-unsafe fn slab_fragment_mut<'a>(handle: FragmentHandle) -> &'a mut Fragment {
-    FRAGMENT_SLAB.with(|slab| unsafe { &mut *(*slab.get()).slot_ptr(handle) })
-}
+use super::{ActionKinds, ModifierAction};
 
 pub(super) struct NodeRef<T: ?Sized>(NonNull<T>);
 
 impl<T: ?Sized> NodeRef<T> {
     pub(super) fn as_ref(&self) -> &T {
         // SAFETY: references never leave their owning chain's borrow. Each
-        // pointer is registered in the pinned slab fragment that owns it.
+        // pointer is registered in the fragment that owns the allocation.
         unsafe { self.0.as_ref() }
     }
 
@@ -253,8 +126,7 @@ struct Destructor {
 impl Drop for Destructor {
     fn drop(&mut self) {
         // SAFETY: the registered value is initialized, uniquely owned by this
-        // record, and its inline/arena storage is destroyed only after all
-        // destructors are dropped.
+        // record, and its arena is destroyed only after all records are dropped.
         unsafe { (self.drop_value)(self.pointer) };
     }
 }
@@ -265,25 +137,23 @@ enum Entry {
 }
 
 struct Fragment {
-    refcount: u32,
-    action_len: u32,
-    inline_len: usize,
     entries: SmallVec<[Entry; 4]>,
     destructors: Vec<Destructor>,
     inline: UnsafeCell<MaybeUninit<[u64; INLINE_WORDS]>>,
+    inline_len: usize,
     arena: Option<Box<Bump>>,
+    action_len: usize,
 }
 
 impl Default for Fragment {
     fn default() -> Self {
         Self {
-            refcount: 0,
-            action_len: 0,
-            inline_len: 0,
             entries: SmallVec::new(),
             destructors: Vec::new(),
             inline: UnsafeCell::new(MaybeUninit::uninit()),
+            inline_len: 0,
             arena: None,
+            action_len: 0,
         }
     }
 }
@@ -292,16 +162,20 @@ impl Fragment {
     fn allocate<N: 'static, T: ?Sized>(&mut self, node: N, erase: fn(&N) -> &T) -> NodeRef<T> {
         let size = mem::size_of::<N>();
         let align = mem::align_of::<N>();
-        // Store small nodes directly in the pinned inline buffer inside the
-        // chunked slab to avoid a separate `Bump` allocation for typical chains.
+        // Store small `!needs_drop` nodes in the inline buffer inside `Rc<Fragment>`
+        // to avoid a separate `Bump` chunk allocation for typical modifier chains.
+        // Because `Fragment` is only moved during `Rc::try_unwrap` in `Drop` when no
+        // live `NodeRef` remains and `!needs_drop` nodes register no destructors,
+        // inline pointers remain valid for the entire lifetime of the fragment.
         if align <= mem::align_of::<u64>() {
             let alloc_size = size.max(1);
             let offset = (self.inline_len + align - 1) & !(align - 1);
             if offset + alloc_size <= INLINE_BYTES {
                 self.inline_len = offset + alloc_size;
-                // SAFETY: `Fragment` lives in a pinned `Box<[UnsafeCell<Fragment>; CHUNK_SIZE]>`
-                // slot, `offset` is aligned for `N`, `offset + alloc_size <= INLINE_BYTES`,
-                // and destructors are dropped before recycling the slot.
+                // SAFETY: `offset` is aligned for `N`, `offset + alloc_size <= INLINE_BYTES`,
+                // and this slice of `self.inline` is unaliased and never reused.
+                // `destructors` is declared before `inline` and cleared before recycling,
+                // so any registered drop runs while `self.inline` is still live and pinned in `Rc`.
                 unsafe {
                     let base = self.inline.get().cast::<u8>();
                     let dst = base.add(offset).cast::<N>();
@@ -342,55 +216,62 @@ impl Fragment {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Chain {
-    root: Option<FragmentHandle>,
-    start: u32,
-    len: u32,
-    kinds: ActionKinds,
-    // Keep `Chain` `!Send + !Sync`, matching the thread-local slab.
-    _not_send_sync: PhantomData<*const ()>,
-}
-
-impl Clone for Chain {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self {
-            root: self.root.map(slab_clone),
-            start: self.start,
-            len: self.len,
-            kinds: self.kinds,
-            _not_send_sync: PhantomData,
+impl Drop for Fragment {
+    fn drop(&mut self) {
+        let mut pending = SmallVec::<[Chain; 4]>::new();
+        let collect = |entries: SmallVec<[Entry; 4]>, pending: &mut SmallVec<[Chain; 4]>| {
+            for entry in entries {
+                if let Entry::Chain(chain) = entry {
+                    pending.push(chain);
+                }
+            }
+        };
+        collect(mem::take(&mut self.entries), &mut pending);
+        while let Some(mut chain) = pending.pop() {
+            if let Some(root) = chain.root.take()
+                && let Ok(mut fragment) = Rc::try_unwrap(root)
+            {
+                collect(mem::take(&mut fragment.entries), &mut pending);
+            }
         }
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Chain {
+    root: Option<Rc<Fragment>>,
+    start: usize,
+    len: usize,
+    kinds: ActionKinds,
+}
+
 impl Drop for Chain {
-    #[inline]
     fn drop(&mut self) {
         if let Some(root) = self.root.take() {
-            slab_release(root);
+            recycle_fragment(root);
         }
     }
 }
 
 impl Chain {
-    #[inline]
     pub(super) fn len(&self) -> usize {
-        self.len as usize
+        self.len
     }
 
-    #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    #[inline]
     pub(super) fn is_same(&self, other: &Self) -> bool {
-        self.start == other.start && self.len == other.len && self.root == other.root
+        self.start == other.start
+            && self.len == other.len
+            && match (&self.root, &other.root) {
+                (None, None) => true,
+                (Some(lhs), Some(rhs)) => Rc::ptr_eq(lhs, rhs),
+                _ => false,
+            }
     }
 
-    #[inline]
     pub(super) fn kinds(&self) -> ActionKinds {
         self.kinds
     }
@@ -408,34 +289,26 @@ impl Chain {
         }
         if self.start == 0
             && other.start == 0
-            && let (Some(lhs_handle), Some(rhs_handle)) = (self.root, other.root)
+            && let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root)
+            && lhs_root.entries.len() == self.len
+            && rhs_root.entries.len() == other.len
         {
-            if lhs_handle == rhs_handle {
-                return true;
-            }
-            // SAFETY: both handles are live for the duration of `&self` and `&other`.
-            let lhs_root = unsafe { slab_fragment_ref(lhs_handle) };
-            let rhs_root = unsafe { slab_fragment_ref(rhs_handle) };
-            if lhs_root.entries.len() == self.len as usize
-                && rhs_root.entries.len() == other.len as usize
-            {
-                let mut all_flat = true;
-                for (lhs_entry, rhs_entry) in lhs_root.entries.iter().zip(rhs_root.entries.iter()) {
-                    match (lhs_entry, rhs_entry) {
-                        (Entry::Action(lhs), Entry::Action(rhs)) => {
-                            if !eq(lhs, rhs) {
-                                return false;
-                            }
-                        }
-                        _ => {
-                            all_flat = false;
-                            break;
+            let mut all_flat = true;
+            for (lhs_entry, rhs_entry) in lhs_root.entries.iter().zip(rhs_root.entries.iter()) {
+                match (lhs_entry, rhs_entry) {
+                    (Entry::Action(lhs), Entry::Action(rhs)) => {
+                        if !eq(lhs, rhs) {
+                            return false;
                         }
                     }
+                    _ => {
+                        all_flat = false;
+                        break;
+                    }
                 }
-                if all_flat {
-                    return true;
-                }
+            }
+            if all_flat {
+                return true;
             }
         }
         let mut lhs = self.actions();
@@ -449,34 +322,30 @@ impl Chain {
         }
     }
 
-    fn writable(&mut self) -> FragmentHandle {
+    fn writable(&mut self) -> &mut Fragment {
         let unique = self.start == 0
-            && self.root.is_some_and(|handle| {
-                // SAFETY: `handle` is live for `&mut self`.
-                slab_is_unique(handle)
-                    && self.len == unsafe { slab_fragment_ref(handle).action_len }
-            });
+            && self
+                .root
+                .as_mut()
+                .is_some_and(|root| self.len == root.action_len && Rc::get_mut(root).is_some());
         if !unique {
             let previous = mem::take(self);
             self.len = previous.len;
             self.kinds = previous.kinds;
-            let handle = slab_acquire();
-            // SAFETY: freshly acquired handle is uniquely owned.
-            let fragment = unsafe { slab_fragment_mut(handle) };
+            let mut root = acquire_fragment();
+            let fragment = Rc::get_mut(&mut root).expect("pooled fragment is uniquely owned");
             if !previous.is_empty() {
                 fragment.entries.push(Entry::Chain(previous));
             }
             fragment.action_len = self.len;
-            self.root = Some(handle);
+            self.root = Some(root);
         }
-        self.root.expect("writable fragment")
+        Rc::get_mut(self.root.as_mut().expect("writable fragment")).expect("unique fragment")
     }
 
     pub(super) fn push(mut self, action: ModifierAction) -> Self {
         let kinds = self.kinds.union(action.kind());
-        let handle = self.writable();
-        // SAFETY: `handle` is uniquely owned by `self`.
-        let fragment = unsafe { slab_fragment_mut(handle) };
+        let fragment = self.writable();
         fragment.entries.push(Entry::Action(action));
         fragment.action_len += 1;
         self.len += 1;
@@ -490,9 +359,7 @@ impl Chain {
         erase: fn(&N) -> &T,
         action: fn(NodeRef<T>) -> ModifierAction,
     ) -> Self {
-        let handle = self.writable();
-        // SAFETY: `handle` is uniquely owned by `self`.
-        let fragment = unsafe { slab_fragment_mut(handle) };
+        let fragment = self.writable();
         let erased = fragment.allocate(node, erase);
         let action = action(erased);
         let action_kind = action.kind();
@@ -513,9 +380,7 @@ impl Chain {
         let added = other.len;
         let len = self.len + added;
         let kinds = self.kinds.union(other.kinds);
-        let handle = self.writable();
-        // SAFETY: `handle` is uniquely owned by `self`.
-        let fragment = unsafe { slab_fragment_mut(handle) };
+        let fragment = self.writable();
         fragment.entries.push(Entry::Chain(other));
         fragment.action_len += added;
         self.len = len;
@@ -524,7 +389,7 @@ impl Chain {
     }
 
     pub(super) fn slice(&self, start: usize, len: usize) -> Self {
-        assert!(start <= self.len as usize && len <= self.len as usize - start);
+        assert!(start <= self.len && len <= self.len - start);
         if len == 0 {
             return Self::default();
         }
@@ -533,11 +398,10 @@ impl Chain {
             kinds = kinds.union(action.kind());
         }
         Self {
-            root: self.root.map(slab_clone),
-            start: self.start + start as u32,
-            len: len as u32,
+            root: self.root.clone(),
+            start: self.start + start,
+            len,
             kinds,
-            _not_send_sync: PhantomData,
         }
     }
 
@@ -548,13 +412,11 @@ impl Chain {
             remaining: usize,
         }
         let mut stack = SmallVec::<[Range<'_>; 4]>::new();
-        if let Some(root) = self.root {
-            // SAFETY: `self` keeps `root` alive and immutable for `'a`.
-            let fragment = unsafe { slab_fragment_ref(root) };
+        if let Some(root) = &self.root {
             stack.push(Range {
-                entries: fragment.entries.iter(),
-                skip: self.start as usize,
-                remaining: self.len as usize,
+                entries: root.entries.iter(),
+                skip: self.start,
+                remaining: self.len,
             });
         }
         std::iter::from_fn(move || {
@@ -576,20 +438,17 @@ impl Chain {
                         return Some(action);
                     }
                     Some(Entry::Chain(chain)) => {
-                        let chain_len = chain.len as usize;
-                        if range.skip >= chain_len {
-                            range.skip -= chain_len;
+                        if range.skip >= chain.len {
+                            range.skip -= chain.len;
                             continue;
                         }
                         let skip = mem::take(&mut range.skip);
-                        let len = range.remaining.min(chain_len - skip);
+                        let len = range.remaining.min(chain.len - skip);
                         range.remaining -= len;
-                        if let Some(root) = chain.root {
-                            // SAFETY: `chain` keeps `root` alive and immutable for `'a`.
-                            let fragment = unsafe { slab_fragment_ref(root) };
+                        if let Some(root) = &chain.root {
                             stack.push(Range {
-                                entries: fragment.entries.iter(),
-                                skip: chain.start as usize + skip,
+                                entries: root.entries.iter(),
+                                skip: chain.start + skip,
                                 remaining: len,
                             });
                         }
