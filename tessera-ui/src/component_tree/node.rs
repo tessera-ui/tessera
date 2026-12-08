@@ -1017,11 +1017,12 @@ pub(super) enum CachedLayoutChildren {
     #[default]
     Empty,
     Inline(SmallVec<[(u64, ChildMeasure); 2]>),
-    Wide(Arc<CachedLayoutChildList>),
+    Wide(Box<CachedLayoutChildList>),
 }
 
+#[derive(Clone)]
 pub(super) struct CachedLayoutChildList {
-    entries: Box<[(u64, ChildMeasure)]>,
+    entries: Vec<(u64, ChildMeasure)>,
     indices: HashMap<u64, usize>,
 }
 
@@ -1044,8 +1045,8 @@ impl CachedLayoutChildren {
                 .map(|(index, &(key, _))| (key, index))
                 .collect()
         };
-        Self::Wide(Arc::new(CachedLayoutChildList {
-            entries: entries.into_vec().into_boxed_slice(),
+        Self::Wide(Box::new(CachedLayoutChildList {
+            entries: entries.into_vec(),
             indices,
         }))
     }
@@ -1067,19 +1068,8 @@ impl CachedLayoutChildren {
                 }
             }
             Self::Wide(list) => {
-                if let Some(list) = Arc::get_mut(list) {
-                    if let Some((_, child)) = list.entries.get_mut(index) {
-                        child.size = size;
-                    }
-                } else {
-                    let mut cloned = CachedLayoutChildList {
-                        entries: list.entries.clone(),
-                        indices: list.indices.clone(),
-                    };
-                    if let Some((_, child)) = cloned.entries.get_mut(index) {
-                        child.size = size;
-                    }
-                    *list = Arc::new(cloned);
+                if let Some((_, child)) = list.entries.get_mut(index) {
+                    child.size = size;
                 }
             }
         }
@@ -1105,9 +1095,6 @@ impl CachedLayoutChildren {
                 if list.entries.len() != layout_children.len() {
                     return Some(false);
                 }
-                let Some(list) = Arc::get_mut(list) else {
-                    return Some(false);
-                };
                 &mut list.entries
             }
         };
@@ -1144,26 +1131,11 @@ impl CachedLayoutChildren {
     }
 }
 
-fn share_placements(
-    placements: &[(u64, PxPosition)],
-    previous: Option<&Arc<[(u64, PxPosition)]>>,
-) -> Option<Arc<[(u64, PxPosition)]>> {
-    if placements.is_empty() {
-        return None;
-    }
-    if let Some(prev) = previous
-        && prev.as_ref() == placements
-    {
-        return Some(Arc::clone(prev));
-    }
-    Some(Arc::from(placements))
-}
-
 #[derive(Clone)]
 struct MeasuredNodeLayout {
     size: ComputedData,
     placements: Vec<(u64, PxPosition)>,
-    base_placements: Option<Arc<[(u64, PxPosition)]>>,
+    base_placements: Vec<(u64, PxPosition)>,
     measured_children: crate::layout::MeasuredChildren,
     intrinsic_dependencies: bool,
     draw_layout: NodeDrawLayout,
@@ -1180,7 +1152,6 @@ fn measure_base_layout(
     layout_ctx: &MeasureLayoutContext<'_, '_>,
     metadatas: &mut ComponentNodeMetaDatas,
     constraint: &Constraint,
-    previous_base_placements: Option<&Arc<[(u64, PxPosition)]>>,
 ) -> Result<MeasuredNodeLayout, MeasurementError> {
     let mut input = LayoutInput::new(
         layout_ctx.tree,
@@ -1194,7 +1165,7 @@ fn measure_base_layout(
     };
     Ok(MeasuredNodeLayout {
         size: layout_result.size,
-        base_placements: share_placements(&layout_result.placements, previous_base_placements),
+        base_placements: Vec::new(),
         placements: layout_result.placements,
         intrinsic_dependencies: input.has_intrinsic_dependencies(),
         measured_children: input.take_measured_children(),
@@ -1444,11 +1415,16 @@ fn measure_with_layout_modifiers_inner(
                 && let Some(offset) = position
             {
                 if offset != PxPosition::ZERO {
+                    if measured.base_placements.is_empty() && !measured.placements.is_empty() {
+                        measured.base_placements = measured.placements.clone();
+                    }
                     for (_, child_position) in &mut measured.placements {
                         *child_position = offset + *child_position;
                     }
                 }
                 placements = measured.placements;
+            } else if measured.base_placements.is_empty() && !measured.placements.is_empty() {
+                measured.base_placements = measured.placements;
             }
             (
                 measured.draw_layout,
@@ -1457,7 +1433,7 @@ fn measure_with_layout_modifiers_inner(
                 Some(measured.measured_children),
             )
         }
-        None => (NodeDrawLayout::default(), None, false, None),
+        None => (NodeDrawLayout::default(), Vec::new(), false, None),
     };
     let has_own_intrinsic = input.has_intrinsic_dependencies();
     let mut own_measured = input.take_measured_children();
@@ -1506,11 +1482,11 @@ fn relayout_base_layout(
             .place_dyn(&scope, &PlacementResult::new())?
             .into_placements()
     } else {
-        entry
-            .base_placements
-            .as_deref()
-            .unwrap_or(&entry.layout_result.placements)
-            .to_vec()
+        if entry.base_placements.is_empty() {
+            entry.layout_result.placements.clone()
+        } else {
+            entry.base_placements.clone()
+        }
     };
     if modifiers.is_empty() {
         if *parent_constraint != entry.draw_layout.base_constraint {
@@ -1518,7 +1494,7 @@ fn relayout_base_layout(
         }
         return Some(MeasuredNodeLayout {
             size: entry.draw_layout.base_size,
-            base_placements: None,
+            base_placements: Vec::new(),
             placements,
             measured_children: crate::layout::MeasuredChildren::Empty,
             intrinsic_dependencies: entry.intrinsic_dependencies,
@@ -1531,7 +1507,7 @@ fn relayout_base_layout(
     }
     let base_layout = MeasuredNodeLayout {
         size: entry.draw_layout.base_size,
-        base_placements: share_placements(&placements, entry.base_placements.as_ref()),
+        base_placements: Vec::new(),
         placements,
         measured_children: crate::layout::MeasuredChildren::Empty,
         intrinsic_dependencies: entry.intrinsic_dependencies,
@@ -2010,7 +1986,7 @@ pub(crate) fn measure_node(
         MeasuredNodeLayout {
             size,
             placements: Vec::new(),
-            base_placements: None,
+            base_placements: Vec::new(),
             measured_children: crate::layout::MeasuredChildren::Empty,
             intrinsic_dependencies: false,
             draw_layout: NodeDrawLayout {
@@ -2034,9 +2010,6 @@ pub(crate) fn measure_node(
                     &measure_layout_ctx,
                     component_node_metadatas,
                     constraint,
-                    snapshot
-                        .as_deref()
-                        .and_then(|entry| entry.base_placements.as_ref()),
                 )
             },
         )

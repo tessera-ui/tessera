@@ -63,7 +63,7 @@ pub(crate) struct LayoutSnapshotEntry {
     pub consumed_insets: crate::Insets,
     children: node::CachedLayoutChildren,
     pub layout_result: LayoutResult,
-    pub base_placements: Option<Arc<[(u64, PxPosition)]>>,
+    pub base_placements: Vec<(u64, PxPosition)>,
     pub intrinsic_dependencies: bool,
     pub draw_layout: NodeDrawLayout,
 }
@@ -177,7 +177,7 @@ impl LayoutSnapshotMap {
         measured: &crate::layout::MeasuredChildren,
         size: ComputedData,
         placements: &mut Vec<(u64, PxPosition)>,
-        base_placements: &mut Option<Arc<[(u64, PxPosition)]>>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
         intrinsic_dependencies: bool,
         draw_layout: &mut NodeDrawLayout,
     ) -> Option<bool> {
@@ -198,7 +198,11 @@ impl LayoutSnapshotMap {
         slot.consumed_insets = consumed_insets;
         slot.layout_result.size = size;
         std::mem::swap(&mut slot.layout_result.placements, placements);
-        std::mem::swap(&mut slot.base_placements, base_placements);
+        if base_placements.is_empty() {
+            slot.base_placements.clear();
+        } else {
+            std::mem::swap(&mut slot.base_placements, base_placements);
+        }
         slot.intrinsic_dependencies = intrinsic_dependencies;
         std::mem::swap(&mut slot.draw_layout, draw_layout);
         Some(true)
@@ -515,7 +519,7 @@ impl LayoutContext<'_> {
         measured: &crate::layout::MeasuredChildren,
         size: ComputedData,
         placements: &mut Vec<(u64, PxPosition)>,
-        base_placements: &mut Option<Arc<[(u64, PxPosition)]>>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
         intrinsic_dependencies: bool,
         draw_layout: &mut NodeDrawLayout,
     ) -> Option<bool> {
