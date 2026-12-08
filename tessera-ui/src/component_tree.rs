@@ -52,7 +52,7 @@ pub(crate) use node::{
     ComponentNode, ComponentNodeMetaData, ComponentNodeMetaDatas, ComponentNodeTree, NodeRole,
     WindowDragRequest, WindowRequests, direct_layout_children, measure_node, sibling_index,
 };
-pub(crate) use scene::SceneRope;
+pub(crate) use scene::RetainedScene;
 
 #[cfg(feature = "profiling")]
 use crate::profiler::{NodeMeta, Phase as ProfilerPhase, ScopeGuard as ProfilerScopeGuard};

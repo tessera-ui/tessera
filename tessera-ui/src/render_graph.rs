@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::{
     FloatRect, LocalToWindow,
-    component_tree::SceneRope,
+    component_tree::RetainedScene,
     px::{Px, PxPosition, PxRect, PxSize},
     render::{Command, ComputeCommand, DrawCommand, DrawRegion, SampleRegion},
 };
@@ -261,6 +261,7 @@ impl RenderFragment {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn shares_ops(&self, other: &Self) -> bool {
         match (&self.ops, &other.ops) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -556,10 +557,12 @@ pub struct RenderGraph {
     platform_input_blockers: Vec<PlatformViewInputBlocker>,
 }
 
+pub(crate) struct RenderGraphToken(Weak<RenderGraphData>);
+
 #[derive(Default)]
 struct RenderGraphData {
     order_plan: OnceLock<Arc<RenderOrderPlan>>,
-    scene: Option<Arc<SceneRope>>,
+    scene: Option<Arc<RetainedScene>>,
     flat_capacity: usize,
     flat: OnceLock<FlatRenderGraph>,
 }
@@ -642,7 +645,7 @@ impl RenderGraph {
         self.data.flat.get().map(|flat| flat.ops.len())
     }
 
-    pub(crate) fn from_partial_scene(scene: Arc<SceneRope>, flat_capacity: usize) -> Self {
+    pub(crate) fn from_partial_scene(scene: Arc<RetainedScene>, flat_capacity: usize) -> Self {
         Self {
             data: Arc::new(RenderGraphData {
                 scene: Some(scene),
@@ -665,6 +668,20 @@ impl RenderGraph {
     pub(crate) fn with_damage(mut self, damage: Option<PxRect>, previous: Option<&Self>) -> Self {
         self.damage = damage;
         self.previous = previous.map(|graph| Arc::downgrade(&graph.data));
+        self
+    }
+
+    pub(crate) fn weak_token(&self) -> RenderGraphToken {
+        RenderGraphToken(Arc::downgrade(&self.data))
+    }
+
+    pub(crate) fn with_damage_token(
+        mut self,
+        damage: Option<PxRect>,
+        previous: Option<RenderGraphToken>,
+    ) -> Self {
+        self.damage = damage;
+        self.previous = previous.map(|token| token.0);
         self
     }
 
