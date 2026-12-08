@@ -96,7 +96,7 @@ const MAX_POOLED_DRAW_COMMANDS: usize = 2048;
 
 #[derive(Default)]
 struct DrawCommandPool {
-    by_type: rustc_hash::FxHashMap<TypeId, Vec<Arc<dyn DrawCommand>>>,
+    by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
     total: usize,
 }
 
@@ -126,7 +126,10 @@ fn acquire_draw_command<C: DrawCommand + 'static>(command: C) -> Arc<dyn DrawCom
     let pooled = DRAW_COMMAND_POOL
         .try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            let list = pool.by_type.get_mut(&type_id)?;
+            let list = pool
+                .by_type
+                .iter_mut()
+                .find_map(|(ty, list)| (*ty == type_id).then_some(list))?;
             let cmd = list.pop()?;
             pool.total = pool.total.saturating_sub(1);
             Some(cmd)
@@ -155,7 +158,11 @@ fn recycle_draw_commands_from(vec: &mut SmallVec<[RenderFragmentOp; 1]>) {
             if let Command::Draw(mut cmd) = op.command
                 && Arc::get_mut(&mut cmd).is_some()
             {
-                pool.by_type.entry(op.type_id).or_default().push(cmd);
+                if let Some((_, list)) = pool.by_type.iter_mut().find(|(ty, _)| *ty == op.type_id) {
+                    list.push(cmd);
+                } else {
+                    pool.by_type.push((op.type_id, vec![cmd]));
+                }
                 pool.total += 1;
             }
         }

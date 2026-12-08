@@ -1495,11 +1495,10 @@ fn save_measured_snapshot(
         layout_ctx.acknowledge_deferred_invalidation(instance_key);
         return;
     }
-    let had_previous = previous.is_some();
     // Release our local Arc reference so `LayoutSnapshots` can overwrite in place.
     drop(previous);
     let mut measured = measured;
-    if had_previous {
+    {
         match layout_ctx.try_update_snapshot_in_place(
             instance_key,
             *constraint,
@@ -1514,6 +1513,7 @@ fn save_measured_snapshot(
             &mut measured.draw_layout,
         ) {
             Some(true) => {
+                layout_ctx.acknowledge_deferred_invalidation(instance_key);
                 layout_ctx.inc_cache_store_count();
                 return;
             }
@@ -1599,7 +1599,18 @@ pub(crate) fn measure_node(
             return Ok(size);
         }
     }
-    let mut snapshot = layout_ctx.and_then(|context| context.snapshot(node_data.instance_key));
+    let self_dirty_leaf = layout_ctx.is_some_and(|ctx| {
+        tree[node_id].first_child().is_none()
+            && ctx
+                .dirty_paths
+                .and_then(|paths| paths.get(&node_id))
+                .is_some_and(|path| path.measure)
+    });
+    let mut snapshot = if self_dirty_leaf {
+        None
+    } else {
+        layout_ctx.and_then(|context| context.snapshot(node_data.instance_key))
+    };
 
     let mut children_cache = None;
     let prepare_measurement = || {

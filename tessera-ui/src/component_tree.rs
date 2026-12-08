@@ -181,8 +181,12 @@ impl LayoutSnapshotMap {
         intrinsic_dependencies: bool,
         draw_layout: &mut NodeDrawLayout,
     ) -> Option<bool> {
-        let existing = self.entries.get_mut(&instance_key)?;
-        let slot = Arc::get_mut(existing)?;
+        let Some(existing) = self.entries.get_mut(&instance_key) else {
+            return Some(false);
+        };
+        let Some(slot) = Arc::get_mut(existing) else {
+            return Some(false);
+        };
         let updated = slot
             .children
             .try_update_in_place(layout_children, tree, measured)?;

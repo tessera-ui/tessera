@@ -79,7 +79,7 @@ fn recycle_measured_map(mut map: HashMap<crate::NodeId, ChildMeasure>) {
 pub(crate) enum MeasuredChildren {
     #[default]
     Empty,
-    Small(SmallVec<[(crate::NodeId, ChildMeasure); 4]>),
+    Small(SmallVec<[(crate::NodeId, ChildMeasure); 2]>),
     Map(HashMap<crate::NodeId, ChildMeasure>),
 }
 
