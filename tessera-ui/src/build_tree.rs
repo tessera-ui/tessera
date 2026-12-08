@@ -1,11 +1,16 @@
+type BuildScratch = (
+    HashSet<u64>,
+    HashSet<u64>,
+    HashSet<u64>,
+    HashSet<u64>,
+    HashSet<u64>,
+    Vec<(u64, CallId)>,
+    Vec<smallvec::SmallVec<[(u64, CallId); 2]>>,
+);
+
 thread_local! {
-    static BUILD_SCRATCH: std::cell::RefCell<(
-        HashSet<u64>,
-        HashSet<u64>,
-        HashSet<u64>,
-        HashSet<u64>,
-        HashSet<u64>,
-    )> = std::cell::RefCell::new(Default::default());
+    static BUILD_SCRATCH: std::cell::RefCell<BuildScratch> =
+        std::cell::RefCell::new(Default::default());
 }
 
 pub(crate) fn clear_build_scratch() {
@@ -200,16 +205,17 @@ impl BuildTreeResult {
     }
 }
 
-struct ReplayPlan {
-    live: Arc<HashSet<u64>>,
-    roots: Vec<(u64, CallId)>,
-}
-
-fn plan_dirty_replay(dirty_instance_keys: &Arc<HashSet<u64>>) -> ReplayPlan {
+fn plan_dirty_replay(
+    dirty_instance_keys: &Arc<HashSet<u64>>,
+    roots: &mut Vec<(u64, CallId)>,
+) -> Arc<HashSet<u64>> {
+    roots.clear();
     TesseraRuntime::with(|runtime| {
         let component_tree = &runtime.component_tree;
         let mut all_live = true;
-        let mut roots = Vec::with_capacity(dirty_instance_keys.len());
+        if roots.capacity() < dirty_instance_keys.len() {
+            roots.reserve(dirty_instance_keys.len() - roots.len());
+        }
         for &key in dirty_instance_keys.iter() {
             let Some(id) = component_tree.call_id(key) else {
                 all_live = false;
@@ -223,7 +229,7 @@ fn plan_dirty_replay(dirty_instance_keys: &Arc<HashSet<u64>>) -> ReplayPlan {
                 roots.push((key, id));
             }
         }
-        let live = if all_live {
+        if all_live {
             Arc::clone(dirty_instance_keys)
         } else {
             Arc::new(
@@ -233,8 +239,7 @@ fn plan_dirty_replay(dirty_instance_keys: &Arc<HashSet<u64>>) -> ReplayPlan {
                     .filter(|&key| component_tree.has_call(key))
                     .collect(),
             )
-        };
-        ReplayPlan { live, roots }
+        }
     })
 }
 
@@ -346,8 +351,29 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             return result;
         }
 
-        let mut plan = plan_dirty_replay(&dirty_instance_keys);
-        if plan.roots.is_empty() {
+        let (
+            mut stale_instance_keys,
+            mut stale_instance_logic_ids,
+            mut recomposed_instance_logic_ids,
+            mut deferred_backwards_instance_keys,
+            mut executed_instance_keys,
+            mut dirty_roots,
+            mut replay_batches,
+        ) = BUILD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut live_dirty_instance_keys =
+            plan_dirty_replay(&dirty_instance_keys, &mut dirty_roots);
+        if dirty_roots.is_empty() {
+            BUILD_SCRATCH.with(|cell| {
+                *cell.borrow_mut() = (
+                    stale_instance_keys,
+                    stale_instance_logic_ids,
+                    recomposed_instance_logic_ids,
+                    deferred_backwards_instance_keys,
+                    executed_instance_keys,
+                    dirty_roots,
+                    replay_batches,
+                );
+            });
             debug!("Skipping component tree build: no dirty replay roots");
             let result = BuildTreeResult::skip_no_invalidation();
             #[cfg(feature = "debug-dirty-overlay")]
@@ -362,14 +388,6 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         begin_recompose_slot_epoch();
         begin_recompose_context_slot_epoch();
         let _phase_guard = crate::runtime::push_phase(crate::runtime::RuntimePhase::Build);
-
-        let (
-            mut stale_instance_keys,
-            mut stale_instance_logic_ids,
-            mut recomposed_instance_logic_ids,
-            mut deferred_backwards_instance_keys,
-            mut executed_instance_keys,
-        ) = BUILD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         stale_instance_keys.clear();
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();
@@ -398,10 +416,6 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         // only backwards writes need to be deferred to the next frame.
         let mut last_normalized_context: Option<(usize, crate::context::ContextMap)> = None;
         loop {
-            let ReplayPlan {
-                live: live_dirty_instance_keys,
-                roots: dirty_roots,
-            } = plan;
             if tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG) {
                 let dirty = TesseraRuntime::with(|runtime| {
                     live_dirty_instance_keys
@@ -422,10 +436,12 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             with_build_dirty_instance_keys(live_dirty_instance_keys, || {
                 let globals = replay_session.runtime_globals();
                 {
-                    let batches = globals.with_runtime_mut(|runtime| {
-                        runtime.component_tree.group_replay_roots(dirty_roots)
+                    globals.with_runtime_mut(|runtime| {
+                        runtime
+                            .component_tree
+                            .group_replay_roots(&dirty_roots, &mut replay_batches)
                     });
-                    for batch in batches {
+                    for batch in &replay_batches {
                         let replay_trace =
                             tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                         let detach_timer = replay_trace.then(Instant::now);
@@ -576,7 +592,8 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     break;
                 }
             }
-            plan = plan_dirty_replay(&pending_dirty_instance_keys);
+            live_dirty_instance_keys =
+                plan_dirty_replay(&pending_dirty_instance_keys, &mut dirty_roots);
         }
 
         TesseraRuntime::with_mut(|runtime| {
@@ -608,8 +625,12 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         recomposed_instance_logic_ids.clear();
         deferred_backwards_instance_keys.clear();
         executed_instance_keys.clear();
+        dirty_roots.clear();
+        replay_batches.clear();
         if executed_instance_keys.capacity() <= 16_384
             && recomposed_instance_logic_ids.capacity() <= 16_384
+            && dirty_roots.capacity() <= 4096
+            && replay_batches.capacity() <= 4096
         {
             BUILD_SCRATCH.with(|cell| {
                 *cell.borrow_mut() = (
@@ -618,6 +639,8 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     recomposed_instance_logic_ids,
                     deferred_backwards_instance_keys,
                     executed_instance_keys,
+                    dirty_roots,
+                    replay_batches,
                 );
             });
         }

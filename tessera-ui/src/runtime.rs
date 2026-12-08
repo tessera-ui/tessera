@@ -800,8 +800,8 @@ struct BuildInvalidationTracker {
     dirty_instance_keys: HashSet<u64>,
     cross_instance_dirty_instance_keys: HashSet<u64>,
     deferred_instance_keys: HashSet<u64>,
-    recycled_dirty_instance_keys: HashSet<u64>,
-    recycled_cross_instance_dirty_instance_keys: HashSet<u64>,
+    recycled_dirty_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
+    recycled_cross_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
 }
 
 impl BuildInvalidationTracker {
@@ -1448,11 +1448,11 @@ const MAX_RECYCLED_DIRTY_SET_CAPACITY: usize = 16_384;
 
 pub(crate) fn take_build_invalidations() -> BuildInvalidationSet {
     with_build_invalidation_tracker_mut(|tracker| {
-        let mut dirty_instance_keys = std::mem::take(&mut tracker.recycled_dirty_instance_keys);
+        let mut dirty_instance_keys = tracker.recycled_dirty_sets.pop().unwrap_or_default();
         dirty_instance_keys.clear();
         std::mem::swap(&mut tracker.dirty_instance_keys, &mut dirty_instance_keys);
         let mut cross_instance_dirty_instance_keys =
-            std::mem::take(&mut tracker.recycled_cross_instance_dirty_instance_keys);
+            tracker.recycled_cross_sets.pop().unwrap_or_default();
         cross_instance_dirty_instance_keys.clear();
         std::mem::swap(
             &mut tracker.cross_instance_dirty_instance_keys,
@@ -1472,19 +1472,19 @@ pub(crate) fn recycle_build_invalidation_set(
     with_build_invalidation_tracker_mut(|tracker| {
         if dirty_instance_keys.capacity() > 0
             && dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
-            && dirty_instance_keys.capacity() >= tracker.recycled_dirty_instance_keys.capacity()
+            && tracker.recycled_dirty_sets.len() < 4
         {
             dirty_instance_keys.clear();
-            tracker.recycled_dirty_instance_keys = dirty_instance_keys;
+            tracker.recycled_dirty_sets.push(dirty_instance_keys);
         }
         if cross_instance_dirty_instance_keys.capacity() > 0
             && cross_instance_dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
-            && cross_instance_dirty_instance_keys.capacity()
-                >= tracker.recycled_cross_instance_dirty_instance_keys.capacity()
+            && tracker.recycled_cross_sets.len() < 4
         {
             cross_instance_dirty_instance_keys.clear();
-            tracker.recycled_cross_instance_dirty_instance_keys =
-                cross_instance_dirty_instance_keys;
+            tracker
+                .recycled_cross_sets
+                .push(cross_instance_dirty_instance_keys);
         }
     });
 }

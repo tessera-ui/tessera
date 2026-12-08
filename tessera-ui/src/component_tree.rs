@@ -509,6 +509,37 @@ impl LayoutContext<'_> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_placement_snapshot_in_place(
+        &self,
+        instance_key: u64,
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> bool {
+        // SAFETY: See `snapshot`.
+        unsafe {
+            let Some(arc) = (*self.snapshots).entries.get_mut(&instance_key) else {
+                return false;
+            };
+            let Some(entry) = Arc::get_mut(arc) else {
+                return false;
+            };
+            entry.constraint_key = constraint;
+            entry.consumed_insets = consumed_insets;
+            entry.layout_result.size = size;
+            std::mem::swap(&mut entry.layout_result.placements, placements);
+            std::mem::swap(&mut entry.base_placements, base_placements);
+            std::mem::swap(&mut entry.draw_layout, draw_layout);
+            (*self.snapshots).deferred.remove(&instance_key);
+            true
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_update_snapshot_in_place(
         &self,
         instance_key: u64,
@@ -688,6 +719,8 @@ pub struct ComponentTree {
     replay_insertions: ReplayInsertions,
     recycled_replace_result: ReplayReplaceResult,
     dirty_layout_paths: HashMap<NodeId, DirtyLayoutPath>,
+    recycled_dirty_path_vecs: Vec<SmallVec<[NodeId; 1]>>,
+    relayout_roots: Vec<NodeId>,
     previous_replay_retained_count: usize,
     replay_ancestry: replay::ReplayAncestry,
     replay_changed_parents: HashSet<NodeId>,
@@ -913,6 +946,8 @@ impl ComponentTree {
             replay_insertions: ReplayInsertions::default(),
             recycled_replace_result: ReplayReplaceResult::default(),
             dirty_layout_paths: HashMap::default(),
+            recycled_dirty_path_vecs: Vec::new(),
+            relayout_roots: Vec::new(),
             previous_replay_retained_count: 0,
             replay_ancestry: replay::ReplayAncestry::default(),
             replay_changed_parents: HashSet::default(),
@@ -2770,7 +2805,15 @@ impl ComponentTree {
         measure_self_nodes.extend(structural_dirty_nodes.drain());
         crate::runtime::recycle_layout_structure_changes(structural_dirty_nodes, removed_nodes);
         let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
-        dirty_paths.clear();
+        for (_, mut path) in dirty_paths.drain() {
+            if path.children.spilled()
+                && path.children.capacity() <= 512
+                && self.recycled_dirty_path_vecs.len() < 64
+            {
+                path.children.clear();
+                self.recycled_dirty_path_vecs.push(path.children);
+            }
+        }
         let can_use_relayout_boundaries = self.popup_layers.ordered.is_empty()
             && self.popups.is_empty()
             && self.layout_snapshots.deferred.is_empty()
@@ -2786,7 +2829,8 @@ impl ComponentTree {
                             .get(&root_node)
                             .is_some_and(|m| m.computed_data == Some(entry.layout_result.size))
                 });
-        let mut relayout_roots = SmallVec::<[NodeId; 16]>::new();
+        let mut relayout_roots = std::mem::take(&mut self.relayout_roots);
+        relayout_roots.clear();
         collect_dirty_layout_paths(
             root_node,
             &self.tree,
@@ -2794,6 +2838,7 @@ impl ComponentTree {
             &measure_self_nodes,
             &layout_dirty_nodes.placement_self_nodes,
             &mut dirty_paths,
+            &mut self.recycled_dirty_path_vecs,
             can_use_relayout_boundaries.then_some((&self.layout_snapshots, &self.metadatas)),
             &mut relayout_roots,
         );
@@ -2935,9 +2980,21 @@ impl ComponentTree {
 
         record_frame_stage(&mut stage_timer, "measure");
         let dirty_paths_len = dirty_paths.len() as u64;
+        for (_, mut path) in dirty_paths.drain() {
+            if path.children.spilled()
+                && path.children.capacity() <= 512
+                && self.recycled_dirty_path_vecs.len() < 64
+            {
+                path.children.clear();
+                self.recycled_dirty_path_vecs.push(path.children);
+            }
+        }
         if dirty_paths.capacity() <= 16_384 {
-            dirty_paths.clear();
             self.dirty_layout_paths = dirty_paths;
+        }
+        if relayout_roots.capacity() <= 4096 {
+            relayout_roots.clear();
+            self.relayout_roots = relayout_roots;
         }
         let mut diagnostics_snapshot = diagnostics.snapshot(
             dirty_nodes_param,
@@ -4469,8 +4526,9 @@ fn collect_dirty_layout_paths(
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
     paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    recycled_vecs: &mut Vec<SmallVec<[NodeId; 1]>>,
     boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
-    relayout_roots: &mut SmallVec<[NodeId; 16]>,
+    relayout_roots: &mut Vec<NodeId>,
 ) {
     use std::collections::hash_map::Entry;
     for dirty_key in measure_self
@@ -4500,6 +4558,13 @@ fn collect_dirty_layout_paths(
             if let Some(child) = layout_child
                 && !path.measure
             {
+                if path.children.len() == 1
+                    && !path.children.spilled()
+                    && let Some(mut buf) = recycled_vecs.pop()
+                {
+                    buf.push(path.children[0]);
+                    path.children = buf;
+                }
                 path.children.push(child);
             }
             // A previously visited parent already carries its own path to the root.
@@ -7660,18 +7725,17 @@ mod tests {
         tree.pop_node();
         let host = host(&tree, 3);
         let roots = [(3, tree.call_id(3).unwrap()), (4, tree.call_id(4).unwrap())];
+        let mut batches = Vec::new();
+        tree.group_replay_roots(&roots, &mut batches);
         assert_eq!(
-            tree.group_replay_roots(roots.to_vec())
-                .into_iter()
-                .map(|batch| batch.into_vec())
+            batches
+                .iter()
+                .map(|batch| batch.to_vec())
                 .collect::<Vec<_>>(),
             [roots.to_vec()]
         );
-        assert_eq!(
-            tree.group_replay_roots(vec![roots[0], (5, tree.call_id(5).unwrap())])
-                .len(),
-            2
-        );
+        tree.group_replay_roots(&[roots[0], (5, tree.call_id(5).unwrap())], &mut batches);
+        assert_eq!(batches.len(), 2);
 
         let context = tree.begin_replace_batch(&roots);
         assert_eq!(emit(&mut tree, 3, NodeRole::Layout), first);

@@ -466,7 +466,10 @@ impl PointerIndex {
         position: Option<PxPosition>,
     ) -> Rc<[NodeId]> {
         let Some(position) = position else {
-            return Rc::from([]);
+            thread_local! {
+                static EMPTY_HITS: Rc<[NodeId]> = Rc::from([]);
+            }
+            return EMPTY_HITS.with(Rc::clone);
         };
         let key = (position.x.to_bits(), position.y.to_bits());
         if let Some(hits) = self.hit_cache.borrow().get(&key) {

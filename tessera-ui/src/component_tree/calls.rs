@@ -382,13 +382,16 @@ impl ComponentTree {
 
     pub(crate) fn group_replay_roots(
         &mut self,
-        roots: Vec<(u64, CallId)>,
-    ) -> Vec<SmallVec<[(u64, CallId); 2]>> {
+        roots: &[(u64, CallId)],
+        batches: &mut Vec<SmallVec<[(u64, CallId); 2]>>,
+    ) {
+        batches.clear();
         if roots.is_empty() {
-            return Vec::new();
+            return;
         }
         if roots.len() == 1 {
-            return vec![SmallVec::from_iter(roots)];
+            batches.push(SmallVec::from_elem(roots[0], 1));
+            return;
         }
         if roots.len() == 2 {
             let r0 = roots[0];
@@ -396,7 +399,9 @@ impl ComponentTree {
             let h0 = self.calls.host(r0.1);
             let h1 = self.calls.host(r1.1);
             if h0 != h1 || h0.is_none() {
-                return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+                batches.push(SmallVec::from_elem(r0, 1));
+                batches.push(SmallVec::from_elem(r1, 1));
+                return;
             }
             let host = h0.unwrap();
             if let (Some(n0), Some(n1)) = (
@@ -409,24 +414,30 @@ impl ComponentTree {
                     let mut batch = SmallVec::new();
                     batch.push(r0);
                     batch.push(r1);
-                    return vec![batch];
+                    batches.push(batch);
+                    return;
                 }
                 if n1.next_sibling(&self.tree) == Some(n0) {
                     let mut batch = SmallVec::new();
                     batch.push(r1);
                     batch.push(r0);
-                    return vec![batch];
+                    batches.push(batch);
+                    return;
                 }
             }
-            return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+            batches.push(SmallVec::from_elem(r0, 1));
+            batches.push(SmallVec::from_elem(r1, 1));
+            return;
         }
-        let mut batches = Vec::with_capacity(roots.len());
+        if batches.capacity() < roots.len() {
+            batches.reserve(roots.len() - batches.len());
+        }
         let mut host_entries = std::mem::take(&mut self.calls.scratch_host_entries);
         host_entries.clear();
         let mut multi_hosts: SmallVec<[NodeId; 4]> = SmallVec::new();
         let mut by_node = std::mem::take(&mut self.calls.scratch_by_node);
         by_node.clear();
-        for root @ (_, id) in roots {
+        for &root @ (_, id) in roots {
             let Some(host) = self.calls.host(id) else {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
@@ -480,7 +491,6 @@ impl ComponentTree {
         if by_node.capacity() <= 1024 {
             self.calls.scratch_by_node = by_node;
         }
-        batches
     }
 
     pub(crate) fn call_ancestors(&self, key: u64) -> impl Iterator<Item = u64> + '_ {

@@ -1864,9 +1864,9 @@ pub(crate) fn measure_node(
                     } else {
                         let cached_size = cached_result.size;
                         if let Some(measured) = relayout {
-                            let placements = measured.placements;
-                            let draw_layout = measured.draw_layout;
-                            let base_placements = measured.base_placements;
+                            let mut placements = measured.placements;
+                            let mut draw_layout = measured.draw_layout;
+                            let mut base_placements = measured.base_placements;
                             apply_layout_placements(
                                 &placements,
                                 tree,
@@ -1890,25 +1890,45 @@ pub(crate) fn measure_node(
                                 || draw_layout != entry.draw_layout
                                 || base_placements != entry.base_placements;
                             if should_store {
-                                let cached_children_clone = entry.children.clone();
-                                let intrinsic_dependencies = entry.intrinsic_dependencies;
+                                let consumed_insets = layout_ctx.consumed_insets.get();
                                 drop(snapshot);
-                                layout_ctx.insert_snapshot(
+                                if layout_ctx.try_update_placement_snapshot_in_place(
                                     node_data.instance_key,
-                                    LayoutSnapshotEntry {
-                                        constraint_key: *parent_constraint,
-                                        consumed_insets: layout_ctx.consumed_insets.get(),
-                                        children: cached_children_clone,
-                                        layout_result: LayoutResult {
-                                            size: cached_size,
-                                            placements,
+                                    *parent_constraint,
+                                    consumed_insets,
+                                    cached_size,
+                                    &mut placements,
+                                    &mut base_placements,
+                                    &mut draw_layout,
+                                ) {
+                                    crate::layout::recycle_placements(placements);
+                                    crate::layout::recycle_placements(base_placements);
+                                } else if let Some(existing) =
+                                    layout_ctx.snapshot(node_data.instance_key)
+                                {
+                                    let cached_children_clone = existing.children.clone();
+                                    let intrinsic_dependencies = existing.intrinsic_dependencies;
+                                    drop(existing);
+                                    layout_ctx.insert_snapshot(
+                                        node_data.instance_key,
+                                        LayoutSnapshotEntry {
+                                            constraint_key: *parent_constraint,
+                                            consumed_insets,
+                                            children: cached_children_clone,
+                                            layout_result: LayoutResult {
+                                                size: cached_size,
+                                                placements,
+                                            },
+                                            base_placements,
+                                            intrinsic_dependencies,
+                                            draw_layout,
                                         },
-                                        base_placements,
-                                        intrinsic_dependencies,
-                                        draw_layout,
-                                    },
-                                );
+                                    );
+                                }
                                 layout_ctx.inc_cache_store_count();
+                            } else {
+                                crate::layout::recycle_placements(placements);
+                                crate::layout::recycle_placements(base_placements);
                             }
                         } else {
                             apply_layout_placements(
