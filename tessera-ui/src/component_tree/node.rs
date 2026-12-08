@@ -1206,6 +1206,106 @@ fn measure_base_layout(
     })
 }
 
+fn measure_leaf_with_layout_modifiers_inner(
+    modifiers: &[&dyn LayoutModifier],
+    layout_ctx: &MeasureLayoutContext<'_, '_>,
+    constraint: &Constraint,
+    base: &mut dyn FnMut(&Constraint) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+    layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError> {
+    if modifiers.is_empty() {
+        return base(constraint);
+    }
+
+    struct LeafModifierChildRunner<'b> {
+        next: &'b mut dyn FnMut(
+            &Constraint,
+            &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+        ) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+        layers: &'b mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+        tail_start: usize,
+        last: Option<(ComputedData, Constraint, ComputedData)>,
+        position: Option<PxPosition>,
+    }
+
+    impl LayoutModifierChild for LeafModifierChildRunner<'_> {
+        fn measure(&mut self, constraint: &Constraint) -> Result<ComputedData, MeasurementError> {
+            self.layers.truncate(self.tail_start);
+            let measured = (self.next)(constraint, self.layers)?;
+            let size = measured.0;
+            self.last = Some(measured);
+            self.position = None;
+            Ok(size)
+        }
+
+        fn place(&mut self, position: PxPosition) {
+            debug_assert!(
+                self.last.is_some(),
+                "layout modifier child must be measured before placement"
+            );
+            self.position = Some(position);
+        }
+    }
+
+    let head = &modifiers[0];
+    let tail = &modifiers[1..];
+    let slot_index = layers.len();
+    layers.push(None);
+    let tail_start = layers.len();
+    let mut next = |next_constraint: &Constraint,
+                    tail_layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>| {
+        measure_leaf_with_layout_modifiers_inner(
+            tail,
+            layout_ctx,
+            next_constraint,
+            base,
+            tail_layers,
+        )
+    };
+    let input = LayoutInput::new(
+        layout_ctx.tree,
+        ParentConstraint::new(constraint),
+        layout_ctx.children,
+        layout_ctx.layout_ctx,
+    );
+    let modifier_input = LayoutModifierInput {
+        layout_input: &input,
+    };
+    let mut child = LeafModifierChildRunner {
+        next: &mut next,
+        layers,
+        tail_start,
+        last: None,
+        position: None,
+    };
+    let size = head.measure(&modifier_input, &mut child)?.size;
+    let LeafModifierChildRunner { last, position, .. } = child;
+    let bounds = position
+        .zip(last)
+        .map(|(position, (child_size, _, _))| DrawLayoutBounds {
+            position,
+            size: child_size,
+        });
+    if let Some(pos) = position {
+        if pos != PxPosition::ZERO {
+            for layer in &mut layers[tail_start..] {
+                if let Some(layer) = layer.as_mut() {
+                    layer.position = layer.position + pos;
+                }
+            }
+        }
+    } else {
+        for layer in &mut layers[tail_start..] {
+            *layer = None;
+        }
+    }
+    layers[slot_index] = bounds;
+    let (base_constraint, base_size) = last
+        .map(|(_, c, s)| (c, s))
+        .unwrap_or_else(|| (*constraint, ComputedData::ZERO));
+    Ok((size, base_constraint, base_size))
+}
+
 fn measure_with_layout_modifiers(
     modifiers: &[&dyn LayoutModifier],
     layout_ctx: &MeasureLayoutContext<'_, '_>,
@@ -1885,31 +1985,71 @@ pub(crate) fn measure_node(
         children: &children,
         layout_ctx,
     };
-    let measured = measure_with_layout_modifiers(
-        layout_modifiers,
-        &measure_layout_ctx,
-        parent_constraint,
-        snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
-        &mut |constraint| {
-            measure_base_layout(
-                layout_node,
-                &measure_layout_ctx,
-                component_node_metadatas,
-                constraint,
-                snapshot
-                    .as_deref()
-                    .and_then(|entry| entry.base_placements.as_ref()),
-            )
-        },
-    )
-    .inspect_err(|_| component_node_metadatas.mark_geometry_dirty(node_id))?;
+    let measured = if children.is_empty() {
+        let mut layers = SmallVec::<[Option<DrawLayoutBounds>; 4]>::new();
+        let (size, base_constraint, base_size) = measure_leaf_with_layout_modifiers_inner(
+            layout_modifiers,
+            &measure_layout_ctx,
+            parent_constraint,
+            &mut |constraint| {
+                let mut input = LayoutInput::new(
+                    measure_layout_ctx.tree,
+                    ParentConstraint::new(constraint),
+                    measure_layout_ctx.children,
+                    measure_layout_ctx.layout_ctx,
+                );
+                let layout_result = {
+                    let mut scope = input.measure_scope(component_node_metadatas);
+                    layout_node.measure_dyn(&mut scope)?
+                };
+                Ok((layout_result.size, *constraint, layout_result.size))
+            },
+            &mut layers,
+        )
+        .inspect_err(|_| component_node_metadatas.mark_geometry_dirty(node_id))?;
+        MeasuredNodeLayout {
+            size,
+            placements: Vec::new(),
+            base_placements: None,
+            measured_children: crate::layout::MeasuredChildren::Empty,
+            intrinsic_dependencies: false,
+            draw_layout: NodeDrawLayout {
+                layers: super::DrawLayoutLayers::from_slice(
+                    layers.as_slice(),
+                    snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
+                ),
+                base_constraint,
+                base_size,
+            },
+        }
+    } else {
+        let measured = measure_with_layout_modifiers(
+            layout_modifiers,
+            &measure_layout_ctx,
+            parent_constraint,
+            snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
+            &mut |constraint| {
+                measure_base_layout(
+                    layout_node,
+                    &measure_layout_ctx,
+                    component_node_metadatas,
+                    constraint,
+                    snapshot
+                        .as_deref()
+                        .and_then(|entry| entry.base_placements.as_ref()),
+                )
+            },
+        )
+        .inspect_err(|_| component_node_metadatas.mark_geometry_dirty(node_id))?;
+        apply_layout_placements(
+            &measured.placements,
+            tree,
+            &children,
+            component_node_metadatas,
+        );
+        measured
+    };
     let size = measured.size;
-    apply_layout_placements(
-        &measured.placements,
-        tree,
-        &children,
-        component_node_metadatas,
-    );
 
     let size_changed = previous_size != Some(size);
     if size_changed {

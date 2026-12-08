@@ -725,10 +725,14 @@ fn declare_call(
 
 struct ScopeGuard {
     root_order_frame: bool,
+    defused: bool,
 }
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
+        if self.defused {
+            return;
+        }
         let abandoned = with_current_session_state(|session| {
             let mut calls = session.runtime_globals().component_calls.pending.borrow_mut();
             let scope = calls.scopes.pop().expect("balanced build fragments");
@@ -763,9 +767,36 @@ impl Drop for ScopeGuard {
 
 /// Build a fragment and expand all uses registered by that fragment.
 pub fn with_pending_scope<R>(build: impl FnOnce() -> R) -> R {
-    let _guard = begin_pending_scope();
+    let mut guard = begin_pending_scope();
     let result = build();
-    commit_pending();
+    // Fast path for leaf scopes (zero pending child calls): pop scope in a
+    // single TLS + RefCell borrow without touching `commit_pending` or Drop.
+    let done = with_current_session_state(|session| {
+        let mut calls = session.runtime_globals().component_calls.pending.borrow_mut();
+        let is_empty = calls
+            .scopes
+            .last()
+            .is_some_and(|scope| scope.cursor >= calls.queue.len());
+        if !is_empty {
+            return false;
+        }
+        let scope = calls.scopes.pop().expect("balanced build fragments");
+        calls.queue.truncate(scope.start);
+        drop(calls);
+        if guard.root_order_frame {
+            session
+                .execution_context()
+                .borrow_mut()
+                .order_frame_stack
+                .pop();
+        }
+        true
+    });
+    if done {
+        guard.defused = true;
+    } else {
+        commit_pending();
+    }
     result
 }
 
@@ -789,7 +820,10 @@ fn begin_pending_scope() -> ScopeGuard {
         });
         root_order_frame
     });
-    ScopeGuard { root_order_frame }
+    ScopeGuard {
+        root_order_frame,
+        defused: false,
+    }
 }
 
 pub(crate) fn commit_pending() {

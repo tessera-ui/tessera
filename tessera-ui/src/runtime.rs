@@ -2799,7 +2799,6 @@ impl Drop for MeasureScopeGuard<'_> {
         let mut context = session.execution_context().borrow_mut();
         let _ = context.measured_node_instance_key_stack.pop();
         let _ = context.current_component_instance_stack.pop();
-        let _ = context.order_frame_stack.pop();
         let _ = context.instance_logic_id_stack.pop();
         let _ = context.node_context_stack.pop();
         let _ = context.phase_stack.pop();
@@ -2828,9 +2827,7 @@ pub(crate) fn push_measure_scope<'a>(
         let mut context = s.execution_context().borrow_mut();
         context.phase_stack.push(RuntimePhase::Measure);
         context.node_context_stack.push(node_id);
-        next_child_instance_call_index(&mut context);
         context.instance_logic_id_stack.push(instance_logic_id);
-        context.order_frame_stack.push(OrderFrame::default());
         context
             .current_component_instance_stack
             .push(replay_boundary_instance_key);

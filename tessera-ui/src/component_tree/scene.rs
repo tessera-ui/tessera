@@ -884,58 +884,89 @@ impl FrameScene {
                     }
                 }
 
-                // Recompute aggregate bounds, partial_redraw, has_output, subtree_all_visible
-                // from own draw + direct children.
-                let (
-                    new_bounds,
-                    new_partial_redraw,
-                    new_has_output,
-                    new_all_visible,
-                ) = {
-                    let branch = scene.branches.get(node_id).expect("branch present");
+                // Recompute aggregate bounds, partial_redraw, has_output, subtree_all_visible.
+                // Leaf branches finish in-place without extra DenseNodeMap lookups.
+                let is_leaf = scene
+                    .branches
+                    .get(node_id)
+                    .is_some_and(|b| b.children.is_empty());
+                if is_leaf {
+                    let branch = scene.branches.get_mut(node_id).expect("branch present");
                     if branch.culled {
-                        (None, true, false, false)
+                        branch.bounds = None;
+                        branch.base_bounds = None;
+                        branch.partial_redraw = true;
+                        branch.has_output = false;
+                        branch.subtree_all_visible = false;
                     } else {
                         let visible_draw = branch.draw.as_ref().filter(|d| d.visible);
-                        let mut bounds = visible_draw.and_then(|d| d.bounds);
-                        let mut partial_redraw =
-                            visible_draw.is_none_or(|d| d.partial_redraw);
-                        let mut has_output = visible_draw.is_some();
-                        let mut all_visible = branch.clip.is_none()
+                        let bounds = visible_draw.and_then(|d| d.bounds);
+                        let has_output = visible_draw.is_some();
+                        branch.bounds = if has_output { bounds } else { None };
+                        branch.base_bounds = branch.bounds;
+                        branch.partial_redraw = visible_draw.is_none_or(|d| d.partial_redraw);
+                        branch.has_output = has_output;
+                        branch.subtree_all_visible = branch.clip.is_none()
                             && branch.draw.as_ref().is_none_or(|d| d.visible);
-                        for &cid in &branch.children {
-                            if let Some(cb) = scene.branches.get(cid) {
-                                all_visible &= cb.subtree_all_visible;
-                                if !cb.culled && cb.has_output {
-                                    has_output = true;
-                                    partial_redraw &= cb.partial_redraw;
-                                    if let Some(cb_bounds) = cb.bounds {
-                                        bounds = Some(bounds.map_or(cb_bounds, |b: PxRect| {
-                                            b.union(&cb_bounds)
-                                        }));
+                    }
+                    any_changed = true;
+                    if affects_pixels
+                        && let Some(bounds) = branch.bounds
+                    {
+                        damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                    }
+                } else {
+                    let (
+                        new_bounds,
+                        new_partial_redraw,
+                        new_has_output,
+                        new_all_visible,
+                    ) = {
+                        let branch = scene.branches.get(node_id).expect("branch present");
+                        if branch.culled {
+                            (None, true, false, false)
+                        } else {
+                            let visible_draw = branch.draw.as_ref().filter(|d| d.visible);
+                            let mut bounds = visible_draw.and_then(|d| d.bounds);
+                            let mut partial_redraw =
+                                visible_draw.is_none_or(|d| d.partial_redraw);
+                            let mut has_output = visible_draw.is_some();
+                            let mut all_visible = branch.clip.is_none()
+                                && branch.draw.as_ref().is_none_or(|d| d.visible);
+                            for &cid in &branch.children {
+                                if let Some(cb) = scene.branches.get(cid) {
+                                    all_visible &= cb.subtree_all_visible;
+                                    if !cb.culled && cb.has_output {
+                                        has_output = true;
+                                        partial_redraw &= cb.partial_redraw;
+                                        if let Some(cb_bounds) = cb.bounds {
+                                            bounds = Some(bounds.map_or(cb_bounds, |b: PxRect| {
+                                                b.union(&cb_bounds)
+                                            }));
+                                        }
                                     }
                                 }
                             }
+                            if !has_output {
+                                (None, true, false, all_visible)
+                            } else {
+                                (bounds, partial_redraw, true, all_visible)
+                            }
                         }
-                        if !has_output {
-                            (None, true, false, all_visible)
-                        } else {
-                            (bounds, partial_redraw, true, all_visible)
-                        }
-                    }
-                };
+                    };
 
-                let branch = scene.branches.get_mut(node_id).expect("branch present");
-                branch.bounds = new_bounds;
-                branch.base_bounds = new_bounds;
-                branch.partial_redraw = new_partial_redraw;
-                branch.has_output = new_has_output;
-                branch.subtree_all_visible = new_all_visible;
-                any_changed = true;
-                if affects_pixels
-                    && let Some(bounds) = branch.bounds
-                {
-                    damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                    let branch = scene.branches.get_mut(node_id).expect("branch present");
+                    branch.bounds = new_bounds;
+                    branch.base_bounds = new_bounds;
+                    branch.partial_redraw = new_partial_redraw;
+                    branch.has_output = new_has_output;
+                    branch.subtree_all_visible = new_all_visible;
+                    any_changed = true;
+                    if affects_pixels
+                        && let Some(bounds) = branch.bounds
+                    {
+                        damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                    }
                 }
             }
 
