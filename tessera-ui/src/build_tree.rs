@@ -1,3 +1,19 @@
+thread_local! {
+    static BUILD_SCRATCH: std::cell::RefCell<(
+        HashSet<u64>,
+        HashSet<u64>,
+        HashSet<u64>,
+        HashSet<u64>,
+        HashSet<u64>,
+    )> = std::cell::RefCell::new(Default::default());
+}
+
+pub(crate) fn clear_build_scratch() {
+    let _ = BUILD_SCRATCH.try_with(|cell| {
+        *cell.borrow_mut() = Default::default();
+    });
+}
+
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use rustc_hash::FxHashSet as HashSet;
@@ -336,18 +352,29 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         begin_recompose_slot_epoch();
         begin_recompose_context_slot_epoch();
         let _phase_guard = crate::runtime::push_phase(crate::runtime::RuntimePhase::Build);
-        // Replay touches at least every dirty call; size the frame sets once.
+
+        let (
+            mut stale_instance_keys,
+            mut stale_instance_logic_ids,
+            mut recomposed_instance_logic_ids,
+            mut deferred_backwards_instance_keys,
+            mut executed_instance_keys,
+        ) = BUILD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        stale_instance_keys.clear();
+        stale_instance_logic_ids.clear();
+        recomposed_instance_logic_ids.clear();
+        deferred_backwards_instance_keys.clear();
+        executed_instance_keys.clear();
         let capacity = dirty_instance_keys.len().saturating_mul(4);
-        let mut stale_instance_keys = HashSet::default();
-        let mut stale_instance_logic_ids = HashSet::default();
-        let mut recomposed_instance_logic_ids =
-            HashSet::with_capacity_and_hasher(capacity, Default::default());
+        if recomposed_instance_logic_ids.capacity() < capacity {
+            recomposed_instance_logic_ids.reserve(capacity);
+        }
+        if executed_instance_keys.capacity() < capacity {
+            executed_instance_keys.reserve(capacity);
+        }
         let mut pending_dirty_instance_keys = Arc::clone(&dirty_instance_keys);
         #[cfg(feature = "debug-dirty-overlay")]
         let mut replay_roots_for_debug = Vec::new();
-        let mut deferred_backwards_instance_keys = HashSet::default();
-        let mut executed_instance_keys =
-            HashSet::with_capacity_and_hasher(capacity, Default::default());
         let mut replace_result =
             TesseraRuntime::with_mut(|runtime| runtime.component_tree.take_replay_replace_result());
         #[cfg(feature = "profiling")]
@@ -385,7 +412,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             with_build_dirty_instance_keys(live_dirty_instance_keys, || {
                 let globals = replay_session.runtime_globals();
                 {
-                    let batches = globals.with_runtime(|runtime| {
+                    let batches = globals.with_runtime_mut(|runtime| {
                         runtime.component_tree.group_replay_roots(dirty_roots)
                     });
                     for batch in batches {
@@ -507,19 +534,23 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                 !stale_instance_keys.contains(instance_key)
                     && !executed_instance_keys.contains(instance_key)
             };
-            if Arc::ptr_eq(&pending_dirty_instance_keys, &dirty_instance_keys)
-                && pending_dirty_instance_keys
-                    .iter()
-                    .chain(&round_invalidations.dirty_instance_keys)
-                    .all(|key| !still_pending(key))
-            {
-                break;
-            }
-            let pending = Arc::make_mut(&mut pending_dirty_instance_keys);
-            pending.extend(round_invalidations.dirty_instance_keys);
-            pending.retain(still_pending);
-            if pending.is_empty() {
-                break;
+            let prev_all_done = pending_dirty_instance_keys
+                .iter()
+                .all(|key| !still_pending(key));
+            if prev_all_done {
+                let mut next = round_invalidations.dirty_instance_keys;
+                next.retain(still_pending);
+                if next.is_empty() {
+                    break;
+                }
+                pending_dirty_instance_keys = Arc::new(next);
+            } else {
+                let pending = Arc::make_mut(&mut pending_dirty_instance_keys);
+                pending.extend(round_invalidations.dirty_instance_keys);
+                pending.retain(still_pending);
+                if pending.is_empty() {
+                    break;
+                }
             }
             plan = plan_dirty_replay(&pending_dirty_instance_keys);
         }
@@ -548,6 +579,24 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         crate::context::recycle_recomposed_context_slots_for_instance_logic_ids(
             &recomposed_instance_logic_ids,
         );
+        stale_instance_keys.clear();
+        stale_instance_logic_ids.clear();
+        recomposed_instance_logic_ids.clear();
+        deferred_backwards_instance_keys.clear();
+        executed_instance_keys.clear();
+        if executed_instance_keys.capacity() <= 16_384
+            && recomposed_instance_logic_ids.capacity() <= 16_384
+        {
+            BUILD_SCRATCH.with(|cell| {
+                *cell.borrow_mut() = (
+                    stale_instance_keys,
+                    stale_instance_logic_ids,
+                    recomposed_instance_logic_ids,
+                    deferred_backwards_instance_keys,
+                    executed_instance_keys,
+                );
+            });
+        }
         let build_tree_cost = tree_timer.elapsed();
         debug!("Dirty subtree replay finished in {build_tree_cost:?}");
         #[cfg(feature = "profiling")]

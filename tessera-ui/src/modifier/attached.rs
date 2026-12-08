@@ -254,17 +254,24 @@ impl AttachedModifierChain {
     }
 
     #[inline]
+    pub(crate) fn needs_tracking(
+        modifier: &Modifier,
+        draw: &crate::layout::DrawModifierHandle,
+    ) -> bool {
+        modifier
+            .element
+            .kinds()
+            .intersects(super::ActionKinds::NODE_LIFECYCLE)
+            || draw.has_node()
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn needs_update(
         &self,
         modifier: &Modifier,
         draw: &crate::layout::DrawModifierHandle,
     ) -> bool {
-        !self.order.is_empty()
-            || modifier
-                .element
-                .kinds()
-                .intersects(super::ActionKinds::NODE_LIFECYCLE)
-            || draw.has_node()
+        !self.order.is_empty() || Self::needs_tracking(modifier, draw)
     }
 
     pub(crate) fn update(

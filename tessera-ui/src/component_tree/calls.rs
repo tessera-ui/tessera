@@ -92,6 +92,8 @@ pub(super) struct CallTable {
     pub(super) removed_logic_ids: rustc_hash::FxHashSet<u64>,
     retired: Vec<ReplayNodeSnapshot>,
     recycled_children: Vec<CallIds>,
+    scratch_host_entries: HashMap<NodeId, (usize, NodeId, (u64, CallId))>,
+    scratch_by_node: HashMap<NodeId, (u64, CallId)>,
 }
 
 impl CallTable {
@@ -329,7 +331,7 @@ impl ComponentTree {
     }
 
     pub(crate) fn group_replay_roots(
-        &self,
+        &mut self,
         roots: Vec<(u64, CallId)>,
     ) -> Vec<SmallVec<[(u64, CallId); 2]>> {
         if roots.is_empty() {
@@ -372,9 +374,11 @@ impl ComponentTree {
             return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
         }
         let mut batches = Vec::with_capacity(roots.len());
-        let mut host_entries: HashMap<NodeId, (usize, NodeId, (u64, CallId))> = HashMap::default();
+        let mut host_entries = std::mem::take(&mut self.calls.scratch_host_entries);
+        host_entries.clear();
         let mut multi_hosts: SmallVec<[NodeId; 4]> = SmallVec::new();
-        let mut by_node = HashMap::default();
+        let mut by_node = std::mem::take(&mut self.calls.scratch_by_node);
+        by_node.clear();
         for root @ (_, id) in roots {
             let mut output = CallOutput::new();
             self.calls.output(id, &mut output);
@@ -402,7 +406,7 @@ impl ComponentTree {
                 }
             }
         }
-        for (_, (count, _, root)) in host_entries {
+        for (_, (count, _, root)) in host_entries.drain() {
             if count == 1 {
                 batches.push(SmallVec::from_elem(root, 1));
             }
@@ -421,6 +425,12 @@ impl ComponentTree {
             }
         }
         debug_assert!(by_node.is_empty());
+        if host_entries.capacity() <= 1024 {
+            self.calls.scratch_host_entries = host_entries;
+        }
+        if by_node.capacity() <= 1024 {
+            self.calls.scratch_by_node = by_node;
+        }
         batches
     }
 
@@ -458,6 +468,21 @@ impl ComponentTree {
         let record = &mut self.calls.records[id];
         record.snapshot_epoch = self.calls.epoch;
         self.calls.retired.extend(record.snapshot.replace(snapshot));
+    }
+
+    pub(crate) fn try_replace_call_snapshot(
+        &mut self,
+        id: CallId,
+        replace: impl FnOnce(&mut ReplayNodeSnapshot) -> bool,
+    ) -> bool {
+        let record = &mut self.calls.records[id];
+        if let Some(snapshot) = &mut record.snapshot
+            && replace(snapshot)
+        {
+            record.snapshot_epoch = self.calls.epoch;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn refresh_call_snapshot(

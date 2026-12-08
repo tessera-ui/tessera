@@ -112,7 +112,7 @@ impl ComponentSnapshot {
                         name: node.fn_name,
                         coordinates,
                         semantics: data.and_then(|data| {
-                            data.accessibility
+                            data.accessibility()
                                 .as_ref()
                                 .map(|semantics| semantics.snapshot())
                         }),

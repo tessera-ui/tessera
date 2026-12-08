@@ -53,7 +53,9 @@ enum SceneChildren {
     Empty,
     One(Arc<SceneRope>),
     Two([Arc<SceneRope>; 2]),
-    Many(Arc<[Arc<SceneRope>]>),
+    Three([Arc<SceneRope>; 3]),
+    Four([Arc<SceneRope>; 4]),
+    Many(Arc<Vec<Arc<SceneRope>>>),
 }
 
 impl SceneChildren {
@@ -62,7 +64,9 @@ impl SceneChildren {
             Self::Empty => &[],
             Self::One(child) => std::slice::from_ref(child),
             Self::Two(children) => children.as_slice(),
-            Self::Many(children) => children,
+            Self::Three(children) => children.as_slice(),
+            Self::Four(children) => children.as_slice(),
+            Self::Many(children) => children.as_slice(),
         }
     }
 
@@ -76,6 +80,12 @@ impl SceneChildren {
             (Self::One(a), Self::One(b)) => Arc::ptr_eq(a, b),
             (Self::Two([a0, a1]), Self::Two([b0, b1])) => {
                 Arc::ptr_eq(a0, b0) && Arc::ptr_eq(a1, b1)
+            }
+            (Self::Three(a), Self::Three(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y))
+            }
+            (Self::Four(a), Self::Four(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y))
             }
             (Self::Many(a), Self::Many(b)) => Arc::ptr_eq(a, b),
             _ => false,
@@ -95,6 +105,14 @@ enum BranchChildren {
         ids: [NodeId; 2],
         outputs: [Option<Arc<SceneRope>>; 2],
     },
+    Three {
+        ids: [NodeId; 3],
+        outputs: [Option<Arc<SceneRope>>; 3],
+    },
+    Four {
+        ids: [NodeId; 4],
+        outputs: [Option<Arc<SceneRope>>; 4],
+    },
     Many(Box<WideBranchChildren>),
 }
 
@@ -103,7 +121,7 @@ struct WideBranchChildren {
     indices: HashMap<NodeId, usize>,
     outputs: Vec<Option<Arc<SceneRope>>>,
     present_count: usize,
-    snapshot: Option<Arc<[Arc<SceneRope>]>>,
+    snapshot: Option<Arc<Vec<Arc<SceneRope>>>>,
 }
 
 impl BranchChildren {
@@ -130,6 +148,20 @@ impl BranchChildren {
             };
             return;
         };
+        let Some(fourth) = ids.next() else {
+            *self = Self::Three {
+                ids: [first, second, third],
+                outputs: [output(first), output(second), output(third)],
+            };
+            return;
+        };
+        let Some(fifth) = ids.next() else {
+            *self = Self::Four {
+                ids: [first, second, third, fourth],
+                outputs: [output(first), output(second), output(third), output(fourth)],
+            };
+            return;
+        };
         let mut many = match std::mem::take(self) {
             Self::Many(mut many) => {
                 many.indices.clear();
@@ -140,7 +172,7 @@ impl BranchChildren {
             }
             _ => Box::<WideBranchChildren>::default(),
         };
-        for (index, id) in [first, second, third].into_iter().chain(ids).enumerate() {
+        for (index, id) in [first, second, third, fourth, fifth].into_iter().chain(ids).enumerate() {
             many.indices.insert(id, index);
             let rope = output(id);
             if rope.is_some() {
@@ -173,6 +205,22 @@ impl BranchChildren {
                     outputs[1] = output.cloned();
                 }
             }
+            Self::Three { ids, outputs } => {
+                for (cid, slot) in ids.iter().zip(outputs.iter_mut()) {
+                    if *cid == id {
+                        *slot = output.cloned();
+                        break;
+                    }
+                }
+            }
+            Self::Four { ids, outputs } => {
+                for (cid, slot) in ids.iter().zip(outputs.iter_mut()) {
+                    if *cid == id {
+                        *slot = output.cloned();
+                        break;
+                    }
+                }
+            }
             Self::Many(many) => {
                 let Some(&index) = many.indices.get(&id) else {
                     return;
@@ -201,7 +249,24 @@ impl BranchChildren {
         }
     }
 
-    fn snapshot(&mut self) -> SceneChildren {
+    fn snapshot_inline(outputs: &[Option<Arc<SceneRope>>]) -> SceneChildren {
+        let mut present = outputs.iter().flatten();
+        let Some(a) = present.next() else {
+            return SceneChildren::Empty;
+        };
+        let Some(b) = present.next() else {
+            return SceneChildren::One(Arc::clone(a));
+        };
+        let Some(c) = present.next() else {
+            return SceneChildren::Two([Arc::clone(a), Arc::clone(b)]);
+        };
+        let Some(d) = present.next() else {
+            return SceneChildren::Three([Arc::clone(a), Arc::clone(b), Arc::clone(c)]);
+        };
+        SceneChildren::Four([Arc::clone(a), Arc::clone(b), Arc::clone(c), Arc::clone(d)])
+    }
+
+    fn snapshot(&mut self, vec_pool: &mut Vec<Arc<Vec<Arc<SceneRope>>>>) -> SceneChildren {
         match self {
             Self::Empty | Self::One { output: None, .. } => SceneChildren::Empty,
             Self::One {
@@ -214,6 +279,8 @@ impl BranchChildren {
                     SceneChildren::Two([Arc::clone(first), Arc::clone(second)])
                 }
             },
+            Self::Three { outputs, .. } => Self::snapshot_inline(outputs),
+            Self::Four { outputs, .. } => Self::snapshot_inline(outputs),
             Self::Many(many) => match many.present_count {
                 0 => SceneChildren::Empty,
                 1 => SceneChildren::One(Arc::clone(
@@ -233,16 +300,29 @@ impl BranchChildren {
                     if let Some(cached) = &many.snapshot {
                         return SceneChildren::Many(Arc::clone(cached));
                     }
-                    let slice: Arc<[Arc<SceneRope>]> = if many.present_count == many.outputs.len() {
-                        many.outputs
-                            .iter()
-                            .map(|slot| Arc::clone(slot.as_ref().expect("all outputs present")))
-                            .collect()
-                    } else {
-                        let mut vec = Vec::with_capacity(many.present_count);
-                        vec.extend(many.outputs.iter().flatten().cloned());
-                        Arc::from(vec)
+                    let mut slice = loop {
+                        if let Some(mut pooled) = vec_pool.pop() {
+                            if Arc::get_mut(&mut pooled).is_some() {
+                                break pooled;
+                            }
+                        } else {
+                            break Arc::new(Vec::with_capacity(many.present_count));
+                        }
                     };
+                    let vec = Arc::get_mut(&mut slice).expect("unique pooled children vec");
+                    vec.clear();
+                    if vec.capacity() < many.present_count {
+                        vec.reserve(many.present_count - vec.len());
+                    }
+                    if many.present_count == many.outputs.len() {
+                        vec.extend(
+                            many.outputs
+                                .iter()
+                                .map(|slot| Arc::clone(slot.as_ref().expect("all outputs present"))),
+                        );
+                    } else {
+                        vec.extend(many.outputs.iter().flatten().cloned());
+                    }
                     many.snapshot = Some(Arc::clone(&slice));
                     SceneChildren::Many(slice)
                 }
@@ -271,17 +351,142 @@ impl SceneBranch {
     }
 }
 
+const CHANGE_OWN: u8 = 1 << 0;
+const CHANGE_STRUCTURE: u8 = 1 << 1;
+const CHANGE_VISITED: u8 = 1 << 2;
+const CHANGE_DIRTY: u8 = 1 << 3;
+const CHANGE_AFFECTS_PIXELS: u8 = CHANGE_OWN | CHANGE_STRUCTURE;
+
 #[derive(Default)]
-struct BranchChange {
-    own: bool,
-    structure: bool,
-    visited: bool,
-    dirty: bool,
+struct DenseBranchChanges {
+    slots: Vec<u8>,
+    touched: Vec<NodeId>,
 }
 
-impl BranchChange {
-    fn affects_pixels(&self) -> bool {
-        self.own || self.structure
+impl DenseBranchChanges {
+    #[inline]
+    fn clear(&mut self) {
+        for id in self.touched.drain(..) {
+            let idx = usize::from(id) - 1;
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> u8 {
+        self.slots.get(usize::from(id) - 1).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, id: NodeId) -> &mut u8 {
+        let idx = usize::from(id) - 1;
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, 0);
+        }
+        let slot = &mut self.slots[idx];
+        if *slot == 0 {
+            self.touched.push(id);
+        }
+        slot
+    }
+
+    #[inline]
+    fn set(&mut self, id: NodeId, flag: u8) -> u8 {
+        let slot = self.slot_mut(id);
+        let prev = *slot;
+        *slot = prev | flag;
+        prev
+    }
+
+    fn trim(&mut self, max_capacity: usize) {
+        if self.slots.capacity() > max_capacity {
+            self.slots = Vec::new();
+        }
+        if self.touched.capacity() > max_capacity {
+            self.touched = Vec::new();
+        }
+    }
+}
+
+const MAX_POOLED_SCENE_ROPES: usize = 2048;
+const MAX_POOLED_CHILDREN_VECS: usize = 64;
+
+fn acquire_rope(
+    pool: &mut Vec<Arc<SceneRope>>,
+    bounds: Option<PxRect>,
+    partial_redraw: bool,
+    draw: Option<SceneDraw>,
+    clip: Option<Arc<SceneClip>>,
+    children: SceneChildren,
+) -> Arc<SceneRope> {
+    while let Some(mut rope) = pool.pop() {
+        if let Some(inner) = Arc::get_mut(&mut rope) {
+            inner.bounds = bounds;
+            inner.partial_redraw = partial_redraw;
+            inner.draw = draw;
+            inner.clip = clip;
+            inner.children = children;
+            return rope;
+        }
+    }
+    Arc::new(SceneRope {
+        draw,
+        clip,
+        children,
+        bounds,
+        partial_redraw,
+    })
+}
+
+fn recycle_rope_tree(
+    pool: &mut Vec<Arc<SceneRope>>,
+    vec_pool: &mut Vec<Arc<Vec<Arc<SceneRope>>>>,
+    root: Arc<SceneRope>,
+) {
+    if Arc::strong_count(&root) != 1 || pool.len() >= MAX_POOLED_SCENE_ROPES {
+        return;
+    }
+    let mut stack = smallvec::SmallVec::<[Arc<SceneRope>; 16]>::new();
+    stack.push(root);
+    while let Some(mut rope) = stack.pop() {
+        let Some(inner) = Arc::get_mut(&mut rope) else {
+            continue;
+        };
+        inner.draw = None;
+        inner.clip = None;
+        let children = std::mem::replace(&mut inner.children, SceneChildren::Empty);
+        match children {
+            SceneChildren::Empty => {}
+            SceneChildren::One(c) => stack.push(c),
+            SceneChildren::Two([a, b]) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            SceneChildren::Three([a, b, c]) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            SceneChildren::Four([a, b, c, d]) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+                stack.push(d);
+            }
+            SceneChildren::Many(mut vec_arc) => {
+                if let Some(children) = Arc::get_mut(&mut vec_arc) {
+                    stack.extend(children.drain(..));
+                    if children.capacity() <= 512 && vec_pool.len() < MAX_POOLED_CHILDREN_VECS {
+                        vec_pool.push(vec_arc);
+                    }
+                }
+            }
+        }
+        if pool.len() < MAX_POOLED_SCENE_ROPES {
+            pool.push(rope);
+        }
     }
 }
 
@@ -290,9 +495,11 @@ pub(super) struct FrameScene {
     branches: DenseNodeMap<SceneBranch>,
     geometry_consumers: HashSet<NodeId>,
     structure_changed: HashSet<NodeId>,
-    scratch_changes: HashMap<NodeId, BranchChange>,
+    scratch_changes: DenseBranchChanges,
     scratch_candidates: Vec<NodeId>,
     scratch_ordered: Vec<(NodeId, Option<NodeId>)>,
+    rope_pool: Vec<Arc<SceneRope>>,
+    children_vec_pool: Vec<Arc<Vec<Arc<SceneRope>>>>,
     root: Option<Arc<SceneRope>>,
     graph: Option<RenderGraph>,
     viewport: Option<PxSize>,
@@ -347,10 +554,11 @@ impl FrameScene {
         if self.popups.is_empty() {
             return main;
         }
-        let layers: Arc<[Arc<SceneRope>]> = main
+        let layers: Vec<Arc<SceneRope>> = main
             .into_iter()
             .chain(self.popups.iter().filter_map(|&popup| self.output(popup)))
             .collect();
+        let layers = Arc::new(layers);
         let children = match layers.len() {
             0 => return None,
             1 => return Some(Arc::clone(&layers[0])),
@@ -406,11 +614,6 @@ impl FrameScene {
                 .then(Instant::now);
         let mut changes = std::mem::take(&mut self.scratch_changes);
         changes.clear();
-        changes.reserve(
-            self.structure_changed
-                .len()
-                .max(metadata.paint_changed.len()),
-        );
         let mut damage = None;
         for node_id in removed {
             let Some(branch) = self.branches.get(*node_id) else {
@@ -421,10 +624,10 @@ impl FrameScene {
             }
             let mut parent = branch.parent;
             if let Some(parent) = parent {
-                changes.entry(parent).or_default().structure = true;
+                changes.set(parent, CHANGE_STRUCTURE);
             }
             while let Some(id) = parent {
-                if std::mem::replace(&mut changes.entry(id).or_default().dirty, true) {
+                if (changes.set(id, CHANGE_DIRTY) & CHANGE_DIRTY) != 0 {
                     break;
                 }
                 parent = self.branches.get(id).and_then(|branch| branch.parent);
@@ -438,7 +641,7 @@ impl FrameScene {
         record_frame_stage(&mut stage_timer, "scene_removals");
         for &id in &metadata.paint_changed {
             if is_scene_node(root, tree, id) {
-                changes.entry(id).or_default().own = true;
+                changes.set(id, CHANGE_OWN);
             }
         }
         let viewport_rect = PxRect::enclosing(PxPosition::ZERO, viewport);
@@ -447,9 +650,13 @@ impl FrameScene {
             .intersection(&metadata.geometry_changed)
         {
             let Some(branch) = self.branches.get(node_id) else {
-                changes.entry(node_id).or_default().own = true;
+                changes.set(node_id, CHANGE_OWN);
                 continue;
             };
+            if !branch.culled && branch.draw.as_ref().is_some_and(|draw| draw.visible) {
+                changes.set(node_id, CHANGE_OWN);
+                continue;
+            }
             let node_metadata = metadata.get(&node_id);
             if branch.culled
                 && fully_clipped(tree[node_id].get().role, node_metadata, viewport_rect)
@@ -478,39 +685,37 @@ impl FrameScene {
             {
                 continue;
             }
-            changes.entry(node_id).or_default().own = true;
+            changes.set(node_id, CHANGE_OWN);
         }
         if self.viewport != Some(viewport) {
             for (id, branch) in self.branches.iter() {
                 if branch.culled || branch.draw.is_some() {
-                    changes.entry(id).or_default().own = true;
+                    changes.set(id, CHANGE_OWN);
                 }
             }
         }
         for id in self.structure_changed.drain() {
-            changes.entry(id).or_default().structure = true;
+            changes.set(id, CHANGE_STRUCTURE);
         }
         for &node_id in changed {
             if !is_scene_node(root, tree, node_id) {
                 continue;
             }
-            let change = changes.entry(node_id).or_default();
-            change.own = true;
+            changes.set(node_id, CHANGE_OWN);
             // Existing branches receive child changes through the layout journal.
             if self.branches.get(node_id).is_none() {
-                change.structure = true;
+                changes.set(node_id, CHANGE_STRUCTURE);
                 if let Some(parent) = geometry_parent(tree, node_id) {
-                    changes.entry(parent).or_default().structure = true;
+                    changes.set(parent, CHANGE_STRUCTURE);
                 }
             }
         }
         record_frame_stage(&mut stage_timer, "scene_candidates");
         let mut candidates = std::mem::take(&mut self.scratch_candidates);
-        candidates.extend(
-            changes.iter().filter_map(|(&id, change)| {
-                (change.dirty || change.affects_pixels()).then_some(id)
-            }),
-        );
+        candidates.extend(changes.touched.iter().copied().filter(|&id| {
+            let flags = changes.get(id);
+            (flags & (CHANGE_DIRTY | CHANGE_AFFECTS_PIXELS)) != 0
+        }));
         let mut ordered = std::mem::take(&mut self.scratch_ordered);
         ordered.reserve(candidates.len());
         for node_id in candidates.drain(..) {
@@ -520,24 +725,26 @@ impl FrameScene {
             let start = ordered.len();
             let mut ancestor = Some(node_id);
             while let Some(id) = ancestor {
-                let change = changes.entry(id).or_default();
-                if std::mem::replace(&mut change.visited, true) {
+                let prev = changes.set(id, CHANGE_VISITED);
+                if (prev & CHANGE_VISITED) != 0 {
                     break;
                 }
                 let existing_branch = self.branches.get(id);
-                change.dirty = change.dirty
-                    || change.affects_pixels()
+                let is_dirty = (prev & (CHANGE_DIRTY | CHANGE_AFFECTS_PIXELS)) != 0
                     || existing_branch
                         .and_then(SceneBranch::transparent_child)
                         .is_none();
-                ancestor = if !change.structure
+                if is_dirty {
+                    changes.set(id, CHANGE_DIRTY);
+                }
+                ancestor = if (prev & CHANGE_STRUCTURE) == 0
                     && let Some(branch) = existing_branch
                 {
                     branch.parent
                 } else {
                     geometry_parent(tree, id)
                 };
-                if change.dirty {
+                if is_dirty {
                     ordered.push((id, ancestor));
                 }
             }
@@ -545,151 +752,190 @@ impl FrameScene {
             ordered[start..].reverse();
         }
         record_frame_stage(&mut stage_timer, "scene_ancestry");
-        tracing::debug!(
-            target: "tessera_ui::frame_cost",
-            structural_nodes = changes.values().filter(|change| change.structure).count(),
-            geometry_changes = metadata.geometry_changed.len(),
-            own_changes = changes.values().filter(|change| change.own).count(),
-            updated_branches = ordered.len(),
-            "scene_update_work"
-        );
+        if tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: "tessera_ui::frame_cost",
+                structural_nodes = changes
+                    .touched
+                    .iter()
+                    .filter(|&&id| (changes.get(id) & CHANGE_STRUCTURE) != 0)
+                    .count(),
+                geometry_changes = metadata.geometry_changed.len(),
+                own_changes = changes
+                    .touched
+                    .iter()
+                    .filter(|&&id| (changes.get(id) & CHANGE_OWN) != 0)
+                    .count(),
+                updated_branches = ordered.len(),
+                "scene_update_work"
+            );
+        }
         let updated = ordered.len() as u64;
         for (node_id, parent) in ordered.drain(..).rev() {
-            let change = &changes[&node_id];
+            let change_flags = changes.get(node_id);
+            let has_structure = (change_flags & CHANGE_STRUCTURE) != 0;
+            let has_own = (change_flags & CHANGE_OWN) != 0;
+            let affects_pixels = (change_flags & CHANGE_AFFECTS_PIXELS) != 0;
             let node = &tree[node_id];
-            let mut branch = self
-                .branches
-                .get_mut(node_id)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let affects_pixels = change.affects_pixels();
-            if affects_pixels
-                && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
-            {
-                damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
-            }
-            branch.parent = parent;
-            if change.structure {
+            if has_structure {
+                let mut branch = self
+                    .branches
+                    .get_mut(node_id)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
                 branch.children.rebuild(
                     direct_layout_children(node_id, tree).iter().copied(),
                     |child| {
-                        if let Some(branch) = self.branches.get_mut(child) {
-                            branch.parent = Some(node_id);
+                        if let Some(child_branch) = self.branches.get_mut(child) {
+                            child_branch.parent = Some(node_id);
                         }
                         self.output(child)
                     },
                 );
+                self.branches.insert(node_id, branch);
+            } else if self.branches.get(node_id).is_none() {
+                self.branches.insert(node_id, SceneBranch::default());
             }
-            let was_transparent = branch.transparent_child().is_some();
-            let was_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
-            if change.own {
-                let fragment_changed = (!changed.is_empty() && changed.contains(&node_id))
-                    || (!metadata.paint_changed.is_empty()
-                        && metadata.paint_changed.contains(&node_id));
+            let (was_transparent, is_transparent, single_child) = {
+                let branch = self.branches.get_mut(node_id).expect("branch inserted");
+                if affects_pixels
+                    && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
+                {
+                    damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                }
+                branch.parent = parent;
+                let was_transparent = branch.transparent_child().is_some();
+                let was_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
                 let node_metadata = metadata.get(&node_id);
-                let prepared = node_metadata.and_then(|metadata| metadata.prepared_layout);
-                branch.draw = prepared.and_then(|prepared| {
-                    let metadata = node_metadata?;
-                    (!metadata.fragment.ops().is_empty()).then(|| {
-                        let fragment = branch
-                            .draw
-                            .as_ref()
-                            .filter(|_| !fragment_changed)
-                            .map(|draw| draw.fragment.clone())
-                            .unwrap_or_else(|| metadata.fragment.clone());
+                if has_own {
+                    let fragment_changed = (!changed.is_empty() && changed.contains(&node_id))
+                        || (!metadata.paint_changed.is_empty()
+                            && metadata.paint_changed.contains(&node_id));
+                    let prepared = node_metadata.and_then(|metadata| metadata.prepared_layout);
+                    if let Some(prepared) = prepared
+                        && let Some(node_meta) = node_metadata
+                        && !node_meta.fragment.ops().is_empty()
+                    {
                         let geometry = DrawGeometry::new(prepared.size, prepared.local_to_window);
                         let window_bounds = geometry.window_bounds().outward();
                         let visible = geometry.local_size.width.0 > 0
                             && geometry.local_size.height.0 > 0
                             && !window_bounds.is_orthogonal(&viewport_rect);
-                        let bounds = if visible {
-                            fragment_bounds_with_window_bounds(
-                                &fragment,
-                                geometry,
-                                window_bounds,
-                                viewport_rect,
-                            )
+                        if !fragment_changed
+                            && let Some(existing_draw) = branch.draw.as_mut()
+                        {
+                            let bounds = if visible {
+                                fragment_bounds_with_window_bounds(
+                                    &existing_draw.fragment,
+                                    geometry,
+                                    window_bounds,
+                                    viewport_rect,
+                                )
+                            } else {
+                                None
+                            };
+                            if existing_draw.opacity != prepared.cumulative_opacity {
+                                existing_draw.opacity = prepared.cumulative_opacity;
+                                existing_draw.partial_redraw = prepared.cumulative_opacity == 1.0
+                                    && existing_draw.fragment.supports_partial_redraw();
+                            }
+                            existing_draw.geometry = geometry;
+                            existing_draw.visible = visible;
+                            existing_draw.bounds = bounds;
                         } else {
-                            None
-                        };
-                        SceneDraw {
-                            partial_redraw: prepared.cumulative_opacity == 1.0
-                                && fragment.supports_partial_redraw(),
-                            bounds,
-                            fragment,
-                            geometry,
-                            opacity: prepared.cumulative_opacity,
-                            visible,
+                            let fragment = node_meta.fragment.clone();
+                            let bounds = if visible {
+                                fragment_bounds_with_window_bounds(
+                                    &fragment,
+                                    geometry,
+                                    window_bounds,
+                                    viewport_rect,
+                                )
+                            } else {
+                                None
+                            };
+                            branch.draw = Some(SceneDraw {
+                                partial_redraw: prepared.cumulative_opacity == 1.0
+                                    && fragment.supports_partial_redraw(),
+                                bounds,
+                                fragment,
+                                geometry,
+                                opacity: prepared.cumulative_opacity,
+                                visible,
+                            });
                         }
-                    })
-                });
-                let clip = prepared
-                    .filter(|prepared| prepared.clips_children)
-                    .map(|prepared| {
-                        node_metadata
-                            .and_then(|metadata| metadata.prepared_clip_region())
-                            .copied()
-                            .map_or_else(
-                                || {
-                                    SceneClip::Rect(
-                                        prepared
-                                            .child_clip_bounds
-                                            .map(crate::FloatRect::outward)
-                                            .unwrap_or(PxRect::ZERO),
-                                    )
-                                },
-                                SceneClip::Shape,
-                            )
-                    });
-                if branch.clip.as_deref() != clip.as_ref() {
-                    branch.clip = clip.map(Arc::new);
+                    } else {
+                        branch.draw = None;
+                    }
+                    let clip = prepared
+                        .filter(|prepared| prepared.clips_children)
+                        .map(|prepared| {
+                            node_metadata
+                                .and_then(|metadata| metadata.prepared_clip_region())
+                                .copied()
+                                .map_or_else(
+                                    || {
+                                        SceneClip::Rect(
+                                            prepared
+                                                .child_clip_bounds
+                                                .map(crate::FloatRect::outward)
+                                                .unwrap_or(PxRect::ZERO),
+                                        )
+                                    },
+                                    SceneClip::Shape,
+                                )
+                        });
+                    if branch.clip.as_deref() != clip.as_ref() {
+                        branch.clip = clip.map(Arc::new);
+                    }
                 }
-            }
-            branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
-            let is_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
-            if is_consumer != was_consumer {
-                if is_consumer {
-                    self.geometry_consumers.insert(node_id);
-                } else {
-                    self.geometry_consumers.remove(&node_id);
+                branch.culled = fully_clipped(node.get().role, node_metadata, viewport_rect);
+                let is_consumer = branch.draw.is_some() || branch.clip.is_some() || branch.culled;
+                if is_consumer != was_consumer {
+                    if is_consumer {
+                        self.geometry_consumers.insert(node_id);
+                    } else {
+                        self.geometry_consumers.remove(&node_id);
+                    }
                 }
-            }
-            let is_transparent = branch.transparent_child().is_some();
+                let is_transparent = branch.transparent_child().is_some();
+                (was_transparent, is_transparent, branch.children.single())
+            };
             if was_transparent != is_transparent
-                && let Some(child) = branch.children.single()
+                && let Some(child) = single_child
             {
-                // Flattened wrappers can bypass child-output maintenance while
-                // descendants change visibility. Materializing the wrapper must
-                // use the current child output rather than that stale cache.
-                branch
-                    .children
-                    .update_output(child, self.output(child).as_ref());
-            }
-            let children = branch.children.snapshot();
-            branch.output = if branch.culled
-                || (branch.draw.as_ref().is_none_or(|draw| !draw.visible)
-                    && matches!(children, SceneChildren::Empty))
-            {
-                None
-            } else if branch.draw.is_none()
-                && branch.clip.is_none()
-                && let SceneChildren::One(rope) = children
-            {
-                Some(rope)
-            } else if let Some(previous) = &branch.output
-                && previous.clip == branch.clip
-                && match (&previous.draw, &branch.draw) {
-                    (Some(previous), Some(next)) => previous.same_as(next),
-                    (None, None) => true,
-                    _ => false,
+                let child_out = self.output(child);
+                if let Some(branch) = self.branches.get_mut(node_id) {
+                    branch.children.update_output(child, child_out.as_ref());
                 }
-                && previous.children.ptr_eq(&children)
-            {
-                Some(Arc::clone(previous))
-            } else {
-                let visible_draw = branch.draw.as_ref().filter(|draw| draw.visible);
-                let (bounds, partial_redraw) =
-                    if matches!(children, SceneChildren::Empty) {
+            }
+            let (branch_output_for_parent, branch_parent) = {
+                let branch = self.branches.get_mut(node_id).expect("branch present");
+                let children = branch.children.snapshot(&mut self.children_vec_pool);
+                let previous_branch_output = branch.output.take();
+                let next_branch_output = if branch.culled
+                    || (branch.draw.as_ref().is_none_or(|draw| !draw.visible)
+                        && matches!(children, SceneChildren::Empty))
+                {
+                    None
+                } else if branch.draw.is_none()
+                    && branch.clip.is_none()
+                    && let SceneChildren::One(rope) = children
+                {
+                    Some(rope)
+                } else if let Some(previous) = &previous_branch_output
+                    && previous.clip == branch.clip
+                    && match (&previous.draw, &branch.draw) {
+                        (Some(previous), Some(next)) => previous.same_as(next),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && previous.children.ptr_eq(&children)
+                {
+                    Some(Arc::clone(previous))
+                } else {
+                    let visible_draw = branch.draw.as_ref().filter(|draw| draw.visible);
+                    let (bounds, partial_redraw) = if matches!(children, SceneChildren::Empty) {
                         (
                             visible_draw.and_then(|draw| draw.bounds),
                             visible_draw.is_none_or(|draw| draw.partial_redraw),
@@ -712,23 +958,30 @@ impl FrameScene {
                             },
                         )
                     };
-                Some(Arc::new(SceneRope {
-                    bounds,
-                    partial_redraw,
-                    draw: branch.draw.clone(),
-                    clip: branch.clip.clone(),
-                    children,
-                }))
+                    Some(acquire_rope(
+                        &mut self.rope_pool,
+                        bounds,
+                        partial_redraw,
+                        branch.draw.clone(),
+                        branch.clip.clone(),
+                        children,
+                    ))
+                };
+                branch.output = next_branch_output;
+                if let Some(prev_out) = previous_branch_output {
+                    recycle_rope_tree(&mut self.rope_pool, &mut self.children_vec_pool, prev_out);
+                }
+                if affects_pixels
+                    && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
+                {
+                    damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                }
+                (branch.output.clone(), branch.parent)
             };
-            if affects_pixels
-                && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
-            {
-                damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
-            }
             let mut child = node_id;
-            let mut parent = branch.parent;
+            let mut parent = branch_parent;
             while let Some(id) = parent {
-                if changes.get(&id).is_none_or(|change| !change.dirty) {
+                if (changes.get(id) & CHANGE_DIRTY) == 0 {
                     child = id;
                     parent = self
                         .branches
@@ -737,12 +990,13 @@ impl FrameScene {
                         .unwrap_or_else(|| geometry_parent(tree, id));
                     continue;
                 }
-                if let Some(parent) = self.branches.get_mut(id) {
-                    parent.children.update_output(child, branch.output.as_ref());
+                if let Some(parent_branch) = self.branches.get_mut(id) {
+                    parent_branch
+                        .children
+                        .update_output(child, branch_output_for_parent.as_ref());
                 }
                 break;
             }
-            self.branches.insert(node_id, branch);
         }
         if !removed.is_empty() {
             self.branches.trim_spare_capacity();
@@ -759,17 +1013,13 @@ impl FrameScene {
             || self.graph.is_none()
             || std::mem::take(&mut self.popups_restacked);
         if !same || full {
-            let local_damage = damage.is_some_and(|rect| {
-                i64::from(rect.width.0) * i64::from(rect.height.0)
-                    < i64::from(viewport_rect.width.0) * i64::from(viewport_rect.height.0) / 2
-            });
             let flat_capacity = self
                 .graph
                 .as_ref()
                 .and_then(RenderGraph::cached_op_count)
                 .unwrap_or(metadata.paint_changed.len());
             self.graph = Some(match &next_root {
-                Some(root) if !full && local_damage && root.partial_redraw => {
+                Some(root) if root.partial_redraw => {
                     RenderGraph::from_partial_scene(Arc::clone(root), flat_capacity)
                 }
                 root => {
@@ -783,7 +1033,7 @@ impl FrameScene {
             });
         }
         record_frame_stage(&mut stage_timer, "scene_emit");
-        self.root = next_root;
+        let previous_root = std::mem::replace(&mut self.root, next_root);
         self.viewport = Some(viewport);
         let graph = self
             .graph
@@ -794,10 +1044,13 @@ impl FrameScene {
                 (!full).then_some(damage.unwrap_or(PxRect::ZERO)),
                 previous_graph.as_ref(),
             );
-        const MAX_SCRATCH_CAPACITY: usize = 65_536;
-        if changes.capacity() <= MAX_SCRATCH_CAPACITY {
-            self.scratch_changes = changes;
+        drop(previous_graph);
+        if let Some(prev_root) = previous_root {
+            recycle_rope_tree(&mut self.rope_pool, &mut self.children_vec_pool, prev_root);
         }
+        const MAX_SCRATCH_CAPACITY: usize = 65_536;
+        changes.trim(MAX_SCRATCH_CAPACITY);
+        self.scratch_changes = changes;
         if candidates.capacity() <= MAX_SCRATCH_CAPACITY {
             self.scratch_candidates = candidates;
         }

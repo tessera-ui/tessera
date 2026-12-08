@@ -432,6 +432,8 @@ impl<P> std::ops::Deref for ComponentProps<P> {
 
 pub(crate) trait ErasedComponent {
     fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn clone_rc_any(self: Rc<Self>) -> Rc<dyn Any>;
     fn equals(&self, other: &dyn ErasedComponent) -> bool;
     fn run(self: Rc<Self>);
 }
@@ -441,6 +443,14 @@ where
     T: Prop,
 {
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn clone_rc_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
     }
 

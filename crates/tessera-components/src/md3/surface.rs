@@ -1304,42 +1304,31 @@ pub fn surface(
         }
         let provide_elevation = tonal_elevation.0 != 0.0;
         let provide_color = resolved_content_color != inherited_content_color;
-        tessera_ui::layout::layout(SimpleSurfaceLayout {
+        let layout_call = tessera_ui::layout::layout(SimpleSurfaceLayout {
             content_alignment,
             propagate_min_constraints,
         })
-        .modifier(modifier)
-        .child(move || match (provide_elevation, provide_color) {
+        .modifier(modifier);
+        match (provide_elevation, provide_color) {
             (false, false) => {
-                if let Some(child) = child.as_ref() {
-                    child.render();
-                }
+                layout_call.child(child.unwrap_or_else(RenderSlot::empty));
             }
-            (true, false) => provide_context(
-                AbsoluteTonalElevation {
-                    current: absolute_tonal_elevation,
-                },
-                || {
-                    if let Some(child) = child.as_ref() {
-                        child.render();
-                    }
-                },
-            ),
-            (false, true) => provide_context(
-                ContentColor {
-                    current: resolved_content_color,
-                },
-                || {
-                    if let Some(child) = child.as_ref() {
-                        child.render();
-                    }
-                },
-            ),
-            (true, true) => provide_context(
-                AbsoluteTonalElevation {
-                    current: absolute_tonal_elevation,
-                },
-                || {
+            (true, false) => {
+                layout_call.child(move || {
+                    provide_context(
+                        AbsoluteTonalElevation {
+                            current: absolute_tonal_elevation,
+                        },
+                        || {
+                            if let Some(child) = child.as_ref() {
+                                child.render();
+                            }
+                        },
+                    );
+                });
+            }
+            (false, true) => {
+                layout_call.child(move || {
                     provide_context(
                         ContentColor {
                             current: resolved_content_color,
@@ -1350,9 +1339,30 @@ pub fn surface(
                             }
                         },
                     );
-                },
-            ),
-        });
+                });
+            }
+            (true, true) => {
+                layout_call.child(move || {
+                    provide_context(
+                        AbsoluteTonalElevation {
+                            current: absolute_tonal_elevation,
+                        },
+                        || {
+                            provide_context(
+                                ContentColor {
+                                    current: resolved_content_color,
+                                },
+                                || {
+                                    if let Some(child) = child.as_ref() {
+                                        child.render();
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+            }
+        }
         return;
     }
     let scheme = theme.get().color_scheme;

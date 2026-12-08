@@ -78,7 +78,8 @@ pub(crate) struct DrawLayoutBounds {
 pub(crate) enum DrawLayoutLayers {
     #[default]
     Empty,
-    Inline(SmallVec<[Option<DrawLayoutBounds>; 2]>),
+    One(Option<DrawLayoutBounds>),
+    Two([Option<DrawLayoutBounds>; 2]),
     Wide(Arc<[Option<DrawLayoutBounds>]>),
 }
 
@@ -87,27 +88,27 @@ impl DrawLayoutLayers {
     pub(crate) fn as_slice(&self) -> &[Option<DrawLayoutBounds>] {
         match self {
             Self::Empty => &[],
-            Self::Inline(layers) => layers.as_slice(),
+            Self::One(layer) => std::slice::from_ref(layer),
+            Self::Two(layers) => layers.as_slice(),
             Self::Wide(layers) => layers.as_ref(),
         }
     }
 
     #[inline]
     pub(crate) fn from_slice(layers: &[Option<DrawLayoutBounds>], previous: Option<&Self>) -> Self {
-        if layers.is_empty() {
-            return Self::Empty;
+        match layers {
+            [] => Self::Empty,
+            [a] => Self::One(*a),
+            [a, b] => Self::Two([*a, *b]),
+            _ => {
+                if let Some(Self::Wide(prev)) = previous
+                    && prev.as_ref() == layers
+                {
+                    return Self::Wide(Arc::clone(prev));
+                }
+                Self::Wide(Arc::from(layers))
+            }
         }
-        if layers.len() <= 2 {
-            let mut inline = SmallVec::new();
-            inline.extend_from_slice(layers);
-            return Self::Inline(inline);
-        }
-        if let Some(Self::Wide(prev)) = previous
-            && prev.as_ref() == layers
-        {
-            return Self::Wide(Arc::clone(prev));
-        }
-        Self::Wide(Arc::from(layers))
     }
 }
 
@@ -163,6 +164,40 @@ impl LayoutSnapshotMap {
             return;
         }
         self.entries.insert(instance_key, Arc::new(entry));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_in_place(
+        &mut self,
+        instance_key: u64,
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Option<Arc<[(u64, PxPosition)]>>,
+        intrinsic_dependencies: bool,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> Option<bool> {
+        let existing = self.entries.get_mut(&instance_key)?;
+        let slot = Arc::get_mut(existing)?;
+        let updated = slot
+            .children
+            .try_update_in_place(layout_children, tree, measured)?;
+        if !updated {
+            return Some(false);
+        }
+        self.deferred.remove(&instance_key);
+        slot.constraint_key = constraint;
+        slot.consumed_insets = consumed_insets;
+        slot.layout_result.size = size;
+        std::mem::swap(&mut slot.layout_result.placements, placements);
+        std::mem::swap(&mut slot.base_placements, base_placements);
+        slot.intrinsic_dependencies = intrinsic_dependencies;
+        std::mem::swap(&mut slot.draw_layout, draw_layout);
+        Some(true)
     }
 
     pub(crate) fn get_cloned(&self, instance_key: &u64) -> Option<Arc<LayoutSnapshotEntry>> {
@@ -450,6 +485,40 @@ impl LayoutContext<'_> {
         // SAFETY: See `snapshot`.
         unsafe {
             (*self.snapshots).insert(instance_key, entry);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_snapshot_in_place(
+        &self,
+        instance_key: u64,
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Option<Arc<[(u64, PxPosition)]>>,
+        intrinsic_dependencies: bool,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> Option<bool> {
+        // SAFETY: See `snapshot`.
+        unsafe {
+            (*self.snapshots).try_update_in_place(
+                instance_key,
+                constraint,
+                consumed_insets,
+                layout_children,
+                tree,
+                measured,
+                size,
+                placements,
+                base_placements,
+                intrinsic_dependencies,
+                draw_layout,
+            )
         }
     }
 
@@ -1314,7 +1383,7 @@ impl ComponentTree {
         let metadata = self.metadatas.get_mut(&id);
         let had_accessibility = metadata
             .as_ref()
-            .is_some_and(|metadata| metadata.accessibility.is_some());
+            .is_some_and(|metadata| metadata.accessibility().is_some());
         previous.defer_consumer_change =
             candidate.keeps_link && !had_consumers && !had_accessibility;
         if let Some(metadata) = metadata {
@@ -1359,7 +1428,7 @@ impl ComponentTree {
         let mut metadata = self.metadatas.get_mut(&id);
         let has_accessibility = if let Some(metadata) = metadata.as_deref_mut() {
             metadata.finish_accessibility_rebuild();
-            metadata.accessibility.is_some()
+            metadata.accessibility().is_some()
         } else {
             false
         };
@@ -2681,12 +2750,31 @@ impl ComponentTree {
         measure_self_nodes.extend(structural_dirty_nodes);
         let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
         dirty_paths.clear();
+        let can_use_relayout_boundaries = self.popup_layers.ordered.is_empty()
+            && self.popups.is_empty()
+            && self.layout_snapshots.deferred.is_empty()
+            && !measure_self_nodes.is_empty()
+            && self
+                .tree
+                .get(root_node)
+                .and_then(|node| self.layout_snapshots.entries.get(&node.get().instance_key))
+                .is_some_and(|entry| {
+                    entry.constraint_key == screen_constraint
+                        && self
+                            .metadatas
+                            .get(&root_node)
+                            .is_some_and(|m| m.computed_data == Some(entry.layout_result.size))
+                });
+        let mut relayout_roots = SmallVec::<[NodeId; 16]>::new();
         collect_dirty_layout_paths(
+            root_node,
             &self.tree,
             &self.node_ids_by_instance_key,
             &measure_self_nodes,
             &layout_dirty_nodes.placement_self_nodes,
             &mut dirty_paths,
+            can_use_relayout_boundaries.then_some((&self.layout_snapshots, &self.metadatas)),
+            &mut relayout_roots,
         );
         let dirty_expand_ns = dirty_prepare_start.elapsed().as_nanos() as u64;
         record_frame_stage(&mut stage_timer, "layout_dirty_paths");
@@ -2727,53 +2815,103 @@ impl ComponentTree {
         record_frame_stage(&mut stage_timer, "consumer_attachments");
         {
             let consumed_insets = Cell::new(crate::Insets::default());
-            let layout_ctx = LayoutContext::new(
-                &consumed_insets,
-                &mut self.layout_snapshots,
-                &dirty_paths,
-                &mut diagnostics,
-            );
-
-            let measure_timer = Instant::now();
-            debug!("Start measuring the component tree...");
-
-            match measure_node(
-                root_node,
-                &screen_constraint,
-                &self.tree,
-                &mut self.metadatas,
-                Some(&layout_ctx),
-            ) {
-                Ok(_root_computed_data) => {
-                    debug!("Component tree measured in {:?}", measure_timer.elapsed());
-                }
-                Err(e) => {
-                    panic!(
-                        "Root node ({root_node:?}) measurement failed: {e:?}. Aborting draw command computation."
-                    );
+            let mut escalated = SmallVec::<[NodeId; 4]>::new();
+            let used_boundaries = can_use_relayout_boundaries
+                && self.popup_layers.ordered.is_empty()
+                && !relayout_roots.is_empty()
+                && !dirty_paths.contains_key(&root_node);
+            if used_boundaries {
+                let layout_ctx = LayoutContext::new(
+                    &consumed_insets,
+                    &mut self.layout_snapshots,
+                    &dirty_paths,
+                    &mut diagnostics,
+                );
+                for &boundary_id in &relayout_roots {
+                    let key = self.tree[boundary_id].get().instance_key;
+                    let Some((constraint, insets, expected_size)) =
+                        layout_ctx.snapshot(key).map(|entry| {
+                            (
+                                entry.constraint_key,
+                                entry.consumed_insets,
+                                entry.layout_result.size,
+                            )
+                        })
+                    else {
+                        escalated.push(boundary_id);
+                        continue;
+                    };
+                    match layout_ctx.with_consumed_insets(insets, || {
+                        measure_node(
+                            boundary_id,
+                            &constraint,
+                            &self.tree,
+                            &mut self.metadatas,
+                            Some(&layout_ctx),
+                        )
+                    }) {
+                        Ok(size) if size == expected_size => {}
+                        Ok(_) => escalated.push(boundary_id),
+                        Err(e) => {
+                            panic!(
+                                "Relayout boundary ({boundary_id:?}) measurement failed: {e:?}."
+                            );
+                        }
+                    }
                 }
             }
-            let popup_constraint = Constraint::new(
-                AxisConstraint::at_most(screen_size.width),
-                AxisConstraint::at_most(screen_size.height),
-            );
-            for &popup in &self.popup_layers.ordered {
-                consumed_insets.set(crate::Insets::default());
-                if let Err(e) = measure_node(
-                    popup,
-                    &popup_constraint,
+            if !used_boundaries || !escalated.is_empty() {
+                if !escalated.is_empty() {
+                    expand_escalated_boundaries(&self.tree, &escalated, &mut dirty_paths);
+                }
+                let layout_ctx = LayoutContext::new(
+                    &consumed_insets,
+                    &mut self.layout_snapshots,
+                    &dirty_paths,
+                    &mut diagnostics,
+                );
+
+                let measure_timer = Instant::now();
+                debug!("Start measuring the component tree...");
+
+                match measure_node(
+                    root_node,
+                    &screen_constraint,
                     &self.tree,
                     &mut self.metadatas,
                     Some(&layout_ctx),
                 ) {
-                    panic!("Popup node ({popup:?}) measurement failed: {e:?}.");
+                    Ok(_root_computed_data) => {
+                        debug!("Component tree measured in {:?}", measure_timer.elapsed());
+                    }
+                    Err(e) => {
+                        panic!(
+                            "Root node ({root_node:?}) measurement failed: {e:?}. Aborting draw command computation."
+                        );
+                    }
+                }
+                let popup_constraint = Constraint::new(
+                    AxisConstraint::at_most(screen_size.width),
+                    AxisConstraint::at_most(screen_size.height),
+                );
+                for &popup in &self.popup_layers.ordered {
+                    consumed_insets.set(crate::Insets::default());
+                    if let Err(e) = measure_node(
+                        popup,
+                        &popup_constraint,
+                        &self.tree,
+                        &mut self.metadatas,
+                        Some(&layout_ctx),
+                    ) {
+                        panic!("Popup node ({popup:?}) measurement failed: {e:?}.");
+                    }
                 }
             }
         }
 
         record_frame_stage(&mut stage_timer, "measure");
         let dirty_paths_len = dirty_paths.len() as u64;
-        if dirty_paths.capacity() <= 512 {
+        if dirty_paths.capacity() <= 16_384 {
             dirty_paths.clear();
             self.dirty_layout_paths = dirty_paths;
         }
@@ -4231,12 +4369,77 @@ fn component_node_viewport_rect(
     )
 }
 
+fn is_relayout_boundary(
+    node_id: NodeId,
+    instance_key: u64,
+    snapshots: &LayoutSnapshotMap,
+    metadatas: &ComponentNodeMetaDatas,
+) -> bool {
+    let Some(entry) = snapshots.entries.get(&instance_key) else {
+        return false;
+    };
+    if entry.intrinsic_dependencies {
+        return false;
+    }
+    let base = entry.draw_layout.base_constraint;
+    if base.width.max != Some(base.width.min) || base.height.max != Some(base.height.min) {
+        return false;
+    }
+    metadatas.get(&node_id).is_some_and(|m| {
+        m.computed_data == Some(entry.layout_result.size) && m.abs_position.is_some()
+    })
+}
+
+fn expand_escalated_boundaries(
+    tree: &ComponentNodeTree,
+    escalated: &[NodeId],
+    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+) {
+    use std::collections::hash_map::Entry;
+    for &boundary_id in escalated {
+        let mut layout_child = boundary_id;
+        let mut current = tree
+            .get(boundary_id)
+            .and_then(|node| node.parent().filter(|_| node.get().popup.is_none()));
+        while let Some(node_id) = current {
+            let Some(node) = tree.get(node_id) else { break };
+            let data = node.get();
+            current = node.parent().filter(|_| data.popup.is_none());
+            if data.role != NodeRole::Layout && current.is_some() {
+                continue;
+            }
+            let (path, new) = match paths.entry(node_id) {
+                Entry::Occupied(entry) => (entry.into_mut(), false),
+                Entry::Vacant(entry) => (
+                    entry.insert(DirtyLayoutPath {
+                        measure: false,
+                        placement: false,
+                        children: SmallVec::new(),
+                    }),
+                    true,
+                ),
+            };
+            if !path.measure && !path.children.contains(&layout_child) {
+                path.children.push(layout_child);
+            }
+            if !new {
+                break;
+            }
+            layout_child = node_id;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_dirty_layout_paths(
+    root_node: NodeId,
     tree: &ComponentNodeTree,
     node_ids: &HashMap<u64, indextree::NodeId>,
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
     paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
+    relayout_roots: &mut SmallVec<[NodeId; 16]>,
 ) {
     use std::collections::hash_map::Entry;
     for dirty_key in measure_self
@@ -4272,6 +4475,16 @@ fn collect_dirty_layout_paths(
             if !new {
                 break;
             }
+            if layout_child.is_some()
+                && node_id != root_node
+                && !path.measure
+                && !path.placement
+                && let Some((snapshots, metadatas)) = boundary_check
+                && is_relayout_boundary(node_id, data.instance_key, snapshots, metadatas)
+            {
+                relayout_roots.push(node_id);
+                break;
+            }
             layout_child = Some(node_id);
         }
     }
@@ -4285,7 +4498,7 @@ fn record_layout_commands(
     struct DrawModifierChainContent<'a> {
         instance: u64,
         draw_nodes: &'a [(&'a dyn crate::modifier::DrawModifierNode, DrawLayoutBounds)],
-        node_draw: &'a dyn crate::modifier::DrawModifierNode,
+        node_draw: Option<&'a dyn crate::modifier::DrawModifierNode>,
         node_bounds: Option<DrawLayoutBounds>,
         parent_bounds: DrawLayoutBounds,
         pending_start: usize,
@@ -4321,7 +4534,7 @@ fn record_layout_commands(
                 );
                 draw_modifier.draw(&mut draw_ctx, &mut next);
                 input.finish_draw_range(next.pending_start, *bounds);
-            } else if let Some(bounds) = self.node_bounds {
+            } else if let (Some(node_draw), Some(bounds)) = (self.node_draw, self.node_bounds) {
                 input.draw_bounds = bounds;
                 let start = input.recorded_op_count();
                 let mut draw_ctx = DrawModifierContext {
@@ -4330,9 +4543,9 @@ fn record_layout_commands(
                 crate::work::record(
                     self.instance,
                     crate::work::WorkPhase::Paint,
-                    self.node_draw.diagnostic_name(),
+                    node_draw.diagnostic_name(),
                 );
-                self.node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
+                node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
                 input.finish_draw_range(start, bounds);
             }
             input.draw_bounds = self.parent_bounds;
@@ -4350,19 +4563,23 @@ fn record_layout_commands(
         let Some(node) = tree.get(node_id).filter(|node| !node.is_removed()) else {
             continue;
         };
-        let visible = layer_ancestors(tree, node_id).all(|ancestor| {
-            tree[ancestor].get().role != NodeRole::Layout
-                || metadatas.get(&ancestor).is_some_and(|metadata| {
-                    metadata.computed_data.is_some()
-                        && (ancestor == root_node || metadata.rel_position.is_some())
-                })
-        });
+        let visible = metadatas
+            .get(&node_id)
+            .is_some_and(|metadata| metadata.abs_position.is_some())
+            || layer_ancestors(tree, node_id).all(|ancestor| {
+                tree[ancestor].get().role != NodeRole::Layout
+                    || metadatas.get(&ancestor).is_some_and(|metadata| {
+                        metadata.computed_data.is_some()
+                            && (ancestor == root_node || metadata.rel_position.is_some())
+                    })
+            });
         if !visible {
             continue;
         }
-        let _instance = push_current_component_instance_key(node.get().instance_key);
+        let node_ref = node.get();
+        let _instance = push_current_component_instance_key(node_ref.instance_key);
         crate::runtime::clear_phase_state_reads(
-            node.get().instance_key,
+            node_ref.instance_key,
             crate::runtime::ReadPhase::Paint,
         );
         #[cfg(feature = "profiling")]
@@ -4372,26 +4589,24 @@ fn record_layout_commands(
                 ProfilerPhase::Record,
                 Some(node_id),
                 parent_id,
-                Some(node.get().fn_name),
+                Some(node_ref.fn_name),
             ))
         };
         // Recording also runs on layout cache hits, so visual state must be
         // reset independently of measurement invalidation.
-        let previous_visual = metadatas.get(&node_id).map(|metadata| {
-            (
+        let previous_visual = metadatas.get_mut(&node_id).map(|metadata| {
+            let prev = (
                 metadata.clips_children,
                 metadata.clip_region().copied(),
                 metadata.opacity,
-            )
-        });
-        if let Some(metadata) = metadatas.get_mut(&node_id) {
+            );
             metadata.fragment = Default::default();
             metadata.clips_children = false;
             metadata.set_clip_region(None);
             metadata.opacity = 1.0;
-        }
+            prev
+        });
         let mut input = RenderInput::new(node_id, metadatas);
-        let node_ref = node.get();
         let mut bounds = Some(input.draw_bounds);
         let mut layer_index = 0;
         let mut draw_nodes = SmallVec::<[_; 4]>::new();
@@ -4410,15 +4625,31 @@ fn record_layout_commands(
                 _ => {}
             }
         }
-        let mut content = DrawModifierChainContent {
-            instance: node_ref.instance_logic_id,
-            draw_nodes: &draw_nodes,
-            node_draw: node_ref.draw_node.as_ref(),
-            node_bounds: bounds,
-            parent_bounds: input.draw_bounds,
-            pending_start: 0,
-        };
-        content.draw(&mut input);
+        let node_draw = node_ref.draw_node.as_optional_ref();
+        if draw_nodes.len() == 1 && node_draw.is_none() {
+            let (draw_modifier, draw_bounds) = draw_nodes[0];
+            input.draw_bounds = draw_bounds;
+            let mut draw_ctx = DrawModifierContext {
+                render_input: &mut input,
+            };
+            crate::work::record(
+                node_ref.instance_logic_id,
+                crate::work::WorkPhase::Paint,
+                draw_modifier.diagnostic_name(),
+            );
+            draw_modifier.draw(&mut draw_ctx, &mut TerminalDrawContent);
+            input.finish_draw_range(0, draw_bounds);
+        } else if !draw_nodes.is_empty() || node_draw.is_some() {
+            let mut content = DrawModifierChainContent {
+                instance: node_ref.instance_logic_id,
+                draw_nodes: &draw_nodes,
+                node_draw,
+                node_bounds: bounds,
+                parent_bounds: input.draw_bounds,
+                pending_start: 0,
+            };
+            content.draw(&mut input);
+        }
         metadatas.paint_changed.insert(node_id);
         let has_platform_view = metadatas.get(&node_id).is_some_and(|meta| {
             meta.fragment
@@ -4445,7 +4676,7 @@ fn record_layout_commands(
             metadatas.mark_geometry_dirty(node_id);
         }
     }
-    if pending.capacity() <= 512 {
+    if pending.capacity() <= 16_384 {
         metadatas.paint_dirty_nodes = pending;
     }
 }
@@ -4848,14 +5079,17 @@ fn populate_layers(
         for &seed in &dirty {
             let mut id = seed;
             while let Some(parent) = geometry_parent(tree, id) {
-                dirty_children.entry(parent).or_default().push(id);
+                dirty_children
+                    .entry(parent)
+                    .or_insert_with(|| metadatas.take_dirty_children_vec())
+                    .push(id);
                 if dirty.contains(&parent) || !routed.insert(parent) {
                     break;
                 }
                 id = parent;
             }
         }
-        if routed.capacity() <= 512 {
+        if routed.capacity() <= 16_384 {
             routed.clear();
             metadatas.geometry_routed = routed;
         }
@@ -4932,7 +5166,7 @@ fn populate_layers(
                     initialized && !self_dirty,
                 );
                 let publishes_geometry = metadata.observes_geometry
-                    || metadata.accessibility.is_some()
+                    || metadata.accessibility().is_some()
                     || metadata.clips_children
                     || !metadata.fragment.ops().is_empty()
                     || was_hidden != prepared.is_none();
@@ -5084,8 +5318,13 @@ fn populate_layers(
         );
     }
     let updates = visit.updates;
-    if dirty_children.capacity() <= 512 {
-        dirty_children.clear();
+    if dirty_children.capacity() <= 16_384 {
+        for (_, mut list) in dirty_children.drain() {
+            if list.spilled() && list.capacity() <= 512 {
+                list.clear();
+                metadatas.recycle_dirty_children_vec(list);
+            }
+        }
         metadatas.geometry_dirty_children = dirty_children;
     }
     updates

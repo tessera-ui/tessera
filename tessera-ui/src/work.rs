@@ -139,7 +139,7 @@ mod collector {
         let Some(session) = crate::RuntimeSession::current() else {
             return;
         };
-        if frame.executions.capacity() <= 1024 {
+        if frame.executions.capacity() <= 16_384 {
             frame.executions.clear();
             let mut slot = session
                 .runtime_globals()

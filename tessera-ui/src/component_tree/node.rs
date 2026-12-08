@@ -61,7 +61,7 @@ pub(crate) struct ComponentNode {
     pub(crate) interaction: Option<Box<NodeInteraction>>,
     pub(crate) layout_coordinate_space: bool,
     pub(crate) modifier: Modifier,
-    pub(crate) attached_modifiers: crate::modifier::AttachedModifierChain,
+    pub(crate) attached_modifiers: Option<Box<crate::modifier::AttachedModifierChain>>,
     pub(crate) layout_node: Option<Box<dyn crate::layout::LayoutPolicyDyn>>,
     pub(crate) layout_policy_input: LayoutPolicyHandle,
     pub(crate) draw_node: crate::layout::DrawModifierHandle,
@@ -85,7 +85,7 @@ impl ComponentNode {
             interaction: None,
             layout_coordinate_space: false,
             modifier: Modifier::default(),
-            attached_modifiers: crate::modifier::AttachedModifierChain::default(),
+            attached_modifiers: None,
             layout_node: None,
             layout_policy_input: LayoutPolicyHandle::default(),
             draw_node: crate::layout::DrawModifierHandle::default(),
@@ -206,8 +206,12 @@ pub(crate) struct ComponentNodeMetaData {
     pub clips_children: bool,
     pub(crate) has_shape_clipping: bool,
     pub opacity: f32,
-    pub accessibility: Option<StoredSemantics>,
-    pub accessibility_action_handler: Option<AccessibilityActionHandler>,
+    pub(crate) accessibility_data: Option<Box<NodeAccessibility>>,
+}
+
+pub(crate) struct NodeAccessibility {
+    pub semantics: Option<StoredSemantics>,
+    pub action_handler: Option<AccessibilityActionHandler>,
 }
 
 #[derive(Default)]
@@ -242,8 +246,70 @@ impl ComponentNodeMetaData {
             clips_children: false,
             has_shape_clipping: false,
             opacity: 1.0,
-            accessibility: None,
-            accessibility_action_handler: None,
+            accessibility_data: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn accessibility(&self) -> Option<&StoredSemantics> {
+        self.accessibility_data
+            .as_deref()
+            .and_then(|data| data.semantics.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn accessibility_action_handler(&self) -> Option<&AccessibilityActionHandler> {
+        self.accessibility_data
+            .as_deref()
+            .and_then(|data| data.action_handler.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_accessibility_semantics(&mut self, node: Option<AccessibilityNode>) {
+        match node {
+            Some(node) => {
+                let data = self.accessibility_data.get_or_insert_with(|| {
+                    Box::new(NodeAccessibility {
+                        semantics: None,
+                        action_handler: None,
+                    })
+                });
+                StoredSemantics::write(&mut data.semantics, node);
+            }
+            None => {
+                if let Some(data) = self.accessibility_data.as_deref_mut() {
+                    data.semantics = None;
+                    if data.action_handler.is_none() {
+                        self.accessibility_data = None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_accessibility_action_handler(
+        &mut self,
+        handler: Option<AccessibilityActionHandler>,
+    ) {
+        match handler {
+            Some(handler) => {
+                let data = self.accessibility_data.get_or_insert_with(|| {
+                    Box::new(NodeAccessibility {
+                        semantics: None,
+                        action_handler: None,
+                    })
+                });
+                data.action_handler = Some(handler);
+            }
+            None => {
+                if let Some(data) = self.accessibility_data.as_deref_mut() {
+                    data.action_handler = None;
+                    if data.semantics.is_none() {
+                        self.accessibility_data = None;
+                    }
+                }
+            }
         }
     }
 
@@ -252,23 +318,38 @@ impl ComponentNodeMetaData {
         node: Option<AccessibilityNode>,
         handler: Option<AccessibilityActionHandler>,
     ) {
-        if let Some(node) = node {
-            StoredSemantics::write(&mut self.accessibility, node);
+        if node.is_none() && handler.is_none() {
+            self.accessibility_data = None;
         } else {
-            self.accessibility = None;
+            let data = self.accessibility_data.get_or_insert_with(|| {
+                Box::new(NodeAccessibility {
+                    semantics: None,
+                    action_handler: None,
+                })
+            });
+            if let Some(node) = node {
+                StoredSemantics::write(&mut data.semantics, node);
+            } else {
+                data.semantics = None;
+            }
+            data.action_handler = handler;
         }
-        self.accessibility_action_handler = handler;
         self.accessibility_written = true;
     }
 
     pub(super) fn begin_accessibility_rebuild(&mut self) {
         self.accessibility_written = false;
-        self.accessibility_action_handler = None;
+        if let Some(data) = self.accessibility_data.as_deref_mut() {
+            data.action_handler = None;
+            if data.semantics.is_none() {
+                self.accessibility_data = None;
+            }
+        }
     }
 
     pub(super) fn finish_accessibility_rebuild(&mut self) {
         if !self.accessibility_written {
-            self.accessibility = None;
+            self.accessibility_data = None;
         }
     }
 
@@ -427,6 +508,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) geometry_visits: u64,
     pub(super) geometry_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
+    recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
     pub(super) geometry_routed: rustc_hash::FxHashSet<NodeId>,
     pub(super) geometry_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) size_changed: rustc_hash::FxHashSet<NodeId>,
@@ -491,6 +573,18 @@ impl ComponentNodeMetaDatas {
                 .nodes
                 .get(node_id)
                 .is_some_and(|meta| meta.measured_pass_epoch == self.measure_pass_epoch)
+    }
+
+    #[inline]
+    pub(super) fn take_dirty_children_vec(&mut self) -> SmallVec<[NodeId; 8]> {
+        self.recycled_dirty_children_vecs.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    pub(super) fn recycle_dirty_children_vec(&mut self, list: SmallVec<[NodeId; 8]>) {
+        if self.recycled_dirty_children_vecs.len() < 64 {
+            self.recycled_dirty_children_vecs.push(list);
+        }
     }
 
     pub(super) fn mark_measured_this_pass(&mut self, node_id: NodeId) {
@@ -991,6 +1085,50 @@ impl CachedLayoutChildren {
         }
     }
 
+    pub(super) fn try_update_in_place(
+        &mut self,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+    ) -> Option<bool> {
+        let entries: &mut [(u64, ChildMeasure)] = match self {
+            Self::Empty => {
+                return Some(layout_children.is_empty());
+            }
+            Self::Inline(entries) => {
+                if entries.len() != layout_children.len() {
+                    return Some(false);
+                }
+                entries.as_mut_slice()
+            }
+            Self::Wide(list) => {
+                if list.entries.len() != layout_children.len() {
+                    return Some(false);
+                }
+                let Some(list) = Arc::get_mut(list) else {
+                    return Some(false);
+                };
+                &mut list.entries
+            }
+        };
+        for (slot, &child_id) in entries.iter().zip(layout_children.iter()) {
+            let key = tree[child_id].get().instance_key;
+            if slot.0 != key {
+                return Some(false);
+            }
+            let measurement = measured.get(&child_id)?;
+            if !measurement.consistent {
+                return None;
+            }
+        }
+        for (slot, &child_id) in entries.iter_mut().zip(layout_children.iter()) {
+            if let Some(measurement) = measured.get(&child_id) {
+                slot.1 = *measurement;
+            }
+        }
+        Some(true)
+    }
+
     fn index_of(&self, key: u64) -> Option<usize> {
         match self {
             Self::Empty => None,
@@ -1357,9 +1495,46 @@ fn save_measured_snapshot(
         layout_ctx.acknowledge_deferred_invalidation(instance_key);
         return;
     }
-    let collected: Option<SmallVec<[(u64, ChildMeasure); 4]>> = child_measurements.collect();
-    // Release our local Arc reference so `LayoutSnapshots::insert` can overwrite in place.
+    let had_previous = previous.is_some();
+    // Release our local Arc reference so `LayoutSnapshots` can overwrite in place.
     drop(previous);
+    let mut measured = measured;
+    if had_previous {
+        match layout_ctx.try_update_snapshot_in_place(
+            instance_key,
+            *constraint,
+            consumed_insets,
+            layout.children,
+            layout.tree,
+            &measured.measured_children,
+            measured.size,
+            &mut measured.placements,
+            &mut measured.base_placements,
+            measured.intrinsic_dependencies,
+            &mut measured.draw_layout,
+        ) {
+            Some(true) => {
+                layout_ctx.inc_cache_store_count();
+                return;
+            }
+            None => {
+                layout_ctx.remove_snapshot(instance_key);
+                layout_ctx.inc_cache_drop_non_cacheable_count();
+                return;
+            }
+            Some(false) => {}
+        }
+    }
+    let collected: Option<SmallVec<[(u64, ChildMeasure); 4]>> = layout
+        .children
+        .iter()
+        .map(|id| {
+            let measurement = measured.measured_children.get(id)?;
+            measurement
+                .consistent
+                .then(|| (layout.tree[*id].get().instance_key, *measurement))
+        })
+        .collect();
     if let Some(children) = collected {
         layout_ctx.insert_snapshot(
             instance_key,

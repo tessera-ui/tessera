@@ -1253,6 +1253,9 @@ fn mark_layout_state_readers_dirty(keys: &[StateReadDependencyKey]) -> bool {
 
 pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
     with_layout_dirty_tracker_mut(|tracker| {
+        if tracker.state_reads.is_empty() {
+            return;
+        }
         let reader = PhaseReader {
             instance_key,
             phase,
@@ -1263,6 +1266,9 @@ pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
 
 pub(crate) fn clear_measure_and_place_state_reads(instance_key: u64) {
     with_layout_dirty_tracker_mut(|tracker| {
+        if tracker.state_reads.is_empty() {
+            return;
+        }
         tracker.state_reads.remove_reader(&PhaseReader {
             instance_key,
             phase: ReadPhase::Measure,
@@ -2885,15 +2891,19 @@ impl Drop for ComponentNodeScope {
                 return;
             };
             let node = tree.get_mut(id).expect("emitted component node");
-            if node
-                .attached_modifiers
-                .needs_update(&node.modifier, &node.draw_node)
+            if node.attached_modifiers.is_some()
+                || crate::modifier::AttachedModifierChain::needs_tracking(
+                    &node.modifier,
+                    &node.draw_node,
+                )
             {
-                node.attached_modifiers.update(
-                    node.instance_logic_id,
-                    node.modifier.clone(),
-                    node.draw_node.clone(),
-                );
+                node.attached_modifiers
+                    .get_or_insert_with(Box::default)
+                    .update(
+                        node.instance_logic_id,
+                        node.modifier.clone(),
+                        node.draw_node.clone(),
+                    );
             }
             let changes = previous.as_ref().map(|previous| {
                 let node = tree.get(id).expect("emitted component node");
@@ -2936,6 +2946,8 @@ pub fn begin_component_node_ref<P: Prop>(
 trait ScopeProps {
     fn erased(&self) -> &dyn ErasedComponent;
     fn share(&mut self) -> Rc<dyn ErasedComponent>;
+    fn try_swap_into(&mut self, slot: &mut Rc<dyn ErasedComponent>) -> Option<Rc<dyn std::any::Any>>;
+    fn finish_swap(&mut self, shared: Rc<dyn std::any::Any>);
 }
 
 impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
@@ -2947,6 +2959,23 @@ impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
         let shared = self.take().expect("component props").into_shared();
         *self = Some(ComponentProps::Shared(shared.clone()));
         shared
+    }
+
+    fn try_swap_into(&mut self, slot: &mut Rc<dyn ErasedComponent>) -> Option<Rc<dyn std::any::Any>> {
+        let Some(ComponentProps::Owned(new_val)) = self.as_mut() else {
+            return None;
+        };
+        let target = Rc::get_mut(slot)?;
+        let dst = target.as_any_mut().downcast_mut::<P>()?;
+        std::mem::swap(dst, new_val);
+        Some(Rc::clone(slot).clone_rc_any())
+    }
+
+    fn finish_swap(&mut self, shared: Rc<dyn std::any::Any>) {
+        let shared = shared
+            .downcast::<P>()
+            .expect("downcast matches verified concrete type");
+        *self = Some(ComponentProps::Shared(shared));
     }
 }
 
@@ -2992,6 +3021,7 @@ fn begin_erased_component_node(
         let dirty = pending_dirty || dirty_from_frame;
         #[cfg(feature = "profiling")]
         let mut profiling_guard = None;
+        let mut swapped_shared: Option<Rc<dyn std::any::Any>> = None;
         let (host, retained) = globals.with_runtime_mut(|runtime| {
             let tree = &mut runtime.component_tree;
             let (call, update) = tree.locate_call(instance_key, |previous, executed| {
@@ -3028,16 +3058,31 @@ fn begin_erased_component_node(
                     }
                 }),
                 SnapshotUpdate::Replace => {
-                    // Only changed props are moved to the heap.
-                    let replay = props.share();
-                    let snapshot = ReplayNodeSnapshot {
-                        instance_logic_id,
-                        group_path,
-                        instance_key_override,
-                        context: exec_ctx.borrow().context_map.clone(),
-                        replay,
-                    };
-                    tree.store_call_snapshot(id, snapshot);
+                    let replaced_in_place = tree.try_replace_call_snapshot(id, |snapshot| {
+                        let Some(shared) = props.try_swap_into(&mut snapshot.replay) else {
+                            return false;
+                        };
+                        swapped_shared = Some(shared);
+                        snapshot.instance_logic_id = instance_logic_id;
+                        snapshot.group_path = group_path;
+                        snapshot.instance_key_override = instance_key_override;
+                        if snapshot.context.ptr_addr() != context_ptr {
+                            snapshot.context = exec_ctx.borrow().context_map.clone();
+                        }
+                        true
+                    });
+                    if !replaced_in_place {
+                        // Only changed props are moved to the heap.
+                        let replay = props.share();
+                        let snapshot = ReplayNodeSnapshot {
+                            instance_logic_id,
+                            group_path,
+                            instance_key_override,
+                            context: exec_ctx.borrow().context_map.clone(),
+                            replay,
+                        };
+                        tree.store_call_snapshot(id, snapshot);
+                    }
                 }
             }
             if retained {
@@ -3071,6 +3116,9 @@ fn begin_erased_component_node(
             }
             (Some(host), false)
         });
+        if let Some(shared) = swapped_shared {
+            props.finish_swap(shared);
+        }
         if retained {
             #[cfg(feature = "profiling")]
             let context = Some(ComponentBuildContext {
@@ -4120,17 +4168,37 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
     }
 
     let removed = with_slot_table_mut(|table| {
+        if table.slots_by_owner.is_empty() {
+            return Vec::new();
+        }
         let epoch = table.epoch;
         let mut freed = Vec::new();
 
-        for slot in table.slots_for_instances(instance_logic_ids) {
-            let Some(entry) = table.entries.get(slot) else {
-                continue;
-            };
-            if entry.last_alive_epoch == epoch || entry.retained {
-                continue;
+        if table.slots_by_owner.len() < instance_logic_ids.len() {
+            for (owner_id, slots) in &table.slots_by_owner {
+                if !instance_logic_ids.contains(owner_id) {
+                    continue;
+                }
+                for slot in slots.iter() {
+                    let Some(entry) = table.entries.get(slot) else {
+                        continue;
+                    };
+                    if entry.last_alive_epoch == epoch || entry.retained {
+                        continue;
+                    }
+                    freed.push(slot);
+                }
             }
-            freed.push(slot);
+        } else {
+            for slot in table.slots_for_instances(instance_logic_ids) {
+                let Some(entry) = table.entries.get(slot) else {
+                    continue;
+                };
+                if entry.last_alive_epoch == epoch || entry.retained {
+                    continue;
+                }
+                freed.push(slot);
+            }
         }
 
         let mut removed = Vec::with_capacity(freed.len());

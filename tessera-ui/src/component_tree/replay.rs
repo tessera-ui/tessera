@@ -226,7 +226,7 @@ impl ComponentTree {
             semantics: self
                 .metadatas
                 .get(&id)
-                .and_then(|metadata| metadata.accessibility.as_ref())
+                .and_then(|metadata| metadata.accessibility())
                 .map(|semantics| {
                     let (traverses, tooltip) = semantics.descendant_context();
                     (node.instance_key, traverses, tooltip.map(str::to_owned))

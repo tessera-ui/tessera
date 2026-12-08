@@ -22,6 +22,7 @@ use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 
 use self::storage::{Chain as ModifierElement, NodeRef};
+pub(crate) use self::storage::clear_fragment_pool;
 
 pub use self::attached::{ModifierNodeContext, ModifierNodeId};
 

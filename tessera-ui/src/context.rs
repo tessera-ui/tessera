@@ -330,14 +330,27 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
 
     // Recycle untouched context slots for logic ids recomposed in this pass.
     let removed = with_slot_table_mut(|table| {
+        if table.slots_by_owner.is_empty() {
+            return Vec::new();
+        }
         let epoch = table.epoch;
         let mut freed: Vec<(u32, SlotKey)> = Vec::new();
         let mut removed = Vec::new();
-        let slots: Vec<_> = instance_logic_ids
-            .iter()
-            .flat_map(|id| table.slots_by_owner.get(id).into_iter().flatten())
-            .copied()
-            .collect();
+        let slots: Vec<_> = if table.slots_by_owner.len() < instance_logic_ids.len() {
+            table
+                .slots_by_owner
+                .iter()
+                .filter(|(owner_id, _)| instance_logic_ids.contains(*owner_id))
+                .flat_map(|(_, slots)| slots.iter())
+                .copied()
+                .collect()
+        } else {
+            instance_logic_ids
+                .iter()
+                .flat_map(|id| table.slots_by_owner.get(id).into_iter().flatten())
+                .copied()
+                .collect()
+        };
         for slot in slots {
             let entry = &mut table.entries[slot as usize];
             if !instance_logic_ids.contains(&entry.key.instance_logic_id) {

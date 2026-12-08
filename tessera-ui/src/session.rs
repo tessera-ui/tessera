@@ -448,6 +448,10 @@ impl RuntimeSession {
             let _guard = self.enter();
             crate::dispatcher::close();
             crate::runtime::shutdown_runtime();
+            crate::modifier::clear_fragment_pool();
+            crate::render_graph::clear_fragment_ops_pool();
+            crate::layout::clear_measured_map_pool();
+            crate::build_tree::clear_build_scratch();
             loop {
                 let removed = {
                     let mut resources = self.0.resources.borrow_mut();

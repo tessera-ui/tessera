@@ -34,12 +34,61 @@ pub(crate) struct ChildMeasure {
     pub consumed_insets: crate::Insets,
 }
 
+const MAX_POOLED_MEASURED_MAPS: usize = 8;
+
+thread_local! {
+    static MEASURED_MAP_POOL: std::cell::RefCell<Vec<HashMap<crate::NodeId, ChildMeasure>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_measured_map_pool() {
+    let _ = MEASURED_MAP_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+}
+
+fn acquire_measured_map(capacity_hint: usize) -> HashMap<crate::NodeId, ChildMeasure> {
+    if let Some(mut map) = MEASURED_MAP_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        if map.capacity() < capacity_hint {
+            map.reserve(capacity_hint - map.len());
+        }
+        return map;
+    }
+    HashMap::with_capacity_and_hasher(capacity_hint.max(8), Default::default())
+}
+
+fn recycle_measured_map(mut map: HashMap<crate::NodeId, ChildMeasure>) {
+    if map.capacity() <= 1024 {
+        map.clear();
+        let _ = MEASURED_MAP_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_MEASURED_MAPS {
+                pool.push(map);
+            }
+        });
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) enum MeasuredChildren {
     #[default]
     Empty,
     Small(SmallVec<[(crate::NodeId, ChildMeasure); 4]>),
     Map(HashMap<crate::NodeId, ChildMeasure>),
+}
+
+impl Drop for MeasuredChildren {
+    fn drop(&mut self) {
+        if let Self::Map(map) = self {
+            recycle_measured_map(std::mem::take(map));
+        }
+    }
 }
 
 impl MeasuredChildren {
@@ -72,6 +121,15 @@ impl MeasuredChildren {
     }
 
     pub(crate) fn insert(&mut self, id: crate::NodeId, value: ChildMeasure) {
+        self.insert_with_hint(id, value, 8);
+    }
+
+    pub(crate) fn insert_with_hint(
+        &mut self,
+        id: crate::NodeId,
+        value: ChildMeasure,
+        capacity_hint: usize,
+    ) {
         match self {
             Self::Empty => {
                 let mut entries = SmallVec::new();
@@ -86,7 +144,7 @@ impl MeasuredChildren {
                 if entries.len() < 4 {
                     entries.push((id, value));
                 } else {
-                    let mut map = HashMap::with_capacity_and_hasher(8, Default::default());
+                    let mut map = acquire_measured_map(capacity_hint);
                     for (k, v) in entries.drain(..) {
                         map.insert(k, v);
                     }
@@ -100,18 +158,20 @@ impl MeasuredChildren {
         }
     }
 
-    pub(crate) fn extend_from(&mut self, other: Self) {
-        match other {
+    pub(crate) fn extend_from(&mut self, mut other: Self) {
+        match &mut other {
             Self::Empty => {}
             Self::Small(entries) => {
-                for (id, value) in entries {
+                for (id, value) in entries.drain(..) {
                     self.insert(id, value);
                 }
             }
             Self::Map(map) => {
-                for (id, value) in map {
+                let mut taken = std::mem::take(map);
+                for (id, value) in taken.drain() {
                     self.insert(id, value);
                 }
+                recycle_measured_map(taken);
             }
         }
     }
@@ -400,7 +460,8 @@ impl<'a> MeasureScope<'a> {
         let consumed_insets = self
             .layout_ctx
             .map_or_else(Default::default, |context| context.consumed_insets.get());
-        if let Some(probe) = self.probes.get(&node_id)
+        if !self.probes.is_empty()
+            && let Some(probe) = self.probes.get(&node_id)
             && probe.constraint == *constraint
             && probe.consumed_insets == consumed_insets
         {
@@ -408,6 +469,17 @@ impl<'a> MeasureScope<'a> {
             if record {
                 self.record_measure(node_id, *constraint, size);
             }
+            return Ok(MeasuredChild {
+                instance_key,
+                width: size.width,
+                height: size.height,
+            });
+        }
+        if let Some(prev) = self.measured_children.get(&node_id)
+            && prev.constraint == *constraint
+            && prev.consumed_insets == consumed_insets
+        {
+            let size = prev.size;
             return Ok(MeasuredChild {
                 instance_key,
                 width: size.width,
@@ -422,16 +494,20 @@ impl<'a> MeasureScope<'a> {
             self.metadatas,
             self.layout_ctx,
         )?;
-        self.probes.insert(
-            node_id,
-            ChildProbe {
-                consumed_insets,
-                constraint: *constraint,
-                size,
-            },
-        );
         if record {
+            if !self.probes.is_empty() {
+                self.probes.remove(&node_id);
+            }
             self.record_measure(node_id, *constraint, size);
+        } else {
+            self.probes.insert(
+                node_id,
+                ChildProbe {
+                    consumed_insets,
+                    constraint: *constraint,
+                    size,
+                },
+            );
         }
         Ok(MeasuredChild {
             instance_key,
@@ -459,7 +535,7 @@ impl<'a> MeasureScope<'a> {
             entry.consistent = consistent;
             entry.consumed_insets = consumed_insets;
         } else {
-            self.measured_children.insert(
+            self.measured_children.insert_with_hint(
                 node_id,
                 ChildMeasure {
                     consumed_insets,
@@ -467,6 +543,7 @@ impl<'a> MeasureScope<'a> {
                     size,
                     consistent: true,
                 },
+                self.children_ids.len(),
             );
         }
     }
@@ -1082,6 +1159,11 @@ impl DrawModifierHandle {
 
     pub(crate) fn has_node(&self) -> bool {
         self.node.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn as_optional_ref(&self) -> Option<&dyn DrawModifierNode> {
+        self.node.as_ref().map(|node| node.node())
     }
 
     pub(crate) fn concrete_type_id(&self) -> std::any::TypeId {
