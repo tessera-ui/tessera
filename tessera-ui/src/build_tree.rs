@@ -469,16 +469,16 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 replay_snapshot.instance_key_override,
                                 {
                                     let ptr = replay_snapshot.context.ptr_addr();
-                                    if let Some((cached_ptr, cached_map)) = &last_normalized_context
-                                        && *cached_ptr == ptr
-                                    {
-                                        cached_map.clone()
-                                    } else {
+                                    let needs_update = !matches!(
+                                        &last_normalized_context,
+                                        Some((cached_ptr, _)) if *cached_ptr == ptr
+                                    );
+                                    if needs_update {
                                         let normalized =
                                             normalize_context_snapshot(&replay_snapshot.context);
-                                        last_normalized_context = Some((ptr, normalized.clone()));
-                                        normalized
+                                        last_normalized_context = Some((ptr, normalized));
                                     }
+                                    &last_normalized_context.as_ref().unwrap().1
                                 },
                                 || replay_snapshot.replay.run(),
                             );

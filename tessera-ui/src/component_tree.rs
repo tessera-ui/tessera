@@ -247,6 +247,7 @@ pub(crate) fn flush_pending_globally_positioned_callbacks() {
 pub(crate) struct LayoutContext<'a> {
     pub consumed_insets: &'a Cell<crate::Insets>,
     pub state_reader_instance_key: Option<u64>,
+    pub session: Option<&'a crate::RuntimeSession>,
     snapshots: *mut LayoutSnapshotMap,
     dirty_paths: Option<&'a HashMap<NodeId, DirtyLayoutPath>>,
     diagnostics: *mut LayoutDiagnosticsCollector,
@@ -406,6 +407,7 @@ impl LayoutContext<'_> {
 
     fn new<'a>(
         consumed_insets: &'a Cell<crate::Insets>,
+        session: Option<&'a crate::RuntimeSession>,
         snapshots: &'a mut LayoutSnapshotMap,
         dirty_paths: &'a HashMap<NodeId, DirtyLayoutPath>,
         diagnostics: &'a mut LayoutDiagnosticsCollector,
@@ -413,6 +415,7 @@ impl LayoutContext<'_> {
         LayoutContext {
             consumed_insets,
             state_reader_instance_key: None,
+            session,
             snapshots,
             dirty_paths: Some(dirty_paths),
             diagnostics,
@@ -429,11 +432,19 @@ impl LayoutContext<'_> {
         LayoutContext {
             consumed_insets,
             state_reader_instance_key: crate::runtime::current_measured_node_instance_key(),
+            session: parent.and_then(|parent| parent.session),
             snapshots,
             dirty_paths: None,
             diagnostics: parent.map_or(diagnostics, |parent| parent.diagnostics),
             intrinsic: true,
         }
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_ref(&self, instance_key: u64) -> Option<&LayoutSnapshotEntry> {
+        // SAFETY: Layout snapshots are owned by the single-threaded compute
+        // pass; caller must not mutate `self.snapshots` while holding this ref.
+        unsafe { (*self.snapshots).entries.get(&instance_key).map(Arc::as_ref) }
     }
 
     #[inline]
@@ -2814,6 +2825,7 @@ impl ComponentTree {
 
         record_frame_stage(&mut stage_timer, "consumer_attachments");
         {
+            let active_session = crate::RuntimeSession::current();
             let consumed_insets = Cell::new(crate::Insets::default());
             let mut escalated = SmallVec::<[NodeId; 4]>::new();
             let used_boundaries = can_use_relayout_boundaries
@@ -2823,6 +2835,7 @@ impl ComponentTree {
             if used_boundaries {
                 let layout_ctx = LayoutContext::new(
                     &consumed_insets,
+                    active_session.as_ref(),
                     &mut self.layout_snapshots,
                     &dirty_paths,
                     &mut diagnostics,
@@ -2866,6 +2879,7 @@ impl ComponentTree {
                 }
                 let layout_ctx = LayoutContext::new(
                     &consumed_insets,
+                    active_session.as_ref(),
                     &mut self.layout_snapshots,
                     &dirty_paths,
                     &mut diagnostics,
@@ -4558,6 +4572,7 @@ fn record_layout_commands(
         metadatas.paint_dirty_nodes = pending;
         return;
     }
+    let active_session = crate::RuntimeSession::current();
     let _phase = push_phase(RuntimePhase::Paint);
     for node_id in pending.drain() {
         let Some(node) = tree.get(node_id).filter(|node| !node.is_removed()) else {
@@ -4577,11 +4592,47 @@ fn record_layout_commands(
             continue;
         }
         let node_ref = node.get();
-        let _instance = push_current_component_instance_key(node_ref.instance_key);
-        crate::runtime::clear_phase_state_reads(
-            node_ref.instance_key,
-            crate::runtime::ReadPhase::Paint,
-        );
+        struct PaintInstanceGuard<'a> {
+            session: Option<&'a crate::RuntimeSession>,
+            _fallback: Option<crate::runtime::CurrentComponentInstanceGuard>,
+        }
+        impl Drop for PaintInstanceGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(session) = self.session {
+                    session
+                        .execution_context()
+                        .borrow_mut()
+                        .current_component_instance_stack
+                        .pop();
+                }
+            }
+        }
+        let _instance = if let Some(session) = active_session.as_ref() {
+            session
+                .execution_context()
+                .borrow_mut()
+                .current_component_instance_stack
+                .push(node_ref.instance_key);
+            crate::runtime::clear_phase_state_reads_in(
+                session,
+                node_ref.instance_key,
+                crate::runtime::ReadPhase::Paint,
+            );
+            PaintInstanceGuard {
+                session: Some(session),
+                _fallback: None,
+            }
+        } else {
+            let guard = push_current_component_instance_key(node_ref.instance_key);
+            crate::runtime::clear_phase_state_reads(
+                node_ref.instance_key,
+                crate::runtime::ReadPhase::Paint,
+            );
+            PaintInstanceGuard {
+                session: None,
+                _fallback: Some(guard),
+            }
+        };
         #[cfg(feature = "profiling")]
         let _record_profiler_guard = {
             let parent_id = node.parent();
@@ -4632,11 +4683,20 @@ fn record_layout_commands(
             let mut draw_ctx = DrawModifierContext {
                 render_input: &mut input,
             };
-            crate::work::record(
-                node_ref.instance_logic_id,
-                crate::work::WorkPhase::Paint,
-                draw_modifier.diagnostic_name(),
-            );
+            if let Some(session) = active_session.as_ref() {
+                crate::work::record_in(
+                    session,
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    draw_modifier.diagnostic_name(),
+                );
+            } else {
+                crate::work::record(
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    draw_modifier.diagnostic_name(),
+                );
+            }
             draw_modifier.draw(&mut draw_ctx, &mut TerminalDrawContent);
             input.finish_draw_range(0, draw_bounds);
         } else if !draw_nodes.is_empty() || node_draw.is_some() {

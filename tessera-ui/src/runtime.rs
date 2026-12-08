@@ -1041,7 +1041,7 @@ pub(crate) fn with_replay_scope<R>(
         instance_logic_id,
         group_path,
         instance_key_override,
-        context_map,
+        &context_map,
         f,
     )
 }
@@ -1051,7 +1051,7 @@ pub(crate) fn with_replay_scope_in_session<R>(
     instance_logic_id: u64,
     group_path: GroupPath,
     instance_key_override: Option<u64>,
-    context_map: ContextMap,
+    context_map: &ContextMap,
     f: impl FnOnce() -> R,
 ) -> R {
     struct ReplayScopeGuard<'a> {
@@ -1076,10 +1076,10 @@ pub(crate) fn with_replay_scope_in_session<R>(
 
     let _guard = {
         let mut context = session.execution_context().borrow_mut();
-        let previous_map = if context.context_map.ptr_eq(&context_map) {
+        let previous_map = if context.context_map.ptr_eq(context_map) {
             None
         } else {
-            Some(std::mem::replace(&mut context.context_map, context_map))
+            Some(std::mem::replace(&mut context.context_map, context_map.clone()))
         };
         ReplayScopeGuard {
             session,
@@ -1251,6 +1251,22 @@ fn mark_layout_state_readers_dirty(keys: &[StateReadDependencyKey]) -> bool {
     })
 }
 
+#[inline]
+pub(crate) fn clear_phase_state_reads_in(
+    session: &crate::RuntimeSession,
+    instance_key: u64,
+    phase: ReadPhase,
+) {
+    let mut tracker = session.runtime_globals().layout_dirty_tracker.borrow_mut();
+    if tracker.state_reads.is_empty() {
+        return;
+    }
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase,
+    });
+}
+
 pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
     with_layout_dirty_tracker_mut(|tracker| {
         if tracker.state_reads.is_empty() {
@@ -1261,6 +1277,25 @@ pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
             phase,
         };
         tracker.state_reads.remove_reader(&reader);
+    });
+}
+
+#[inline]
+pub(crate) fn clear_measure_and_place_state_reads_in(
+    session: &crate::RuntimeSession,
+    instance_key: u64,
+) {
+    let mut tracker = session.runtime_globals().layout_dirty_tracker.borrow_mut();
+    if tracker.state_reads.is_empty() {
+        return;
+    }
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase: ReadPhase::Measure,
+    });
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase: ReadPhase::Place,
     });
 }
 
@@ -2741,18 +2776,27 @@ pub fn push_current_node(
     })
 }
 
-pub(crate) struct MeasureScopeGuard {
-    session: crate::RuntimeSession,
+pub(crate) enum MeasureScopeSession<'a> {
+    Borrowed(&'a crate::RuntimeSession),
+    Owned(crate::RuntimeSession),
+}
+
+pub(crate) struct MeasureScopeGuard<'a> {
+    session: MeasureScopeSession<'a>,
     popped: bool,
 }
 
-impl Drop for MeasureScopeGuard {
+impl Drop for MeasureScopeGuard<'_> {
     fn drop(&mut self) {
         if self.popped {
             return;
         }
         self.popped = true;
-        let mut context = self.session.execution_context().borrow_mut();
+        let session = match &self.session {
+            MeasureScopeSession::Borrowed(s) => *s,
+            MeasureScopeSession::Owned(s) => s,
+        };
+        let mut context = session.execution_context().borrow_mut();
         let _ = context.measured_node_instance_key_stack.pop();
         let _ = context.current_component_instance_stack.pop();
         let _ = context.order_frame_stack.pop();
@@ -2762,15 +2806,26 @@ impl Drop for MeasureScopeGuard {
     }
 }
 
-pub(crate) fn push_measure_scope(
+#[inline]
+pub(crate) fn push_measure_scope<'a>(
+    session: Option<&'a crate::RuntimeSession>,
     node_id: NodeId,
     instance_logic_id: u64,
     replay_boundary_instance_key: u64,
     state_reader_instance_key: u64,
-) -> MeasureScopeGuard {
-    let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+) -> MeasureScopeGuard<'a> {
+    let session_holder = match session {
+        Some(s) => MeasureScopeSession::Borrowed(s),
+        None => MeasureScopeSession::Owned(
+            crate::RuntimeSession::current().expect("a runtime session must be active"),
+        ),
+    };
     {
-        let mut context = session.execution_context().borrow_mut();
+        let s = match &session_holder {
+            MeasureScopeSession::Borrowed(s) => *s,
+            MeasureScopeSession::Owned(s) => s,
+        };
+        let mut context = s.execution_context().borrow_mut();
         context.phase_stack.push(RuntimePhase::Measure);
         context.node_context_stack.push(node_id);
         next_child_instance_call_index(&mut context);
@@ -2784,7 +2839,7 @@ pub(crate) fn push_measure_scope(
             .push(state_reader_instance_key);
     }
     MeasureScopeGuard {
-        session,
+        session: session_holder,
         popped: false,
     }
 }

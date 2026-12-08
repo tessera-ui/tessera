@@ -109,10 +109,6 @@ enum BranchChildren {
         ids: [NodeId; 3],
         outputs: [Option<Arc<SceneRope>>; 3],
     },
-    Four {
-        ids: [NodeId; 4],
-        outputs: [Option<Arc<SceneRope>>; 4],
-    },
     Many(Box<WideBranchChildren>),
 }
 
@@ -155,13 +151,6 @@ impl BranchChildren {
             };
             return;
         };
-        let Some(fifth) = ids.next() else {
-            *self = Self::Four {
-                ids: [first, second, third, fourth],
-                outputs: [output(first), output(second), output(third), output(fourth)],
-            };
-            return;
-        };
         let mut many = match std::mem::take(self) {
             Self::Many(mut many) => {
                 many.indices.clear();
@@ -172,7 +161,7 @@ impl BranchChildren {
             }
             _ => Box::<WideBranchChildren>::default(),
         };
-        for (index, id) in [first, second, third, fourth, fifth].into_iter().chain(ids).enumerate() {
+        for (index, id) in [first, second, third, fourth].into_iter().chain(ids).enumerate() {
             many.indices.insert(id, index);
             let rope = output(id);
             if rope.is_some() {
@@ -206,14 +195,6 @@ impl BranchChildren {
                 }
             }
             Self::Three { ids, outputs } => {
-                for (cid, slot) in ids.iter().zip(outputs.iter_mut()) {
-                    if *cid == id {
-                        *slot = output.cloned();
-                        break;
-                    }
-                }
-            }
-            Self::Four { ids, outputs } => {
                 for (cid, slot) in ids.iter().zip(outputs.iter_mut()) {
                     if *cid == id {
                         *slot = output.cloned();
@@ -280,7 +261,6 @@ impl BranchChildren {
                 }
             },
             Self::Three { outputs, .. } => Self::snapshot_inline(outputs),
-            Self::Four { outputs, .. } => Self::snapshot_inline(outputs),
             Self::Many(many) => match many.present_count {
                 0 => SceneChildren::Empty,
                 1 => SceneChildren::One(Arc::clone(

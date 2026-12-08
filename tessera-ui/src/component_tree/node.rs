@@ -1583,26 +1583,28 @@ pub(crate) fn measure_node(
     }
     let timer = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
     let layout_node = node_data.layout_policy();
-    let mut snapshot = layout_ctx.and_then(|context| context.snapshot(node_data.instance_key));
     if let Some(layout_ctx) = layout_ctx {
         layout_ctx.inc_measure_node_calls();
-        if let Some(entry) = snapshot.as_deref()
-            && !layout_ctx.intrinsic
+        if !layout_ctx.intrinsic
+            && component_node_metadatas.was_measured_this_pass(node_id)
+            && let Some(entry) = layout_ctx.snapshot_ref(node_data.instance_key)
             && entry.constraint_key == *parent_constraint
             && entry.consumed_insets == layout_ctx.consumed_insets.get()
-            && component_node_metadatas.was_measured_this_pass(node_id)
         {
+            let size = entry.layout_result.size;
             component_node_metadatas
                 .entry_or_default(node_id)
                 .layout_cache_hit = true;
             layout_ctx.inc_cache_hit_direct();
-            return Ok(entry.layout_result.size);
+            return Ok(size);
         }
     }
+    let mut snapshot = layout_ctx.and_then(|context| context.snapshot(node_data.instance_key));
 
     let mut children_cache = None;
     let prepare_measurement = || {
         let guard = crate::runtime::push_measure_scope(
+            layout_ctx.and_then(|context| context.session),
             node_id,
             node_data.instance_logic_id,
             nearest_replay_boundary_instance_key(node_id, tree),
@@ -1860,7 +1862,11 @@ pub(crate) fn measure_node(
     let children = children_cache.unwrap_or_else(|| direct_layout_children(node_id, tree));
     let (_, layout_modifiers) = measurement.get_or_insert_with(prepare_measurement);
     if !layout_ctx.is_some_and(|context| context.intrinsic) {
-        crate::runtime::clear_measure_and_place_state_reads(node_data.instance_key);
+        if let Some(session) = layout_ctx.and_then(|context| context.session) {
+            crate::runtime::clear_measure_and_place_state_reads_in(session, node_data.instance_key);
+        } else {
+            crate::runtime::clear_measure_and_place_state_reads(node_data.instance_key);
+        }
     }
     let previous_size = reset_frame_metadata(node_id, component_node_metadatas);
     let measure_layout_ctx = MeasureLayoutContext {

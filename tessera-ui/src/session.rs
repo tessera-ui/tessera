@@ -216,6 +216,22 @@ pub(crate) fn with_current_session_state<R>(access: impl FnOnce(&SessionState) -
 }
 
 #[inline]
+pub(crate) fn try_with_current_session_state<R>(
+    access: impl FnOnce(&SessionState) -> R,
+) -> Option<R> {
+    ACTIVE_SESSION.with(|active| {
+        let selected = active.borrow();
+        if let Some(state) = selected.scoped.as_deref() {
+            Some(access(state))
+        } else {
+            let state = selected.state.upgrade()?;
+            drop(selected);
+            Some(access(&state))
+        }
+    })
+}
+
+#[inline]
 pub(crate) fn current_density() -> f64 {
     ACTIVE_SESSION
         .try_with(|active| {
