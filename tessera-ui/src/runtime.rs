@@ -2160,6 +2160,7 @@ pub(crate) struct RuntimeGlobals {
     frame_clock_tracker: RefCell<FrameClockTracker>,
     layout_dirty_tracker: RefCell<LayoutDirtyTracker>,
     state_write_batch: RefCell<StateWriteBatch>,
+    pub(crate) has_nested_scroll_owners: std::cell::Cell<bool>,
     #[cfg(any(
         test,
         feature = "testing",
@@ -2202,6 +2203,7 @@ impl RuntimeGlobals {
             frame_clock_tracker: RefCell::new(FrameClockTracker::default()),
             layout_dirty_tracker: RefCell::new(LayoutDirtyTracker::default()),
             state_write_batch: RefCell::new(StateWriteBatch::default()),
+            has_nested_scroll_owners: std::cell::Cell::new(false),
             #[cfg(any(
                 test,
                 feature = "testing",

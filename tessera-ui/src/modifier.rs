@@ -1302,7 +1302,9 @@ impl Modifier {
                     metadata.set_accessibility(None, None);
                 }
             });
-            crate::nested_scroll::attachment_changed();
+            if session.runtime_globals().has_nested_scroll_owners.get() {
+                crate::nested_scroll::attachment_changed();
+            }
             return;
         }
 

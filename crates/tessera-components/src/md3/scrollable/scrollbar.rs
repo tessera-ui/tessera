@@ -1101,12 +1101,7 @@ fn scrollbar_rendered(
     } else {
         modifier
     };
-    let max_scroll = (args.total - args.visible).max(Px::ZERO).to_f32();
-    let scroll_progress = if max_scroll > 0.0 {
-        (-current_offset.to_f32() / max_scroll).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let scroll_progress = compute_thumb_progress(&args, current_offset).clamp(0.0, 1.0);
     let modifier = modifier.push_semantics(ScrollbarSemanticsModifierNode {
         args: args.clone(),
         state,
