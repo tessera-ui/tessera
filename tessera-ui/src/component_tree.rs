@@ -27,7 +27,7 @@ use crate::{
         FocusDirection, FocusHandleId, FocusOwner, PendingFocusCallbackInvocation, bind_focus_owner,
     },
     keyboard_state::QueuedInput,
-    layout::{LayoutPolicyHandle, LayoutResult, RenderInput},
+    layout::{LayoutPolicyHandle, RenderInput},
     modifier::{
         DrawModifierContent, DrawModifierContext, Modifier, ModifierChanges, OrderedModifierAction,
         PointerInputModifierNode,
@@ -57,15 +57,44 @@ pub(crate) use scene::RetainedScene;
 #[cfg(feature = "profiling")]
 use crate::profiler::{NodeMeta, Phase as ProfilerPhase, ScopeGuard as ProfilerScopeGuard};
 
+#[derive(Clone, Default)]
+pub(crate) struct ContainerSnapshotData {
+    children: node::CachedLayoutChildren,
+    pub placements: Vec<(u64, PxPosition)>,
+    pub base_placements: Vec<(u64, PxPosition)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct LayoutSnapshotEntry {
     pub constraint_key: Constraint,
     pub consumed_insets: crate::Insets,
-    children: node::CachedLayoutChildren,
-    pub layout_result: LayoutResult,
-    pub base_placements: Vec<(u64, PxPosition)>,
+    pub size: ComputedData,
+    pub container: Option<Box<ContainerSnapshotData>>,
     pub intrinsic_dependencies: bool,
     pub draw_layout: NodeDrawLayout,
+}
+
+impl LayoutSnapshotEntry {
+    #[inline]
+    pub(crate) fn child_entries(&self) -> &[(u64, crate::layout::ChildMeasure)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.children.entries())
+    }
+
+    #[inline]
+    pub(crate) fn placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.placements.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn base_placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.base_placements.as_slice())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,46 +221,86 @@ impl LayoutSnapshotMap {
         let Some(existing) = self.entries.get_mut(&instance_key) else {
             return SnapshotUpdateResult::FallbackInsert;
         };
-        let same_scalar = existing.constraint_key == constraint
-            && existing.consumed_insets == consumed_insets
-            && existing.layout_result.size == size
-            && existing.intrinsic_dependencies == intrinsic_dependencies
-            && existing.layout_result.placements == *placements
-            && existing.base_placements == *base_placements
-            && existing.draw_layout == *draw_layout;
-        if same_scalar
-            && existing
-                .children
-                .matches_measured(layout_children, tree, measured)
-        {
+        let is_leaf =
+            layout_children.is_empty() && placements.is_empty() && base_placements.is_empty();
+        if is_leaf && existing.container.is_none() {
+            if existing.constraint_key == constraint
+                && existing.consumed_insets == consumed_insets
+                && existing.size == size
+                && existing.intrinsic_dependencies == intrinsic_dependencies
+                && existing.draw_layout == *draw_layout
+            {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
+            let Some(slot) = Arc::get_mut(existing) else {
+                return SnapshotUpdateResult::FallbackInsert;
+            };
             if !self.deferred.is_empty() {
                 self.deferred.remove(&instance_key);
             }
-            return SnapshotUpdateResult::Unchanged;
+            slot.constraint_key = constraint;
+            slot.consumed_insets = consumed_insets;
+            slot.size = size;
+            slot.intrinsic_dependencies = intrinsic_dependencies;
+            std::mem::swap(&mut slot.draw_layout, draw_layout);
+            return SnapshotUpdateResult::Updated;
+        }
+        let same_scalar = existing.constraint_key == constraint
+            && existing.consumed_insets == consumed_insets
+            && existing.size == size
+            && existing.intrinsic_dependencies == intrinsic_dependencies
+            && existing.placements() == placements.as_slice()
+            && existing.base_placements() == base_placements.as_slice()
+            && existing.draw_layout == *draw_layout;
+        if same_scalar {
+            let children_match = match existing.container.as_deref() {
+                Some(container) => {
+                    container
+                        .children
+                        .matches_measured(layout_children, tree, measured)
+                }
+                None => layout_children.is_empty(),
+            };
+            if children_match {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
         }
         let Some(slot) = Arc::get_mut(existing) else {
             return SnapshotUpdateResult::FallbackInsert;
         };
-        match slot
-            .children
-            .try_update_in_place(layout_children, tree, measured)
-        {
-            None => return SnapshotUpdateResult::NonCacheable,
-            Some(false) => return SnapshotUpdateResult::FallbackInsert,
-            Some(true) => {}
+        if is_leaf {
+            slot.container = None;
+        } else {
+            let container = slot
+                .container
+                .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+            match container
+                .children
+                .try_update_in_place(layout_children, tree, measured)
+            {
+                None => return SnapshotUpdateResult::NonCacheable,
+                Some(false) => return SnapshotUpdateResult::FallbackInsert,
+                Some(true) => {}
+            }
+            std::mem::swap(&mut container.placements, placements);
+            if base_placements.is_empty() {
+                container.base_placements.clear();
+            } else {
+                std::mem::swap(&mut container.base_placements, base_placements);
+            }
         }
         if !self.deferred.is_empty() {
             self.deferred.remove(&instance_key);
         }
         slot.constraint_key = constraint;
         slot.consumed_insets = consumed_insets;
-        slot.layout_result.size = size;
-        std::mem::swap(&mut slot.layout_result.placements, placements);
-        if base_placements.is_empty() {
-            slot.base_placements.clear();
-        } else {
-            std::mem::swap(&mut slot.base_placements, base_placements);
-        }
+        slot.size = size;
         slot.intrinsic_dependencies = intrinsic_dependencies;
         std::mem::swap(&mut slot.draw_layout, draw_layout);
         SnapshotUpdateResult::Updated
@@ -248,8 +317,10 @@ impl LayoutSnapshotMap {
     ) {
         if let Some(existing) = self.entries.get_mut(&instance_key) {
             let slot = Arc::make_mut(existing);
-            for &(index, size) in updates {
-                slot.children.update_child_size(index, size);
+            if let Some(container) = slot.container.as_deref_mut() {
+                for &(index, size) in updates {
+                    container.children.update_child_size(index, size);
+                }
             }
         }
     }
@@ -563,9 +634,17 @@ impl LayoutContext<'_> {
             };
             entry.constraint_key = constraint;
             entry.consumed_insets = consumed_insets;
-            entry.layout_result.size = size;
-            std::mem::swap(&mut entry.layout_result.placements, placements);
-            std::mem::swap(&mut entry.base_placements, base_placements);
+            entry.size = size;
+            if !placements.is_empty() || !base_placements.is_empty() {
+                let container = entry
+                    .container
+                    .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+                std::mem::swap(&mut container.placements, placements);
+                std::mem::swap(&mut container.base_placements, base_placements);
+            } else if let Some(container) = entry.container.as_deref_mut() {
+                container.placements.clear();
+                container.base_placements.clear();
+            }
             std::mem::swap(&mut entry.draw_layout, draw_layout);
             (*self.snapshots).deferred.remove(&instance_key);
             true
@@ -2973,7 +3052,7 @@ impl ComponentTree {
                         && self
                             .metadatas
                             .get(&root_node)
-                            .is_some_and(|m| m.computed_data == Some(entry.layout_result.size))
+                            .is_some_and(|m| m.computed_data == Some(entry.size))
                 });
         let mut relayout_roots = std::mem::take(&mut self.relayout_roots);
         relayout_roots.clear();
@@ -3042,14 +3121,9 @@ impl ComponentTree {
                 );
                 for &boundary_id in &relayout_roots {
                     let key = self.tree[boundary_id].get().instance_key;
-                    let Some((constraint, insets, expected_size)) =
-                        layout_ctx.snapshot(key).map(|entry| {
-                            (
-                                entry.constraint_key,
-                                entry.consumed_insets,
-                                entry.layout_result.size,
-                            )
-                        })
+                    let Some((constraint, insets, expected_size)) = layout_ctx
+                        .snapshot(key)
+                        .map(|entry| (entry.constraint_key, entry.consumed_insets, entry.size))
                     else {
                         escalated.push(boundary_id);
                         continue;
@@ -4632,9 +4706,9 @@ fn is_relayout_boundary(
     if base.width.max != Some(base.width.min) || base.height.max != Some(base.height.min) {
         return false;
     }
-    metadatas.get(&node_id).is_some_and(|m| {
-        m.computed_data == Some(entry.layout_result.size) && m.abs_position.is_some()
-    })
+    metadatas
+        .get(&node_id)
+        .is_some_and(|m| m.computed_data == Some(entry.size) && m.abs_position.is_some())
 }
 
 fn expand_escalated_boundaries(
