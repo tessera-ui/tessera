@@ -1776,10 +1776,18 @@ impl ComponentTree {
     }
 
     fn remove_position_observer(&mut self, node_id: NodeId) {
-        self.position_observer_nodes.remove(&node_id);
-        self.window_observer_nodes.remove(&node_id);
-        self.pending_position_observers.remove(&node_id);
-        self.forget_observer_space(node_id);
+        if !self.position_observer_nodes.is_empty() {
+            self.position_observer_nodes.remove(&node_id);
+        }
+        if !self.window_observer_nodes.is_empty() {
+            self.window_observer_nodes.remove(&node_id);
+        }
+        if !self.pending_position_observers.is_empty() {
+            self.pending_position_observers.remove(&node_id);
+        }
+        if !self.observer_spaces.is_empty() {
+            self.forget_observer_space(node_id);
+        }
     }
 
     fn forget_observer_space(&mut self, node_id: NodeId) {
@@ -2849,7 +2857,8 @@ impl ComponentTree {
         let can_use_relayout_boundaries = self.popup_layers.ordered.is_empty()
             && self.popups.is_empty()
             && self.layout_snapshots.deferred.is_empty()
-            && !measure_self_nodes.is_empty()
+            && (!measure_self_nodes.is_empty()
+                || !layout_dirty_nodes.placement_self_nodes.is_empty())
             && self
                 .tree
                 .get(root_node)

@@ -336,37 +336,34 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
         let epoch = table.epoch;
         let mut freed: Vec<(u32, SlotKey)> = Vec::new();
         let mut removed = Vec::new();
-        let slots: Vec<_> = if table.slots_by_owner.len() < instance_logic_ids.len() {
-            table
-                .slots_by_owner
-                .iter()
-                .filter(|(owner_id, _)| instance_logic_ids.contains(*owner_id))
-                .flat_map(|(_, slots)| slots.iter())
-                .copied()
-                .collect()
-        } else {
-            instance_logic_ids
-                .iter()
-                .flat_map(|id| table.slots_by_owner.get(id).into_iter().flatten())
-                .copied()
-                .collect()
-        };
-        for slot in slots {
-            let entry = &mut table.entries[slot as usize];
-            if !instance_logic_ids.contains(&entry.key.instance_logic_id) {
-                continue;
+        let entries = &mut table.entries;
+        let slots_by_owner = &table.slots_by_owner;
+        let mut check_slot = |slot: u32| {
+            let entry = &mut entries[slot as usize];
+            if entry.value.is_none() || entry.last_alive_epoch == epoch {
+                return;
             }
-            if entry.value.is_none() {
-                continue;
-            }
-            if entry.last_alive_epoch == epoch {
-                continue;
-            }
-
             freed.push((slot, entry.key));
             removed.push(entry.value.take());
             entry.generation = entry.generation.wrapping_add(1);
             entry.last_alive_epoch = 0;
+        };
+        if slots_by_owner.len() < instance_logic_ids.len() {
+            for (owner_id, slots) in slots_by_owner {
+                if instance_logic_ids.contains(owner_id) {
+                    for &slot in slots {
+                        check_slot(slot);
+                    }
+                }
+            }
+        } else {
+            for id in instance_logic_ids {
+                if let Some(slots) = slots_by_owner.get(id) {
+                    for &slot in slots {
+                        check_slot(slot);
+                    }
+                }
+            }
         }
 
         for (slot, key) in freed {
