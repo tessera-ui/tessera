@@ -3246,30 +3246,16 @@ fn begin_erased_component_node(
 ) -> ComponentNodeScope {
     crate::session::with_current_session_state(|session| {
         let exec_ctx = session.execution_context();
-        let (
-            instance_logic_id,
-            instance_key,
-            dirty_from_frame,
-            group_path,
-            instance_key_override,
-            context_ptr,
-        ) = {
-            let mut context = exec_ctx.borrow_mut();
-            let logic_id = reserve_component_identity_in(&mut context, component_type_id);
-            let key = instance_key_in(&context, logic_id);
-            let dirty_from_frame = context
-                .build_dirty_instance_keys_stack
-                .last()
-                .is_some_and(|keys| keys.contains(&key));
-            (
-                logic_id,
-                key,
-                dirty_from_frame,
-                context.group_path,
-                context.instance_key_override,
-                context.context_map.ptr_addr(),
-            )
-        };
+        let mut context = exec_ctx.borrow_mut();
+        let instance_logic_id = reserve_component_identity_in(&mut context, component_type_id);
+        let instance_key = instance_key_in(&context, instance_logic_id);
+        let dirty_from_frame = context
+            .build_dirty_instance_keys_stack
+            .last()
+            .is_some_and(|keys| keys.contains(&instance_key));
+        let group_path = context.group_path;
+        let instance_key_override = context.instance_key_override;
+        let context_ptr = context.context_map.ptr_addr();
         #[cfg(feature = "profiling")]
         let callsite = crate::profiler::take_component_callsite();
         let globals = session.runtime_globals();
@@ -3320,7 +3306,7 @@ fn begin_erased_component_node(
                     snapshot.group_path = group_path;
                     snapshot.instance_key_override = instance_key_override;
                     if snapshot.context.ptr_addr() != context_ptr {
-                        snapshot.context = exec_ctx.borrow().context_map.clone();
+                        snapshot.context = context.context_map.clone();
                     }
                 }),
                 SnapshotUpdate::Replace => {
@@ -3333,7 +3319,7 @@ fn begin_erased_component_node(
                         snapshot.group_path = group_path;
                         snapshot.instance_key_override = instance_key_override;
                         if snapshot.context.ptr_addr() != context_ptr {
-                            snapshot.context = exec_ctx.borrow().context_map.clone();
+                            snapshot.context = context.context_map.clone();
                         }
                         true
                     });
@@ -3344,7 +3330,7 @@ fn begin_erased_component_node(
                             instance_logic_id,
                             group_path,
                             instance_key_override,
-                            context: exec_ctx.borrow().context_map.clone(),
+                            context: context.context_map.clone(),
                             replay,
                         };
                         tree.store_call_snapshot(id, snapshot);
@@ -3382,6 +3368,16 @@ fn begin_erased_component_node(
             }
             (Some(host), false)
         });
+        if !retained {
+            context.phase_stack.push(RuntimePhase::Build);
+            context.current_component_instance_stack.push(instance_key);
+            push_node_context(
+                &mut context,
+                host.expect("active build host"),
+                instance_logic_id,
+            );
+        }
+        drop(context);
         if let Some(shared) = swapped_shared {
             props.finish_swap(shared);
         }
@@ -3398,16 +3394,6 @@ fn begin_erased_component_node(
                 retained: true,
                 _context: context,
             };
-        }
-        {
-            let mut context = exec_ctx.borrow_mut();
-            context.phase_stack.push(RuntimePhase::Build);
-            context.current_component_instance_stack.push(instance_key);
-            push_node_context(
-                &mut context,
-                host.expect("active build host"),
-                instance_logic_id,
-            );
         }
         ComponentNodeScope {
             instance_logic_id,

@@ -287,7 +287,10 @@ impl Chain {
         other: &Self,
         mut eq: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
     ) -> bool {
-        if self.len != other.len {
+        if self.is_same(other) {
+            return true;
+        }
+        if self.len != other.len || self.kinds != other.kinds {
             return false;
         }
         if self.len == 0 {

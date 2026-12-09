@@ -1999,8 +1999,12 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
     match (lhs, rhs) {
         (ModifierAction::TerminalDraw(lhs), ModifierAction::TerminalDraw(rhs)) => lhs == rhs,
         (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => lhs == rhs,
-        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.as_ref().eq(rhs.as_ref()),
-        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq(rhs.as_ref()),
+        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => {
+            NodeRef::ptr_eq(lhs, rhs) || lhs.as_ref().eq(rhs.as_ref())
+        }
+        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => {
+            NodeRef::ptr_eq(lhs, rhs) || lhs.eq(rhs.as_ref())
+        }
         (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
             NodeRef::ptr_eq(lhs, rhs) || lhs.eq(rhs.as_ref())
         }

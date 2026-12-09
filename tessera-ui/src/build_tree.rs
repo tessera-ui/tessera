@@ -543,10 +543,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         executed_instance_keys.extend(replace_result.executed_keys());
                         recomposed_instance_logic_ids.extend(replace_result.recomposed_logic_ids());
 
-                        stale_instance_keys
-                            .extend(replace_result.removed_instance_keys.iter().copied());
-                        stale_instance_logic_ids
-                            .extend(replace_result.removed_instance_logic_ids.iter().copied());
+                        if !replace_result.removed_instance_keys.is_empty() {
+                            stale_instance_keys
+                                .extend(replace_result.removed_instance_keys.iter().copied());
+                        }
+                        if !replace_result.removed_instance_logic_ids.is_empty() {
+                            stale_instance_logic_ids
+                                .extend(replace_result.removed_instance_logic_ids.iter().copied());
+                        }
                     }
                 }
             });
@@ -613,17 +617,23 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         });
         release_retired_replay_snapshots();
         finalize_frame_layout_dirty_tracking();
-        remove_focus_read_dependencies(&stale_instance_keys);
-        remove_render_slot_read_dependencies(&stale_instance_keys);
-        remove_state_read_dependencies(&stale_instance_keys);
-        remove_layout_state_read_dependencies(&stale_instance_keys);
-        crate::runtime::remove_build_invalidations(&stale_instance_keys);
-        deferred_backwards_instance_keys
-            .retain(|instance_key| !stale_instance_keys.contains(instance_key));
-        crate::runtime::defer_build_invalidations(&deferred_backwards_instance_keys);
-        remove_context_read_dependencies(&stale_instance_keys);
-        drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
-        drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+        if !stale_instance_keys.is_empty() {
+            remove_focus_read_dependencies(&stale_instance_keys);
+            remove_render_slot_read_dependencies(&stale_instance_keys);
+            remove_state_read_dependencies(&stale_instance_keys);
+            remove_layout_state_read_dependencies(&stale_instance_keys);
+            crate::runtime::remove_build_invalidations(&stale_instance_keys);
+            deferred_backwards_instance_keys
+                .retain(|instance_key| !stale_instance_keys.contains(instance_key));
+            remove_context_read_dependencies(&stale_instance_keys);
+        }
+        if !deferred_backwards_instance_keys.is_empty() {
+            crate::runtime::defer_build_invalidations(&deferred_backwards_instance_keys);
+        }
+        if !stale_instance_logic_ids.is_empty() {
+            drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+            drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+        }
         crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
             &recomposed_instance_logic_ids,
         );

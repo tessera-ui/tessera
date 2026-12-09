@@ -5444,110 +5444,103 @@ fn populate_layers(
     }
 
     impl LayoutVisit<'_> {
-        fn visit_direct_layout_children_pure_translation(
-            &mut self,
-            parent_id: NodeId,
+        fn push_direct_layout_children_rev(
+            tree: &ComponentNodeTree,
+            parent_ref: &indextree::Node<ComponentNode>,
             self_position: PxPosition,
-            ctx: &PureTranslationCtx,
-            all_rigid: &mut bool,
-            visits: &mut u64,
+            stack: &mut SmallVec<[(NodeId, PxPosition); 64]>,
         ) {
-            for child_id in parent_id.children(self.tree) {
-                let Some(child_ref) = self.tree.get(child_id) else {
-                    continue;
+            let mut cur = parent_ref.last_child();
+            while let Some(child_id) = cur {
+                let Some(child_ref) = tree.get(child_id) else {
+                    break;
                 };
+                cur = child_ref.previous_sibling();
                 let child = child_ref.get();
                 if child.popup.is_some() {
                     continue;
                 }
                 if child.role == NodeRole::Layout {
-                    self.visit_pure_translation(child_id, self_position, ctx, all_rigid, visits);
-                } else if child_ref.first_child().is_some() {
-                    self.visit_direct_layout_children_pure_translation(
-                        child_id,
-                        self_position,
-                        ctx,
-                        all_rigid,
-                        visits,
-                    );
+                    stack.push((child_id, self_position));
+                } else if child_ref.last_child().is_some() {
+                    Self::push_direct_layout_children_rev(tree, child_ref, self_position, stack);
                 }
             }
         }
 
-        fn visit_pure_translation(
+        fn visit_pure_translation_stack(
             &mut self,
-            node_id: NodeId,
-            parent_tx: PxPosition,
+            mut stack: SmallVec<[(NodeId, PxPosition); 64]>,
             ctx: &PureTranslationCtx,
             all_rigid: &mut bool,
             visits: &mut u64,
         ) {
             let tree = self.tree;
-            let metadatas = &mut *self.metadatas;
-            let Some(node_ref) = tree.get(node_id) else {
-                return;
-            };
-            let node = node_ref.get();
-            if node.children_scale == 1.0
-                && let Some(metadata) = metadatas.get_mut(&node_id)
-                && metadata.geometry_initialized
-                && !metadata.clips_children
-                && metadata.opacity == 1.0
-                && !metadata.observes_size
-                && !metadata.paint_dirty
-                && metadata.clip_regions.is_none()
-                && metadata.input_transforms.is_none()
-                && let Some(rel_pos) = metadata.rel_position
-                && let Some(previous) = metadata.prepared_layout.as_mut()
-            {
-                let local_position = previous.local_position;
-                let base_self_position = parent_tx + rel_pos;
-                let self_position = parent_tx + local_position;
-                let local_to_window =
-                    crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
-                metadata.local_to_window = Some(local_to_window);
-                metadata.base_abs_position = Some(base_self_position);
-                metadata.abs_position = Some(self_position);
-                previous.local_to_window = local_to_window;
-                previous.child_local_to_window = local_to_window;
-                debug_assert_eq!(previous.child_clip_bounds, ctx.parent_clip);
-                debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
-                debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
-                let publishes = !metadata.fragment.ops().is_empty()
-                    || metadata.observes_geometry
-                    || metadata.accessibility_data.is_some();
-                *visits += 1;
-                if publishes {
-                    metadatas.geometry_changed.insert(node_id);
-                }
-                if let Some(children) = node.layout_children.as_ref() {
-                    for &child in children.iter() {
-                        self.visit_pure_translation(child, self_position, ctx, all_rigid, visits);
+            while let Some((node_id, parent_tx)) = stack.pop() {
+                let Some(node_ref) = tree.get(node_id) else {
+                    continue;
+                };
+                let node = node_ref.get();
+                if node.children_scale == 1.0
+                    && let Some(metadata) = self.metadatas.get_mut(&node_id)
+                    && metadata.geometry_initialized
+                    && !metadata.clips_children
+                    && metadata.opacity == 1.0
+                    && !metadata.observes_size
+                    && !metadata.paint_dirty
+                    && metadata.clip_regions.is_none()
+                    && metadata.input_transforms.is_none()
+                    && let Some(rel_pos) = metadata.rel_position
+                    && let Some(previous) = metadata.prepared_layout.as_mut()
+                {
+                    let local_position = previous.local_position;
+                    let base_self_position = parent_tx + rel_pos;
+                    let self_position = parent_tx + local_position;
+                    let local_to_window =
+                        crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
+                    metadata.local_to_window = Some(local_to_window);
+                    metadata.base_abs_position = Some(base_self_position);
+                    metadata.abs_position = Some(self_position);
+                    previous.local_to_window = local_to_window;
+                    previous.child_local_to_window = local_to_window;
+                    debug_assert_eq!(previous.child_clip_bounds, ctx.parent_clip);
+                    debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
+                    debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
+                    let publishes = !metadata.fragment.ops().is_empty()
+                        || metadata.observes_geometry
+                        || metadata.accessibility_data.is_some();
+                    *visits += 1;
+                    if publishes {
+                        self.metadatas.geometry_changed.insert(node_id);
                     }
-                } else if node_ref.first_child().is_some() {
-                    self.visit_direct_layout_children_pure_translation(
-                        node_id,
-                        self_position,
-                        ctx,
-                        all_rigid,
-                        visits,
-                    );
+                    if let Some(children) = node.layout_children.as_ref() {
+                        for &child in children.iter().rev() {
+                            stack.push((child, self_position));
+                        }
+                    } else if node_ref.last_child().is_some() {
+                        Self::push_direct_layout_children_rev(
+                            tree,
+                            node_ref,
+                            self_position,
+                            &mut stack,
+                        );
+                    }
+                    continue;
                 }
-                return;
+                *all_rigid = false;
+                self.visit(
+                    node_id,
+                    InheritedGeometry {
+                        transform: crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx),
+                        clip_bounds: ctx.parent_clip,
+                        opacity: ctx.parent_opacity,
+                        has_shape_clipping: ctx.parent_shape_clip,
+                    },
+                    false,
+                    false,
+                    true,
+                );
             }
-            *all_rigid = false;
-            self.visit(
-                node_id,
-                InheritedGeometry {
-                    transform: crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx),
-                    clip_bounds: ctx.parent_clip,
-                    opacity: ctx.parent_opacity,
-                    has_shape_clipping: ctx.parent_shape_clip,
-                },
-                false,
-                false,
-                true,
-            );
         }
 
         fn visit(
@@ -5724,27 +5717,19 @@ fn populate_layers(
                         };
                         let mut all_rigid = true;
                         let mut visits = 0u64;
+                        let mut stack = SmallVec::<[(NodeId, PxPosition); 64]>::new();
                         if let Some(children) = node.layout_children.as_ref() {
-                            for &child in children.iter() {
-                                self.visit_pure_translation(
-                                    child,
-                                    parent_tx,
-                                    &ctx,
-                                    &mut all_rigid,
-                                    &mut visits,
-                                );
+                            for &child in children.iter().rev() {
+                                stack.push((child, parent_tx));
                             }
-                        } else {
-                            for &child in direct_layout_children(node_id, tree).iter() {
-                                self.visit_pure_translation(
-                                    child,
-                                    parent_tx,
-                                    &ctx,
-                                    &mut all_rigid,
-                                    &mut visits,
-                                );
-                            }
+                        } else if let Some(node_ref) = tree.get(node_id)
+                            && node_ref.last_child().is_some()
+                        {
+                            Self::push_direct_layout_children_rev(
+                                tree, node_ref, parent_tx, &mut stack,
+                            );
                         }
+                        self.visit_pure_translation_stack(stack, &ctx, &mut all_rigid, &mut visits);
                         self.metadatas.geometry_visits += visits;
                         self.updates += visits;
                         if all_rigid {
