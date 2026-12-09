@@ -800,14 +800,33 @@ pub fn with_pending_scope<R>(build: impl FnOnce() -> R) -> R {
     if done {
         guard.defused = true;
     } else {
-        commit_pending();
+        let session = RuntimeSession::current().expect("a runtime session must be active");
+        let calls = &session.runtime_globals().component_calls.pending;
+        while take_and_execute_next(&session, calls).is_some() {}
+        let mut pending = calls.borrow_mut();
+        let scope = pending.scopes.pop().expect("balanced build fragments");
+        pending.queue.truncate(scope.start);
+        drop(pending);
+        if guard.root_order_frame {
+            session
+                .execution_context()
+                .borrow_mut()
+                .order_frame_stack
+                .pop();
+        }
+        guard.defused = true;
     }
     result
 }
 
 fn begin_pending_scope() -> ScopeGuard {
     let root_order_frame = with_current_session_state(|session| {
-        let root_order_frame = {
+        let mut calls = session
+            .runtime_globals()
+            .component_calls
+            .pending
+            .borrow_mut();
+        let root_order_frame = if calls.scopes.is_empty() {
             let mut context = session.execution_context().borrow_mut();
             if context.order_frame_stack.is_empty() {
                 context.order_frame_stack.push(OrderFrame::default());
@@ -815,12 +834,9 @@ fn begin_pending_scope() -> ScopeGuard {
             } else {
                 false
             }
+        } else {
+            false
         };
-        let mut calls = session
-            .runtime_globals()
-            .component_calls
-            .pending
-            .borrow_mut();
         let start = calls.queue.len();
         calls.scopes.push(PendingScope {
             start,

@@ -423,9 +423,24 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                             .component_tree
                             .group_replay_roots(&dirty_roots, &mut replay_batches)
                     });
+                    struct BatchContextGuard<'a> {
+                        session: &'a crate::RuntimeSession,
+                        saved: Option<crate::context::ContextMap>,
+                    }
+                    impl Drop for BatchContextGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(saved) = self.saved.take() {
+                                self.session.execution_context().borrow_mut().context_map = saved;
+                            }
+                        }
+                    }
+                    let mut batch_ctx_guard = BatchContextGuard {
+                        session: &replay_session,
+                        saved: None,
+                    };
+                    let replay_trace =
+                        tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                     for batch in &replay_batches {
-                        let replay_trace =
-                            tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                         let detach_timer = replay_trace.then(Instant::now);
                         let (first_snapshot, replace_context) =
                             globals.with_runtime_mut(|runtime| {
@@ -470,24 +485,37 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                     }),
                                 );
                             }
+                            let normalized_ctx = {
+                                let ptr = replay_snapshot.context.ptr_addr();
+                                let needs_update = !matches!(
+                                    &last_normalized_context,
+                                    Some((cached_ptr, _)) if *cached_ptr == ptr
+                                );
+                                if needs_update {
+                                    let normalized =
+                                        normalize_context_snapshot(&replay_snapshot.context);
+                                    last_normalized_context = Some((ptr, normalized));
+                                }
+                                &last_normalized_context.as_ref().unwrap().1
+                            };
+                            {
+                                let mut exec_ctx = replay_session.execution_context().borrow_mut();
+                                if !exec_ctx.context_map.ptr_eq(normalized_ctx) {
+                                    let prev = std::mem::replace(
+                                        &mut exec_ctx.context_map,
+                                        normalized_ctx.clone(),
+                                    );
+                                    if batch_ctx_guard.saved.is_none() {
+                                        batch_ctx_guard.saved = Some(prev);
+                                    }
+                                }
+                            }
                             with_replay_scope_in_session(
                                 &replay_session,
                                 replay_snapshot.instance_logic_id,
                                 replay_snapshot.group_path,
                                 replay_snapshot.instance_key_override,
-                                {
-                                    let ptr = replay_snapshot.context.ptr_addr();
-                                    let needs_update = !matches!(
-                                        &last_normalized_context,
-                                        Some((cached_ptr, _)) if *cached_ptr == ptr
-                                    );
-                                    if needs_update {
-                                        let normalized =
-                                            normalize_context_snapshot(&replay_snapshot.context);
-                                        last_normalized_context = Some((ptr, normalized));
-                                    }
-                                    &last_normalized_context.as_ref().unwrap().1
-                                },
+                                normalized_ctx,
                                 || replay_snapshot.replay.run(),
                             );
                         }

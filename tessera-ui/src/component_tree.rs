@@ -5515,7 +5515,7 @@ fn populate_layers(
                 debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
                 let publishes = !metadata.fragment.ops().is_empty()
                     || metadata.observes_geometry
-                    || metadata.accessibility().is_some();
+                    || metadata.accessibility_data.is_some();
                 *visits += 1;
                 if publishes {
                     metadatas.geometry_changed.insert(node_id);

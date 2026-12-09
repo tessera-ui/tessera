@@ -440,6 +440,9 @@ impl ComponentTree {
                     }
                     true
                 } else {
+                    for &anc in &path {
+                        calls.records[anc].mark = dirty_mark;
+                    }
                     false
                 }
             });
