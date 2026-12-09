@@ -70,7 +70,7 @@ struct PendingDeclaration {
 
 struct PendingConfiguration {
     props: PropsSlot,
-    updates: PropUpdates,
+    updates: Option<Box<PropUpdates>>,
 }
 
 /// Declared props stored in the per-type slab until execution.
@@ -83,7 +83,7 @@ struct PropsSlot {
         RefMut<'_, PendingCalls>,
         PendingDeclaration,
         Option<ContextMap>,
-        PropUpdates,
+        Option<Box<PropUpdates>>,
         u32,
         u32,
     ),
@@ -95,7 +95,7 @@ fn execute_pending<P: Prop>(
     mut pending: RefMut<'_, PendingCalls>,
     declaration: PendingDeclaration,
     scope_context: Option<ContextMap>,
-    updates: PropUpdates,
+    updates: Option<Box<PropUpdates>>,
     slab_index: u32,
     index: u32,
 ) {
@@ -265,6 +265,7 @@ struct PendingCalls {
     props: PropSlabs,
     queue: Vec<PendingToken>,
     scopes: Vec<PendingScope>,
+    updates_pool: Vec<Box<PropUpdates>>,
     next_serial: u64,
     epoch: u64,
 }
@@ -304,7 +305,7 @@ impl PendingCalls {
             declaration,
             configuration: Some(PendingConfiguration {
                 props,
-                updates: SmallVec::new(),
+                updates: None,
             }),
         };
         let index = if let Some(idx) = self.free.pop() {
@@ -318,6 +319,14 @@ impl PendingCalls {
         let token = PendingToken { index, serial };
         self.queue.push(token);
         token
+    }
+
+    #[inline]
+    fn recycle_updates(&mut self, mut updates: Box<PropUpdates>) {
+        updates.clear();
+        if !updates.spilled() && self.updates_pool.len() < 64 {
+            self.updates_pool.push(updates);
+        }
     }
 
     #[inline]
@@ -392,7 +401,9 @@ impl<P: Prop> ComponentCall<P> {
             self.id,
         );
         let configuration = guard.configuration.as_mut().expect("active configuration");
-        configuration.updates.retain(|entry| entry.0 != property);
+        if let Some(updates) = configuration.updates.as_mut() {
+            updates.retain(|entry| entry.0 != property);
+        }
         let props = match guard.props.as_mut().expect("active configuration") {
             ComponentProps::Owned(props) => props,
             ComponentProps::Shared(_) => unreachable!("pending props are uniquely owned"),
@@ -421,11 +432,9 @@ impl<P: Prop> ComponentCall<P> {
             let mut pending = calls.borrow_mut();
             let PendingCalls { entries, props, .. } = &mut *pending;
             let configuration = pending_configuration(entries, self.id);
-            if !configuration.updates.is_empty()
-                && configuration
-                    .updates
-                    .iter()
-                    .any(|entry| entry.0 == property)
+            if let Some(updates) = configuration.updates.as_deref()
+                && !updates.is_empty()
+                && updates.iter().any(|entry| entry.0 == property)
             {
                 return Outcome::NeedsConfigure;
             }
@@ -518,26 +527,32 @@ fn store_update_inner(
     update: PropUpdate,
 ) -> Vec<(&'static str, usize, PropUpdate)> {
     let mut calls = calls.borrow_mut();
-    let configuration = pending_configuration(&mut calls.entries, id);
+    let PendingCalls {
+        entries,
+        updates_pool,
+        ..
+    } = &mut *calls;
+    let configuration = pending_configuration(entries, id);
+    let updates = configuration.updates.get_or_insert_with(|| {
+        updates_pool
+            .pop()
+            .unwrap_or_else(|| Box::new(SmallVec::new()))
+    });
     if append {
-        let occurrence = configuration
-            .updates
-            .iter()
-            .filter(|entry| entry.0 == property)
-            .count();
-        configuration.updates.push((property, occurrence, update));
+        let occurrence = updates.iter().filter(|entry| entry.0 == property).count();
+        updates.push((property, occurrence, update));
         Vec::new()
     } else {
         let mut previous = Vec::new();
         let mut index = 0;
-        while index < configuration.updates.len() {
-            if configuration.updates[index].0 == property {
-                previous.push(configuration.updates.remove(index));
+        while index < updates.len() {
+            if updates[index].0 == property {
+                previous.push(updates.remove(index));
             } else {
                 index += 1;
             }
         }
-        configuration.updates.push((property, 0, update));
+        updates.push((property, 0, update));
         previous
     }
 }
@@ -963,7 +978,7 @@ fn execute_call(
     session: &RuntimeSession,
     declaration: PendingDeclaration,
     scope_context: Option<ContextMap>,
-    updates: PropUpdates,
+    mut updates: Option<Box<PropUpdates>>,
     props: &mut dyn PendingProps,
 ) {
     let PendingDeclaration {
@@ -985,11 +1000,15 @@ fn execute_call(
             .runtime_globals()
             .with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent)),
     };
-    let first_prop_group_path = updates.first().map(|(property, occurrence, _)| {
-        let mut hasher = FxHasher::default();
-        (identity, name, property, occurrence).hash(&mut hasher);
-        GroupPath::default().extend(hasher.finish())
-    });
+    let first_prop_group_path =
+        updates
+            .as_deref()
+            .and_then(|u| u.first())
+            .map(|(property, occurrence, _)| {
+                let mut hasher = FxHasher::default();
+                (identity, name, property, occurrence).hash(&mut hasher);
+                GroupPath::default().extend(hasher.finish())
+            });
     let mut scope_guard = {
         let mut exec_ctx = session.execution_context().borrow_mut();
         let node_stack = if exec_ctx.node_context_stack.last().copied() == execution_parent {
@@ -1032,8 +1051,10 @@ fn execute_call(
             prop_stacks_pushed: first_prop_group_path.is_some(),
         }
     };
-    if first_prop_group_path.is_some() {
-        for (index, (property, occurrence, mut update)) in updates.into_iter().enumerate() {
+    if first_prop_group_path.is_some()
+        && let Some(mut updates) = updates.take()
+    {
+        for (index, (property, occurrence, mut update)) in updates.drain(..).enumerate() {
             if index > 0 {
                 let mut hasher = FxHasher::default();
                 (identity, name, property, occurrence).hash(&mut hasher);
@@ -1048,6 +1069,12 @@ fn execute_call(
             }
             update(props.as_any_mut());
         }
+        session
+            .runtime_globals()
+            .component_calls
+            .pending
+            .borrow_mut()
+            .recycle_updates(updates);
         {
             let mut exec_ctx = session.execution_context().borrow_mut();
             exec_ctx.instance_logic_id_stack.pop();
