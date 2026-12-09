@@ -279,12 +279,7 @@ impl TextInputBuilder {
     where
         F: Fn(&str) -> DisplayTransformText + 'static,
     {
-        self.props
-            .configure_deferred("display_transform", move |props| {
-                props.display_transform =
-                    Some(CallbackWith::new(move |value: String| transform(&value)))
-            });
-        Self { props: self.props }
+        self.display_transform(CallbackWith::new(move |value: String| transform(&value)))
     }
 }
 
