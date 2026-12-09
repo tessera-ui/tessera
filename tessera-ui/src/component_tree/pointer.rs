@@ -103,6 +103,19 @@ fn cell(position: PxPosition) -> (i32, i32) {
 }
 
 impl PointerIndex {
+    #[inline]
+    pub(super) fn has_no_hover_or_pending(&self) -> bool {
+        self.hovered.is_empty() && self.pending.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn clear_idle_dispatch_cache(&mut self) {
+        if !self.hit_cache.get_mut().is_empty() {
+            self.hit_cache.get_mut().clear();
+        }
+        self.hit_candidates.set(0);
+    }
+
     pub(super) fn begin_dispatch(&mut self, modal: Option<NodeId>, popups: &[NodeId]) {
         self.modal = modal;
         self.popups.clear();
@@ -168,13 +181,17 @@ impl PointerIndex {
         changed: &HashSet<NodeId>,
         removed: &HashSet<NodeId>,
     ) {
-        self.changed.extend(
-            changed
-                .iter()
-                .copied()
-                .filter(|id| self.eligible.contains(id) || has_pointer_input(tree, *id)),
-        );
-        self.removed.extend(removed);
+        if !changed.is_empty() {
+            let has_eligible = !self.eligible.is_empty();
+            for &id in changed {
+                if (has_eligible && self.eligible.contains(&id)) || has_pointer_input(tree, id) {
+                    self.changed.insert(id);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.removed.extend(removed);
+        }
     }
 
     pub(super) fn update(
@@ -184,6 +201,12 @@ impl PointerIndex {
     ) -> usize {
         self.grid_additions = 0;
         self.grid_removals = 0;
+        if self.removed.is_empty()
+            && self.changed.is_empty()
+            && (self.eligible.is_empty() || metadatas.geometry_changed.is_empty())
+        {
+            return 0;
+        }
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
@@ -592,7 +615,11 @@ fn has_pointer_input(tree: &ComponentNodeTree, id: NodeId) -> bool {
         .is_some_and(|node| {
             let node = node.get();
             node.role == NodeRole::Layout
-                && (node.interaction().has_pointer_handlers() || node.modifier.has_pointer_input())
+                && (node
+                    .interaction
+                    .as_deref()
+                    .is_some_and(|interaction| interaction.has_pointer_handlers())
+                    || node.modifier.has_pointer_input())
         })
 }
 

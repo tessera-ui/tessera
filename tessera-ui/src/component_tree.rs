@@ -1812,6 +1812,14 @@ impl ComponentTree {
     }
 
     fn collect_globally_positioned_invocations(&mut self, viewport: PxSize) {
+        if self.pending_position_observers.is_empty()
+            && self.window_observer_nodes.is_empty()
+            && self.space_observers.is_empty()
+            && self.metadatas.size_changed.is_empty()
+        {
+            self.observer_viewport = Some(viewport);
+            return;
+        }
         let mut candidates = std::mem::take(&mut self.pending_position_observers);
         for &node_id in &candidates {
             self.sync_observer_space(node_id);
@@ -2073,20 +2081,32 @@ impl ComponentTree {
             &self.removed_frame_nodes,
         );
         self.pointer_work.0 = self.pointer_index.update(&self.tree, &self.metadatas) as u64;
+        let dirty = crate::runtime::take_pointer_dirty_nodes();
+        if pointer_changes.is_empty()
+            && cursor_position.is_none()
+            && self.active_pointer_paths.is_empty()
+            && self.active_pointers.is_empty()
+            && dirty.is_empty()
+            && self.pointer_index.has_no_hover_or_pending()
+        {
+            self.pointer_index.clear_idle_dispatch_cache();
+            return window_requests;
+        }
         self.pointer_index
             .begin_dispatch(self.popup_layers.modal, &self.popup_layers.ordered);
-        self.active_pointer_paths.retain(|_, path| {
-            path.last().is_some_and(|key| {
-                self.node_ids_by_instance_key.get(key).is_some_and(|id| {
-                    self.metadatas
-                        .get(id)
-                        .is_some_and(|metadata| metadata.abs_position.is_some())
+        if !self.active_pointer_paths.is_empty() {
+            self.active_pointer_paths.retain(|_, path| {
+                path.last().is_some_and(|key| {
+                    self.node_ids_by_instance_key.get(key).is_some_and(|id| {
+                        self.metadatas
+                            .get(id)
+                            .is_some_and(|metadata| metadata.abs_position.is_some())
+                    })
                 })
-            })
-        });
-        self.active_pointers
-            .retain(|pointer, _| self.active_pointer_paths.contains_key(pointer));
-        let dirty = crate::runtime::take_pointer_dirty_nodes();
+            });
+            self.active_pointers
+                .retain(|pointer, _| self.active_pointer_paths.contains_key(pointer));
+        }
         let mut selected: HashSet<_> = dirty
             .into_iter()
             .filter_map(|key| self.node_ids_by_instance_key.get(&key).copied())
@@ -3162,10 +3182,14 @@ impl ComponentTree {
             target_os = "windows",
             target_os = "linux"
         ))]
-        let graph = graph.with_platform_input_blockers(
-            self.pointer_index
-                .platform_view_input_blockers(&self.platform_view_order_paths(root_node)),
-        );
+        let graph = if self.metadatas.platform_view_nodes.is_empty() {
+            graph
+        } else {
+            graph.with_platform_input_blockers(
+                self.pointer_index
+                    .platform_view_input_blockers(&self.platform_view_order_paths(root_node)),
+            )
+        };
         record_frame_stage(&mut stage_timer, "pointer");
 
         diagnostics_snapshot.geometry_nodes_visited = self.metadatas.geometry_visits;
@@ -3211,6 +3235,12 @@ impl ComponentTree {
 
     /// Orders the live popup roots.
     fn refresh_popup_layers(&mut self) {
+        if self.popups.is_empty()
+            && self.popup_layers.ordered.is_empty()
+            && self.popup_layers.back.is_empty()
+        {
+            return;
+        }
         let tree = &self.tree;
         self.popups.retain(|&id| {
             tree.get(id).is_some_and(|node| !node.is_removed()) && is_popup(tree, id)
@@ -5095,16 +5125,25 @@ fn prepare_layout_metadata_for_node(
         })
         .unwrap_or_default();
     let clips_children = metadata.clips_children;
-    let clip_region = metadata
-        .clip_region()
-        .map(|&region| map_clip_region(region, local_to_window));
-    let previous_shape = metadata
-        .prepared_layout
-        .as_ref()
-        .filter(|layout| layout.clips_children)
-        .and(metadata.prepared_clip_region());
-    let next_shape = clips_children.then_some(clip_region.as_ref()).flatten();
-    let shape_changed = previous_shape != next_shape;
+    let (clip_region, shape_changed) = if clips_children {
+        let clip_region = metadata
+            .clip_region()
+            .map(|&region| map_clip_region(region, local_to_window));
+        let previous_shape = metadata
+            .prepared_layout
+            .as_ref()
+            .filter(|layout| layout.clips_children)
+            .and(metadata.prepared_clip_region());
+        let shape_changed = previous_shape != clip_region.as_ref();
+        (clip_region, shape_changed)
+    } else {
+        let had_shape = metadata
+            .prepared_layout
+            .as_ref()
+            .is_some_and(|layout| layout.clips_children)
+            && metadata.prepared_clip_region().is_some();
+        (None, had_shape)
+    };
     let child_clip_bounds = if clips_children {
         let own_clip_bounds = clip_region
             .map(|region| crate::FloatRect {
@@ -5262,7 +5301,7 @@ fn populate_layers(
             let Some(node) = tree.get(node_id).map(|node| node.get()) else {
                 return;
             };
-            let self_dirty = self.dirty.contains(&node_id);
+            let self_dirty = !self.dirty.is_empty() && self.dirty.contains(&node_id);
             if !inherited_changed && !self_dirty {
                 if let Some(metadata) = metadatas.get(&node_id)
                     && metadata.geometry_initialized
