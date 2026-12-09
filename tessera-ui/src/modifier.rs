@@ -1558,6 +1558,50 @@ impl Modifier {
             }
         }
 
+        if !pointer_both {
+            let mut fast_changes = changes;
+            if let Some(true) = self
+                .element
+                .try_zip_flat_actions(&previous.element, |lhs, rhs| {
+                    if std::mem::discriminant(lhs) != std::mem::discriminant(rhs) {
+                        return false;
+                    }
+                    match (lhs, rhs) {
+                        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs))
+                            if layout_both =>
+                        {
+                            if !fast_changes.measure {
+                                fast_changes.measure = !lhs.measure_eq(rhs.as_ref());
+                            }
+                            if !fast_changes.placement {
+                                fast_changes.placement = !lhs.placement_eq(rhs.as_ref());
+                            }
+                        }
+                        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs))
+                            if placement_both && !fast_changes.transform =>
+                        {
+                            fast_changes.transform = !lhs.eq(rhs.as_ref());
+                        }
+                        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs))
+                            if draw_both && !fast_changes.draw =>
+                        {
+                            fast_changes.draw = !NodeRef::ptr_eq(lhs, rhs) && !lhs.eq(rhs.as_ref());
+                        }
+                        (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs))
+                            if parent_data_both && !fast_changes.parent_data =>
+                        {
+                            fast_changes.parent_data =
+                                !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref());
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+            {
+                return fast_changes;
+            }
+        }
+
         let (current, previous) = (collect(self), collect(previous));
         if layout_both {
             let mut lhs = select(&current, ActionKinds::LAYOUT);

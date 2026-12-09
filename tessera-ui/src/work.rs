@@ -190,13 +190,27 @@ mod collector {
     }
 
     pub(crate) fn record_policy<T>(phase: WorkPhase) {
-        if crate::RuntimeSession::current().is_none() {
-            return;
-        }
-        let instance = crate::execution_context::with_execution_context(|context| {
-            context.instance_logic_id_stack.last().copied().unwrap_or(0)
+        crate::session::try_with_current_session_state(|session| {
+            if let Some(frame) = session
+                .runtime_globals()
+                .work_observer
+                .borrow_mut()
+                .as_mut()
+            {
+                let instance = session
+                    .execution_context()
+                    .borrow()
+                    .instance_logic_id_stack
+                    .last()
+                    .copied()
+                    .unwrap_or(0);
+                frame.executions.push(WorkExecution {
+                    instance,
+                    phase,
+                    target: std::any::type_name::<T>(),
+                });
+            }
         });
-        record(instance, phase, std::any::type_name::<T>());
     }
 }
 

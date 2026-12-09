@@ -5403,6 +5403,36 @@ fn populate_layers(
     }
 
     impl LayoutVisit<'_> {
+        fn visit_direct_layout_children_pure_translation(
+            &mut self,
+            parent_id: NodeId,
+            self_position: PxPosition,
+            ctx: &PureTranslationCtx,
+            all_rigid: &mut bool,
+            visits: &mut u64,
+        ) {
+            for child_id in parent_id.children(self.tree) {
+                let Some(child_ref) = self.tree.get(child_id) else {
+                    continue;
+                };
+                let child = child_ref.get();
+                if child.popup.is_some() {
+                    continue;
+                }
+                if child.role == NodeRole::Layout {
+                    self.visit_pure_translation(child_id, self_position, ctx, all_rigid, visits);
+                } else if child_ref.first_child().is_some() {
+                    self.visit_direct_layout_children_pure_translation(
+                        child_id,
+                        self_position,
+                        ctx,
+                        all_rigid,
+                        visits,
+                    );
+                }
+            }
+        }
+
         fn visit_pure_translation(
             &mut self,
             node_id: NodeId,
@@ -5413,9 +5443,10 @@ fn populate_layers(
         ) {
             let tree = self.tree;
             let metadatas = &mut *self.metadatas;
-            let Some(node) = tree.get(node_id).map(|node| node.get()) else {
+            let Some(node_ref) = tree.get(node_id) else {
                 return;
             };
+            let node = node_ref.get();
             if node.children_scale == 1.0
                 && let Some(metadata) = metadatas.get_mut(&node_id)
                 && metadata.geometry_initialized
@@ -5460,10 +5491,14 @@ fn populate_layers(
                     for &child in children.iter() {
                         self.visit_pure_translation(child, self_position, ctx, all_rigid, visits);
                     }
-                } else {
-                    for &child in direct_layout_children(node_id, tree).iter() {
-                        self.visit_pure_translation(child, self_position, ctx, all_rigid, visits);
-                    }
+                } else if node_ref.first_child().is_some() {
+                    self.visit_direct_layout_children_pure_translation(
+                        node_id,
+                        self_position,
+                        ctx,
+                        all_rigid,
+                        visits,
+                    );
                 }
                 return;
             }

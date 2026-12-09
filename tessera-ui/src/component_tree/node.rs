@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     num::NonZeroUsize,
     ops::{Add, AddAssign, Deref},
     sync::Arc,
@@ -982,7 +981,7 @@ fn apply_layout_placements(
         }
         return;
     }
-    let positions: HashMap<_, _> = placements
+    let positions: rustc_hash::FxHashMap<_, _> = placements
         .iter()
         .enumerate()
         .map(|(order, (key, position))| (*key, (*position, order as u64)))
@@ -1017,7 +1016,7 @@ pub(super) enum CachedLayoutChildren {
 #[derive(Clone)]
 pub(super) struct CachedLayoutChildList {
     entries: Vec<(u64, ChildMeasure)>,
-    indices: HashMap<u64, usize>,
+    indices: rustc_hash::FxHashMap<u64, usize>,
 }
 
 impl CachedLayoutChildren {
@@ -1031,7 +1030,7 @@ impl CachedLayoutChildren {
             return Self::Inline(inline);
         }
         let indices = if entries.len() <= 4 {
-            HashMap::default()
+            rustc_hash::FxHashMap::default()
         } else {
             entries
                 .iter()

@@ -422,6 +422,36 @@ impl Chain {
         }
     }
 
+    /// Zips two flat chains of equal length directly over their backing slices,
+    /// returning `None` if either chain is nested or lengths differ.
+    #[inline]
+    pub(super) fn try_zip_flat_actions(
+        &self,
+        other: &Self,
+        mut visit: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
+    ) -> Option<bool> {
+        if self.len != other.len {
+            return None;
+        }
+        let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root) else {
+            return Some(true);
+        };
+        if lhs_root.has_nested_chain || rhs_root.has_nested_chain {
+            return None;
+        }
+        let lhs_slice = &lhs_root.entries[self.start..self.start + self.len];
+        let rhs_slice = &rhs_root.entries[other.start..other.start + other.len];
+        for (lhs_entry, rhs_entry) in lhs_slice.iter().zip(rhs_slice.iter()) {
+            let (Entry::Action(lhs), Entry::Action(rhs)) = (lhs_entry, rhs_entry) else {
+                unreachable!("flat fragment contains no nested chains");
+            };
+            if !visit(lhs, rhs) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     pub(super) fn fold_actions<'a>(&'a self, visit: &mut impl FnMut(&'a ModifierAction)) {
         if let Some(root) = &self.root
             && !root.has_nested_chain

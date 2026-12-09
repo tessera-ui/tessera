@@ -247,10 +247,53 @@ impl RenderFragment {
 
     /// Adds a draw command.
     pub fn push_draw_command<C: DrawCommand + 'static>(&mut self, command: C) -> u32 {
-        self.push_op(
-            Command::Draw(acquire_draw_command(command)),
-            TypeId::of::<C>(),
-        )
+        let type_id = TypeId::of::<C>();
+        if self.ops.is_none() {
+            let (pooled_cmd, pooled_ops) = RENDER_GRAPH_POOLS
+                .try_with(|pools| {
+                    let mut pools = pools.borrow_mut();
+                    let cmd = if let Some((ty, list)) = pools.draw_by_type.first_mut()
+                        && *ty == type_id
+                    {
+                        list.pop()
+                    } else {
+                        pools
+                            .draw_by_type
+                            .iter_mut()
+                            .skip(1)
+                            .find_map(|(ty, list)| (*ty == type_id).then_some(list))
+                            .and_then(Vec::pop)
+                    };
+                    if cmd.is_some() {
+                        pools.draw_total = pools.draw_total.saturating_sub(1);
+                    }
+                    let ops = pools.fragment_ops.pop();
+                    (cmd, ops)
+                })
+                .unwrap_or((None, None));
+            let draw = match pooled_cmd {
+                Some(mut arc) => {
+                    if let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>()) {
+                        *slot = command;
+                        arc
+                    } else {
+                        Arc::new(command)
+                    }
+                }
+                None => Arc::new(command),
+            };
+            let mut fresh = pooled_ops.unwrap_or_else(|| Arc::new(SmallVec::new()));
+            let ops = Arc::get_mut(&mut fresh).expect("pooled fragment ops must be uniquely owned");
+            ops.push(RenderFragmentOp {
+                command: Command::Draw(draw),
+                type_id,
+                size_override: None,
+                position_override: None,
+            });
+            self.ops = Some(fresh);
+            return 0;
+        }
+        self.push_op(Command::Draw(acquire_draw_command(command)), type_id)
     }
 
     /// Adds a compute command.
