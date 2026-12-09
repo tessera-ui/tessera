@@ -510,33 +510,29 @@ enum FocusModifierOp {
 pub(crate) trait ErasedLayoutModifierNode: 'static {
     fn node(&self) -> &dyn LayoutModifier;
 
-    /// # Safety
-    /// `other` must point to a live value of the exact same concrete `Self` type.
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
+    fn concrete_type_id(&self) -> TypeId;
 
-    /// # Safety
-    /// `other` must point to a live value of the exact same concrete `Self` type.
-    unsafe fn measure_eq_same_type(&self, other: *const ()) -> bool;
+    fn eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
 
-    /// # Safety
-    /// `other` must point to a live value of the exact same concrete `Self` type.
-    unsafe fn placement_eq_same_type(&self, other: *const ()) -> bool;
+    fn measure_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+
+    fn placement_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
 }
 
 pub(crate) trait ErasedPlacementModifierNode: 'static {
     fn node(&self) -> &dyn PlacementModifierNode;
 
-    /// # Safety
-    /// `other` must point to a live value of the exact same concrete `Self` type.
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
+    fn concrete_type_id(&self) -> TypeId;
+
+    fn eq_erased(&self, other: &dyn ErasedPlacementModifierNode) -> bool;
 }
 
 pub(crate) trait ErasedDrawModifierNode: 'static {
     fn node(&self) -> &dyn DrawModifierNode;
 
-    /// # Safety
-    /// `other` must point to a live value of the exact same concrete `Self` type.
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
+    fn concrete_type_id(&self) -> TypeId;
+
+    fn eq_erased(&self, other: &dyn ErasedDrawModifierNode) -> bool;
 }
 
 struct ComparableLayoutModifierNode<N>
@@ -554,21 +550,35 @@ where
         &self.node
     }
 
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
-        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
-        let other = unsafe { &*(other as *const Self) };
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
+    fn eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
         self.node == other.node
     }
 
-    unsafe fn measure_eq_same_type(&self, other: *const ()) -> bool {
-        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
-        let other = unsafe { &*(other as *const Self) };
+    fn measure_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
         self.node.measure_eq(&other.node)
     }
 
-    unsafe fn placement_eq_same_type(&self, other: *const ()) -> bool {
-        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
-        let other = unsafe { &*(other as *const Self) };
+    fn placement_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
         self.node.placement_eq(&other.node)
     }
 }
@@ -588,9 +598,17 @@ where
         &self.node
     }
 
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
-        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
-        let other = unsafe { &*(other as *const Self) };
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
+    fn eq_erased(&self, other: &dyn ErasedPlacementModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedPlacementModifierNode as *const Self) };
         self.node == other.node
     }
 }
@@ -610,50 +628,42 @@ where
         &self.node
     }
 
-    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
-        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
-        let other = unsafe { &*(other as *const Self) };
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
+    fn eq_erased(&self, other: &dyn ErasedDrawModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedDrawModifierNode as *const Self) };
         self.node == other.node
     }
 }
 
 struct TypedNodeRef<T: ?Sized> {
     node: NodeRef<T>,
-    type_id: TypeId,
 }
 
 impl TypedNodeRef<dyn ErasedLayoutModifierNode> {
     #[inline]
     fn eq_node(&self, other: &Self) -> bool {
         NodeRef::ptr_eq(&self.node, &other.node)
-            || (self.type_id == other.type_id
-                && unsafe {
-                    self.node
-                        .as_ref()
-                        .eq_same_type(other.node.as_ptr() as *const ())
-                })
+            || self.node.as_ref().eq_erased(other.node.as_ref())
     }
 
     #[inline]
     fn measure_eq_node(&self, other: &Self) -> bool {
         NodeRef::ptr_eq(&self.node, &other.node)
-            || (self.type_id == other.type_id
-                && unsafe {
-                    self.node
-                        .as_ref()
-                        .measure_eq_same_type(other.node.as_ptr() as *const ())
-                })
+            || self.node.as_ref().measure_eq_erased(other.node.as_ref())
     }
 
     #[inline]
     fn placement_eq_node(&self, other: &Self) -> bool {
         NodeRef::ptr_eq(&self.node, &other.node)
-            || (self.type_id == other.type_id
-                && unsafe {
-                    self.node
-                        .as_ref()
-                        .placement_eq_same_type(other.node.as_ptr() as *const ())
-                })
+            || self.node.as_ref().placement_eq_erased(other.node.as_ref())
     }
 }
 
@@ -661,12 +671,7 @@ impl TypedNodeRef<dyn ErasedPlacementModifierNode> {
     #[inline]
     fn eq_node(&self, other: &Self) -> bool {
         NodeRef::ptr_eq(&self.node, &other.node)
-            || (self.type_id == other.type_id
-                && unsafe {
-                    self.node
-                        .as_ref()
-                        .eq_same_type(other.node.as_ptr() as *const ())
-                })
+            || self.node.as_ref().eq_erased(other.node.as_ref())
     }
 }
 
@@ -674,12 +679,7 @@ impl TypedNodeRef<dyn ErasedDrawModifierNode> {
     #[inline]
     fn eq_node(&self, other: &Self) -> bool {
         NodeRef::ptr_eq(&self.node, &other.node)
-            || (self.type_id == other.type_id
-                && unsafe {
-                    self.node
-                        .as_ref()
-                        .eq_same_type(other.node.as_ptr() as *const ())
-                })
+            || self.node.as_ref().eq_erased(other.node.as_ref())
     }
 }
 
@@ -689,7 +689,7 @@ enum ModifierAction {
     Draw(TypedNodeRef<dyn ErasedDrawModifierNode>),
     ParentData(NodeRef<dyn ParentDataModifierNode>),
     Build(NodeRef<dyn BuildModifierNode>),
-    BuildOwner(Modifier),
+    BuildOwner(NodeRef<Modifier>),
     Semantics(NodeRef<dyn SemanticsModifierNode>),
     Cursor(NodeRef<dyn CursorModifierNode>),
     PointerPreviewInput(NodeRef<dyn PointerInputModifierNode>),
@@ -701,7 +701,7 @@ enum ModifierAction {
     ImePreviewInput(NodeRef<dyn ImeInputModifierNode>),
     ImeInput(NodeRef<dyn ImeInputModifierNode>),
     TerminalDraw(crate::layout::DrawModifierHandle),
-    Focus(FocusModifierOp),
+    Focus(NodeRef<FocusModifierOp>),
     GloballyPositioned(crate::component_tree::GloballyPositionedHandler),
 }
 
@@ -1024,12 +1024,7 @@ impl Modifier {
         self.push_node(
             ComparableLayoutModifierNode { node },
             |node| node as &dyn ErasedLayoutModifierNode,
-            |node| {
-                ModifierAction::Layout(TypedNodeRef {
-                    node,
-                    type_id: TypeId::of::<ComparableLayoutModifierNode<N>>(),
-                })
-            },
+            |node| ModifierAction::Layout(TypedNodeRef { node }),
             action_kind,
         )
     }
@@ -1041,12 +1036,7 @@ impl Modifier {
         self.push_node(
             ComparablePlacementModifierNode { node },
             |node| node as &dyn ErasedPlacementModifierNode,
-            |node| {
-                ModifierAction::Placement(TypedNodeRef {
-                    node,
-                    type_id: TypeId::of::<ComparablePlacementModifierNode<N>>(),
-                })
-            },
+            |node| ModifierAction::Placement(TypedNodeRef { node }),
             ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
@@ -1063,12 +1053,7 @@ impl Modifier {
         self.push_node(
             ComparableDrawModifierNode { node },
             |node| node as &dyn ErasedDrawModifierNode,
-            |node| {
-                ModifierAction::Draw(TypedNodeRef {
-                    node,
-                    type_id: TypeId::of::<ComparableDrawModifierNode<N>>(),
-                })
-            },
+            |node| ModifierAction::Draw(TypedNodeRef { node }),
             action_kind,
         )
     }
@@ -1263,7 +1248,7 @@ impl Modifier {
     }
 
     fn push_focus_op(self, op: FocusModifierOp) -> Self {
-        self.push_action(ModifierAction::Focus(op))
+        self.push_node(op, |op| op, ModifierAction::Focus, ActionKinds::FOCUS)
     }
 
     /// Attaches a nested scroll connection to this node.
@@ -1319,9 +1304,14 @@ impl Modifier {
                 result = result.then(Modifier {
                     element: self.element.slice(keep_start, index - keep_start),
                 });
-                result = result.push_action(ModifierAction::BuildOwner(Modifier {
-                    element: self.element.slice(index, 1),
-                }));
+                result = result.push_node(
+                    Modifier {
+                        element: self.element.slice(index, 1),
+                    },
+                    |owner| owner,
+                    ModifierAction::BuildOwner,
+                    ActionKinds::BUILD,
+                );
                 result = result.then(modifier.materialize(instance, &path));
                 keep_start = index + 1;
                 changed = true;
@@ -1422,7 +1412,10 @@ impl Modifier {
                 }
                 ModifierAction::Focus(op) => {
                     session.runtime_globals().with_runtime_mut(|runtime| {
-                        apply_focus_op(runtime::FocusModifierRuntime::new(runtime), op.clone());
+                        apply_focus_op(
+                            runtime::FocusModifierRuntime::new(runtime),
+                            op.as_ref().clone(),
+                        );
                     });
                 }
                 ModifierAction::GloballyPositioned(handler) => {
@@ -2067,7 +2060,9 @@ impl fmt::Debug for Modifier {
 fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
     match (lhs, rhs) {
         (ModifierAction::TerminalDraw(lhs), ModifierAction::TerminalDraw(rhs)) => lhs == rhs,
-        (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => lhs == rhs,
+        (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => {
+            lhs.as_ref() == rhs.as_ref()
+        }
         (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.eq_node(rhs),
         (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq_node(rhs),
         (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => lhs.eq_node(rhs),
@@ -2101,7 +2096,7 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
             NodeRef::ptr_eq(lhs, rhs)
         }
         (ModifierAction::ImeInput(lhs), ModifierAction::ImeInput(rhs)) => NodeRef::ptr_eq(lhs, rhs),
-        (ModifierAction::Focus(lhs), ModifierAction::Focus(rhs)) => lhs == rhs,
+        (ModifierAction::Focus(lhs), ModifierAction::Focus(rhs)) => lhs.as_ref() == rhs.as_ref(),
         (ModifierAction::GloballyPositioned(lhs), ModifierAction::GloballyPositioned(rhs)) => {
             lhs == rhs
         }
@@ -2127,10 +2122,10 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
     std::mem::discriminant(action).hash(state);
     match action {
         ModifierAction::TerminalDraw(node) => node.concrete_type_id().hash(state),
-        ModifierAction::BuildOwner(node) => node.hash(state),
-        ModifierAction::Layout(entry) => entry.type_id.hash(state),
-        ModifierAction::Placement(entry) => entry.type_id.hash(state),
-        ModifierAction::Draw(entry) => entry.type_id.hash(state),
+        ModifierAction::BuildOwner(node) => node.as_ref().hash(state),
+        ModifierAction::Layout(entry) => entry.node.as_ref().concrete_type_id().hash(state),
+        ModifierAction::Placement(entry) => entry.node.as_ref().concrete_type_id().hash(state),
+        ModifierAction::Draw(entry) => entry.node.as_ref().concrete_type_id().hash(state),
         ModifierAction::ParentData(node) => hash_rc(node, state),
         ModifierAction::Build(node) => hash_rc(node, state),
         ModifierAction::Semantics(node) => hash_rc(node, state),
@@ -2143,7 +2138,7 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
         ModifierAction::ClipboardInput(node) => hash_rc(node, state),
         ModifierAction::ImePreviewInput(node) => hash_rc(node, state),
         ModifierAction::ImeInput(node) => hash_rc(node, state),
-        ModifierAction::Focus(op) => hash_focus_op(op, state),
+        ModifierAction::Focus(op) => hash_focus_op(op.as_ref(), state),
         ModifierAction::GloballyPositioned(handler) => {
             std::ptr::hash(
                 handler as *const crate::component_tree::GloballyPositionedHandler,
@@ -2374,14 +2369,11 @@ mod tests {
 
     use super::{
         BuildModifierNode, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-        FocusModifierOp, Modifier, ModifierAction, ModifierBuildContext, ParentDataMap,
-        ParentDataModifierNode,
+        FocusModifierOp, Modifier, ModifierBuildContext, ParentDataMap, ParentDataModifierNode,
     };
 
     fn flag(value: bool) -> Modifier {
-        Modifier::new().push_action(ModifierAction::Focus(FocusModifierOp::PreferredTabStop(
-            value,
-        )))
+        Modifier::new().push_focus_op(FocusModifierOp::PreferredTabStop(value))
     }
 
     #[test]

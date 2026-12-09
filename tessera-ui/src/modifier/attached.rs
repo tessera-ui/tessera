@@ -424,9 +424,9 @@ impl ModifierAction {
             return false;
         }
         let kind = |action: &Self| match action {
-            Self::Layout(entry) => entry.type_id,
-            Self::Placement(entry) => entry.type_id,
-            Self::Draw(entry) => entry.type_id,
+            Self::Layout(entry) => entry.node.as_ref().concrete_type_id(),
+            Self::Placement(entry) => entry.node.as_ref().concrete_type_id(),
+            Self::Draw(entry) => entry.node.as_ref().concrete_type_id(),
             Self::ParentData(node) => node.as_ref().type_id(),
             Self::Build(node) => node.as_ref().type_id(),
             Self::BuildOwner(owner) => {
