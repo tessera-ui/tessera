@@ -241,9 +241,23 @@ impl ComponentTree {
     }
 
     fn consumer_ancestry(&self, root: NodeId, previous: bool) -> ConsumerAncestry {
+        let cache = if previous {
+            &self.replay_ancestry.prev_parent_cache
+        } else {
+            &self.replay_ancestry.curr_parent_cache
+        };
         let mut result = ConsumerAncestry::default();
         let mut next = Some(root);
         while let Some(id) = next {
+            if let Some(cached) = cache.get(&id) {
+                result.order.extend_from_slice(&cached.order);
+                result.semantics.extend(cached.semantics.iter().cloned());
+                result.focus.extend_from_slice(&cached.focus);
+                if result.coordinate_space.is_none() {
+                    result.coordinate_space = cached.coordinate_space;
+                }
+                break;
+            }
             let saved = previous
                 .then(|| self.replay_ancestry.replaced.get(&id))
                 .flatten();

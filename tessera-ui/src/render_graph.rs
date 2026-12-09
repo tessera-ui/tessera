@@ -95,43 +95,80 @@ const MAX_POOLED_FRAGMENT_OPS: usize = 2048;
 const MAX_POOLED_DRAW_COMMANDS: usize = 2048;
 
 #[derive(Default)]
-struct DrawCommandPool {
-    by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
-    total: usize,
+struct RenderGraphPools {
+    fragment_ops: Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+    draw_by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
+    draw_total: usize,
+}
+
+impl RenderGraphPools {
+    #[inline]
+    fn recycle_draw_commands(&mut self, vec: &mut SmallVec<[RenderFragmentOp; 1]>) {
+        if vec.is_empty() {
+            return;
+        }
+        for op in vec.drain(..) {
+            if self.draw_total >= MAX_POOLED_DRAW_COMMANDS {
+                break;
+            }
+            if let Command::Draw(mut cmd) = op.command
+                && Arc::get_mut(&mut cmd).is_some()
+            {
+                if let Some((ty, list)) = self.draw_by_type.first_mut()
+                    && *ty == op.type_id
+                {
+                    list.push(cmd);
+                } else if let Some((_, list)) = self
+                    .draw_by_type
+                    .iter_mut()
+                    .skip(1)
+                    .find(|(ty, _)| *ty == op.type_id)
+                {
+                    list.push(cmd);
+                } else {
+                    self.draw_by_type.push((op.type_id, vec![cmd]));
+                }
+                self.draw_total += 1;
+            }
+        }
+        vec.clear();
+    }
 }
 
 thread_local! {
-    static FRAGMENT_OPS_POOL: std::cell::RefCell<Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static DRAW_COMMAND_POOL: std::cell::RefCell<DrawCommandPool> =
-        std::cell::RefCell::new(DrawCommandPool::default());
+    static RENDER_GRAPH_POOLS: std::cell::RefCell<RenderGraphPools> =
+        std::cell::RefCell::new(RenderGraphPools::default());
 }
 
 pub(crate) fn clear_fragment_ops_pool() {
-    let _ = FRAGMENT_OPS_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        pool.clear();
-        pool.shrink_to_fit();
-    });
-    let _ = DRAW_COMMAND_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        pool.by_type.clear();
-        pool.by_type.shrink_to_fit();
-        pool.total = 0;
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        let mut pools = pools.borrow_mut();
+        pools.fragment_ops.clear();
+        pools.fragment_ops.shrink_to_fit();
+        pools.draw_by_type.clear();
+        pools.draw_by_type.shrink_to_fit();
+        pools.draw_total = 0;
     });
 }
 
 fn acquire_draw_command<C: DrawCommand + 'static>(command: C) -> Arc<dyn DrawCommand> {
     let type_id = TypeId::of::<C>();
-    let pooled = DRAW_COMMAND_POOL
-        .try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            let list = pool
-                .by_type
-                .iter_mut()
-                .find_map(|(ty, list)| (*ty == type_id).then_some(list))?;
+    let pooled = RENDER_GRAPH_POOLS
+        .try_with(|pools| {
+            let mut pools = pools.borrow_mut();
+            let list = if let Some((ty, list)) = pools.draw_by_type.first_mut()
+                && *ty == type_id
+            {
+                list
+            } else {
+                pools
+                    .draw_by_type
+                    .iter_mut()
+                    .skip(1)
+                    .find_map(|(ty, list)| (*ty == type_id).then_some(list))?
+            };
             let cmd = list.pop()?;
-            pool.total = pool.total.saturating_sub(1);
+            pools.draw_total = pools.draw_total.saturating_sub(1);
             Some(cmd)
         })
         .ok()
@@ -149,46 +186,33 @@ fn recycle_draw_commands_from(vec: &mut SmallVec<[RenderFragmentOp; 1]>) {
     if vec.is_empty() {
         return;
     }
-    let _ = DRAW_COMMAND_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        for op in vec.drain(..) {
-            if pool.total >= MAX_POOLED_DRAW_COMMANDS {
-                break;
-            }
-            if let Command::Draw(mut cmd) = op.command
-                && Arc::get_mut(&mut cmd).is_some()
-            {
-                if let Some((_, list)) = pool.by_type.iter_mut().find(|(ty, _)| *ty == op.type_id) {
-                    list.push(cmd);
-                } else {
-                    pool.by_type.push((op.type_id, vec![cmd]));
-                }
-                pool.total += 1;
-            }
-        }
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        pools.borrow_mut().recycle_draw_commands(vec);
     });
-    vec.clear();
 }
 
 fn acquire_fragment_ops() -> Arc<SmallVec<[RenderFragmentOp; 1]>> {
-    FRAGMENT_OPS_POOL
-        .try_with(|pool| pool.borrow_mut().pop())
+    RENDER_GRAPH_POOLS
+        .try_with(|pools| pools.borrow_mut().fragment_ops.pop())
         .ok()
         .flatten()
         .unwrap_or_else(|| Arc::new(SmallVec::new()))
 }
 
 fn recycle_fragment_ops(mut ops: Arc<SmallVec<[RenderFragmentOp; 1]>>) {
-    if let Some(vec) = Arc::get_mut(&mut ops) {
-        recycle_draw_commands_from(vec);
-        if vec.capacity() <= 8 {
-            let _ = FRAGMENT_OPS_POOL.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < MAX_POOLED_FRAGMENT_OPS {
-                    pool.push(ops);
-                }
-            });
-        }
+    if Arc::strong_count(&ops) == 1 && Arc::weak_count(&ops) == 0 {
+        let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+            let mut pools = pools.borrow_mut();
+            let can_pool = if let Some(vec) = Arc::get_mut(&mut ops) {
+                pools.recycle_draw_commands(vec);
+                vec.capacity() <= 8
+            } else {
+                false
+            };
+            if can_pool && pools.fragment_ops.len() < MAX_POOLED_FRAGMENT_OPS {
+                pools.fragment_ops.push(ops);
+            }
+        });
     }
 }
 
@@ -248,15 +272,24 @@ impl RenderFragment {
     }
 
     fn push_op(&mut self, command: Command, type_id: TypeId) -> u32 {
-        let ops = Arc::make_mut(self.ops.get_or_insert_with(acquire_fragment_ops));
-        let index = ops.len() as u32;
-        ops.push(RenderFragmentOp {
+        let op = RenderFragmentOp {
             command,
             type_id,
             size_override: None,
             position_override: None,
-        });
-        index
+        };
+        if let Some(existing) = self.ops.as_mut() {
+            let ops = Arc::make_mut(existing);
+            let index = ops.len() as u32;
+            ops.push(op);
+            index
+        } else {
+            let mut fresh = acquire_fragment_ops();
+            let ops = Arc::get_mut(&mut fresh).expect("pooled fragment ops must be uniquely owned");
+            ops.push(op);
+            self.ops = Some(fresh);
+            0
+        }
     }
 
     /// Clears all ops in the fragment.

@@ -92,3 +92,150 @@ impl<T> DenseNodeMap<T> {
         }
     }
 }
+
+/// O(1) sparse-set backed by a contiguous `Vec<NodeId>` and dense index table.
+/// Eliminates hashing for hot per-frame `NodeId` dirty/changed sets.
+#[derive(Clone, Default)]
+pub(crate) struct DenseNodeSet {
+    items: Vec<NodeId>,
+    indices: Vec<u32>,
+}
+
+impl DenseNodeSet {
+    #[inline]
+    fn slot(id: NodeId) -> usize {
+        usize::from(id) - 1
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.capacity().max(self.indices.capacity())
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[NodeId] {
+        &self.items
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: &NodeId) -> bool {
+        let slot = Self::slot(*id);
+        let Some(&idx) = self.indices.get(slot) else {
+            return false;
+        };
+        idx != 0 && self.items[(idx - 1) as usize] == *id
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: NodeId) -> bool {
+        let slot = Self::slot(id);
+        if slot >= self.indices.len() {
+            self.indices.resize(slot + 1, 0);
+        } else {
+            let idx = self.indices[slot];
+            if idx != 0 {
+                if self.items[(idx - 1) as usize] == id {
+                    return false;
+                }
+                self.items[(idx - 1) as usize] = id;
+                return true;
+            }
+        }
+        self.items.push(id);
+        self.indices[slot] = self.items.len() as u32;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, id: &NodeId) -> bool {
+        let slot = Self::slot(*id);
+        let Some(&idx) = self.indices.get(slot) else {
+            return false;
+        };
+        if idx == 0 {
+            return false;
+        }
+        let pos = (idx - 1) as usize;
+        if self.items[pos] != *id {
+            return false;
+        }
+        self.indices[slot] = 0;
+        let last = self.items.pop().expect("non-empty DenseNodeSet");
+        if pos < self.items.len() {
+            self.items[pos] = last;
+            self.indices[Self::slot(last)] = idx;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        for id in self.items.drain(..) {
+            self.indices[Self::slot(id)] = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, NodeId> {
+        self.items.iter()
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = NodeId> + '_ {
+        let indices = &mut self.indices;
+        self.items.drain(..).inspect(move |&id| {
+            indices[Self::slot(id)] = 0;
+        })
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&NodeId) -> bool) {
+        let mut i = 0;
+        while i < self.items.len() {
+            let id = self.items[i];
+            if keep(&id) {
+                i += 1;
+            } else {
+                self.indices[Self::slot(id)] = 0;
+                let last = self.items.pop().expect("non-empty DenseNodeSet");
+                if i < self.items.len() {
+                    self.items[i] = last;
+                    self.indices[Self::slot(last)] = (i + 1) as u32;
+                }
+            }
+        }
+    }
+}
+
+impl Extend<NodeId> for DenseNodeSet {
+    fn extend<T: IntoIterator<Item = NodeId>>(&mut self, iter: T) {
+        for id in iter {
+            self.insert(id);
+        }
+    }
+}
+
+impl FromIterator<NodeId> for DenseNodeSet {
+    fn from_iter<T: IntoIterator<Item = NodeId>>(iter: T) -> Self {
+        let mut set = Self::default();
+        set.extend(iter);
+        set
+    }
+}
+
+impl<'a> IntoIterator for &'a DenseNodeSet {
+    type Item = &'a NodeId;
+    type IntoIter = std::slice::Iter<'a, NodeId>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}

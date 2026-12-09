@@ -239,7 +239,7 @@ pub struct LayoutInput<'a> {
     children_ids: &'a [crate::NodeId],
     layout_ctx: Option<&'a LayoutContext<'a>>,
     measured_children: MeasuredChildren,
-    probes: HashMap<crate::NodeId, ChildProbe>,
+    probes: rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: bool,
 }
 
@@ -405,7 +405,7 @@ pub struct MeasureScope<'a> {
     metadatas: &'a mut ComponentNodeMetaDatas,
     layout_ctx: Option<&'a LayoutContext<'a>>,
     measured_children: &'a mut MeasuredChildren,
-    probes: &'a mut HashMap<crate::NodeId, ChildProbe>,
+    probes: &'a mut rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: &'a mut bool,
     parent_constraint: ParentConstraint<'a>,
     children_ids: &'a [crate::NodeId],
@@ -682,7 +682,7 @@ impl<'a> LayoutInput<'a> {
             children_ids,
             layout_ctx,
             measured_children: MeasuredChildren::Empty,
-            probes: HashMap::new(),
+            probes: rustc_hash::FxHashMap::default(),
             intrinsic_dependencies: false,
         }
     }

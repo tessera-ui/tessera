@@ -29,6 +29,21 @@ struct SceneDraw {
     visible: bool,
     bounds: Option<PxRect>,
     partial_redraw: bool,
+    relative_region_only: bool,
+}
+
+#[inline]
+fn fragment_is_relative_region_only(fragment: &RenderFragment) -> bool {
+    fragment.ops().iter().all(|op| {
+        !matches!(
+            &op.command,
+            Command::Draw(cmd)
+                if matches!(
+                    cmd.draw_region(),
+                    DrawRegion::Global | DrawRegion::Absolute(_)
+                )
+        )
+    })
 }
 
 #[derive(Clone, Default)]
@@ -425,6 +440,8 @@ impl FrameScene {
                 if new_bounds == existing_draw.bounds && new_partial == existing_draw.partial_redraw
                 {
                     existing_draw.fragment = node_meta.fragment.clone();
+                    existing_draw.relative_region_only =
+                        fragment_is_relative_region_only(&existing_draw.fragment);
                     if let Some(b) = new_bounds {
                         damage = Some(damage.map_or(b, |rect: PxRect| rect.union(&b)));
                     }
@@ -448,6 +465,7 @@ impl FrameScene {
         // sibling scrollbar thumb also moves), verify its subtree rigidly
         // translated and update only 1 `subtree_offset`.
         let mut translated_roots = SmallVec::<[(NodeId, PxPosition); 2]>::new();
+        let mut skipped_geom_changed: usize = 0;
         if pure_geometry_frame && !metadata.geometry_changed.is_empty() {
             let mut tested = SmallVec::<[NodeId; 8]>::new();
             let mut stack = SmallVec::<[NodeId; 64]>::new();
@@ -463,7 +481,8 @@ impl FrameScene {
                             .outward()
                             .is_orthogonal(&viewport_rect)
                 } else {
-                    cp.size == d.geometry.local_size
+                    d.relative_region_only
+                        && cp.size == d.geometry.local_size
                         && cp.cumulative_opacity == d.opacity
                         && !cp.clips_children
                         && cp.local_to_window.scale() == 1.0
@@ -474,16 +493,6 @@ impl FrameScene {
                             .window_bounds()
                             .outward()
                             .is_orthogonal(&viewport_rect)
-                        && d.fragment.ops().iter().all(|op| {
-                            !matches!(
-                                &op.command,
-                                Command::Draw(cmd)
-                                    if matches!(
-                                        cmd.draw_region(),
-                                        DrawRegion::Global | DrawRegion::Absolute(_)
-                                    )
-                            )
-                        })
                 }
             };
             for &nid in &metadata.geometry_changed {
@@ -583,19 +592,28 @@ impl FrameScene {
                 }
                 if all_ok {
                     translated_roots.push((cand_id, delta));
-                    changes.set(cand_id, CHANGE_TRANSLATED);
+                    if (changes.set(cand_id, CHANGE_TRANSLATED) & CHANGE_SKIP_GEOM) == 0
+                        && metadata.geometry_changed.contains(&cand_id)
+                    {
+                        skipped_geom_changed += 1;
+                    }
                     for &cid in &descendants {
-                        changes.set(cid, CHANGE_SKIP_GEOM);
+                        let prev = changes.set(cid, CHANGE_SKIP_GEOM);
+                        if (prev & (CHANGE_SKIP_GEOM | CHANGE_TRANSLATED)) == 0
+                            && metadata.geometry_changed.contains(&cid)
+                        {
+                            skipped_geom_changed += 1;
+                        }
                     }
                 }
             }
         }
 
-        {
-            for &node_id in self
-                .geometry_consumers
-                .intersection(&metadata.geometry_changed)
-            {
+        if skipped_geom_changed < metadata.geometry_changed.len() {
+            for &node_id in metadata.geometry_changed.as_slice() {
+                if !self.geometry_consumers.contains(&node_id) {
+                    continue;
+                }
                 if (changes.get(node_id) & (CHANGE_OWN | CHANGE_SKIP_GEOM)) != 0 {
                     continue;
                 }
@@ -847,9 +865,12 @@ impl FrameScene {
                                 } else {
                                     None
                                 };
+                                let relative_region_only =
+                                    fragment_is_relative_region_only(&fragment);
                                 branch.draw = Some(SceneDraw {
                                     partial_redraw: prepared.cumulative_opacity == 1.0
                                         && fragment.supports_partial_redraw(),
+                                    relative_region_only,
                                     bounds,
                                     fragment,
                                     geometry,

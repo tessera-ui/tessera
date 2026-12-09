@@ -34,7 +34,7 @@ use crate::{
 use super::{
     DrawLayoutBounds, LayoutContext, LayoutSnapshotEntry, NodeDrawLayout,
     constraint::{Constraint, ParentConstraint},
-    node_map::DenseNodeMap,
+    node_map::{DenseNodeMap, DenseNodeSet},
 };
 
 #[cfg(feature = "profiling")]
@@ -505,16 +505,16 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(super) measure_pass_epoch: u64,
     pub(super) geometry_visits: u64,
-    pub(super) geometry_dirty: rustc_hash::FxHashSet<NodeId>,
+    pub(super) geometry_dirty: DenseNodeSet,
     pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
-    pub(super) geometry_routed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) geometry_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) geometry_routed: DenseNodeSet,
+    pub(super) geometry_changed: DenseNodeSet,
     pub(super) size_changed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) paint_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) paint_changed: DenseNodeSet,
     pub(super) placement_order_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) paint_dirty_nodes: rustc_hash::FxHashSet<NodeId>,
+    pub(super) paint_dirty_nodes: DenseNodeSet,
     pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
 }
 

@@ -1,7 +1,7 @@
 mod calls;
 mod constraint;
 mod node;
-mod node_map;
+pub(crate) mod node_map;
 mod pointer;
 mod replay;
 mod scene;
@@ -1097,11 +1097,11 @@ impl ComponentTree {
 
     fn sync_accessibility(&mut self, root: NodeId, immediate: bool) -> usize {
         self.accessibility_index
-            .invalidate_geometry(&self.metadatas.geometry_changed);
+            .invalidate_geometry_slice(self.metadatas.geometry_changed.as_slice());
         self.accessibility_index
             .invalidate_placement_order(&self.metadatas.placement_order_changed);
         self.accessibility_index
-            .invalidate(&self.metadatas.paint_changed, &HashSet::default());
+            .invalidate_changed_slice(self.metadatas.paint_changed.as_slice());
         if immediate {
             self.accessibility_index
                 .update(&self.tree, &self.metadatas, root)
@@ -5333,15 +5333,13 @@ fn populate_layers(
                 id = parent;
             }
         }
-        if routed.capacity() <= 16_384 {
-            routed.clear();
-            metadatas.geometry_routed = routed;
-        }
+        routed.clear();
+        metadatas.geometry_routed = routed;
     }
     struct LayoutVisit<'a> {
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
-        dirty: &'a mut HashSet<NodeId>,
+        dirty: &'a mut node_map::DenseNodeSet,
         dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 8]>>,
         root: NodeId,
         updates: u64,

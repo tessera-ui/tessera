@@ -71,9 +71,27 @@ impl AccessibilityIndex {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn invalidate_geometry(&mut self, changed: &HashSet<ComponentNodeId>) {
         if self.root.is_some() {
             self.geometry_changed.extend(changed);
+        }
+    }
+
+    pub(crate) fn invalidate_geometry_slice(&mut self, changed: &[ComponentNodeId]) {
+        if self.root.is_some() {
+            self.geometry_changed.extend(changed.iter().copied());
+        }
+    }
+
+    pub(crate) fn invalidate_changed_slice(&mut self, changed: &[ComponentNodeId]) {
+        if self.root.is_none() {
+            return;
+        }
+        for &id in changed {
+            if self.components.contains_key(&id) {
+                self.changed.insert(id);
+            }
         }
     }
 
