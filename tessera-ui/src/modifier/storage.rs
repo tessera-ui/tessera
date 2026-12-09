@@ -35,11 +35,7 @@ fn acquire_fragment() -> Rc<Fragment> {
 
 fn recycle_fragment(mut root: Rc<Fragment>) {
     if let Some(fragment) = Rc::get_mut(&mut root) {
-        let has_nested = fragment
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Chain(_)));
-        if !has_nested {
+        if !fragment.has_nested_chain {
             fragment.entries.clear();
             fragment.destructors.clear();
             if fragment.arena.is_none()
@@ -66,12 +62,17 @@ fn recycle_fragment(mut root: Rc<Fragment>) {
         let Some(fragment) = Rc::get_mut(&mut current) else {
             continue;
         };
-        for entry in fragment.entries.drain(..) {
-            if let Entry::Chain(mut child) = entry
-                && let Some(child_root) = child.root.take()
-            {
-                pending.push(child_root);
+        if fragment.has_nested_chain {
+            for entry in fragment.entries.drain(..) {
+                if let Entry::Chain(mut child) = entry
+                    && let Some(child_root) = child.root.take()
+                {
+                    pending.push(child_root);
+                }
             }
+            fragment.has_nested_chain = false;
+        } else {
+            fragment.entries.clear();
         }
         fragment.destructors.clear();
         if fragment.arena.is_none()
@@ -143,6 +144,7 @@ struct Fragment {
     inline_len: usize,
     arena: Option<Box<Bump>>,
     action_len: usize,
+    has_nested_chain: bool,
 }
 
 impl Default for Fragment {
@@ -154,6 +156,7 @@ impl Default for Fragment {
             inline_len: 0,
             arena: None,
             action_len: 0,
+            has_nested_chain: false,
         }
     }
 }
@@ -218,6 +221,9 @@ impl Fragment {
 
 impl Drop for Fragment {
     fn drop(&mut self) {
+        if !self.has_nested_chain {
+            return;
+        }
         let mut pending = SmallVec::<[Chain; 4]>::new();
         let collect = |entries: SmallVec<[Entry; 4]>, pending: &mut SmallVec<[Chain; 4]>| {
             for entry in entries {
@@ -287,29 +293,20 @@ impl Chain {
         if self.len == 0 {
             return true;
         }
-        if self.start == 0
-            && other.start == 0
-            && let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root)
-            && lhs_root.entries.len() == self.len
-            && rhs_root.entries.len() == other.len
+        if let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root)
+            && !lhs_root.has_nested_chain
+            && !rhs_root.has_nested_chain
         {
-            let mut all_flat = true;
-            for (lhs_entry, rhs_entry) in lhs_root.entries.iter().zip(rhs_root.entries.iter()) {
-                match (lhs_entry, rhs_entry) {
-                    (Entry::Action(lhs), Entry::Action(rhs)) => {
-                        if !eq(lhs, rhs) {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        all_flat = false;
-                        break;
-                    }
+            let lhs_slice = &lhs_root.entries[self.start..self.start + self.len];
+            let rhs_slice = &rhs_root.entries[other.start..other.start + other.len];
+            for (lhs_entry, rhs_entry) in lhs_slice.iter().zip(rhs_slice.iter()) {
+                if let (Entry::Action(lhs), Entry::Action(rhs)) = (lhs_entry, rhs_entry)
+                    && !eq(lhs, rhs)
+                {
+                    return false;
                 }
             }
-            if all_flat {
-                return true;
-            }
+            return true;
         }
         let mut lhs = self.actions();
         let mut rhs = other.actions();
@@ -336,6 +333,7 @@ impl Chain {
             let fragment = Rc::get_mut(&mut root).expect("pooled fragment is uniquely owned");
             if !previous.is_empty() {
                 fragment.entries.push(Entry::Chain(previous));
+                fragment.has_nested_chain = true;
             }
             fragment.action_len = self.len;
             self.root = Some(root);
@@ -382,6 +380,7 @@ impl Chain {
         let kinds = self.kinds.union(other.kinds);
         let fragment = self.writable();
         fragment.entries.push(Entry::Chain(other));
+        fragment.has_nested_chain = true;
         fragment.action_len += added;
         self.len = len;
         self.kinds = kinds;
@@ -405,70 +404,119 @@ impl Chain {
         }
     }
 
-    pub(super) fn actions(&self) -> impl Iterator<Item = &ModifierAction> {
-        struct Range<'a> {
-            entries: std::slice::Iter<'a, Entry>,
-            skip: usize,
-            remaining: usize,
-        }
-        let mut stack = SmallVec::<[Range<'_>; 4]>::new();
-        if let Some(root) = &self.root {
-            stack.push(Range {
-                entries: root.entries.iter(),
-                skip: self.start,
-                remaining: self.len,
-            });
-        }
-        std::iter::from_fn(move || {
-            while let Some(range) = stack.last_mut() {
-                if range.remaining == 0 {
-                    stack.pop();
-                    continue;
-                }
-                match range.entries.next() {
-                    None => {
-                        stack.pop();
-                    }
-                    Some(Entry::Action(action)) => {
-                        if range.skip > 0 {
-                            range.skip -= 1;
-                            continue;
-                        }
-                        range.remaining -= 1;
-                        return Some(action);
-                    }
-                    Some(Entry::Chain(chain)) => {
-                        if range.skip >= chain.len {
-                            range.skip -= chain.len;
-                            continue;
-                        }
-                        let skip = mem::take(&mut range.skip);
-                        let len = range.remaining.min(chain.len - skip);
-                        range.remaining -= len;
-                        if let Some(root) = &chain.root {
-                            stack.push(Range {
-                                entries: root.entries.iter(),
-                                skip: chain.start + skip,
-                                remaining: len,
-                            });
-                        }
-                    }
-                }
+    pub(super) fn actions(&self) -> ActionsIter<'_> {
+        match &self.root {
+            None => ActionsIter(ActionsIterInner::Flat([].iter())),
+            Some(root) if !root.has_nested_chain => ActionsIter(ActionsIterInner::Flat(
+                root.entries[self.start..self.start + self.len].iter(),
+            )),
+            Some(root) => {
+                let mut stack = SmallVec::<[ActionRange<'_>; 4]>::new();
+                stack.push(ActionRange {
+                    entries: root.entries.iter(),
+                    skip: self.start,
+                    remaining: self.len,
+                });
+                ActionsIter(ActionsIterInner::Nested(stack))
             }
-            None
-        })
+        }
     }
 
     pub(super) fn fold_actions<'a>(&'a self, visit: &mut impl FnMut(&'a ModifierAction)) {
+        if let Some(root) = &self.root
+            && !root.has_nested_chain
+        {
+            for entry in &root.entries[self.start..self.start + self.len] {
+                if let Entry::Action(action) = entry {
+                    visit(action);
+                }
+            }
+            return;
+        }
         for action in self.actions() {
             visit(action);
         }
     }
 
     pub(super) fn for_each_action_outer_first(&self, visit: &mut impl FnMut(&ModifierAction)) {
+        if let Some(root) = &self.root
+            && !root.has_nested_chain
+        {
+            for entry in root.entries[self.start..self.start + self.len].iter().rev() {
+                if let Entry::Action(action) = entry {
+                    visit(action);
+                }
+            }
+            return;
+        }
         let actions: SmallVec<[&ModifierAction; 8]> = self.actions().collect();
         for action in actions.into_iter().rev() {
             visit(action);
+        }
+    }
+}
+
+struct ActionRange<'a> {
+    entries: std::slice::Iter<'a, Entry>,
+    skip: usize,
+    remaining: usize,
+}
+
+enum ActionsIterInner<'a> {
+    Flat(std::slice::Iter<'a, Entry>),
+    Nested(SmallVec<[ActionRange<'a>; 4]>),
+}
+
+pub(super) struct ActionsIter<'a>(ActionsIterInner<'a>);
+
+impl<'a> Iterator for ActionsIter<'a> {
+    type Item = &'a ModifierAction;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            ActionsIterInner::Flat(iter) => match iter.next()? {
+                Entry::Action(action) => Some(action),
+                Entry::Chain(_) => unreachable!("flat fragment contains no nested chains"),
+            },
+            ActionsIterInner::Nested(stack) => {
+                while let Some(range) = stack.last_mut() {
+                    if range.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    match range.entries.next() {
+                        None => {
+                            stack.pop();
+                        }
+                        Some(Entry::Action(action)) => {
+                            if range.skip > 0 {
+                                range.skip -= 1;
+                                continue;
+                            }
+                            range.remaining -= 1;
+                            return Some(action);
+                        }
+                        Some(Entry::Chain(chain)) => {
+                            if range.skip >= chain.len {
+                                range.skip -= chain.len;
+                                continue;
+                            }
+                            let skip = mem::take(&mut range.skip);
+                            let len = range.remaining.min(chain.len - skip);
+                            range.remaining -= len;
+                            if let Some(root) = &chain.root {
+                                stack.push(ActionRange {
+                                    entries: root.entries.iter(),
+                                    skip: chain.start + skip,
+                                    remaining: len,
+                                });
+                            }
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 }

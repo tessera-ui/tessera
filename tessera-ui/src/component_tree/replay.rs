@@ -37,6 +37,7 @@ struct PendingChildren {
     end: Option<NodeId>,
 }
 
+#[derive(Clone)]
 struct Ancestor {
     parent: Option<NodeId>,
     order: usize,
@@ -198,12 +199,8 @@ impl ComponentTree {
         if self.replay_ancestry.round_mutated
             && !same_parent_as_last
             && let Some(parent) = prev_parent
-            && !self.replay_ancestry.prev_parent_cache.contains_key(&parent)
         {
-            let computed = self.consumer_ancestry(parent, true);
-            self.replay_ancestry
-                .prev_parent_cache
-                .insert(parent, computed);
+            self.ensure_cached_ancestry(parent, true);
         }
         self.replay_ancestry.reused.push(ReusedNode {
             root,
@@ -280,6 +277,62 @@ impl ComponentTree {
         result
     }
 
+    fn ensure_cached_ancestry(&mut self, root: NodeId, previous: bool) {
+        let already_cached = if previous {
+            self.replay_ancestry.prev_parent_cache.contains_key(&root)
+        } else {
+            self.replay_ancestry.curr_parent_cache.contains_key(&root)
+        };
+        if already_cached {
+            return;
+        }
+        let mut chain = SmallVec::<[(NodeId, Ancestor); 8]>::new();
+        let mut next = Some(root);
+        let mut tail: Option<ConsumerAncestry> = None;
+        while let Some(id) = next {
+            let cached = if previous {
+                self.replay_ancestry.prev_parent_cache.get(&id)
+            } else {
+                self.replay_ancestry.curr_parent_cache.get(&id)
+            };
+            if let Some(cached) = cached {
+                tail = Some(cached.clone());
+                break;
+            }
+            let ancestor = previous
+                .then(|| self.replay_ancestry.replaced.get(&id).cloned())
+                .flatten()
+                .unwrap_or_else(|| self.ancestor(id, previous));
+            next = ancestor.parent;
+            chain.push((id, ancestor));
+        }
+        let mut acc = tail.unwrap_or_default();
+        for (id, ancestor) in chain.into_iter().rev() {
+            let mut cur = ConsumerAncestry::default();
+            cur.order.push(ancestor.order);
+            cur.order.extend_from_slice(&acc.order);
+            if let Some(sem) = ancestor.semantics {
+                cur.semantics.push(sem);
+            }
+            cur.semantics.extend(acc.semantics.iter().cloned());
+            if let Some(foc) = ancestor.focus {
+                cur.focus.push(foc);
+            }
+            cur.focus.extend_from_slice(&acc.focus);
+            cur.coordinate_space = ancestor.coordinate_space.or(acc.coordinate_space);
+            if previous {
+                self.replay_ancestry
+                    .prev_parent_cache
+                    .insert(id, cur.clone());
+            } else {
+                self.replay_ancestry
+                    .curr_parent_cache
+                    .insert(id, cur.clone());
+            }
+            acc = cur;
+        }
+    }
+
     pub(super) fn mark_replay_round_mutated(&mut self) {
         if self.replay_ancestry.round_mutated {
             return;
@@ -303,12 +356,7 @@ impl ComponentTree {
             })
             .collect();
         for parent in parents {
-            if !self.replay_ancestry.prev_parent_cache.contains_key(&parent) {
-                let computed = self.consumer_ancestry(parent, true);
-                self.replay_ancestry
-                    .prev_parent_cache
-                    .insert(parent, computed);
-            }
+            self.ensure_cached_ancestry(parent, true);
         }
     }
 
@@ -359,16 +407,19 @@ impl ComponentTree {
                     if let Some(&cached) = same_parent_diff.get(&parent) {
                         cached
                     } else {
-                        let curr = self.consumer_ancestry(parent, false);
+                        self.ensure_cached_ancestry(parent, false);
+                        let curr = self
+                            .replay_ancestry
+                            .curr_parent_cache
+                            .get(&parent)
+                            .expect("cached curr");
                         let prev = self.replay_ancestry.prev_parent_cache.get(&parent);
                         let diff = match prev {
-                            Some(prev) => (
-                                curr != *prev,
-                                curr.coordinate_space != prev.coordinate_space,
-                            ),
+                            Some(prev) => {
+                                (curr != prev, curr.coordinate_space != prev.coordinate_space)
+                            }
                             None => (true, curr.coordinate_space.is_some()),
                         };
-                        self.replay_ancestry.curr_parent_cache.insert(parent, curr);
                         same_parent_diff.insert(parent, diff);
                         diff
                     }

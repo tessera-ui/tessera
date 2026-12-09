@@ -1096,8 +1096,14 @@ impl ComponentTree {
     }
 
     fn sync_accessibility(&mut self, root: NodeId, immediate: bool) -> usize {
-        self.accessibility_index
-            .invalidate_geometry_slice(self.metadatas.geometry_changed.as_slice());
+        if !immediate && !self.accessibility_index.is_active() {
+            return 0;
+        }
+        self.accessibility_index.invalidate_geometry_slice(
+            self.metadatas.geometry_changed.as_slice(),
+            root,
+            &self.metadatas,
+        );
         self.accessibility_index
             .invalidate_placement_order(&self.metadatas.placement_order_changed);
         self.accessibility_index
@@ -5321,14 +5327,12 @@ fn populate_layers(
     tree: &ComponentNodeTree,
     metadatas: &mut ComponentNodeMetaDatas,
 ) -> u64 {
-    if metadatas.placement_order_dirty.is_empty()
+    if popups.is_empty()
+        && metadatas.placement_order_dirty.is_empty()
         && metadatas.geometry_dirty.is_empty()
         && metadatas
             .get(&root_node)
             .is_some_and(|m| m.geometry_initialized)
-        && popups
-            .iter()
-            .all(|id| metadatas.get(id).is_some_and(|m| m.geometry_initialized))
     {
         return 0;
     }
@@ -5382,6 +5386,11 @@ fn populate_layers(
         routed.clear();
         metadatas.geometry_routed = routed;
     }
+    struct PureTranslationCtx {
+        parent_clip: Option<crate::FloatRect>,
+        parent_opacity: f32,
+        parent_shape_clip: bool,
+    }
     struct LayoutVisit<'a> {
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
@@ -5398,77 +5407,62 @@ fn populate_layers(
             &mut self,
             node_id: NodeId,
             parent_tx: PxPosition,
-            parent_clip: Option<crate::FloatRect>,
-            parent_opacity: f32,
-            parent_shape_clip: bool,
+            ctx: &PureTranslationCtx,
             all_rigid: &mut bool,
+            visits: &mut u64,
         ) {
             let tree = self.tree;
             let metadatas = &mut *self.metadatas;
             let Some(node) = tree.get(node_id).map(|node| node.get()) else {
                 return;
             };
-            if let Some(metadata) = metadatas.get_mut(&node_id)
+            if node.children_scale == 1.0
+                && let Some(metadata) = metadatas.get_mut(&node_id)
                 && metadata.geometry_initialized
                 && !metadata.clips_children
-                && metadata.clip_regions.is_none()
-                && metadata.input_transforms.is_none()
                 && metadata.opacity == 1.0
-                && node.children_scale == 1.0
                 && !metadata.observes_size
                 && !metadata.paint_dirty
+                && metadata.clip_regions.is_none()
+                && metadata.input_transforms.is_none()
                 && let Some(rel_pos) = metadata.rel_position
-                && let Some(previous) = metadata.prepared_layout
+                && let Some(previous) = metadata.prepared_layout.as_mut()
             {
                 let local_position = previous.local_position;
                 let base_self_position = parent_tx + rel_pos;
                 let self_position = parent_tx + local_position;
                 let local_to_window =
                     crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
-                metadata.has_shape_clipping = parent_shape_clip;
                 metadata.local_to_window = Some(local_to_window);
                 metadata.base_abs_position = Some(base_self_position);
                 metadata.abs_position = Some(self_position);
-                metadata.event_clip_bounds = parent_clip;
-                metadata.prepared_layout = Some(PreparedLayoutMetadata {
-                    local_position,
-                    local_to_window,
-                    child_local_to_window: local_to_window,
-                    child_clip_bounds: parent_clip,
-                    size: previous.size,
-                    clips_children: false,
-                    cumulative_opacity: parent_opacity,
-                    has_shape_clipping: parent_shape_clip,
-                });
-                let publishes = metadata.observes_geometry
-                    || metadata.accessibility().is_some()
-                    || !metadata.fragment.ops().is_empty();
-                metadatas.geometry_visits += 1;
-                self.updates += 1;
+                previous.local_to_window = local_to_window;
+                previous.child_local_to_window = local_to_window;
+                if previous.child_clip_bounds != ctx.parent_clip {
+                    metadata.event_clip_bounds = ctx.parent_clip;
+                    previous.child_clip_bounds = ctx.parent_clip;
+                }
+                if previous.cumulative_opacity != ctx.parent_opacity {
+                    previous.cumulative_opacity = ctx.parent_opacity;
+                }
+                if previous.has_shape_clipping != ctx.parent_shape_clip {
+                    metadata.has_shape_clipping = ctx.parent_shape_clip;
+                    previous.has_shape_clipping = ctx.parent_shape_clip;
+                }
+                let publishes = !metadata.fragment.ops().is_empty()
+                    || metadata.observes_geometry
+                    || metadata.accessibility().is_some();
+                *visits += 1;
                 if publishes {
                     metadatas.geometry_changed.insert(node_id);
                 }
                 if let Some(children) = node.layout_children.as_ref() {
                     for &child in children.iter() {
-                        self.visit_pure_translation(
-                            child,
-                            self_position,
-                            parent_clip,
-                            parent_opacity,
-                            parent_shape_clip,
-                            all_rigid,
-                        );
+                        self.visit_pure_translation(child, self_position, ctx, all_rigid, visits);
                     }
                 } else {
                     for &child in direct_layout_children(node_id, tree).iter() {
-                        self.visit_pure_translation(
-                            child,
-                            self_position,
-                            parent_clip,
-                            parent_opacity,
-                            parent_shape_clip,
-                            all_rigid,
-                        );
+                        self.visit_pure_translation(child, self_position, ctx, all_rigid, visits);
                     }
                 }
                 return;
@@ -5478,9 +5472,9 @@ fn populate_layers(
                 node_id,
                 InheritedGeometry {
                     transform: crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx),
-                    clip_bounds: parent_clip,
-                    opacity: parent_opacity,
-                    has_shape_clipping: parent_shape_clip,
+                    clip_bounds: ctx.parent_clip,
+                    opacity: ctx.parent_opacity,
+                    has_shape_clipping: ctx.parent_shape_clip,
                 },
                 false,
                 false,
@@ -5655,16 +5649,21 @@ fn populate_layers(
                         - prev.child_local_to_window.translation();
                     if delta != PxPosition::ZERO {
                         let parent_tx = curr.child_local_to_window.translation();
+                        let ctx = PureTranslationCtx {
+                            parent_clip: curr.child_clip_bounds,
+                            parent_opacity: curr.cumulative_opacity,
+                            parent_shape_clip: curr.has_shape_clipping,
+                        };
                         let mut all_rigid = true;
+                        let mut visits = 0u64;
                         if let Some(children) = node.layout_children.as_ref() {
                             for &child in children.iter() {
                                 self.visit_pure_translation(
                                     child,
                                     parent_tx,
-                                    curr.child_clip_bounds,
-                                    curr.cumulative_opacity,
-                                    curr.has_shape_clipping,
+                                    &ctx,
                                     &mut all_rigid,
+                                    &mut visits,
                                 );
                             }
                         } else {
@@ -5672,13 +5671,14 @@ fn populate_layers(
                                 self.visit_pure_translation(
                                     child,
                                     parent_tx,
-                                    curr.child_clip_bounds,
-                                    curr.cumulative_opacity,
-                                    curr.has_shape_clipping,
+                                    &ctx,
                                     &mut all_rigid,
+                                    &mut visits,
                                 );
                             }
                         }
+                        self.metadatas.geometry_visits += visits;
+                        self.updates += visits;
                         if all_rigid {
                             self.rigid_translation_root = Some((node_id, delta));
                         }
