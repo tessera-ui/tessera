@@ -148,6 +148,7 @@ fn recycle_measured_vec(mut vec: Vec<(crate::NodeId, ChildMeasure)>) {
 }
 
 #[derive(Clone, Default)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MeasuredChildren {
     #[default]
     Empty,

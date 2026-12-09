@@ -5632,26 +5632,26 @@ fn populate_layers(
                 return;
             };
             let self_dirty = !self.dirty.is_empty() && self.dirty.contains(&node_id);
-            if !inherited_changed && !self_dirty {
-                if let Some(metadata) = metadatas.get(&node_id)
-                    && metadata.geometry_initialized
-                {
-                    if let Some(children) = self.dirty_children.get(&node_id) {
-                        let child_geometry =
-                            metadata
-                                .prepared_layout
-                                .map_or(parent, |prepared| InheritedGeometry {
-                                    transform: prepared.child_local_to_window,
-                                    clip_bounds: prepared.child_clip_bounds,
-                                    opacity: prepared.cumulative_opacity,
-                                    has_shape_clipping: prepared.has_shape_clipping,
-                                });
-                        for &child in children {
-                            self.visit(child, child_geometry, false, false, false);
-                        }
+            if !inherited_changed
+                && !self_dirty
+                && let Some(metadata) = metadatas.get(&node_id)
+                && metadata.geometry_initialized
+            {
+                if let Some(children) = self.dirty_children.get(&node_id) {
+                    let child_geometry =
+                        metadata
+                            .prepared_layout
+                            .map_or(parent, |prepared| InheritedGeometry {
+                                transform: prepared.child_local_to_window,
+                                clip_bounds: prepared.child_clip_bounds,
+                                opacity: prepared.cumulative_opacity,
+                                has_shape_clipping: prepared.has_shape_clipping,
+                            });
+                    for &child in children {
+                        self.visit(child, child_geometry, false, false, false);
                     }
-                    return;
                 }
+                return;
             }
             let (
                 previous,

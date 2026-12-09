@@ -482,12 +482,11 @@ impl ComponentTree {
             let r1 = roots[1];
             let h0 = self.calls.host(r0.1);
             let h1 = self.calls.host(r1.1);
-            if h0 != h1 || h0.is_none() {
+            let Some(host) = h0.filter(|_| h0 == h1) else {
                 batches.push(SmallVec::from_elem(r0, 1));
                 batches.push(SmallVec::from_elem(r1, 1));
                 return;
-            }
-            let host = h0.unwrap();
+            };
             if let (Some(n0), Some(n1)) = (
                 self.calls.single_output(r0.1),
                 self.calls.single_output(r1.1),

@@ -455,7 +455,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 let context = if batch.len() == 1 {
                                     tree.begin_replace_call(call)
                                 } else {
-                                    tree.begin_replace_batch(&batch)
+                                    tree.begin_replace_batch(batch)
                                 };
                                 (snapshot, context)
                             });
@@ -496,7 +496,10 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                         normalize_context_snapshot(&replay_snapshot.context);
                                     last_normalized_context = Some((ptr, normalized));
                                 }
-                                &last_normalized_context.as_ref().unwrap().1
+                                &last_normalized_context
+                                    .as_ref()
+                                    .expect("normalized context was just populated")
+                                    .1
                             };
                             {
                                 let mut exec_ctx = replay_session.execution_context().borrow_mut();

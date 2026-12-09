@@ -265,6 +265,7 @@ struct PendingCalls {
     props: PropSlabs,
     queue: Vec<PendingToken>,
     scopes: Vec<PendingScope>,
+    #[allow(clippy::vec_box)]
     updates_pool: Vec<Box<PropUpdates>>,
     next_serial: u64,
     epoch: u64,

@@ -97,8 +97,10 @@ const MAX_POOLED_DRAW_COMMANDS: usize = 2048;
 #[derive(Default)]
 struct RenderGraphPools {
     fragment_ops: Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+    #[allow(clippy::type_complexity)]
     draw_by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
     draw_total: usize,
+    #[allow(clippy::type_complexity)]
     single_draw_by_type: SmallVec<[(TypeId, Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>); 4]>,
     single_draw_total: usize,
 }
@@ -178,11 +180,11 @@ fn acquire_draw_command<C: DrawCommand + 'static>(command: C) -> Arc<dyn DrawCom
         })
         .ok()
         .flatten();
-    if let Some(mut arc) = pooled {
-        if let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>()) {
-            *slot = command;
-            return arc;
-        }
+    if let Some(mut arc) = pooled
+        && let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>())
+    {
+        *slot = command;
+        return arc;
     }
     Arc::new(command)
 }

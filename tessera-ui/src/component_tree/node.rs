@@ -1824,7 +1824,9 @@ pub(crate) fn measure_node(
                             &updated_child_sizes,
                         );
                         snapshot = layout_ctx.snapshot(node_data.instance_key);
-                        snapshot.as_deref().unwrap()
+                        snapshot
+                            .as_deref()
+                            .expect("updated layout snapshot must exist")
                     } else {
                         entry
                     };
@@ -1842,7 +1844,7 @@ pub(crate) fn measure_node(
                             layout_modifiers,
                             &MeasureLayoutContext {
                                 tree,
-                                children: &**children,
+                                children,
                                 layout_ctx: Some(layout_ctx),
                             },
                             entry,
@@ -1865,7 +1867,7 @@ pub(crate) fn measure_node(
                             apply_layout_placements(
                                 &placements,
                                 tree,
-                                &**children,
+                                children,
                                 component_node_metadatas,
                             );
                             let mut paint_changed = false;
@@ -1933,7 +1935,7 @@ pub(crate) fn measure_node(
                             apply_layout_placements(
                                 &cached_result.placements,
                                 tree,
-                                &**children,
+                                children,
                                 component_node_metadatas,
                             );
                             let mut paint_changed = false;

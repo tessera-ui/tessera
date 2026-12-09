@@ -960,10 +960,7 @@ impl FrameScene {
                     // such as LazyColumn/LazyListLayout that are not in geometry_changed).
                     let mut cur = nid;
                     let mut cand: Option<(NodeId, PxPosition)> = None;
-                    loop {
-                        let Some(b) = scene.branches.get(cur) else {
-                            break;
-                        };
+                    while let Some(b) = scene.branches.get(cur) {
                         let moved = if !b.culled()
                             && b.clip.is_none()
                             && b.has_output()
@@ -1276,8 +1273,10 @@ impl FrameScene {
                     if let Some(branch) = scene.branches.get_mut(node_id) {
                         branch.children = children;
                     } else {
-                        let mut branch = RetainedBranch::default();
-                        branch.children = children;
+                        let branch = RetainedBranch {
+                            children,
+                            ..Default::default()
+                        };
                         scene.branches.insert(node_id, branch);
                     }
                 } else if scene.branches.get(node_id).is_none() {
