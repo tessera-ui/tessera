@@ -286,7 +286,7 @@ pub(crate) struct LayoutContext<'a> {
     pub state_reader_instance_key: Option<u64>,
     pub session: Option<&'a crate::RuntimeSession>,
     snapshots: *mut LayoutSnapshotMap,
-    dirty_paths: Option<&'a HashMap<NodeId, DirtyLayoutPath>>,
+    dirty_paths: Option<&'a node_map::DenseNodeMap<DirtyLayoutPath>>,
     diagnostics: *mut LayoutDiagnosticsCollector,
     pub intrinsic: bool,
 }
@@ -446,7 +446,7 @@ impl LayoutContext<'_> {
         consumed_insets: &'a Cell<crate::Insets>,
         session: Option<&'a crate::RuntimeSession>,
         snapshots: &'a mut LayoutSnapshotMap,
-        dirty_paths: &'a HashMap<NodeId, DirtyLayoutPath>,
+        dirty_paths: &'a node_map::DenseNodeMap<DirtyLayoutPath>,
         diagnostics: &'a mut LayoutDiagnosticsCollector,
     ) -> LayoutContext<'a> {
         LayoutContext {
@@ -821,7 +821,7 @@ pub struct ComponentTree {
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
     recycled_replace_result: ReplayReplaceResult,
-    dirty_layout_paths: HashMap<NodeId, DirtyLayoutPath>,
+    dirty_layout_paths: node_map::DenseNodeMap<DirtyLayoutPath>,
     recycled_dirty_path_vecs: Vec<SmallVec<[NodeId; 1]>>,
     relayout_roots: Vec<NodeId>,
     previous_replay_retained_count: usize,
@@ -1048,7 +1048,7 @@ impl ComponentTree {
             replay_range: None,
             replay_insertions: ReplayInsertions::default(),
             recycled_replace_result: ReplayReplaceResult::default(),
-            dirty_layout_paths: HashMap::default(),
+            dirty_layout_paths: node_map::DenseNodeMap::default(),
             recycled_dirty_path_vecs: Vec::new(),
             relayout_roots: Vec::new(),
             previous_replay_retained_count: 0,
@@ -3004,8 +3004,7 @@ impl ComponentTree {
                 .extend(self.changed_frame_nodes.iter().copied());
             self.profiler_dirty_nodes
                 .extend(self.removed_frame_nodes.iter().copied());
-            self.profiler_dirty_nodes
-                .extend(dirty_paths.keys().copied());
+            self.profiler_dirty_nodes.extend(dirty_paths.keys());
             self.profiler_dirty_nodes.insert(root_node);
         }
         self.pointer_index.invalidate(
@@ -3031,7 +3030,7 @@ impl ComponentTree {
             let used_boundaries = can_use_relayout_boundaries
                 && self.popup_layers.ordered.is_empty()
                 && !relayout_roots.is_empty()
-                && !dirty_paths.contains_key(&root_node);
+                && !dirty_paths.contains_key(root_node);
             if used_boundaries {
                 let layout_ctx = LayoutContext::new(
                     &consumed_insets,
@@ -4638,9 +4637,8 @@ fn is_relayout_boundary(
 fn expand_escalated_boundaries(
     tree: &ComponentNodeTree,
     escalated: &[NodeId],
-    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
 ) {
-    use std::collections::hash_map::Entry;
     for &boundary_id in escalated {
         let mut layout_child = boundary_id;
         let mut current = tree
@@ -4653,17 +4651,11 @@ fn expand_escalated_boundaries(
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
-            let (path, new) = match paths.entry(node_id) {
-                Entry::Occupied(entry) => (entry.into_mut(), false),
-                Entry::Vacant(entry) => (
-                    entry.insert(DirtyLayoutPath {
-                        measure: false,
-                        placement: false,
-                        children: SmallVec::new(),
-                    }),
-                    true,
-                ),
-            };
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: false,
+                placement: false,
+                children: SmallVec::new(),
+            });
             if !path.measure && !path.children.contains(&layout_child) {
                 path.children.push(layout_child);
             }
@@ -4682,12 +4674,11 @@ fn collect_dirty_layout_paths(
     node_ids: &HashMap<u64, indextree::NodeId>,
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
-    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
     recycled_vecs: &mut Vec<SmallVec<[NodeId; 1]>>,
     boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
     relayout_roots: &mut Vec<NodeId>,
 ) {
-    use std::collections::hash_map::Entry;
     for dirty_key in measure_self
         .iter()
         .chain(placement_self.difference(measure_self))
@@ -4701,17 +4692,11 @@ fn collect_dirty_layout_paths(
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
-            let (path, new) = match paths.entry(node_id) {
-                Entry::Occupied(entry) => (entry.into_mut(), false),
-                Entry::Vacant(entry) => (
-                    entry.insert(DirtyLayoutPath {
-                        measure: measure_self.contains(&data.instance_key),
-                        placement: placement_self.contains(&data.instance_key),
-                        children: SmallVec::new(),
-                    }),
-                    true,
-                ),
-            };
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: measure_self.contains(&data.instance_key),
+                placement: placement_self.contains(&data.instance_key),
+                children: SmallVec::new(),
+            });
             if let Some(child) = layout_child
                 && !path.measure
             {
@@ -4732,8 +4717,6 @@ fn collect_dirty_layout_paths(
                 && node_id != root_node
                 && !path.measure
                 && !path.placement
-                && !measure_self.contains(&data.instance_key)
-                && !placement_self.contains(&data.instance_key)
                 && let Some((snapshots, metadatas)) = boundary_check
                 && is_relayout_boundary(node_id, data.instance_key, snapshots, metadatas)
             {
@@ -5489,8 +5472,7 @@ fn populate_layers(
             let mut id = seed;
             while let Some(parent) = geometry_parent(tree, id) {
                 dirty_children
-                    .entry(parent)
-                    .or_insert_with(|| metadatas.take_dirty_children_vec())
+                    .get_or_insert_with(parent, || metadatas.take_dirty_children_vec())
                     .push(id);
                 if dirty.contains(&parent) || !routed.insert(parent) {
                     break;
@@ -5510,7 +5492,7 @@ fn populate_layers(
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
         dirty: &'a mut node_map::DenseNodeSet,
-        dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 8]>>,
+        dirty_children: &'a node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
         root: NodeId,
         updates: u64,
         allow_rigid_translation: bool,
@@ -5637,7 +5619,7 @@ fn populate_layers(
                 && let Some(metadata) = metadatas.get(&node_id)
                 && metadata.geometry_initialized
             {
-                if let Some(children) = self.dirty_children.get(&node_id) {
+                if let Some(children) = self.dirty_children.get(node_id) {
                     let child_geometry =
                         metadata
                             .prepared_layout
@@ -5833,7 +5815,7 @@ fn populate_layers(
                         );
                     }
                 }
-            } else if let Some(children) = dirty_children.get(&node_id) {
+            } else if let Some(children) = dirty_children.get(node_id) {
                 for &child in children {
                     self.visit(
                         child,

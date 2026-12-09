@@ -508,7 +508,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) geometry_visits: u64,
     pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
     pub(super) geometry_dirty: DenseNodeSet,
-    pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
+    pub(super) geometry_dirty_children: super::node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
     pub(super) geometry_routed: DenseNodeSet,
     pub(super) geometry_changed: DenseNodeSet,
@@ -1699,7 +1699,7 @@ pub(crate) fn measure_node(
     };
     let mut measurement = None;
     if let Some(layout_ctx) = layout_ctx {
-        let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(&node_id));
+        let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(node_id));
         if path.is_some_and(|path| path.measure) {
             layout_ctx.inc_cache_miss_dirty_self();
         } else if let Some(entry_ref) = layout_ctx.snapshot_ref(node_data.instance_key) {
@@ -1761,7 +1761,7 @@ pub(crate) fn measure_node(
                                 if tree[id].get().instance_key != *key
                                     || layout_ctx
                                         .dirty_paths
-                                        .is_some_and(|paths| paths.contains_key(&id))
+                                        .is_some_and(|paths| paths.contains_key(id))
                                 {
                                     return None;
                                 }

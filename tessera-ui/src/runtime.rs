@@ -4439,7 +4439,7 @@ pub fn reset_slots() {
     drop(removed);
 }
 
-pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids: &HashSet<u64>) {
+pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids: &[u64]) {
     if instance_logic_ids.is_empty() {
         return;
     }
@@ -4450,34 +4450,21 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
         }
         let epoch = table.epoch;
         let mut freed = Vec::new();
-
-        if table.slots_by_owner.len() < instance_logic_ids.len() {
-            for (owner_id, slots) in &table.slots_by_owner {
-                if !instance_logic_ids.contains(owner_id) {
-                    continue;
-                }
-                for slot in slots.iter() {
-                    let Some(entry) = table.entries.get(slot) else {
-                        continue;
-                    };
-                    if entry.last_alive_epoch == epoch || entry.retained {
-                        continue;
+        for &owner_id in instance_logic_ids {
+            if let Some(slots) = table.slots_by_owner.get(&owner_id) {
+                slots.for_each(|slot| {
+                    if let Some(entry) = table.entries.get(slot)
+                        && entry.last_alive_epoch != epoch
+                        && !entry.retained
+                    {
+                        freed.push(slot);
                     }
-                    freed.push(slot);
-                }
-            }
-        } else {
-            for slot in table.slots_for_instances(instance_logic_ids) {
-                let Some(entry) = table.entries.get(slot) else {
-                    continue;
-                };
-                if entry.last_alive_epoch == epoch || entry.retained {
-                    continue;
-                }
-                freed.push(slot);
+                });
             }
         }
-
+        if freed.is_empty() {
+            return Vec::new();
+        }
         let mut removed = Vec::with_capacity(freed.len());
         for slot in freed {
             removed.extend(table.remove_slot(slot));
@@ -4487,7 +4474,7 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
     drop(removed);
 }
 
-pub(crate) fn live_slot_instance_logic_ids() -> HashSet<u64> {
+pub(crate) fn live_slot_instance_logic_ids() -> Vec<u64> {
     with_slot_table(|table| table.slots_by_owner.keys().copied().collect())
 }
 

@@ -1,7 +1,7 @@
 type BuildScratch = (
     HashSet<u64>,
     HashSet<u64>,
-    HashSet<u64>,
+    Vec<u64>,
     HashSet<u64>,
     HashSet<u64>,
     Vec<(u64, CallId)>,
