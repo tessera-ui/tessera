@@ -3416,21 +3416,17 @@ where
 {
     let emit_in_session = |session: &crate::session::SessionState| {
         let globals = session.runtime_globals();
-        let (instance_key, instance_logic_id) = {
-            let context = session.execution_context().borrow();
-            (
-                context
-                    .current_component_instance_stack
-                    .last()
-                    .copied()
-                    .expect("nodes are emitted by a component call"),
-                context
-                    .instance_logic_id_stack
-                    .last()
-                    .copied()
-                    .expect("nodes are emitted by a component call"),
-            )
-        };
+        let mut context = session.execution_context().borrow_mut();
+        let instance_key = context
+            .current_component_instance_stack
+            .last()
+            .copied()
+            .expect("nodes are emitted by a component call");
+        let instance_logic_id = context
+            .instance_logic_id_stack
+            .last()
+            .copied()
+            .expect("nodes are emitted by a component call");
         let id = globals.with_runtime_mut(|runtime| {
             let tree = &mut runtime.component_tree;
             let (id, previous) = tree.rebuild_node(NodeInput {
@@ -3443,9 +3439,7 @@ where
             tree.emit_call_node(id, previous);
             id
         });
-        *session
-            .execution_context()
-            .borrow_mut()
+        *context
             .node_context_stack
             .last_mut()
             .expect("component calls enter a node context") = id;
@@ -4107,12 +4101,104 @@ fn remember_callback_cell() -> (Rc<CallbackCell>, FunctorHandle) {
     remember_functor_cell(&mut || CallbackCell::new(Rc::new(|| {}), TypeId::of::<()>()))
 }
 
-fn remember_render_slot_cell() -> (Rc<RenderSlotCell>, FunctorHandle, u64) {
-    let creator_instance_key = current_replay_boundary_instance_key_from_scope()
-        .unwrap_or_else(|| panic!("RenderSlot handles must be created during a component build"));
-    let (cell, handle) =
-        remember_functor_cell(&mut || RenderSlotCell::new(Rc::new(|| {}), TypeId::of::<()>()));
-    (cell, handle, creator_instance_key)
+fn remember_render_slot_cell_in(
+    session: &crate::session::SessionState,
+) -> (u64, Rc<RenderSlotCell>, FunctorHandle) {
+    let (creator_instance_key, instance_logic_id, slot_hash) = {
+        let mut context = session.execution_context().borrow_mut();
+        ensure_build_phase_at(context.phase_stack.last().copied());
+        let creator = context
+            .current_component_instance_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| {
+                panic!("RenderSlot handles must be created during a component build")
+            });
+        let instance_logic_id = *context
+            .instance_logic_id_stack
+            .last()
+            .expect("current_instance_logic_id must be called inside a component");
+        let group_path_hash = context.group_path.digest();
+        let call_counter = next_order_counter_in(
+            &mut context,
+            OrderCounterKind::Functor,
+            "ORDER_FRAME_STACK is empty; callback constructors must be called inside a component",
+        );
+        let key_hash = hash_components(&[&()]);
+        let slot_hash = hash_components(&[&group_path_hash, &key_hash, &call_counter]);
+        (creator, instance_logic_id, slot_hash)
+    };
+    let slot_key = SlotKey {
+        kind: SlotKind::Functor,
+        owned_owner: None,
+        instance_logic_id,
+        slot_hash,
+        type_id: TypeId::of::<RenderSlotCell>(),
+    };
+    let globals = session.runtime_globals();
+    let (cell, slot, generation) = {
+        let mut table = globals.slot_table.borrow_mut();
+        let mut runtime = globals.runtime.try_borrow_mut().ok();
+        let mut cursor = runtime.as_mut().and_then(|runtime| {
+            runtime
+                .component_tree
+                .executing_call_slots(slot_key.instance_logic_id)
+        });
+        let epoch = table.epoch;
+        if let Some(slot) = table.locate_slot(&slot_key, cursor.as_deref_mut()) {
+            let (value, generation) = table.entries[slot].reuse_functor(slot, epoch, &mut || {
+                RenderSlotCell::new(Rc::new(|| {}), TypeId::of::<()>())
+            });
+            (value, slot, generation)
+        } else {
+            let value = Rc::new(RenderSlotCell::new(Rc::new(|| {}), TypeId::of::<()>()));
+            let generation = 1;
+            let slot = table.entries.insert(SlotEntry {
+                key: slot_key,
+                generation,
+                value: Some(value.clone()),
+                state_value: None,
+                active_reads: 0,
+                active_write: false,
+                alive: true,
+                last_alive_epoch: epoch,
+                retained: false,
+            });
+            table.index_slot(slot);
+            table.record_new_slot(&slot_key, slot, cursor);
+            (value, slot, generation)
+        }
+    };
+    (
+        creator_instance_key,
+        cell,
+        FunctorHandle::new(slot, generation),
+    )
+}
+
+fn invalidate_render_slot_readers_in(
+    session: &crate::session::SessionState,
+    handle: FunctorHandle,
+    creator_instance_key: u64,
+) {
+    let globals = session.runtime_globals();
+    let readers = globals.render_slot_read_dependency_tracker.borrow();
+    if let Some(readers) = readers.readers(&handle) {
+        let context = session.execution_context().borrow();
+        let dirty = context.build_dirty_instance_keys_stack.last();
+        let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
+        for instance_key in readers {
+            if instance_key != creator_instance_key
+                && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
+            {
+                invalidations.invalidate([instance_key], None);
+            }
+        }
+        globals.has_pending_build_invalidations.set(
+            !invalidations.dirty_instance_keys.is_empty()
+                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
+        );
+    }
 }
 
 pub(crate) fn invoke_callback_handle(handle: FunctorHandle) {
@@ -4124,115 +4210,20 @@ pub(crate) fn remember_render_slot_handle<F>(render: F) -> FunctorHandle
 where
     F: Fn() + 'static,
 {
-    let lookup_in = |session: &crate::session::SessionState| {
-        let (creator_instance_key, instance_logic_id, slot_hash) = {
-            let mut context = session.execution_context().borrow_mut();
-            ensure_build_phase_at(context.phase_stack.last().copied());
-            let creator = context
-                .current_component_instance_stack
-                .last()
-                .copied()
-                .unwrap_or_else(|| {
-                    panic!("RenderSlot handles must be created during a component build")
-                });
-            let instance_logic_id = *context
-                .instance_logic_id_stack
-                .last()
-                .expect("current_instance_logic_id must be called inside a component");
-            let group_path_hash = context.group_path.digest();
-            let call_counter = next_order_counter_in(
-                &mut context,
-                OrderCounterKind::Functor,
-                "ORDER_FRAME_STACK is empty; callback constructors must be called inside a component",
-            );
-            let key_hash = hash_components(&[&()]);
-            let slot_hash = hash_components(&[&group_path_hash, &key_hash, &call_counter]);
-            (creator, instance_logic_id, slot_hash)
-        };
-        let slot_key = SlotKey {
-            kind: SlotKind::Functor,
-            owned_owner: None,
-            instance_logic_id,
-            slot_hash,
-            type_id: TypeId::of::<RenderSlotCell>(),
-        };
-        let globals = session.runtime_globals();
-        let (cell, slot, generation) = {
-            let mut table = globals.slot_table.borrow_mut();
-            let mut runtime = globals.runtime.try_borrow_mut().ok();
-            let mut cursor = runtime.as_mut().and_then(|runtime| {
-                runtime
-                    .component_tree
-                    .executing_call_slots(slot_key.instance_logic_id)
-            });
-            let epoch = table.epoch;
-            if let Some(slot) = table.locate_slot(&slot_key, cursor.as_deref_mut()) {
-                let (value, generation) =
-                    table.entries[slot].reuse_functor(slot, epoch, &mut || {
-                        RenderSlotCell::new(Rc::new(|| {}), TypeId::of::<()>())
-                    });
-                (value, slot, generation)
-            } else {
-                let value = Rc::new(RenderSlotCell::new(Rc::new(|| {}), TypeId::of::<()>()));
-                let generation = 1;
-                let slot = table.entries.insert(SlotEntry {
-                    key: slot_key,
-                    generation,
-                    value: Some(value.clone()),
-                    state_value: None,
-                    active_reads: 0,
-                    active_write: false,
-                    alive: true,
-                    last_alive_epoch: epoch,
-                    retained: false,
-                });
-                table.index_slot(slot);
-                table.record_new_slot(&slot_key, slot, cursor);
-                (value, slot, generation)
-            }
-        };
-        (
-            creator_instance_key,
-            cell,
-            FunctorHandle::new(slot, generation),
-        )
-    };
-    let invalidate_in = |session: &crate::session::SessionState,
-                         handle: FunctorHandle,
-                         creator_instance_key: u64| {
-        let globals = session.runtime_globals();
-        let readers = globals.render_slot_read_dependency_tracker.borrow();
-        if let Some(readers) = readers.readers(&handle) {
-            let context = session.execution_context().borrow();
-            let dirty = context.build_dirty_instance_keys_stack.last();
-            let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
-            for instance_key in readers {
-                if instance_key != creator_instance_key
-                    && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
-                {
-                    invalidations.invalidate([instance_key], None);
-                }
-            }
-            globals.has_pending_build_invalidations.set(
-                !invalidations.dirty_instance_keys.is_empty()
-                    || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-            );
-        }
-    };
     if !std::mem::needs_drop::<F>() {
         crate::session::with_current_session_state(|session| {
-            let (creator_instance_key, cell, handle) = lookup_in(session);
+            let (creator_instance_key, cell, handle) = remember_render_slot_cell_in(session);
             if cell.update(render, |f| f) {
-                invalidate_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
             }
             handle
         })
     } else {
         let (creator_instance_key, cell, handle) =
-            crate::session::with_current_session_state(lookup_in);
+            crate::session::with_current_session_state(remember_render_slot_cell_in);
         if cell.update(render, |f| f) {
             crate::session::with_current_session_state(|session| {
-                invalidate_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
             });
         }
         handle
@@ -4248,21 +4239,39 @@ where
     F: Fn(C) -> Output + 'static,
     Output: 'static,
 {
-    let (cell, handle, creator_instance_key) = remember_render_slot_cell();
     let slot = CapturedRenderSlot {
         captures,
         render,
         output: PhantomData,
     };
-    let changed = if std::mem::size_of::<F>() == 0 {
-        cell.update_comparable(slot, |f| f)
+    if !std::mem::needs_drop::<CapturedRenderSlot<C, F, Output>>() {
+        crate::session::with_current_session_state(|session| {
+            let (creator_instance_key, cell, handle) = remember_render_slot_cell_in(session);
+            let changed = if std::mem::size_of::<F>() == 0 {
+                cell.update_comparable(slot, |f| f)
+            } else {
+                cell.update(slot, |f| f)
+            };
+            if changed {
+                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+            }
+            handle
+        })
     } else {
-        cell.update(slot, |f| f)
-    };
-    if changed {
-        invalidate_render_slot_readers(handle, creator_instance_key);
+        let (creator_instance_key, cell, handle) =
+            crate::session::with_current_session_state(remember_render_slot_cell_in);
+        let changed = if std::mem::size_of::<F>() == 0 {
+            cell.update_comparable(slot, |f| f)
+        } else {
+            cell.update(slot, |f| f)
+        };
+        if changed {
+            crate::session::with_current_session_state(|session| {
+                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+            });
+        }
+        handle
     }
-    handle
 }
 
 #[allow(dead_code)]

@@ -205,46 +205,44 @@ fn acquire_fragment_ops() -> Arc<SmallVec<[RenderFragmentOp; 1]>> {
 }
 
 fn recycle_fragment_ops(mut ops: Arc<SmallVec<[RenderFragmentOp; 1]>>) {
-    if Arc::strong_count(&ops) == 1 && Arc::weak_count(&ops) == 0 {
-        let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
-            let mut pools = pools.borrow_mut();
-            if pools.single_draw_total < MAX_POOLED_FRAGMENT_OPS
-                && let Some(vec) = Arc::get_mut(&mut ops)
-                && vec.len() == 1
-                && vec.capacity() <= 8
-                && let Command::Draw(cmd) = &vec[0].command
-                && Arc::strong_count(cmd) == 1
-                && Arc::weak_count(cmd) == 0
-            {
-                let type_id = vec[0].type_id;
-                if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
-                    && *ty == type_id
-                {
-                    list.push(ops);
-                } else if let Some((_, list)) = pools
-                    .single_draw_by_type
-                    .iter_mut()
-                    .skip(1)
-                    .find(|(ty, _)| *ty == type_id)
-                {
-                    list.push(ops);
-                } else {
-                    pools.single_draw_by_type.push((type_id, vec![ops]));
-                }
-                pools.single_draw_total += 1;
-                return;
-            }
-            let can_pool = if let Some(vec) = Arc::get_mut(&mut ops) {
-                pools.recycle_draw_commands(vec);
-                vec.capacity() <= 8
-            } else {
-                false
-            };
-            if can_pool && pools.fragment_ops.len() < MAX_POOLED_FRAGMENT_OPS {
-                pools.fragment_ops.push(ops);
-            }
-        });
+    if Arc::strong_count(&ops) != 1 {
+        return;
     }
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        let Some(vec) = Arc::get_mut(&mut ops) else {
+            return;
+        };
+        let mut pools = pools.borrow_mut();
+        if pools.single_draw_total < MAX_POOLED_FRAGMENT_OPS
+            && vec.len() == 1
+            && vec.capacity() <= 8
+            && let Command::Draw(cmd) = &vec[0].command
+            && Arc::strong_count(cmd) == 1
+            && Arc::weak_count(cmd) == 0
+        {
+            let type_id = vec[0].type_id;
+            if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
+                && *ty == type_id
+            {
+                list.push(ops);
+            } else if let Some((_, list)) = pools
+                .single_draw_by_type
+                .iter_mut()
+                .skip(1)
+                .find(|(ty, _)| *ty == type_id)
+            {
+                list.push(ops);
+            } else {
+                pools.single_draw_by_type.push((type_id, vec![ops]));
+            }
+            pools.single_draw_total += 1;
+            return;
+        }
+        pools.recycle_draw_commands(vec);
+        if vec.capacity() <= 8 && pools.fragment_ops.len() < MAX_POOLED_FRAGMENT_OPS {
+            pools.fragment_ops.push(ops);
+        }
+    });
 }
 
 /// A per-component render fragment.
