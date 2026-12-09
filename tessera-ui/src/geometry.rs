@@ -387,7 +387,7 @@ mod tests {
 mod layout_tests;
 
 #[inline]
-fn floor_to_i32(v: f32) -> i32 {
+pub(crate) fn floor_to_i32(v: f32) -> i32 {
     if v.abs() < 2_147_483_520.0 {
         let t = v as i32;
         if (t as f32) > v { t - 1 } else { t }
@@ -397,7 +397,7 @@ fn floor_to_i32(v: f32) -> i32 {
 }
 
 #[inline]
-fn ceil_to_i32(v: f32) -> i32 {
+pub(crate) fn ceil_to_i32(v: f32) -> i32 {
     if v.abs() < 2_147_483_520.0 {
         let t = v as i32;
         if (t as f32) < v { t + 1 } else { t }

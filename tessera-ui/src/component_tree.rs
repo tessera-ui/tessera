@@ -5321,6 +5321,17 @@ fn populate_layers(
     tree: &ComponentNodeTree,
     metadatas: &mut ComponentNodeMetaDatas,
 ) -> u64 {
+    if metadatas.placement_order_dirty.is_empty()
+        && metadatas.geometry_dirty.is_empty()
+        && metadatas
+            .get(&root_node)
+            .is_some_and(|m| m.geometry_initialized)
+        && popups
+            .iter()
+            .all(|id| metadatas.get(id).is_some_and(|m| m.geometry_initialized))
+    {
+        return 0;
+    }
     if !metadatas.placement_order_dirty.is_empty() {
         let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
         for id in order_dirty {
@@ -5337,7 +5348,7 @@ fn populate_layers(
             }
         }
     }
-    metadatas.pure_rigid_translation_root = None;
+    let had_prior_rigid = metadatas.pure_rigid_translation_root.take().is_some();
     let mut dirty = std::mem::take(&mut metadatas.geometry_dirty);
     dirty.retain(|&id| {
         tree.get(id)
@@ -5708,7 +5719,8 @@ fn populate_layers(
             }
         }
     }
-    let allow_rigid_translation = popups.is_empty()
+    let allow_rigid_translation = !had_prior_rigid
+        && popups.is_empty()
         && dirty.len() == 1
         && metadatas.placement_order_dirty.is_empty()
         && metadatas.placement_order_changed.is_empty()
