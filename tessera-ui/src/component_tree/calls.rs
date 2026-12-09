@@ -934,8 +934,7 @@ impl ComponentTree {
             self.queue_replay_children(host, first, next_sibling);
         }
         self.calls.replay_root = Some(id);
-        let previous_queue =
-            (!self.node_queue.is_empty()).then(|| std::mem::take(&mut self.node_queue));
+        let previous_queue = (!self.node_queue.is_empty()).then(|| self.node_queue.take_vec());
         self.node_queue.push(host);
         ReplayReplaceContext {
             parent_id: host,
@@ -970,8 +969,7 @@ impl ComponentTree {
         });
         self.queue_replay_children(host, first, next_sibling);
         self.calls.replay_root = Some(roots[0].1);
-        let previous_queue =
-            (!self.node_queue.is_empty()).then(|| std::mem::take(&mut self.node_queue));
+        let previous_queue = (!self.node_queue.is_empty()).then(|| self.node_queue.take_vec());
         self.node_queue.push(host);
         ReplayReplaceContext {
             parent_id: host,

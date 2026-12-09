@@ -2380,6 +2380,7 @@ pub(crate) struct RuntimeGlobals {
     has_layout_state_reads: std::cell::Cell<bool>,
     state_write_batch: RefCell<StateWriteBatch>,
     pub(crate) has_nested_scroll_owners: std::cell::Cell<bool>,
+    pub(crate) current_build_parent: std::rc::Rc<std::cell::Cell<Option<NodeId>>>,
     #[cfg(any(
         test,
         feature = "testing",
@@ -2407,6 +2408,8 @@ impl RuntimeGlobals {
     }
 
     fn new() -> Self {
+        let runtime = TesseraRuntime::default();
+        let current_build_parent = runtime.component_tree.build_parent_cell();
         Self {
             component_calls: ComponentCalls::default(),
             context: ContextGlobals::default(),
@@ -2425,6 +2428,7 @@ impl RuntimeGlobals {
             has_layout_state_reads: std::cell::Cell::new(false),
             state_write_batch: RefCell::new(StateWriteBatch::default()),
             has_nested_scroll_owners: std::cell::Cell::new(false),
+            current_build_parent,
             #[cfg(any(
                 test,
                 feature = "testing",
@@ -2437,7 +2441,7 @@ impl RuntimeGlobals {
                 all(feature = "headless", not(target_family = "wasm"))
             ))]
             recycled_work_executions: RefCell::new(Vec::new()),
-            runtime: RefCell::new(TesseraRuntime::default()),
+            runtime: RefCell::new(runtime),
         }
     }
 }

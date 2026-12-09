@@ -736,6 +736,75 @@ impl QueuedFocusedInput {
     }
 }
 
+pub(super) struct BuildNodeQueue {
+    stack: Vec<indextree::NodeId>,
+    top: std::rc::Rc<std::cell::Cell<Option<indextree::NodeId>>>,
+}
+
+impl BuildNodeQueue {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            top: std::rc::Rc::new(std::cell::Cell::new(None)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn top_cell(&self) -> std::rc::Rc<std::cell::Cell<Option<indextree::NodeId>>> {
+        std::rc::Rc::clone(&self.top)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<&indextree::NodeId> {
+        self.stack.last()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, id: indextree::NodeId) {
+        self.stack.push(id);
+        self.top.set(Some(id));
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<indextree::NodeId> {
+        let popped = self.stack.pop();
+        self.top.set(self.stack.last().copied());
+        popped
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.stack.clear();
+        self.top.set(None);
+    }
+
+    #[inline]
+    pub(super) fn take_vec(&mut self) -> Vec<indextree::NodeId> {
+        let taken = std::mem::take(&mut self.stack);
+        self.top.set(None);
+        taken
+    }
+
+    #[inline]
+    pub(super) fn replace_vec(&mut self, next: Vec<indextree::NodeId>) -> Vec<indextree::NodeId> {
+        let top = next.last().copied();
+        let prev = std::mem::replace(&mut self.stack, next);
+        self.top.set(top);
+        prev
+    }
+
+    #[inline]
+    pub(super) fn set_vec(&mut self, next: Vec<indextree::NodeId>) {
+        self.top.set(next.last().copied());
+        self.stack = next;
+    }
+}
+
 pub struct ComponentTree {
     tree: indextree::Arena<ComponentNode>,
     metadatas: ComponentNodeMetaDatas,
@@ -748,7 +817,7 @@ pub struct ComponentTree {
     #[cfg(feature = "profiling")]
     profiler_dirty_nodes: HashSet<NodeId>,
     scale_factor_bits: u64,
-    node_queue: Vec<indextree::NodeId>,
+    node_queue: BuildNodeQueue,
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
     recycled_replace_result: ReplayReplaceResult,
@@ -961,7 +1030,7 @@ impl Default for ComponentTree {
 impl ComponentTree {
     pub fn new() -> Self {
         let tree = indextree::Arena::new();
-        let node_queue = Vec::new();
+        let node_queue = BuildNodeQueue::new();
         let metadatas = ComponentNodeMetaDatas::new();
         Self {
             tree,
@@ -1369,19 +1438,20 @@ impl ComponentTree {
         self.finish_replay_ancestry();
     }
 
+    pub(crate) fn build_parent_cell(&self) -> std::rc::Rc<std::cell::Cell<Option<NodeId>>> {
+        self.node_queue.top_cell()
+    }
+
     pub(crate) fn replace_build_parent(&mut self, parent: Option<NodeId>) -> Option<Vec<NodeId>> {
         if self.node_queue.last().copied() == parent {
             None
         } else {
-            Some(std::mem::replace(
-                &mut self.node_queue,
-                parent.into_iter().collect(),
-            ))
+            Some(self.node_queue.replace_vec(parent.into_iter().collect()))
         }
     }
 
     pub(crate) fn restore_build_queue(&mut self, queue: Vec<NodeId>) {
-        self.node_queue = queue;
+        self.node_queue.set_vec(queue);
     }
 
     pub(crate) fn current_build_node_id(&self) -> Option<NodeId> {

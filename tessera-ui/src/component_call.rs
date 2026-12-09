@@ -707,7 +707,7 @@ fn declare_call(
     ensure_build_phase_at(context.phase_stack.last().copied());
 
     let identity = reserve_component_identity_in(&mut context, component_type_id);
-    let parent = globals.with_runtime(|runtime| runtime.component_tree.current_build_node_id());
+    let parent = globals.current_build_parent.get();
     let decl_context = match scope_base_context {
         Some(base) if context.context_map.ptr_eq(base) => None,
         Some(_) => Some(context.context_map.clone()),
@@ -916,11 +916,12 @@ fn take_and_execute_next(
     let id = pending.queue[idx];
     if let Some(call) = pending.remove(id) {
         let base_ctx = if call.declaration.context.is_none() {
-            let scope = pending.scopes.last().expect("active build fragment");
-            scope.base_context.as_ref().and_then(|base| {
-                let cur_ptr = session.execution_context().borrow().context_map.ptr_addr();
-                (base.ptr_addr() != cur_ptr).then(|| base.clone())
-            })
+            pending
+                .scopes
+                .last()
+                .expect("active build fragment")
+                .base_context
+                .clone()
         } else {
             None
         };
@@ -994,11 +995,14 @@ fn execute_call(
         key_override,
         context,
     } = declaration;
+    let globals = session.runtime_globals();
     let _parent_queue_guard = ParentQueueGuard {
         session,
-        queue: session
-            .runtime_globals()
-            .with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent)),
+        queue: if globals.current_build_parent.get() == parent {
+            None
+        } else {
+            globals.with_runtime_mut(|runtime| runtime.component_tree.replace_build_parent(parent))
+        },
     };
     let first_prop_group_path =
         updates
