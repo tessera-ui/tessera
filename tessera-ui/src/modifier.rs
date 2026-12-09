@@ -765,7 +765,7 @@ impl ActionKinds {
 pub(crate) enum OrderedModifierAction<'a> {
     Layout,
     Placement(&'a dyn ErasedPlacementModifierNode),
-    Draw(&'a dyn DrawModifierNode),
+    Draw,
     ParentData,
     Cursor(&'a dyn CursorModifierNode),
     PointerPreviewInput(&'a dyn PointerInputModifierNode),
@@ -1389,13 +1389,38 @@ impl Modifier {
         self.element.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_draw(&self) -> bool {
+        self.contains(ActionKinds::DRAW)
+    }
+
+    #[inline]
+    pub(crate) fn has_layout(&self) -> bool {
+        self.contains(ActionKinds::LAYOUT)
+    }
+
+    #[inline]
+    pub(crate) fn for_each_layout_or_draw_action<'a>(
+        &'a self,
+        mut visitor: impl FnMut(Option<&'a dyn DrawModifierNode>),
+    ) {
+        if !self.contains(ActionKinds::LAYOUT) && !self.contains(ActionKinds::DRAW) {
+            return;
+        }
+        self.element.fold_actions(&mut |action| match action {
+            ModifierAction::Layout(_) => visitor(None),
+            ModifierAction::Draw(node) => visitor(Some(node.node())),
+            _ => {}
+        });
+    }
+
     pub(crate) fn ordered_actions(&self) -> SmallVec<[OrderedModifierAction<'_>; 8]> {
         let mut actions = SmallVec::new();
         self.element.fold_actions(&mut |action| {
             let action = match action {
                 ModifierAction::Layout(_) => OrderedModifierAction::Layout,
                 ModifierAction::Placement(node) => OrderedModifierAction::Placement(node.as_ref()),
-                ModifierAction::Draw(node) => OrderedModifierAction::Draw(node.node()),
+                ModifierAction::Draw(_) => OrderedModifierAction::Draw,
                 ModifierAction::ParentData(_) => OrderedModifierAction::ParentData,
                 ModifierAction::Cursor(node) => OrderedModifierAction::Cursor(node.as_ref()),
                 ModifierAction::PointerPreviewInput(node) => {
@@ -2405,7 +2430,7 @@ mod tests {
         ));
         assert!(matches!(
             original.ordered_actions()[1],
-            super::OrderedModifierAction::Draw(_)
+            super::OrderedModifierAction::Draw
         ));
         assert_ne!(original, changed);
     }
@@ -2431,13 +2456,13 @@ mod tests {
             before.as_slice(),
             [
                 super::OrderedModifierAction::Layout,
-                super::OrderedModifierAction::Draw(_)
+                super::OrderedModifierAction::Draw
             ]
         ));
         assert!(matches!(
             after.as_slice(),
             [
-                super::OrderedModifierAction::Draw(_),
+                super::OrderedModifierAction::Draw,
                 super::OrderedModifierAction::Layout
             ]
         ));

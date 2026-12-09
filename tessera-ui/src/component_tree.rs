@@ -4704,6 +4704,38 @@ fn record_layout_commands(
             continue;
         }
         let node_ref = node.get();
+        let has_modifier_draw = node_ref.modifier.has_draw();
+        let node_draw = node_ref.draw_node.as_optional_ref();
+        if !has_modifier_draw && node_draw.is_none() {
+            let (had_ops, visual_changed) = if let Some(metadata) = metadatas.get_mut(&node_id) {
+                let had_ops = !metadata.fragment.ops().is_empty();
+                let visual_changed = metadata.clips_children
+                    || metadata.clip_region().is_some()
+                    || metadata.opacity != 1.0;
+                if had_ops {
+                    metadata.fragment = Default::default();
+                }
+                if visual_changed {
+                    metadata.clips_children = false;
+                    metadata.set_clip_region(None);
+                    metadata.opacity = 1.0;
+                }
+                metadata.paint_dirty = false;
+                (had_ops, visual_changed)
+            } else {
+                (false, false)
+            };
+            if had_ops {
+                metadatas.paint_changed.insert(node_id);
+                if !metadatas.platform_view_nodes.is_empty() {
+                    metadatas.platform_view_nodes.remove(&node_id);
+                }
+            }
+            if visual_changed {
+                metadatas.mark_geometry_dirty(node_id);
+            }
+            continue;
+        }
         struct PaintInstanceGuard<'a> {
             session: Option<&'a crate::RuntimeSession>,
             _fallback: Option<crate::runtime::CurrentComponentInstanceGuard>,
@@ -4771,24 +4803,21 @@ fn record_layout_commands(
         });
         let mut input = RenderInput::new(node_id, metadatas);
         let mut bounds = Some(input.draw_bounds);
-        let mut layer_index = 0;
         let mut draw_nodes = SmallVec::<[_; 4]>::new();
-        let layers = input.draw_layers();
-        for action in node_ref.modifier.ordered_actions() {
-            match action {
-                OrderedModifierAction::Layout => {
+        if has_modifier_draw || node_ref.modifier.has_layout() {
+            let mut layer_index = 0;
+            let layers = input.draw_layers();
+            node_ref.modifier.for_each_layout_or_draw_action(|action| {
+                if let Some(draw) = action {
+                    if let Some(bounds) = bounds {
+                        draw_nodes.push((draw, bounds));
+                    }
+                } else {
                     bounds = layers.get(layer_index).copied().flatten();
                     layer_index += 1;
                 }
-                OrderedModifierAction::Draw(node) => {
-                    if let Some(bounds) = bounds {
-                        draw_nodes.push((node, bounds));
-                    }
-                }
-                _ => {}
-            }
+            });
         }
-        let node_draw = node_ref.draw_node.as_optional_ref();
         if draw_nodes.len() == 1 && node_draw.is_none() {
             let (draw_modifier, draw_bounds) = draw_nodes[0];
             input.draw_bounds = draw_bounds;
@@ -4811,6 +4840,29 @@ fn record_layout_commands(
             }
             draw_modifier.draw(&mut draw_ctx, &mut TerminalDrawContent);
             input.finish_draw_range(0, draw_bounds);
+        } else if draw_nodes.is_empty()
+            && let (Some(node_draw), Some(draw_bounds)) = (node_draw, bounds)
+        {
+            input.draw_bounds = draw_bounds;
+            let mut draw_ctx = DrawModifierContext {
+                render_input: &mut input,
+            };
+            if let Some(session) = active_session.as_ref() {
+                crate::work::record_in(
+                    session,
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    node_draw.diagnostic_name(),
+                );
+            } else {
+                crate::work::record(
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    node_draw.diagnostic_name(),
+                );
+            }
+            node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
+            input.finish_draw_range(0, draw_bounds);
         } else if !draw_nodes.is_empty() || node_draw.is_some() {
             let mut content = DrawModifierChainContent {
                 instance: node_ref.instance_logic_id,
@@ -4823,27 +4875,27 @@ fn record_layout_commands(
             content.draw(&mut input);
         }
         metadatas.paint_changed.insert(node_id);
-        let has_platform_view = metadatas.get(&node_id).is_some_and(|meta| {
-            meta.fragment
+        let (has_platform_view, next_visual) = if let Some(metadata) = metadatas.get_mut(&node_id) {
+            metadata.paint_dirty = false;
+            let has_pv = metadata
+                .fragment
                 .ops()
                 .iter()
-                .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)))
-        });
-        if has_platform_view {
-            metadatas.platform_view_nodes.insert(node_id);
-        } else {
-            metadatas.platform_view_nodes.remove(&node_id);
-        }
-        if let Some(metadata) = metadatas.get_mut(&node_id) {
-            metadata.paint_dirty = false;
-        }
-        let next_visual = metadatas.get(&node_id).map(|metadata| {
-            (
+                .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)));
+            let next_vis = Some((
                 metadata.clips_children,
                 metadata.clip_region().copied(),
                 metadata.opacity,
-            )
-        });
+            ));
+            (has_pv, next_vis)
+        } else {
+            (false, None)
+        };
+        if has_platform_view {
+            metadatas.platform_view_nodes.insert(node_id);
+        } else if !metadatas.platform_view_nodes.is_empty() {
+            metadatas.platform_view_nodes.remove(&node_id);
+        }
         if previous_visual != next_visual {
             metadatas.mark_geometry_dirty(node_id);
         }

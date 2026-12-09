@@ -34,7 +34,6 @@ use crate::{
 use super::{
     DrawLayoutBounds, LayoutContext, LayoutSnapshotEntry, NodeDrawLayout,
     constraint::{Constraint, ParentConstraint},
-    nearest_replay_boundary_instance_key,
     node_map::DenseNodeMap,
 };
 
@@ -584,13 +583,6 @@ impl ComponentNodeMetaDatas {
     pub(super) fn recycle_dirty_children_vec(&mut self, list: SmallVec<[NodeId; 8]>) {
         if self.recycled_dirty_children_vecs.len() < 64 {
             self.recycled_dirty_children_vecs.push(list);
-        }
-    }
-
-    pub(super) fn mark_measured_this_pass(&mut self, node_id: NodeId) {
-        let epoch = self.measure_pass_epoch;
-        if epoch != 0 {
-            self.entry_or_default(node_id).measured_pass_epoch = epoch;
         }
     }
 
@@ -1257,17 +1249,19 @@ fn measure_leaf_with_layout_modifiers_inner(
             position,
             size: child_size,
         });
-    if let Some(pos) = position {
-        if pos != PxPosition::ZERO {
-            for layer in &mut layers[tail_start..] {
-                if let Some(layer) = layer.as_mut() {
-                    layer.position = layer.position + pos;
+    if !tail.is_empty() {
+        if let Some(pos) = position {
+            if pos != PxPosition::ZERO {
+                for layer in &mut layers[tail_start..] {
+                    if let Some(layer) = layer.as_mut() {
+                        layer.position = layer.position + pos;
+                    }
                 }
             }
-        }
-    } else {
-        for layer in &mut layers[tail_start..] {
-            *layer = None;
+        } else {
+            for layer in &mut layers[tail_start..] {
+                *layer = None;
+            }
         }
     }
     layers[slot_index] = bounds;
@@ -1682,7 +1676,7 @@ pub(crate) fn measure_node(
         }
     }
     let self_dirty_leaf = layout_ctx.is_some_and(|ctx| {
-        tree[node_id].first_child().is_none()
+        node_data_ref.first_child().is_none()
             && ctx
                 .dirty_paths
                 .and_then(|paths| paths.get(&node_id))
@@ -1700,7 +1694,7 @@ pub(crate) fn measure_node(
             layout_ctx.and_then(|context| context.session),
             node_id,
             node_data.instance_logic_id,
-            nearest_replay_boundary_instance_key(node_id, tree),
+            node_data.instance_key,
             layout_ctx
                 .and_then(|context| context.state_reader_instance_key)
                 .unwrap_or(node_data.instance_key),
@@ -2051,21 +2045,30 @@ pub(crate) fn measure_node(
     let size = measured.size;
 
     let size_changed = previous_size != Some(size);
-    if size_changed {
-        component_node_metadatas.mark_geometry_dirty(node_id);
-    }
+    let mark_measured = layout_ctx.is_some_and(|ctx| !ctx.intrinsic);
+    let pass_epoch = component_node_metadatas.measure_pass_epoch;
     let draw_layout_changed = {
         let metadata = component_node_metadatas.entry_or_default(node_id);
         metadata.computed_data = Some(size);
-        if metadata.draw_layout != measured.draw_layout {
+        if mark_measured && pass_epoch != 0 {
+            metadata.measured_pass_epoch = pass_epoch;
+        }
+        let changed = if metadata.draw_layout != measured.draw_layout {
             metadata.draw_layout = measured.draw_layout.clone();
             true
         } else {
             false
+        };
+        if size_changed || changed {
+            metadata.paint_dirty = true;
         }
+        changed
     };
+    if size_changed {
+        component_node_metadatas.mark_geometry_dirty(node_id);
+    }
     if size_changed || draw_layout_changed {
-        component_node_metadatas.mark_paint_dirty(node_id);
+        component_node_metadatas.paint_dirty_nodes.insert(node_id);
     }
 
     #[cfg(feature = "profiling")]
@@ -2080,11 +2083,6 @@ pub(crate) fn measure_node(
         snapshot,
         measured,
     );
-    if let Some(layout_ctx) = layout_ctx
-        && !layout_ctx.intrinsic
-    {
-        component_node_metadatas.mark_measured_this_pass(node_id);
-    }
 
     if let Some(timer) = timer {
         debug!(

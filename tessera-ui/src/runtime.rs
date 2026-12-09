@@ -1227,7 +1227,11 @@ fn track_state_read_dependency(slot: SlotHandle, generation: u64) {
                 instance_key,
                 phase,
             };
-            with_layout_dirty_tracker_mut(|tracker| tracker.state_reads.record(key, reader));
+            crate::session::with_current_session_state(|session| {
+                let globals = session.runtime_globals();
+                globals.layout_dirty_tracker.borrow_mut().state_reads.record(key, reader);
+                globals.has_layout_state_reads.set(true);
+            });
         }
         None => {}
     }
@@ -1261,14 +1265,18 @@ pub(crate) fn clear_phase_state_reads_in(
     instance_key: u64,
     phase: ReadPhase,
 ) {
-    let mut tracker = session.runtime_globals().layout_dirty_tracker.borrow_mut();
-    if tracker.state_reads.is_empty() {
+    let globals = session.runtime_globals();
+    if !globals.has_layout_state_reads.get() {
         return;
     }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
     tracker.state_reads.remove_reader(&PhaseReader {
         instance_key,
         phase,
     });
+    if tracker.state_reads.is_empty() {
+        globals.has_layout_state_reads.set(false);
+    }
 }
 
 pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
@@ -1289,10 +1297,11 @@ pub(crate) fn clear_measure_and_place_state_reads_in(
     session: &crate::RuntimeSession,
     instance_key: u64,
 ) {
-    let mut tracker = session.runtime_globals().layout_dirty_tracker.borrow_mut();
-    if tracker.state_reads.is_empty() {
+    let globals = session.runtime_globals();
+    if !globals.has_layout_state_reads.get() {
         return;
     }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
     tracker.state_reads.remove_reader(&PhaseReader {
         instance_key,
         phase: ReadPhase::Measure,
@@ -1301,6 +1310,9 @@ pub(crate) fn clear_measure_and_place_state_reads_in(
         instance_key,
         phase: ReadPhase::Place,
     });
+    if tracker.state_reads.is_empty() {
+        globals.has_layout_state_reads.set(false);
+    }
 }
 
 pub(crate) fn clear_measure_and_place_state_reads(instance_key: u64) {
@@ -1651,7 +1663,18 @@ fn with_layout_dirty_tracker_mut<R>(f: impl FnOnce(&mut LayoutDirtyTracker) -> R
     with_runtime_globals(|globals| f(&mut globals.layout_dirty_tracker.borrow_mut()))
 }
 
+#[cfg(test)]
 fn record_layout_node_dirty(
+    previous: Option<(Option<&LayoutPolicyHandle>, ModifierChanges)>,
+    node: &ComponentNode,
+) {
+    crate::session::with_current_session_state(|session| {
+        record_layout_node_dirty_in(session.runtime_globals(), previous, node);
+    });
+}
+
+fn record_layout_node_dirty_in(
+    globals: &RuntimeGlobals,
     previous: Option<(Option<&LayoutPolicyHandle>, ModifierChanges)>,
     node: &ComponentNode,
 ) {
@@ -1678,7 +1701,12 @@ fn record_layout_node_dirty(
         } else {
             (true, true, true, true)
         };
-    with_layout_dirty_tracker_mut(|tracker| {
+    if !measure_changed && !placement_changed && !transform_changed && !parent_data_changed {
+        return;
+    }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
+    let tracker = &mut *tracker;
+    {
         if measure_changed {
             tracker
                 .pending_measure_self_dirty_nodes
@@ -1694,7 +1722,7 @@ fn record_layout_node_dirty(
         if transform_changed {
             tracker.pending_transform_dirty_nodes.insert(instance_key);
         }
-    });
+    }
 }
 
 pub(crate) fn begin_frame_layout_dirty_tracking() {
@@ -2324,6 +2352,7 @@ pub(crate) struct RuntimeGlobals {
     persistent_focus_handle_store: RefCell<PersistentFocusHandleStore>,
     frame_clock_tracker: RefCell<FrameClockTracker>,
     layout_dirty_tracker: RefCell<LayoutDirtyTracker>,
+    has_layout_state_reads: std::cell::Cell<bool>,
     state_write_batch: RefCell<StateWriteBatch>,
     pub(crate) has_nested_scroll_owners: std::cell::Cell<bool>,
     #[cfg(any(
@@ -2367,6 +2396,7 @@ impl RuntimeGlobals {
             persistent_focus_handle_store: RefCell::new(PersistentFocusHandleStore::default()),
             frame_clock_tracker: RefCell::new(FrameClockTracker::default()),
             layout_dirty_tracker: RefCell::new(LayoutDirtyTracker::default()),
+            has_layout_state_reads: std::cell::Cell::new(false),
             state_write_batch: RefCell::new(StateWriteBatch::default()),
             has_nested_scroll_owners: std::cell::Cell::new(false),
             #[cfg(any(
@@ -3061,37 +3091,53 @@ impl Drop for ComponentNodeScope {
         if self.retained {
             return;
         }
-        TesseraRuntime::with_mut(|runtime| {
-            let tree = &mut runtime.component_tree;
-            let Some(EmittedNode { id, previous }) = tree.finish_call() else {
-                return;
-            };
-            let node = tree.get_mut(id).expect("emitted component node");
-            if node.attached_modifiers.is_some()
-                || crate::modifier::AttachedModifierChain::needs_tracking(
-                    &node.modifier,
-                    &node.draw_node,
-                )
-            {
-                node.attached_modifiers
-                    .get_or_insert_with(Box::default)
-                    .update(
-                        node.instance_logic_id,
-                        node.modifier.clone(),
-                        node.draw_node.clone(),
-                    );
-            }
-            let changes = previous.as_ref().map(|previous| {
+        crate::session::with_current_session_state(|session| {
+            let globals = session.runtime_globals();
+            globals.with_runtime_mut(|runtime| {
+                let tree = &mut runtime.component_tree;
+                let Some(EmittedNode { id, previous }) = tree.finish_call() else {
+                    return;
+                };
+                let node = tree.get_mut(id).expect("emitted component node");
+                if node.attached_modifiers.is_some()
+                    || crate::modifier::AttachedModifierChain::needs_tracking(
+                        &node.modifier,
+                        &node.draw_node,
+                    )
+                {
+                    node.attached_modifiers
+                        .get_or_insert_with(Box::default)
+                        .update(
+                            node.instance_logic_id,
+                            node.modifier.clone(),
+                            node.draw_node.clone(),
+                        );
+                }
+                let changes = previous.as_ref().map(|previous| {
+                    let node = tree.get(id).expect("emitted component node");
+                    let changes = node.modifier.changes_from(&previous.modifier);
+                    tree.reconcile_build_node(id, previous, changes);
+                    (previous.policy.as_ref(), changes)
+                });
                 let node = tree.get(id).expect("emitted component node");
-                let changes = node.modifier.changes_from(&previous.modifier);
-                tree.reconcile_build_node(id, previous, changes);
-                (previous.policy.as_ref(), changes)
+                if node.role == NodeRole::Layout {
+                    record_layout_node_dirty_in(globals, changes, node);
+                }
+                tree.pop_node();
             });
-            let node = tree.get(id).expect("emitted component node");
-            if node.role == NodeRole::Layout {
-                record_layout_node_dirty(changes, node);
+            if let Some(mut ctx) = self._context.take() {
+                #[cfg(feature = "profiling")]
+                drop(ctx.profiling_guard.take());
+                if ctx.entered_stacks {
+                    ctx.entered_stacks = false;
+                    let mut context = session.execution_context().borrow_mut();
+                    let instance = context.current_component_instance_stack.pop();
+                    debug_assert!(instance.is_some(), "component instance must be active");
+                    pop_node_context(&mut context);
+                    let phase = context.phase_stack.pop();
+                    debug_assert_eq!(phase, Some(RuntimePhase::Build));
+                }
             }
-            tree.pop_node();
         });
     }
 }
@@ -3334,16 +3380,7 @@ pub(crate) fn emit_node<P>(role: NodeRole, policy: &P)
 where
     P: crate::modifier::LayoutPolicy + Clone + PartialEq,
 {
-    // Earlier declarations of this call precede the node in the tree.
-    if crate::session::with_current_session_state(|session| {
-        session
-            .runtime_globals()
-            .component_calls
-            .has_pending_in_current_scope()
-    }) {
-        crate::component_call::commit_pending();
-    }
-    crate::session::with_current_session_state(|session| {
+    let emit_in_session = |session: &crate::session::SessionState| {
         let globals = session.runtime_globals();
         let (instance_key, instance_logic_id) = {
             let context = session.execution_context().borrow();
@@ -3378,7 +3415,24 @@ where
             .node_context_stack
             .last_mut()
             .expect("component calls enter a node context") = id;
+    };
+    // Earlier declarations of this call precede the node in the tree.
+    let needs_commit = crate::session::with_current_session_state(|session| {
+        if session
+            .runtime_globals()
+            .component_calls
+            .has_pending_in_current_scope()
+        {
+            true
+        } else {
+            emit_in_session(session);
+            false
+        }
     });
+    if needs_commit {
+        crate::component_call::commit_pending();
+        crate::session::with_current_session_state(emit_in_session);
+    }
 }
 
 pub(crate) fn set_emitted_node_draw<N>(draw: N)
