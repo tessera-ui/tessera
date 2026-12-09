@@ -489,13 +489,20 @@ impl FrameScene {
             {
                 let new_partial = prepared.cumulative_opacity == 1.0
                     && node_meta.fragment.supports_partial_redraw();
-                let window_bounds = existing_draw.geometry.window_bounds().outward();
-                let (new_bounds, new_relative_only) = fragment_bounds_and_relative(
-                    &node_meta.fragment,
-                    existing_draw.geometry,
-                    window_bounds,
-                    viewport_rect,
-                );
+                let ops = node_meta.fragment.ops();
+                let (new_bounds, new_relative_only) = if ops.len() == 1
+                    && (ops[0].size_override.is_some() || ops[0].position_override.is_some())
+                {
+                    op_bounds_and_relative_override(&ops[0], existing_draw.geometry, viewport_rect)
+                } else {
+                    let window_bounds = existing_draw.geometry.window_bounds().outward();
+                    fragment_bounds_and_relative(
+                        &node_meta.fragment,
+                        existing_draw.geometry,
+                        window_bounds,
+                        viewport_rect,
+                    )
+                };
                 if new_bounds == existing_draw.bounds && new_partial == existing_draw.partial_redraw
                 {
                     existing_draw.fragment = node_meta.fragment.clone();
@@ -1482,12 +1489,72 @@ fn op_bounds_and_relative(
             relative,
         );
     }
-    let relative = !matches!(
-        &op.command,
-        Command::Draw(cmd)
-            if matches!(cmd.draw_region(), DrawRegion::Global | DrawRegion::Absolute(_))
-    );
-    (op_bounds(op, geometry, viewport), relative)
+    op_bounds_and_relative_override(op, geometry, viewport)
+}
+
+#[inline]
+fn op_bounds_and_relative_override(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let (bounds, relative) = match &op.command {
+        Command::Draw(command) => match command.draw_region() {
+            DrawRegion::Global => (viewport, false),
+            DrawRegion::Absolute(rect) => (rect, false),
+            DrawRegion::PaddedLocal(padding) => {
+                let scale = geometry.local_to_window.scale();
+                let size = op.size_override.unwrap_or(geometry.local_size);
+                let b = if scale == 1.0
+                    && padding.top.0 == 0
+                    && padding.bottom.0 == 0
+                    && padding.left.0 == 0
+                    && padding.right.0 == 0
+                {
+                    let origin = match op.position_override {
+                        Some(pos) => geometry.local_to_window.translation() + pos,
+                        None => geometry.local_to_window.translation(),
+                    };
+                    crate::FloatRect::from_position_size(origin, size).outward()
+                } else {
+                    let eff = DrawGeometry::new(
+                        size,
+                        op.position_override
+                            .map_or(geometry.local_to_window, |pos| {
+                                geometry.local_to_window.with_local_origin(pos)
+                            }),
+                    );
+                    eff.padded_window_bounds(padding).outward()
+                };
+                (b, true)
+            }
+        },
+        Command::Compute(_) | Command::PlatformView(_) => {
+            let size = op.size_override.unwrap_or(geometry.local_size);
+            let b = if geometry.local_to_window.scale() == 1.0 {
+                let origin = match op.position_override {
+                    Some(pos) => geometry.local_to_window.translation() + pos,
+                    None => geometry.local_to_window.translation(),
+                };
+                crate::FloatRect::from_position_size(origin, size).outward()
+            } else {
+                let eff = DrawGeometry::new(
+                    size,
+                    op.position_override
+                        .map_or(geometry.local_to_window, |pos| {
+                            geometry.local_to_window.with_local_origin(pos)
+                        }),
+                );
+                eff.window_bounds().outward()
+            };
+            (b, true)
+        }
+        _ => return (None, true),
+    };
+    (
+        (!bounds.is_orthogonal(&viewport)).then_some(bounds),
+        relative,
+    )
 }
 
 #[inline]

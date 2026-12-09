@@ -131,6 +131,14 @@ impl Default for NodeDrawLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotUpdateResult {
+    Unchanged,
+    Updated,
+    NonCacheable,
+    FallbackInsert,
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutSnapshotMap {
     entries: HashMap<u64, Arc<LayoutSnapshotEntry>>,
@@ -180,20 +188,41 @@ impl LayoutSnapshotMap {
         base_placements: &mut Vec<(u64, PxPosition)>,
         intrinsic_dependencies: bool,
         draw_layout: &mut NodeDrawLayout,
-    ) -> Option<bool> {
+    ) -> SnapshotUpdateResult {
         let Some(existing) = self.entries.get_mut(&instance_key) else {
-            return Some(false);
+            return SnapshotUpdateResult::FallbackInsert;
         };
-        let Some(slot) = Arc::get_mut(existing) else {
-            return Some(false);
-        };
-        let updated = slot
-            .children
-            .try_update_in_place(layout_children, tree, measured)?;
-        if !updated {
-            return Some(false);
+        let same_scalar = existing.constraint_key == constraint
+            && existing.consumed_insets == consumed_insets
+            && existing.layout_result.size == size
+            && existing.intrinsic_dependencies == intrinsic_dependencies
+            && existing.layout_result.placements == *placements
+            && existing.base_placements == *base_placements
+            && existing.draw_layout == *draw_layout;
+        if same_scalar
+            && existing
+                .children
+                .matches_measured(layout_children, tree, measured)
+        {
+            if !self.deferred.is_empty() {
+                self.deferred.remove(&instance_key);
+            }
+            return SnapshotUpdateResult::Unchanged;
         }
-        self.deferred.remove(&instance_key);
+        let Some(slot) = Arc::get_mut(existing) else {
+            return SnapshotUpdateResult::FallbackInsert;
+        };
+        match slot
+            .children
+            .try_update_in_place(layout_children, tree, measured)
+        {
+            None => return SnapshotUpdateResult::NonCacheable,
+            Some(false) => return SnapshotUpdateResult::FallbackInsert,
+            Some(true) => {}
+        }
+        if !self.deferred.is_empty() {
+            self.deferred.remove(&instance_key);
+        }
         slot.constraint_key = constraint;
         slot.consumed_insets = consumed_insets;
         slot.layout_result.size = size;
@@ -205,7 +234,7 @@ impl LayoutSnapshotMap {
         }
         slot.intrinsic_dependencies = intrinsic_dependencies;
         std::mem::swap(&mut slot.draw_layout, draw_layout);
-        Some(true)
+        SnapshotUpdateResult::Updated
     }
 
     pub(crate) fn get_cloned(&self, instance_key: &u64) -> Option<Arc<LayoutSnapshotEntry>> {
@@ -558,7 +587,7 @@ impl LayoutContext<'_> {
         base_placements: &mut Vec<(u64, PxPosition)>,
         intrinsic_dependencies: bool,
         draw_layout: &mut NodeDrawLayout,
-    ) -> Option<bool> {
+    ) -> SnapshotUpdateResult {
         // SAFETY: See `snapshot`.
         unsafe {
             (*self.snapshots).try_update_in_place(
@@ -5478,17 +5507,9 @@ fn populate_layers(
                 metadata.abs_position = Some(self_position);
                 previous.local_to_window = local_to_window;
                 previous.child_local_to_window = local_to_window;
-                if previous.child_clip_bounds != ctx.parent_clip {
-                    metadata.event_clip_bounds = ctx.parent_clip;
-                    previous.child_clip_bounds = ctx.parent_clip;
-                }
-                if previous.cumulative_opacity != ctx.parent_opacity {
-                    previous.cumulative_opacity = ctx.parent_opacity;
-                }
-                if previous.has_shape_clipping != ctx.parent_shape_clip {
-                    metadata.has_shape_clipping = ctx.parent_shape_clip;
-                    previous.has_shape_clipping = ctx.parent_shape_clip;
-                }
+                debug_assert_eq!(previous.child_clip_bounds, ctx.parent_clip);
+                debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
+                debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
                 let publishes = !metadata.fragment.ops().is_empty()
                     || metadata.observes_geometry
                     || metadata.accessibility().is_some();

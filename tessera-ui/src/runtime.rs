@@ -3120,15 +3120,20 @@ impl Drop for ComponentNodeScope {
                             node.draw_node.clone(),
                         );
                 }
-                let changes = previous.as_ref().map(|previous| {
-                    let node = tree.get(id).expect("emitted component node");
+                let is_layout = node.role == NodeRole::Layout;
+                if let Some(previous) = previous.as_ref() {
                     let changes = node.modifier.changes_from(&previous.modifier);
                     tree.reconcile_build_node(id, previous, changes);
-                    (previous.policy.as_ref(), changes)
-                });
-                let node = tree.get(id).expect("emitted component node");
-                if node.role == NodeRole::Layout {
-                    record_layout_node_dirty_in(globals, changes, node);
+                    if is_layout {
+                        let node = tree.get(id).expect("emitted component node");
+                        record_layout_node_dirty_in(
+                            globals,
+                            Some((previous.policy.as_ref(), changes)),
+                            node,
+                        );
+                    }
+                } else if is_layout {
+                    record_layout_node_dirty_in(globals, None, node);
                 }
                 tree.pop_node();
             });
