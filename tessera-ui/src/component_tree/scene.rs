@@ -463,18 +463,18 @@ impl FrameScene {
         // Paint-only in-place leaf fast path: when only fragments changed on
         // existing visible leaf draws with unchanged bounds/partial_redraw,
         // update them in-place without walking ancestors at all.
-        let can_fast_paint = !scene.has_any_subtree_offset
+        let can_fast_paint_base = !scene.has_any_subtree_offset
             && self.viewport == Some(viewport)
             && removed.is_empty()
             && self.structure_changed.is_empty()
-            && changed.is_empty()
-            && metadata.geometry_changed.is_empty();
+            && changed.is_empty();
 
         for &id in &metadata.paint_changed {
             if !is_scene_node(root, tree, id) {
                 continue;
             }
-            if can_fast_paint
+            if can_fast_paint_base
+                && !metadata.geometry_changed.contains(&id)
                 && let Some(branch) = scene.branches.get_mut(id)
                 && branch.children.is_empty()
                 && !branch.culled

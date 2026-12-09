@@ -4931,11 +4931,13 @@ fn record_layout_commands(
         metadatas.paint_changed.insert(node_id);
         let (has_platform_view, next_visual) = if let Some(metadata) = metadatas.get_mut(&node_id) {
             metadata.paint_dirty = false;
-            let has_pv = metadata
-                .fragment
-                .ops()
-                .iter()
-                .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)));
+            let ops = metadata.fragment.ops();
+            let has_pv = if ops.len() == 1 {
+                matches!(ops[0].command, crate::render::Command::PlatformView(_))
+            } else {
+                ops.iter()
+                    .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)))
+            };
             let next_vis = Some((
                 metadata.clips_children,
                 metadata.clip_region().copied(),

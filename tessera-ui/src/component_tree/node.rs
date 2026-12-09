@@ -2059,7 +2059,9 @@ pub(crate) fn measure_node(
     let size_changed = previous_size != Some(size);
     let mark_measured = layout_ctx.is_some_and(|ctx| !ctx.intrinsic);
     let pass_epoch = component_node_metadatas.measure_pass_epoch;
-    let draw_layout_changed = {
+    let has_node_paint =
+        node_data.modifier.has_draw() || node_data.draw_node.as_optional_ref().is_some();
+    let should_mark_paint = {
         let metadata = component_node_metadatas.entry_or_default(node_id);
         metadata.computed_data = Some(size);
         if mark_measured && pass_epoch != 0 {
@@ -2071,15 +2073,21 @@ pub(crate) fn measure_node(
         } else {
             false
         };
-        if size_changed || changed {
+        let needs_paint = (size_changed || changed)
+            && (has_node_paint
+                || !metadata.fragment.ops().is_empty()
+                || metadata.clips_children
+                || metadata.clip_region().is_some()
+                || metadata.opacity != 1.0);
+        if needs_paint {
             metadata.paint_dirty = true;
         }
-        changed
+        needs_paint
     };
     if size_changed {
         component_node_metadatas.mark_geometry_dirty(node_id);
     }
-    if size_changed || draw_layout_changed {
+    if should_mark_paint {
         component_node_metadatas.paint_dirty_nodes.insert(node_id);
     }
 

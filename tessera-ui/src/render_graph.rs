@@ -99,6 +99,8 @@ struct RenderGraphPools {
     fragment_ops: Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
     draw_by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
     draw_total: usize,
+    single_draw_by_type: SmallVec<[(TypeId, Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>); 4]>,
+    single_draw_total: usize,
 }
 
 impl RenderGraphPools {
@@ -148,6 +150,9 @@ pub(crate) fn clear_fragment_ops_pool() {
         pools.draw_by_type.clear();
         pools.draw_by_type.shrink_to_fit();
         pools.draw_total = 0;
+        pools.single_draw_by_type.clear();
+        pools.single_draw_by_type.shrink_to_fit();
+        pools.single_draw_total = 0;
     });
 }
 
@@ -203,6 +208,32 @@ fn recycle_fragment_ops(mut ops: Arc<SmallVec<[RenderFragmentOp; 1]>>) {
     if Arc::strong_count(&ops) == 1 && Arc::weak_count(&ops) == 0 {
         let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
             let mut pools = pools.borrow_mut();
+            if pools.single_draw_total < MAX_POOLED_FRAGMENT_OPS
+                && let Some(vec) = Arc::get_mut(&mut ops)
+                && vec.len() == 1
+                && vec.capacity() <= 8
+                && let Command::Draw(cmd) = &vec[0].command
+                && Arc::strong_count(cmd) == 1
+                && Arc::weak_count(cmd) == 0
+            {
+                let type_id = vec[0].type_id;
+                if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
+                    && *ty == type_id
+                {
+                    list.push(ops);
+                } else if let Some((_, list)) = pools
+                    .single_draw_by_type
+                    .iter_mut()
+                    .skip(1)
+                    .find(|(ty, _)| *ty == type_id)
+                {
+                    list.push(ops);
+                } else {
+                    pools.single_draw_by_type.push((type_id, vec![ops]));
+                }
+                pools.single_draw_total += 1;
+                return;
+            }
             let can_pool = if let Some(vec) = Arc::get_mut(&mut ops) {
                 pools.recycle_draw_commands(vec);
                 vec.capacity() <= 8
@@ -249,9 +280,32 @@ impl RenderFragment {
     pub fn push_draw_command<C: DrawCommand + 'static>(&mut self, command: C) -> u32 {
         let type_id = TypeId::of::<C>();
         if self.ops.is_none() {
-            let (pooled_cmd, pooled_ops) = RENDER_GRAPH_POOLS
+            enum PopResult {
+                Paired(Arc<SmallVec<[RenderFragmentOp; 1]>>),
+                Separate(
+                    Option<Arc<dyn DrawCommand>>,
+                    Option<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+                ),
+            }
+            let popped = RENDER_GRAPH_POOLS
                 .try_with(|pools| {
                     let mut pools = pools.borrow_mut();
+                    let paired = if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
+                        && *ty == type_id
+                    {
+                        list.pop()
+                    } else {
+                        pools
+                            .single_draw_by_type
+                            .iter_mut()
+                            .skip(1)
+                            .find_map(|(ty, list)| (*ty == type_id).then_some(list))
+                            .and_then(Vec::pop)
+                    };
+                    if let Some(ops) = paired {
+                        pools.single_draw_total = pools.single_draw_total.saturating_sub(1);
+                        return PopResult::Paired(ops);
+                    }
                     let cmd = if let Some((ty, list)) = pools.draw_by_type.first_mut()
                         && *ty == type_id
                     {
@@ -268,9 +322,26 @@ impl RenderFragment {
                         pools.draw_total = pools.draw_total.saturating_sub(1);
                     }
                     let ops = pools.fragment_ops.pop();
-                    (cmd, ops)
+                    PopResult::Separate(cmd, ops)
                 })
-                .unwrap_or((None, None));
+                .unwrap_or(PopResult::Separate(None, None));
+            let (pooled_cmd, pooled_ops) = match popped {
+                PopResult::Paired(mut fresh) => {
+                    if let Some(vec) = Arc::get_mut(&mut fresh)
+                        && let Some(op) = vec.first_mut()
+                        && let Command::Draw(cmd) = &mut op.command
+                        && let Some(slot) = Arc::get_mut(cmd).and_then(|c| c.downcast_mut::<C>())
+                    {
+                        *slot = command;
+                        op.size_override = None;
+                        op.position_override = None;
+                        self.ops = Some(fresh);
+                        return 0;
+                    }
+                    (None, None)
+                }
+                PopResult::Separate(cmd, ops) => (cmd, ops),
+            };
             let draw = match pooled_cmd {
                 Some(mut arc) => {
                     if let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>()) {
