@@ -505,6 +505,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(super) measure_pass_epoch: u64,
     pub(super) geometry_visits: u64,
+    pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
     pub(super) geometry_dirty: DenseNodeSet,
     pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
@@ -529,6 +530,7 @@ impl ComponentNodeMetaDatas {
         self.profiling_dirty.clear();
         self.geometry_dirty.clear();
         self.geometry_changed.clear();
+        self.pure_rigid_translation_root = None;
         self.size_changed.clear();
         self.paint_dirty_nodes.clear();
         self.paint_changed.clear();
