@@ -34,11 +34,11 @@ struct CallRecord {
     profile_callsite: Option<&'static std::panic::Location<'static>>,
     node: Option<NodeId>,
     // Calls declared before node emission are siblings of the node, not its children.
-    leading: usize,
+    leading: u32,
     children: CallIds,
     snapshot: Option<ReplayNodeSnapshot>,
     snapshot_epoch: u64,
-    slots: InstanceSlotCursor,
+    slots: Option<Box<InstanceSlotCursor>>,
 }
 
 impl CallRecord {
@@ -56,7 +56,7 @@ impl CallRecord {
             children: CallIds::new(),
             snapshot: None,
             snapshot_epoch: 0,
-            slots: InstanceSlotCursor::default(),
+            slots: None,
         }
     }
 }
@@ -196,7 +196,7 @@ impl CallTable {
     fn output(&self, id: CallId, output: &mut CallOutput) {
         let record = &self.records[id];
         let hosted = match record.node {
-            Some(_) => &record.children[..record.leading],
+            Some(_) => &record.children[..record.leading as usize],
             None => &record.children[..],
         };
         for &child in hosted {
@@ -208,7 +208,7 @@ impl CallTable {
     fn first_output(&self, id: CallId) -> Option<NodeId> {
         let record = &self.records[id];
         let hosted = match record.node {
-            Some(_) => &record.children[..record.leading],
+            Some(_) => &record.children[..record.leading as usize],
             None => &record.children[..],
         };
         for &child in hosted {
@@ -233,10 +233,16 @@ impl CallTable {
     }
 
     fn single_output(&self, id: CallId) -> Option<NodeId> {
+        let record = &self.records[id];
+        if let Some(node) = record.node
+            && record.leading == 0
+        {
+            return Some(node);
+        }
         fn visit(calls: &CallTable, id: CallId, found: &mut Option<NodeId>) -> bool {
             let record = &calls.records[id];
             let hosted = match record.node {
-                Some(_) => &record.children[..record.leading],
+                Some(_) => &record.children[..record.leading as usize],
                 None => &record.children[..],
             };
             for &child in hosted {
@@ -258,7 +264,7 @@ impl CallTable {
 
     fn inside_node(&self, parent: CallId, child: CallId) -> bool {
         let record = &self.records[parent];
-        record.node.is_some() && !record.children[..record.leading].contains(&child)
+        record.node.is_some() && !record.children[..record.leading as usize].contains(&child)
     }
 
     pub(super) fn host(&self, id: CallId) -> Option<NodeId> {
@@ -278,7 +284,7 @@ impl CallTable {
             let index = record.children.iter().position(|&sibling| sibling == id)?;
             let inside = self.inside_node(parent, id);
             let end = if record.node.is_some() && !inside {
-                record.leading
+                record.leading as usize
             } else {
                 record.children.len()
             };
@@ -645,7 +651,14 @@ impl ComponentTree {
     ) -> Option<&mut InstanceSlotCursor> {
         let id = self.calls.active.last()?.id;
         let record = &mut self.calls.records[id];
-        (record.logic_id == logic_id).then_some(&mut record.slots)
+        if record.logic_id != logic_id {
+            return None;
+        }
+        Some(
+            record
+                .slots
+                .get_or_insert_with(|| Box::new(InstanceSlotCursor::default())),
+        )
     }
 
     pub(crate) fn begin_call(
@@ -722,7 +735,7 @@ impl ComponentTree {
         ) -> bool {
             let record = &calls.records[id];
             let hosted = match record.node {
-                Some(_) => &record.children[..record.leading],
+                Some(_) => &record.children[..record.leading as usize],
                 None => &record.children[..],
             };
             let mut marked = false;
@@ -758,7 +771,7 @@ impl ComponentTree {
         assert!(call.emitted.is_none(), "a call emits at most one node");
         let record = &mut self.calls.records[call.id];
         record.node = Some(id);
-        record.leading = record.children.len();
+        record.leading = u32::try_from(record.children.len()).expect("call child count overflow");
         call.emitted = Some(EmittedNode { id, previous });
     }
 
@@ -860,7 +873,9 @@ impl ComponentTree {
     pub(crate) fn finish_call(&mut self) -> Option<EmittedNode> {
         let call = self.calls.active.pop().expect("balanced component calls");
         let calls = &mut self.calls;
-        calls.records[call.id].slots.finish_epoch();
+        if let Some(slots) = calls.records[call.id].slots.as_deref_mut() {
+            slots.finish_epoch();
+        }
         if calls.records[call.id].children != call.previous_children {
             calls.mark = calls.mark.wrapping_add(1);
             let mark = calls.mark;

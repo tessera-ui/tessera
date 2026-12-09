@@ -9,7 +9,7 @@ use std::{
 use bumpalo::Bump;
 use smallvec::SmallVec;
 
-const INLINE_WORDS: usize = 16;
+const INLINE_WORDS: usize = 10;
 const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
 const MAX_POOLED_FRAGMENTS: usize = 2048;
 

@@ -3555,15 +3555,18 @@ pub(crate) fn current_phase() -> Option<RuntimePhase> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct GroupPath(Option<u64>);
+pub(crate) struct GroupPath(Option<std::num::NonZeroU64>);
 
 impl GroupPath {
     pub(crate) fn extend(self, group_id: u64) -> Self {
-        Self(Some(hash_components(&[&(self.0, group_id)])))
+        let hash = hash_components(&[&(self.0.map(std::num::NonZeroU64::get), group_id)]);
+        Self(Some(
+            std::num::NonZeroU64::new(hash).unwrap_or(std::num::NonZeroU64::MIN),
+        ))
     }
 
     fn digest(self) -> u64 {
-        self.0.unwrap_or_default()
+        self.0.map_or(0, std::num::NonZeroU64::get)
     }
 
     fn is_empty(self) -> bool {
