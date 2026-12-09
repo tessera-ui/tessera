@@ -518,6 +518,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) paint_dirty_nodes: DenseNodeSet,
     pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
+    pub(super) unplaced_layout_roots: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl ComponentNodeMetaDatas {
@@ -538,6 +539,7 @@ impl ComponentNodeMetaDatas {
         self.placement_order_dirty.clear();
         self.placement_order_changed.clear();
         self.platform_view_nodes.clear();
+        self.unplaced_layout_roots.clear();
     }
 
     pub(crate) fn remove(&mut self, node_id: &NodeId) -> Option<ComponentNodeMetaData> {
@@ -551,6 +553,9 @@ impl ComponentNodeMetaDatas {
         self.placement_order_dirty.remove(node_id);
         self.placement_order_changed.remove(node_id);
         self.platform_view_nodes.remove(node_id);
+        if !self.unplaced_layout_roots.is_empty() {
+            self.unplaced_layout_roots.remove(node_id);
+        }
         self.nodes.remove(*node_id)
     }
 

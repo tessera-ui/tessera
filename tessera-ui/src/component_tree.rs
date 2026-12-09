@@ -1818,7 +1818,9 @@ impl ComponentTree {
         keys: impl Iterator<Item = u64>,
         placement_only: bool,
     ) {
-        if self.layout_snapshots.entries.is_empty() {
+        if self.layout_snapshots.entries.is_empty()
+            || self.metadatas.unplaced_layout_roots.is_empty()
+        {
             return;
         }
         let mut visited = HashSet::default();
@@ -3163,12 +3165,14 @@ impl ComponentTree {
             layout_dirty_nodes.placement_self_nodes.iter().copied(),
             true,
         );
-        for key in &layout_dirty_nodes.transform_nodes {
-            if let Some(id) = self.node_ids_by_instance_key.get(key)
-                && let Some(metadata) = self.metadatas.get_mut(id)
-                && metadata.abs_position.is_none()
-            {
-                metadata.geometry_initialized = false;
+        if !self.metadatas.unplaced_layout_roots.is_empty() {
+            for key in &layout_dirty_nodes.transform_nodes {
+                if let Some(id) = self.node_ids_by_instance_key.get(key)
+                    && let Some(metadata) = self.metadatas.get_mut(id)
+                    && metadata.abs_position.is_none()
+                {
+                    metadata.geometry_initialized = false;
+                }
             }
         }
         crate::runtime::recycle_layout_dirty_nodes(crate::runtime::LayoutDirtyNodes {
@@ -5703,10 +5707,16 @@ fn populate_layers(
             if changed && publishes_geometry {
                 metadatas.geometry_changed.insert(node_id);
             }
-            if prepared.is_some() && paint_dirty {
-                metadatas.paint_dirty_nodes.insert(node_id);
+            if prepared.is_some() {
+                if !metadatas.unplaced_layout_roots.is_empty() {
+                    metadatas.unplaced_layout_roots.remove(&node_id);
+                }
+                if paint_dirty {
+                    metadatas.paint_dirty_nodes.insert(node_id);
+                }
             }
             if prepared.is_none() && node.role == NodeRole::Layout {
+                metadatas.unplaced_layout_roots.insert(node_id);
                 for descendant in node_id.descendants(tree) {
                     let size_hidden = if let Some(metadata) = metadatas.get_mut(&descendant) {
                         let size_hidden = metadata.observes_size && metadata.abs_position.is_some();

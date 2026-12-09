@@ -1100,10 +1100,22 @@ impl<'a> RenderInput<'a> {
             .metadatas
             .get_mut(&self.current_node_id)
             .expect("record metadata");
+        if metadata.fragment.ops().len() <= start {
+            return;
+        }
+        let has_position = bounds.position != PxPosition::ZERO;
+        let has_size = metadata.computed_data != Some(bounds.size);
+        if !has_position && !has_size {
+            return;
+        }
         for op in metadata.fragment.ops_mut().iter_mut().skip(start) {
-            op.position_override =
-                Some(bounds.position + op.position_override.unwrap_or(PxPosition::ZERO));
-            op.size_override.get_or_insert(bounds.size.into());
+            if has_position {
+                op.position_override =
+                    Some(bounds.position + op.position_override.unwrap_or(PxPosition::ZERO));
+            }
+            if has_size {
+                op.size_override.get_or_insert(bounds.size.into());
+            }
         }
     }
 }

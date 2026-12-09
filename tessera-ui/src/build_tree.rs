@@ -3,6 +3,7 @@ type BuildScratch = (
     HashSet<u64>,
     Vec<u64>,
     HashSet<u64>,
+    Vec<u64>,
     HashSet<u64>,
     Vec<(u64, CallId)>,
     Vec<smallvec::SmallVec<[(u64, CallId); 2]>>,
@@ -338,6 +339,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             mut stale_instance_logic_ids,
             mut recomposed_instance_logic_ids,
             mut deferred_backwards_instance_keys,
+            mut executed_instance_keys_buf,
             mut executed_instance_keys,
             mut dirty_roots,
             mut replay_batches,
@@ -351,6 +353,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     stale_instance_logic_ids,
                     recomposed_instance_logic_ids,
                     deferred_backwards_instance_keys,
+                    executed_instance_keys_buf,
                     executed_instance_keys,
                     dirty_roots,
                     replay_batches,
@@ -374,13 +377,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();
         deferred_backwards_instance_keys.clear();
+        executed_instance_keys_buf.clear();
         executed_instance_keys.clear();
         let capacity = dirty_instance_keys.len().saturating_mul(4);
         if recomposed_instance_logic_ids.capacity() < capacity {
             recomposed_instance_logic_ids.reserve(capacity);
         }
-        if executed_instance_keys.capacity() < capacity {
-            executed_instance_keys.reserve(capacity);
+        if executed_instance_keys_buf.capacity() < capacity {
+            executed_instance_keys_buf.reserve(capacity);
         }
         let mut pending_dirty_instance_keys = Arc::clone(&dirty_instance_keys);
         #[cfg(feature = "debug-dirty-overlay")]
@@ -543,7 +547,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 "replay_batch_cpu"
                             );
                         }
-                        executed_instance_keys.extend(replace_result.executed_keys());
+                        executed_instance_keys_buf.extend(replace_result.executed_keys());
                         recomposed_instance_logic_ids.extend(replace_result.recomposed_logic_ids());
 
                         if !replace_result.removed_instance_keys.is_empty() {
@@ -561,6 +565,21 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             TesseraRuntime::with_mut(|runtime| runtime.component_tree.finish_replay_round());
             crate::nested_scroll::flush_attachment_changes();
             let mut round_invalidations = take_build_invalidations();
+            if round_invalidations.dirty_instance_keys.is_empty()
+                && round_invalidations
+                    .cross_instance_dirty_instance_keys
+                    .is_empty()
+                && dirty_roots.len() == pending_dirty_instance_keys.len()
+            {
+                recycle_build_invalidation_set(
+                    round_invalidations.dirty_instance_keys,
+                    round_invalidations.cross_instance_dirty_instance_keys,
+                );
+                break;
+            }
+            if !executed_instance_keys_buf.is_empty() {
+                executed_instance_keys.extend(executed_instance_keys_buf.drain(..));
+            }
             // A write from another component after an instance was rebuilt in
             // this frame means that instance observed a stale value. It cannot
             // be replayed again in this frame (its replay snapshot
@@ -647,10 +666,12 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();
         deferred_backwards_instance_keys.clear();
+        executed_instance_keys_buf.clear();
         executed_instance_keys.clear();
         dirty_roots.clear();
         replay_batches.clear();
-        if executed_instance_keys.capacity() <= 16_384
+        if executed_instance_keys_buf.capacity() <= 16_384
+            && executed_instance_keys.capacity() <= 16_384
             && recomposed_instance_logic_ids.capacity() <= 16_384
             && dirty_roots.capacity() <= 4096
             && replay_batches.capacity() <= 4096
@@ -661,6 +682,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     stale_instance_logic_ids,
                     recomposed_instance_logic_ids,
                     deferred_backwards_instance_keys,
+                    executed_instance_keys_buf,
                     executed_instance_keys,
                     dirty_roots,
                     replay_batches,
