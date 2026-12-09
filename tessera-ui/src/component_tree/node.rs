@@ -193,11 +193,10 @@ pub(crate) struct ComponentNodeMetaData {
     pub draw_layout_layers: super::DrawLayoutLayers,
     pub draw_base_size: ComputedData,
     pub layout_cache_hit: bool,
-    pub(super) measured_pass_epoch: u64,
-    pub placement_order: Option<u64>,
+    pub(super) measured_pass_epoch: u32,
+    pub placement_order: Option<u32>,
     pub rel_position: Option<PxPosition>,
     pub base_abs_position: Option<PxPosition>,
-    pub local_to_window: Option<crate::LocalToWindow>,
     pub(super) input_transforms: Option<Box<InputTransforms>>,
     pub event_clip_bounds: Option<crate::FloatRect>,
     pub abs_position: Option<PxPosition>,
@@ -238,7 +237,6 @@ impl ComponentNodeMetaData {
             placement_order: None,
             rel_position: None,
             base_abs_position: None,
-            local_to_window: None,
             input_transforms: None,
             event_clip_bounds: None,
             abs_position: None,
@@ -248,6 +246,13 @@ impl ComponentNodeMetaData {
             opacity: 1.0,
             accessibility_data: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn local_to_window(&self) -> Option<crate::LocalToWindow> {
+        self.abs_position?;
+        self.prepared_layout
+            .map(|prepared| prepared.local_to_window)
     }
 
     #[inline]
@@ -504,7 +509,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     nodes: DenseNodeMap<ComponentNodeMetaData>,
     #[cfg(feature = "profiling")]
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
-    pub(super) measure_pass_epoch: u64,
+    pub(super) measure_pass_epoch: u32,
     pub(super) geometry_visits: u64,
     pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
     pub(super) geometry_dirty: DenseNodeSet,
@@ -959,7 +964,7 @@ fn apply_layout_placements(
         for (order, (&(_, position), &child_id)) in
             placements.iter().zip(children.iter()).enumerate()
         {
-            place_node(child_id, position, order as u64, component_node_metadatas);
+            place_node(child_id, position, order as u32, component_node_metadatas);
         }
         return;
     }
@@ -975,7 +980,7 @@ fn apply_layout_placements(
                     .map(|(order, (_, pos))| (*pos, order as u64))
             });
             if let Some((position, order)) = placement {
-                place_node(child_id, position, order, component_node_metadatas);
+                place_node(child_id, position, order as u32, component_node_metadatas);
                 continue;
             }
             let metadata = component_node_metadatas.entry_or_default(child_id);
@@ -999,7 +1004,7 @@ fn apply_layout_placements(
             .and_then(|child| positions.get(&child.get().instance_key))
             .copied();
         if let Some((position, order)) = placement {
-            place_node(*child_id, position, order, component_node_metadatas);
+            place_node(*child_id, position, order as u32, component_node_metadatas);
             continue;
         }
         let metadata = component_node_metadatas.entry_or_default(*child_id);
@@ -2141,7 +2146,7 @@ pub(crate) fn measure_node(
 pub(crate) fn place_node(
     node: indextree::NodeId,
     rel_position: PxPosition,
-    placement_order: u64,
+    placement_order: u32,
     component_node_metadatas: &mut ComponentNodeMetaDatas,
 ) {
     let metadata = component_node_metadatas.entry_or_default(node);

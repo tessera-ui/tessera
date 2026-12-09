@@ -708,7 +708,7 @@ fn semantic_bounds(
 ) -> Option<Rect> {
     let metadata = metadatas.get(&node_id)?;
     let scale = metadata
-        .local_to_window
+        .local_to_window()
         .map_or(1.0, |transform| transform.scale());
     let bounds = match metadata
         .accessibility()
@@ -786,7 +786,7 @@ fn clipped_shape_bounds(
         let (Some(clip), Some(origin)) = (metadata.clip_region(), metadata.abs_position) else {
             continue;
         };
-        let transform = metadata.local_to_window.unwrap_or_else(|| {
+        let transform = metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
         });
         let origin = transform.map_point(clip.position);

@@ -1370,7 +1370,6 @@ impl ComponentTree {
                     metadata.rel_position = previous.rel_position;
                     metadata.placement_order = previous.placement_order;
                     metadata.base_abs_position = previous.base_abs_position;
-                    metadata.local_to_window = previous.local_to_window;
                     metadata.input_transforms = previous.input_transforms;
                     metadata.event_clip_bounds = previous.event_clip_bounds;
                     metadata.abs_position = previous.abs_position;
@@ -2042,7 +2041,7 @@ impl ComponentTree {
                 width: size.width,
                 height: size.height,
             };
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, position).expect("unit scale is a valid transform")
             });
             let precise = transform.map_rect(crate::FloatRect::from_position_size(
@@ -2275,7 +2274,7 @@ impl ComponentTree {
                     metadata.computed_data?,
                     final_position?,
                     metadata
-                        .local_to_window
+                        .local_to_window()
                         .map_or(1.0, |transform| transform.scale()),
                     metadata.input_transforms.as_deref(),
                 )
@@ -3614,7 +3613,7 @@ fn resolve_node_input_context(
     let parent_id = node_ref.parent();
 
     Some(NodeInputContext {
-        local_to_window: metadata.local_to_window.unwrap_or_else(|| {
+        local_to_window: metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
         }),
         input_transforms: metadata.input_transforms.as_deref().cloned(),
@@ -3678,7 +3677,7 @@ fn inside_shape_clips(
         let (Some(&region), Some(origin)) = (metadata.clip_region(), metadata.abs_position) else {
             return true;
         };
-        let transform = metadata.local_to_window.unwrap_or_else(|| {
+        let transform = metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
         });
         map_clip_region(region, transform).contains(position)
@@ -3716,7 +3715,7 @@ fn bounds_hit_path(
     if !inside_shape_clips(tree, metadatas, node_id, position) {
         return None;
     }
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
     });
     let bounds = transform.map_rect(crate::FloatRect::from_position_size(
@@ -4555,7 +4554,7 @@ fn dispatch_focus_reveal_request(
                 .get(&node_id)
                 .expect("Reveal container must have metadata");
             let origin = metadata.abs_position.unwrap_or(PxPosition::ZERO);
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
             });
             let viewport_bounds = component_node_bounds_precise(metadatas, node_id)
@@ -4585,7 +4584,7 @@ fn component_node_bounds_precise(
     let metadata = metadatas.get(&node_id)?;
     let origin = metadata.abs_position?;
     let size = metadata.computed_data?;
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
     });
     Some(transform.map_rect(crate::FloatRect::from_position_size(
@@ -5178,9 +5177,9 @@ fn layout_rect_in_space(
             })?;
             let rect = metadata
                 .get(&node_id)?
-                .local_to_window?
+                .local_to_window()?
                 .map_rect(crate::FloatRect::from_position_size(PxPosition::ZERO, size));
-            return Some(metadata.get(&space)?.local_to_window?.inverse_rect(rect));
+            return Some(metadata.get(&space)?.local_to_window()?.inverse_rect(rect));
         }
         let prepared = metadata.get(&id)?.prepared_layout?;
         if let Some(position) = child_position {
@@ -5228,7 +5227,6 @@ fn prepare_layout_metadata_for_node(
         let local_to_window = parent.transform.with_local_origin(local_position);
         let self_position = local_to_window.translation();
         metadata.has_shape_clipping = parent.has_shape_clipping;
-        metadata.local_to_window = Some(local_to_window);
         metadata.base_abs_position = Some(base_self_position);
         metadata.abs_position = Some(self_position);
         metadata.event_clip_bounds = parent.clip_bounds;
@@ -5253,7 +5251,6 @@ fn prepare_layout_metadata_for_node(
         _ => {
             metadata.base_abs_position = None;
             metadata.abs_position = None;
-            metadata.local_to_window = None;
             metadata.event_clip_bounds = None;
             metadata.prepared_layout = None;
             metadata.set_prepared_clip_region(None);
@@ -5314,7 +5311,6 @@ fn prepare_layout_metadata_for_node(
             )
             .expect("Composed child transform must remain finite and invertible")
     };
-    metadata.local_to_window = Some(local_to_window);
     let cumulative_opacity = parent.opacity * metadata.opacity;
     metadata.base_abs_position = Some(base_self_position);
     metadata.abs_position = Some(self_position);
@@ -5558,7 +5554,6 @@ fn populate_layers(
                     let self_position = parent_tx + local_position;
                     let local_to_window =
                         crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
-                    metadata.local_to_window = Some(local_to_window);
                     metadata.base_abs_position = Some(base_self_position);
                     metadata.abs_position = Some(self_position);
                     previous.local_to_window = local_to_window;
@@ -5722,7 +5717,6 @@ fn populate_layers(
                         let size_hidden = metadata.observes_size && metadata.abs_position.is_some();
                         metadata.base_abs_position = None;
                         metadata.abs_position = None;
-                        metadata.local_to_window = None;
                         metadata.event_clip_bounds = None;
                         size_hidden
                     } else {

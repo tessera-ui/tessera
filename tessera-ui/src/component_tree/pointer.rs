@@ -144,7 +144,7 @@ fn popup_contains(metadatas: &ComponentNodeMetaDatas, popup: NodeId, position: P
     metadatas.get(&popup).is_some_and(|metadata| {
         metadata.abs_position.is_some()
             && metadata
-                .local_to_window
+                .local_to_window()
                 .zip(metadata.computed_data)
                 .is_some_and(|(transform, size)| {
                     transform

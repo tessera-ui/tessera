@@ -673,11 +673,9 @@ impl FrameScene {
             && self.structure_changed.is_empty()
             && changed.is_empty();
 
+        let can_fast_paint = can_fast_paint_base && !root_changed;
         for &id in &metadata.paint_changed {
-            if !is_scene_node(root, tree, id) {
-                continue;
-            }
-            if can_fast_paint_base
+            if can_fast_paint
                 && !metadata.geometry_changed.contains(&id)
                 && let Some(branch) = scene.branches.get(id)
                 && branch.children.is_empty()
@@ -692,13 +690,22 @@ impl FrameScene {
                 && !prepared.clips_children
                 && prepared.cumulative_opacity == existing_draw.opacity
             {
+                let ops = node_meta.fragment.ops();
                 let new_partial = prepared.cumulative_opacity == 1.0
                     && node_meta.fragment.supports_partial_redraw();
-                let ops = node_meta.fragment.ops();
-                let (new_bounds, new_relative_only) = if ops.len() == 1
-                    && (ops[0].size_override.is_some() || ops[0].position_override.is_some())
-                {
-                    op_bounds_and_relative_override(&ops[0], existing_draw.geometry, viewport_rect)
+                let (new_bounds, new_relative_only) = if ops.len() == 1 {
+                    let op = &ops[0];
+                    if op.size_override.is_some() || op.position_override.is_some() {
+                        op_bounds_and_relative_override(op, existing_draw.geometry, viewport_rect)
+                    } else {
+                        let window_bounds = existing_draw.geometry.window_bounds().outward();
+                        op_bounds_and_relative(
+                            op,
+                            existing_draw.geometry,
+                            window_bounds,
+                            viewport_rect,
+                        )
+                    }
                 } else {
                     let window_bounds = existing_draw.geometry.window_bounds().outward();
                     fragment_bounds_and_relative(
@@ -719,6 +726,8 @@ impl FrameScene {
                     fast_updated += 1;
                     continue;
                 }
+            } else if !is_scene_node(root, tree, id) {
+                continue;
             }
             changes.set(id, CHANGE_OWN);
         }
