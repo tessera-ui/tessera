@@ -6,9 +6,10 @@
 
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     marker::PhantomData,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -31,27 +32,77 @@ struct ContextSnapshotEntry {
     key: SlotKey,
 }
 
-type ContextBindings = [(TypeId, ContextSnapshotEntry)];
+#[derive(Debug)]
+struct ContextBindings {
+    verified_epoch: Cell<u64>,
+    entries: Box<[(TypeId, ContextSnapshotEntry)]>,
+}
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+static NEXT_REMAP_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_remap_epoch() -> u64 {
+    loop {
+        let next = NEXT_REMAP_EPOCH.fetch_add(1, Ordering::Relaxed);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ContextMap(Option<Rc<ContextBindings>>);
+
+impl PartialEq for ContextMap {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.entries == b.entries,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ContextMap {}
 
 impl ContextMap {
     fn new() -> Self {
         Self(None)
     }
 
+    fn from_entries(entries: Box<[(TypeId, ContextSnapshotEntry)]>, verified_epoch: u64) -> Self {
+        Self(Some(Rc::new(ContextBindings {
+            verified_epoch: Cell::new(verified_epoch),
+            entries,
+        })))
+    }
+
     fn get(&self, type_id: &TypeId) -> Option<&ContextSnapshotEntry> {
-        let entries = self.0.as_deref()?;
+        let entries = &self.0.as_deref()?.entries;
         entries
             .iter()
             .find_map(|(id, entry)| (id == type_id).then_some(entry))
     }
 
+    #[cfg(test)]
     fn update(&self, type_id: TypeId, entry: ContextSnapshotEntry) -> Self {
+        self.update_with_epoch(type_id, entry, 0)
+    }
+
+    fn update_with_epoch(
+        &self,
+        type_id: TypeId,
+        entry: ContextSnapshotEntry,
+        remap_epoch: u64,
+    ) -> Self {
         match self.0.as_deref() {
-            None => Self(Some(Rc::from([(type_id, entry)]))),
-            Some(entries) => {
+            None => Self::from_entries(Box::new([(type_id, entry)]), remap_epoch),
+            Some(bindings) => {
+                let verified_epoch = if bindings.verified_epoch.get() == remap_epoch {
+                    remap_epoch
+                } else {
+                    0
+                };
+                let entries = &bindings.entries;
                 if let Some(pos) = entries.iter().position(|(id, _)| *id == type_id) {
                     if entries[pos].1 == entry {
                         return self.clone();
@@ -59,12 +110,12 @@ impl ContextMap {
                     let mut next = Vec::with_capacity(entries.len());
                     next.extend_from_slice(entries);
                     next[pos].1 = entry;
-                    Self(Some(Rc::from(next)))
+                    Self::from_entries(next.into_boxed_slice(), verified_epoch)
                 } else {
                     let mut next = Vec::with_capacity(entries.len() + 1);
                     next.extend_from_slice(entries);
                     next.push((type_id, entry));
-                    Self(Some(Rc::from(next)))
+                    Self::from_entries(next.into_boxed_slice(), verified_epoch)
                 }
             }
         }
@@ -75,6 +126,7 @@ impl ContextMap {
         self.0.is_none()
     }
 
+    #[inline]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,
@@ -85,9 +137,7 @@ impl ContextMap {
 
     #[inline]
     pub(crate) fn ptr_addr(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |rc| Rc::as_ptr(rc) as *const () as usize)
+        self.0.as_ref().map_or(0, |rc| Rc::as_ptr(rc) as usize)
     }
 }
 
@@ -106,13 +156,26 @@ struct SlotEntry {
     derived: Option<(ContextMap, ContextMap)>,
 }
 
-#[derive(Default)]
 struct SlotTable {
     entries: Vec<SlotEntry>,
     free_list: Vec<u32>,
     key_to_slot: HashMap<SlotKey, u32>,
     slots_by_owner: HashMap<u64, HashSet<u32>>,
     epoch: u64,
+    slot_remap_epoch: u64,
+}
+
+impl Default for SlotTable {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            free_list: Vec::new(),
+            key_to_slot: HashMap::default(),
+            slots_by_owner: HashMap::default(),
+            epoch: 0,
+            slot_remap_epoch: next_remap_epoch(),
+        }
+    }
 }
 
 impl SlotTable {
@@ -137,6 +200,10 @@ impl SlotTable {
     fn begin_epoch(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
     }
+
+    fn bump_remap_epoch(&mut self) {
+        self.slot_remap_epoch = next_remap_epoch();
+    }
 }
 
 fn with_slot_table<R>(f: impl FnOnce(&SlotTable) -> R) -> R {
@@ -159,6 +226,7 @@ pub(crate) fn reset_context_slots() {
         table.key_to_slot.clear();
         table.slots_by_owner.clear();
         table.free_list = (0..table.entries.len() as u32).collect();
+        table.bump_remap_epoch();
         removed
     });
     drop(removed);
@@ -224,29 +292,37 @@ pub(crate) fn normalize_context_snapshot(snapshot: &ContextMap) -> ContextMap {
     let Some(bindings) = snapshot.0.as_deref() else {
         return ContextMap::new();
     };
-    let normalized = with_slot_table(|table| {
+    let (remap_epoch, normalized) = with_slot_table(|table| {
+        let remap_epoch = table.slot_remap_epoch;
+        if bindings.verified_epoch.get() == remap_epoch {
+            return (remap_epoch, None);
+        }
+        let entries = &bindings.entries;
         let mut updated: Option<Vec<(TypeId, ContextSnapshotEntry)>> = None;
-        for (idx, &(type_id, entry)) in bindings.iter().enumerate() {
+        for (idx, &(type_id, entry)) in entries.iter().enumerate() {
             let resolved = resolve_snapshot_entry(table, entry);
             if let Some(next) = updated.as_mut() {
                 if let Some(resolved) = resolved {
                     next.push((type_id, resolved));
                 }
             } else if resolved != Some(entry) {
-                let mut next = Vec::with_capacity(bindings.len());
-                next.extend_from_slice(&bindings[..idx]);
+                let mut next = Vec::with_capacity(entries.len());
+                next.extend_from_slice(&entries[..idx]);
                 if let Some(resolved) = resolved {
                     next.push((type_id, resolved));
                 }
                 updated = Some(next);
             }
         }
-        updated
+        if updated.is_none() {
+            bindings.verified_epoch.set(remap_epoch);
+        }
+        (remap_epoch, updated)
     });
     match normalized {
         None => snapshot.clone(),
         Some(next) if next.is_empty() => ContextMap::new(),
-        Some(next) => ContextMap(Some(Rc::from(next))),
+        Some(next) => ContextMap::from_entries(next.into_boxed_slice(), remap_epoch),
     }
 }
 
@@ -366,9 +442,12 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
             }
         }
 
-        for (slot, key) in freed {
-            table.unindex_slot(key, slot);
-            table.free_list.push(slot);
+        if !freed.is_empty() {
+            table.bump_remap_epoch();
+            for (slot, key) in freed {
+                table.unindex_slot(key, slot);
+                table.free_list.push(slot);
+            }
         }
         removed
     });
@@ -407,9 +486,12 @@ pub(crate) fn drop_context_slots_for_instance_logic_ids(instance_logic_ids: &Has
             entry.last_alive_epoch = 0;
         }
 
-        for (slot, key) in freed {
-            table.unindex_slot(key, slot);
-            table.free_list.push(slot);
+        if !freed.is_empty() {
+            table.bump_remap_epoch();
+            for (slot, key) in freed {
+                table.unindex_slot(key, slot);
+                table.free_list.push(slot);
+            }
         }
         removed
     });
@@ -556,7 +638,7 @@ where
                 .get_mut(slot as usize)
                 .expect("context slot entry should exist");
             entry.last_alive_epoch = epoch;
-            let changed = match entry
+            let (changed, remapped) = match entry
                 .value
                 .as_ref()
                 .and_then(|stored| stored.downcast_ref::<RefCell<T>>())
@@ -566,15 +648,19 @@ where
                     if changed {
                         *stored.borrow_mut() = value;
                     }
-                    changed
+                    (changed, false)
                 }
                 None => {
                     entry.value = Some(cell(value));
                     entry.generation = entry.generation.wrapping_add(1);
-                    false
+                    (false, true)
                 }
             };
-            (slot, entry.generation, changed)
+            let generation = entry.generation;
+            if remapped {
+                table.bump_remap_epoch();
+            }
+            (slot, generation, changed)
         } else if let Some(slot) = table.free_list.pop() {
             let entry = table
                 .entries
@@ -613,6 +699,7 @@ where
     let base = current_context_map();
     // Reusing the derived map keeps descendant snapshots pointer-equal.
     let map = with_slot_table_mut(|table| {
+        let remap_epoch = table.slot_remap_epoch;
         let entry = &mut table.entries[slot as usize];
         if let Some((cached_base, derived)) = &entry.derived
             && cached_base.ptr_eq(&base)
@@ -620,7 +707,7 @@ where
         {
             return derived.clone();
         }
-        let derived = base.update(type_id, binding);
+        let derived = base.update_with_epoch(type_id, binding, remap_epoch);
         entry.derived = Some((base, derived.clone()));
         derived
     });

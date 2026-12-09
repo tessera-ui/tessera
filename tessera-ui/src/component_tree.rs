@@ -1557,6 +1557,7 @@ impl ComponentTree {
             self.enter_build_node(id, retained, !retained);
             return;
         }
+        self.mark_replay_links_mutated();
         self.replay_ancestry.detached_roots.remove(&id);
         if let Some(parent) = self.tree[id].parent() {
             self.tree[parent].get_mut().layout_children_dirty = true;
@@ -1567,6 +1568,9 @@ impl ComponentTree {
 
     fn attach_build_node(&mut self, id: NodeId, retained: bool) {
         if let Some(&parent) = self.node_queue.last() {
+            if !self.replay_ancestry.links_mutated {
+                self.mark_replay_links_mutated();
+            }
             self.tree[parent].get_mut().layout_children_dirty = true;
             let next = self.next_replay_child(parent).or_else(|| {
                 self.replay_range

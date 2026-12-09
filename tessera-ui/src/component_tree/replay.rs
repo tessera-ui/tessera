@@ -23,6 +23,7 @@ pub(super) struct ReplayAncestry {
     prev_ancestors: HashMap<NodeId, Ancestor>,
     same_parent_diff: HashMap<NodeId, (bool, bool)>,
     pub(super) round_mutated: bool,
+    pub(super) links_mutated: bool,
 }
 
 struct ReusedNode {
@@ -57,7 +58,7 @@ struct ConsumerAncestry {
 impl ReplayAncestry {
     pub(super) fn clear_detached(&mut self) {
         fn recycle<T>(entries: &mut HashMap<NodeId, T>) {
-            if entries.capacity() > 256 {
+            if entries.capacity() > 2048 {
                 *entries = HashMap::default();
             } else {
                 entries.clear();
@@ -113,7 +114,7 @@ impl ComponentTree {
             return;
         };
         let (_, pending) = children.remove(index);
-        self.mark_replay_round_mutated();
+        self.mark_replay_links_mutated();
         self.tree[parent].get_mut().layout_children_dirty = true;
         let mut next = Some(pending.first);
         while let Some(child) = next.filter(|&child| Some(child) != pending.end) {
@@ -183,16 +184,24 @@ impl ComponentTree {
         let prev_parent = entry
             .parent()
             .or_else(|| self.replay_ancestry.detached_roots.get(&root).copied());
-        let (prev_order, same_parent_as_last) = match self.replay_ancestry.last_captured {
-            Some((last_parent, last_node, last_order)) if last_parent == prev_parent => (
-                if entry.previous_sibling() == Some(last_node) {
-                    last_order + 1
-                } else {
-                    sibling_index(root, &self.tree)
-                },
-                true,
-            ),
-            _ => (sibling_index(root, &self.tree), false),
+        let (prev_order, same_parent_as_last) = if !self.replay_ancestry.links_mutated {
+            let same_parent = matches!(
+                self.replay_ancestry.last_captured,
+                Some((last_parent, _, _)) if last_parent == prev_parent
+            );
+            (0, same_parent)
+        } else {
+            match self.replay_ancestry.last_captured {
+                Some((last_parent, last_node, last_order)) if last_parent == prev_parent => (
+                    if entry.previous_sibling() == Some(last_node) {
+                        last_order + 1
+                    } else {
+                        sibling_index(root, &self.tree)
+                    },
+                    true,
+                ),
+                _ => (sibling_index(root, &self.tree), false),
+            }
         };
         self.replay_ancestry.last_captured = Some((prev_parent, root, prev_order));
         if self.replay_ancestry.round_mutated
@@ -218,7 +227,11 @@ impl ComponentTree {
         });
         Ancestor {
             parent,
-            order: sibling_index(id, &self.tree),
+            order: if self.replay_ancestry.links_mutated {
+                sibling_index(id, &self.tree)
+            } else {
+                0
+            },
             semantics: self
                 .metadatas
                 .get(&id)
@@ -325,6 +338,30 @@ impl ComponentTree {
         diff
     }
 
+    pub(super) fn mark_replay_links_mutated(&mut self) {
+        self.mark_replay_round_mutated();
+        if self.replay_ancestry.links_mutated {
+            return;
+        }
+        self.replay_ancestry.links_mutated = true;
+        for entry in &mut self.replay_ancestry.reused {
+            if self.tree.get(entry.root).is_some_and(|n| !n.is_removed()) {
+                entry.prev_order = sibling_index(entry.root, &self.tree);
+            }
+        }
+        for (&id, anc) in &mut self.replay_ancestry.prev_ancestors {
+            if self.tree.get(id).is_some_and(|n| !n.is_removed()) {
+                anc.order = sibling_index(id, &self.tree);
+            }
+        }
+        for (&id, anc) in &mut self.replay_ancestry.replaced {
+            if self.tree.get(id).is_some_and(|n| !n.is_removed()) {
+                anc.order = sibling_index(id, &self.tree);
+            }
+        }
+        self.replay_ancestry.last_captured = None;
+    }
+
     pub(super) fn mark_replay_round_mutated(&mut self) {
         if self.replay_ancestry.round_mutated {
             return;
@@ -354,13 +391,15 @@ impl ComponentTree {
 
     pub(super) fn finish_replay_ancestry(&mut self) {
         let round_mutated = std::mem::take(&mut self.replay_ancestry.round_mutated);
+        let links_mutated = self.replay_ancestry.links_mutated;
         self.replay_ancestry.last_captured = None;
         if !round_mutated {
+            self.replay_ancestry.links_mutated = false;
             self.replay_ancestry.reused.clear();
-            if self.replay_ancestry.reused.capacity() > 512 {
-                self.replay_ancestry.reused.shrink_to(512);
+            if self.replay_ancestry.reused.capacity() > 2048 {
+                self.replay_ancestry.reused.shrink_to(2048);
             }
-            if self.replay_ancestry.prev_ancestors.capacity() > 256 {
+            if self.replay_ancestry.prev_ancestors.capacity() > 2048 {
                 self.replay_ancestry.prev_ancestors = HashMap::default();
             } else {
                 self.replay_ancestry.prev_ancestors.clear();
@@ -382,16 +421,21 @@ impl ComponentTree {
             }
             let entry = &self.tree[root];
             let curr_parent = entry.parent();
-            let curr_order = match last_checked {
-                Some((last_parent, last_node, last_order))
-                    if last_parent == curr_parent
-                        && entry.previous_sibling() == Some(last_node) =>
-                {
-                    last_order + 1
-                }
-                _ => sibling_index(root, &self.tree),
+            let curr_order = if !links_mutated {
+                0
+            } else {
+                let order = match last_checked {
+                    Some((last_parent, last_node, last_order))
+                        if last_parent == curr_parent
+                            && entry.previous_sibling() == Some(last_node) =>
+                    {
+                        last_order + 1
+                    }
+                    _ => sibling_index(root, &self.tree),
+                };
+                last_checked = Some((curr_parent, root, order));
+                order
             };
-            last_checked = Some((curr_parent, root, curr_order));
 
             let (parent_changed, parent_coord_changed) = if prev_parent == curr_parent {
                 if let Some(parent) = curr_parent {
@@ -430,20 +474,21 @@ impl ComponentTree {
                     .extend(root.descendants(&self.tree));
             }
         }
-        if reused.capacity() > 512 {
-            reused.shrink_to(512);
+        if reused.capacity() > 2048 {
+            reused.shrink_to(2048);
         }
-        if same_parent_diff.capacity() > 256 {
+        if same_parent_diff.capacity() > 2048 {
             same_parent_diff = HashMap::default();
         } else {
             same_parent_diff.clear();
         }
         self.replay_ancestry.same_parent_diff = same_parent_diff;
         self.replay_ancestry.reused = reused;
-        if self.replay_ancestry.prev_ancestors.capacity() > 256 {
+        if self.replay_ancestry.prev_ancestors.capacity() > 2048 {
             self.replay_ancestry.prev_ancestors = HashMap::default();
         } else {
             self.replay_ancestry.prev_ancestors.clear();
         }
+        self.replay_ancestry.links_mutated = false;
     }
 }
