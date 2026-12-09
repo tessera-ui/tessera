@@ -872,7 +872,7 @@ fn snapshot_node(
         .unwrap_or(Value::Null);
 
     let accessibility = metadata
-        .and_then(|metadata| metadata.accessibility.as_ref())
+        .and_then(|metadata| metadata.accessibility())
         .map(|accessibility| {
             let accessibility = accessibility.snapshot();
             json!({

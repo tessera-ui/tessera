@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 
 use crate::NodeId;
 
+#[derive(Clone)]
 pub(super) struct DenseNodeMap<T> {
     entries: Vec<(NodeId, T)>,
     indices: Vec<Option<NonZeroUsize>>,

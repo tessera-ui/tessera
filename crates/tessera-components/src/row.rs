@@ -94,15 +94,18 @@ impl tessera_ui::LayoutPolicy for RowLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children: SmallVec<[LayoutChild; 8]> = input.children_iter().collect();
-        let child_weights = collect_child_weights(input, &children);
+        let children = crate::layout_flex::PooledLayoutChildren::from_iter(input.children_iter());
         let row_parent_constraint = *input.parent_constraint().as_ref();
 
-        let has_weighted_children = child_weights.iter().any(|&weight| weight > 0.0);
-        let should_use_weight_for_width =
-            has_weighted_children && row_parent_constraint.width.resolve_max().is_some();
+        let has_weighted_children = row_parent_constraint.width.resolve_max().is_some()
+            && children.iter().any(|child_id| {
+                child_id
+                    .parent_data::<tessera_foundation::modifier::WeightParentData>(input)
+                    .is_some_and(|data| data.weight > 0.0)
+            });
 
-        if should_use_weight_for_width {
+        if has_weighted_children {
+            let child_weights = collect_child_weights(input, &children);
             measure_weighted_row(
                 &children,
                 input,
@@ -254,7 +257,42 @@ fn measure_unweighted_row(
     cross_axis_alignment: CrossAxisAlignment,
     row_parent_constraint: &Constraint,
 ) -> Result<LayoutResult, MeasurementError> {
-    let mut children_sizes: SmallVec<[Option<ComputedData>; 8]> = smallvec![None; children.len()];
+    let cross_constraint =
+        cross_axis_child_constraint(row_parent_constraint.height, cross_axis_alignment);
+    let max_width = row_parent_constraint.width.resolve_max();
+    if main_axis_alignment == MainAxisAlignment::Start
+        && cross_axis_alignment == CrossAxisAlignment::Start
+    {
+        let mut result = LayoutResult::with_capacity(ComputedData::ZERO, children.len());
+        let mut total_children_measured_width = Px(0);
+        let mut max_child_height = Px(0);
+        for child_id in children {
+            let parent_offered_constraint_for_child = Constraint::new(
+                AxisConstraint::new(
+                    Px::ZERO,
+                    max_width.map(|max| (max - total_children_measured_width).max(Px::ZERO)),
+                ),
+                cross_constraint,
+            );
+            let child_result = child_id.measure(input, &parent_offered_constraint_for_child)?;
+            result.place_child(
+                *child_id,
+                PxPosition::new(total_children_measured_width, Px::ZERO),
+            );
+            total_children_measured_width += child_result.width;
+            max_child_height = max_child_height.max(child_result.height);
+        }
+        let final_row_width = row_parent_constraint
+            .width
+            .clamp(total_children_measured_width);
+        let final_row_height = row_parent_constraint.height.clamp(max_child_height);
+        return Ok(result.with_size(ComputedData {
+            width: final_row_width,
+            height: final_row_height,
+        }));
+    }
+
+    let mut children_sizes: SmallVec<[Option<ComputedData>; 16]> = smallvec![None; children.len()];
     let mut total_children_measured_width = Px(0);
     let mut max_child_height = Px(0);
 
@@ -262,12 +300,9 @@ fn measure_unweighted_row(
         let parent_offered_constraint_for_child = Constraint::new(
             AxisConstraint::new(
                 Px::ZERO,
-                row_parent_constraint
-                    .width
-                    .resolve_max()
-                    .map(|max| (max - total_children_measured_width).max(Px::ZERO)),
+                max_width.map(|max| (max - total_children_measured_width).max(Px::ZERO)),
             ),
-            cross_axis_child_constraint(row_parent_constraint.height, cross_axis_alignment),
+            cross_constraint,
         );
         let child_result = child_id.measure(input, &parent_offered_constraint_for_child)?;
         children_sizes[i] = Some(child_result.size());
@@ -280,7 +315,7 @@ fn measure_unweighted_row(
         .clamp(total_children_measured_width);
     let final_row_height = row_parent_constraint.height.clamp(max_child_height);
 
-    let mut result = LayoutResult::default();
+    let mut result = LayoutResult::with_capacity(ComputedData::ZERO, children.len());
     place_children_with_alignment(
         &PlaceChildrenArgs {
             children_sizes: &children_sizes,

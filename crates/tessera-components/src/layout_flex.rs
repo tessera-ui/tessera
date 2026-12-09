@@ -1,7 +1,71 @@
 //! Shared pure layout math for row and column.
 
 use smallvec::SmallVec;
-use tessera_ui::{AxisConstraint, Px};
+use tessera_ui::{AxisConstraint, Px, layout::LayoutChild};
+
+const MAX_POOLED_CHILDREN_BUFS: usize = 8;
+const MAX_POOLED_CHILDREN_CAP: usize = 1024;
+
+thread_local! {
+    static LAYOUT_CHILDREN_POOL: std::cell::RefCell<Vec<Vec<LayoutChild>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct PooledLayoutChildren(Vec<LayoutChild>);
+
+impl PooledLayoutChildren {
+    pub(crate) fn from_iter(iter: impl ExactSizeIterator<Item = LayoutChild>) -> Self {
+        let len = iter.len();
+        if len == 0 {
+            return Self(Vec::new());
+        }
+        let mut buf = LAYOUT_CHILDREN_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < len {
+            buf.reserve(len);
+        }
+        buf.extend(iter);
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for PooledLayoutChildren {
+    type Target = [LayoutChild];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a PooledLayoutChildren {
+    type Item = &'a LayoutChild;
+    type IntoIter = std::slice::Iter<'a, LayoutChild>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Drop for PooledLayoutChildren {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_CHILDREN_CAP {
+            buf.clear();
+            let _ = LAYOUT_CHILDREN_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_CHILDREN_BUFS {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 
 use crate::alignment::{CrossAxisAlignment, MainAxisAlignment};
 

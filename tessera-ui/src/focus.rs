@@ -1334,23 +1334,30 @@ impl FocusOwner {
         if changed.is_empty() && removed.is_empty() {
             return;
         }
-        let previous_states = self.snapshot_live_states();
+        let mut previous_states = None;
+        let mut modified = false;
         let mut requesters = HashMap::default();
-        for &node_id in removed.iter().chain(changed.iter()) {
-            let Some(handle) = self.handles_by_component.remove(&node_id) else {
-                continue;
-            };
-            if let Some(node) = self.nodes.get_mut(&handle)
-                && let Some(attachment) = node.attachment.take()
-                && let Some(children) = self.children_by_parent.get_mut(&attachment.parent)
-                && let Some(order) = self.order_paths.get(&handle)
-            {
-                children.remove(&(order.clone(), handle));
-            }
-            if let Some(bindings) = self.requesters_by_handle.remove(&handle) {
-                for requester in bindings {
-                    let previous = self.requester_bindings.remove(&requester);
-                    requesters.entry(requester).or_insert(previous);
+        if !self.handles_by_component.is_empty() {
+            for &node_id in removed.iter().chain(changed.iter()) {
+                let Some(handle) = self.handles_by_component.remove(&node_id) else {
+                    continue;
+                };
+                if !modified {
+                    previous_states = Some(self.snapshot_live_states());
+                    modified = true;
+                }
+                if let Some(node) = self.nodes.get_mut(&handle)
+                    && let Some(attachment) = node.attachment.take()
+                    && let Some(children) = self.children_by_parent.get_mut(&attachment.parent)
+                    && let Some(order) = self.order_paths.get(&handle)
+                {
+                    children.remove(&(order.clone(), handle));
+                }
+                if let Some(bindings) = self.requesters_by_handle.remove(&handle) {
+                    for requester in bindings {
+                        let previous = self.requester_bindings.remove(&requester);
+                        requesters.entry(requester).or_insert(previous);
+                    }
                 }
             }
         }
@@ -1359,10 +1366,16 @@ impl FocusOwner {
                 continue;
             };
             let node = node_ref.get();
-            let interaction = node.interaction();
+            let Some(interaction) = node.interaction.as_deref() else {
+                continue;
+            };
             let Some(registration) = interaction.focus_registration else {
                 continue;
             };
+            if !modified {
+                previous_states = Some(self.snapshot_live_states());
+                modified = true;
+            }
             let mut parent = ROOT_SCOPE_ID;
             let mut scope = ROOT_SCOPE_ID;
             for ancestor in node_id.ancestors(tree).skip(1) {
@@ -1430,9 +1443,14 @@ impl FocusOwner {
                     .push(requester);
             }
         }
+        if !modified {
+            return;
+        }
         self.repair_after_sync();
         self.recompute_states();
-        self.notify_state_changes(previous_states);
+        if let Some(previous_states) = previous_states {
+            self.notify_state_changes(previous_states);
+        }
         for (requester, previous) in requesters {
             if self.requester_bindings.get(&requester).copied() == previous {
                 continue;

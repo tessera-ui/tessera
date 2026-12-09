@@ -215,6 +215,27 @@ pub(crate) fn with_current_session_state<R>(access: impl FnOnce(&SessionState) -
     })
 }
 
+#[cfg(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+))]
+#[inline]
+pub(crate) fn try_with_current_session_state<R>(
+    access: impl FnOnce(&SessionState) -> R,
+) -> Option<R> {
+    ACTIVE_SESSION.with(|active| {
+        let selected = active.borrow();
+        if let Some(state) = selected.scoped.as_deref() {
+            Some(access(state))
+        } else {
+            let state = selected.state.upgrade()?;
+            drop(selected);
+            Some(access(&state))
+        }
+    })
+}
+
 #[inline]
 pub(crate) fn current_density() -> f64 {
     ACTIVE_SESSION
@@ -448,6 +469,10 @@ impl RuntimeSession {
             let _guard = self.enter();
             crate::dispatcher::close();
             crate::runtime::shutdown_runtime();
+            crate::modifier::clear_fragment_pool();
+            crate::render_graph::clear_fragment_ops_pool();
+            crate::layout::clear_measured_map_pool();
+            crate::build_tree::clear_build_scratch();
             loop {
                 let removed = {
                     let mut resources = self.0.resources.borrow_mut();

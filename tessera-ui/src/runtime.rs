@@ -729,10 +729,12 @@ struct LayoutDirtyTracker {
     ready_placement_self_dirty_nodes: HashSet<u64>,
     previous_children_by_node: HashMap<u64, Box<[u64]>>,
     structural_changes: StructureReconcileResult,
+    recycled_structural_changes: StructureReconcileResult,
     pending_parent_data_dirty_nodes: HashSet<u64>,
     pending_transform_dirty_nodes: HashSet<u64>,
     pending_paint_dirty_nodes: HashSet<u64>,
     pending_pointer_dirty_nodes: HashSet<u64>,
+    recycled_dirty_nodes: LayoutDirtyNodes,
     state_reads: ReadDependencies<StateReadDependencyKey, PhaseReader>,
 }
 
@@ -798,6 +800,8 @@ struct BuildInvalidationTracker {
     dirty_instance_keys: HashSet<u64>,
     cross_instance_dirty_instance_keys: HashSet<u64>,
     deferred_instance_keys: HashSet<u64>,
+    recycled_dirty_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
+    recycled_cross_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
 }
 
 impl BuildInvalidationTracker {
@@ -1041,7 +1045,7 @@ pub(crate) fn with_replay_scope<R>(
         instance_logic_id,
         group_path,
         instance_key_override,
-        context_map,
+        &context_map,
         f,
     )
 }
@@ -1051,7 +1055,7 @@ pub(crate) fn with_replay_scope_in_session<R>(
     instance_logic_id: u64,
     group_path: GroupPath,
     instance_key_override: Option<u64>,
-    context_map: ContextMap,
+    context_map: &ContextMap,
     f: impl FnOnce() -> R,
 ) -> R {
     struct ReplayScopeGuard<'a> {
@@ -1076,10 +1080,13 @@ pub(crate) fn with_replay_scope_in_session<R>(
 
     let _guard = {
         let mut context = session.execution_context().borrow_mut();
-        let previous_map = if context.context_map.ptr_eq(&context_map) {
+        let previous_map = if context.context_map.ptr_eq(context_map) {
             None
         } else {
-            Some(std::mem::replace(&mut context.context_map, context_map))
+            Some(std::mem::replace(
+                &mut context.context_map,
+                context_map.clone(),
+            ))
         };
         ReplayScopeGuard {
             session,
@@ -1223,7 +1230,15 @@ fn track_state_read_dependency(slot: SlotHandle, generation: u64) {
                 instance_key,
                 phase,
             };
-            with_layout_dirty_tracker_mut(|tracker| tracker.state_reads.record(key, reader));
+            crate::session::with_current_session_state(|session| {
+                let globals = session.runtime_globals();
+                globals
+                    .layout_dirty_tracker
+                    .borrow_mut()
+                    .state_reads
+                    .record(key, reader);
+                globals.has_layout_state_reads.set(true);
+            });
         }
         None => {}
     }
@@ -1251,8 +1266,31 @@ fn mark_layout_state_readers_dirty(keys: &[StateReadDependencyKey]) -> bool {
     })
 }
 
+#[inline]
+pub(crate) fn clear_phase_state_reads_in(
+    session: &crate::RuntimeSession,
+    instance_key: u64,
+    phase: ReadPhase,
+) {
+    let globals = session.runtime_globals();
+    if !globals.has_layout_state_reads.get() {
+        return;
+    }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase,
+    });
+    if tracker.state_reads.is_empty() {
+        globals.has_layout_state_reads.set(false);
+    }
+}
+
 pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
     with_layout_dirty_tracker_mut(|tracker| {
+        if tracker.state_reads.is_empty() {
+            return;
+        }
         let reader = PhaseReader {
             instance_key,
             phase,
@@ -1261,8 +1299,34 @@ pub(crate) fn clear_phase_state_reads(instance_key: u64, phase: ReadPhase) {
     });
 }
 
+#[inline]
+pub(crate) fn clear_measure_and_place_state_reads_in(
+    session: &crate::RuntimeSession,
+    instance_key: u64,
+) {
+    let globals = session.runtime_globals();
+    if !globals.has_layout_state_reads.get() {
+        return;
+    }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase: ReadPhase::Measure,
+    });
+    tracker.state_reads.remove_reader(&PhaseReader {
+        instance_key,
+        phase: ReadPhase::Place,
+    });
+    if tracker.state_reads.is_empty() {
+        globals.has_layout_state_reads.set(false);
+    }
+}
+
 pub(crate) fn clear_measure_and_place_state_reads(instance_key: u64) {
     with_layout_dirty_tracker_mut(|tracker| {
+        if tracker.state_reads.is_empty() {
+            return;
+        }
         tracker.state_reads.remove_reader(&PhaseReader {
             instance_key,
             phase: ReadPhase::Measure,
@@ -1399,13 +1463,49 @@ pub(crate) fn reset_render_slot_read_dependencies() {
     });
 }
 
+const MAX_RECYCLED_DIRTY_SET_CAPACITY: usize = 16_384;
+
 pub(crate) fn take_build_invalidations() -> BuildInvalidationSet {
-    with_build_invalidation_tracker_mut(|tracker| BuildInvalidationSet {
-        dirty_instance_keys: std::mem::take(&mut tracker.dirty_instance_keys),
-        cross_instance_dirty_instance_keys: std::mem::take(
+    with_build_invalidation_tracker_mut(|tracker| {
+        let mut dirty_instance_keys = tracker.recycled_dirty_sets.pop().unwrap_or_default();
+        dirty_instance_keys.clear();
+        std::mem::swap(&mut tracker.dirty_instance_keys, &mut dirty_instance_keys);
+        let mut cross_instance_dirty_instance_keys =
+            tracker.recycled_cross_sets.pop().unwrap_or_default();
+        cross_instance_dirty_instance_keys.clear();
+        std::mem::swap(
             &mut tracker.cross_instance_dirty_instance_keys,
-        ),
+            &mut cross_instance_dirty_instance_keys,
+        );
+        BuildInvalidationSet {
+            dirty_instance_keys,
+            cross_instance_dirty_instance_keys,
+        }
     })
+}
+
+pub(crate) fn recycle_build_invalidation_set(
+    mut dirty_instance_keys: HashSet<u64>,
+    mut cross_instance_dirty_instance_keys: HashSet<u64>,
+) {
+    with_build_invalidation_tracker_mut(|tracker| {
+        if dirty_instance_keys.capacity() > 0
+            && dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+            && tracker.recycled_dirty_sets.len() < 4
+        {
+            dirty_instance_keys.clear();
+            tracker.recycled_dirty_sets.push(dirty_instance_keys);
+        }
+        if cross_instance_dirty_instance_keys.capacity() > 0
+            && cross_instance_dirty_instance_keys.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+            && tracker.recycled_cross_sets.len() < 4
+        {
+            cross_instance_dirty_instance_keys.clear();
+            tracker
+                .recycled_cross_sets
+                .push(cross_instance_dirty_instance_keys);
+        }
+    });
 }
 
 pub(crate) fn begin_frame_build_invalidations() {
@@ -1570,7 +1670,18 @@ fn with_layout_dirty_tracker_mut<R>(f: impl FnOnce(&mut LayoutDirtyTracker) -> R
     with_runtime_globals(|globals| f(&mut globals.layout_dirty_tracker.borrow_mut()))
 }
 
+#[cfg(test)]
 fn record_layout_node_dirty(
+    previous: Option<(Option<&LayoutPolicyHandle>, ModifierChanges)>,
+    node: &ComponentNode,
+) {
+    crate::session::with_current_session_state(|session| {
+        record_layout_node_dirty_in(session.runtime_globals(), previous, node);
+    });
+}
+
+fn record_layout_node_dirty_in(
+    globals: &RuntimeGlobals,
     previous: Option<(Option<&LayoutPolicyHandle>, ModifierChanges)>,
     node: &ComponentNode,
 ) {
@@ -1597,7 +1708,12 @@ fn record_layout_node_dirty(
         } else {
             (true, true, true, true)
         };
-    with_layout_dirty_tracker_mut(|tracker| {
+    if !measure_changed && !placement_changed && !transform_changed && !parent_data_changed {
+        return;
+    }
+    let mut tracker = globals.layout_dirty_tracker.borrow_mut();
+    let tracker = &mut *tracker;
+    {
         if measure_changed {
             tracker
                 .pending_measure_self_dirty_nodes
@@ -1613,63 +1729,122 @@ fn record_layout_node_dirty(
         if transform_changed {
             tracker.pending_transform_dirty_nodes.insert(instance_key);
         }
-    });
+    }
 }
 
 pub(crate) fn begin_frame_layout_dirty_tracking() {
     with_layout_dirty_tracker_mut(|tracker| {
         // Marks queued outside the build (input handlers, frame callbacks,
         // external state writes) live in the pending sets until the next
-        // layout pass. Carry them into the ready sets instead of dropping them.
-        tracker
-            .ready_measure_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_measure_self_dirty_nodes,
-            ));
-        tracker
-            .ready_placement_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_placement_self_dirty_nodes,
-            ));
+        // layout pass. Carry them into the ready sets while keeping capacity.
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_measure_self_dirty_nodes
+                .extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_placement_self_dirty_nodes
+                .extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
     });
 }
 
 pub(crate) fn finalize_frame_layout_dirty_tracking() {
     with_layout_dirty_tracker_mut(|tracker| {
-        tracker
-            .ready_measure_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_measure_self_dirty_nodes,
-            ));
-        tracker
-            .ready_placement_self_dirty_nodes
-            .extend(std::mem::take(
-                &mut tracker.pending_placement_self_dirty_nodes,
-            ));
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_measure_self_dirty_nodes
+                .extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            tracker
+                .ready_placement_self_dirty_nodes
+                .extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
     });
+}
+
+fn swap_with_recycled(source: &mut HashSet<u64>, recycled: &mut HashSet<u64>) -> HashSet<u64> {
+    let mut out = std::mem::take(recycled);
+    out.clear();
+    std::mem::swap(source, &mut out);
+    out
+}
+
+fn store_recycled(mut set: HashSet<u64>, slot: &mut HashSet<u64>) {
+    if set.capacity() > 0
+        && set.capacity() <= MAX_RECYCLED_DIRTY_SET_CAPACITY
+        && set.capacity() >= slot.capacity()
+    {
+        set.clear();
+        *slot = set;
+    }
 }
 
 pub(crate) fn take_layout_dirty_nodes() -> LayoutDirtyNodes {
     with_layout_dirty_tracker_mut(|tracker| {
         // Layout-only writes must reach layout even when no component build
         // runs.
-        let mut measure_self_nodes = std::mem::take(&mut tracker.ready_measure_self_dirty_nodes);
-        measure_self_nodes.extend(std::mem::take(
-            &mut tracker.pending_measure_self_dirty_nodes,
-        ));
-        let mut placement_self_nodes =
-            std::mem::take(&mut tracker.ready_placement_self_dirty_nodes);
-        placement_self_nodes.extend(std::mem::take(
-            &mut tracker.pending_placement_self_dirty_nodes,
-        ));
+        let mut measure_self_nodes = swap_with_recycled(
+            &mut tracker.ready_measure_self_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.measure_self_nodes,
+        );
+        if !tracker.pending_measure_self_dirty_nodes.is_empty() {
+            measure_self_nodes.extend(tracker.pending_measure_self_dirty_nodes.drain());
+        }
+        let mut placement_self_nodes = swap_with_recycled(
+            &mut tracker.ready_placement_self_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.placement_self_nodes,
+        );
+        if !tracker.pending_placement_self_dirty_nodes.is_empty() {
+            placement_self_nodes.extend(tracker.pending_placement_self_dirty_nodes.drain());
+        }
+        let parent_data_nodes = swap_with_recycled(
+            &mut tracker.pending_parent_data_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.parent_data_nodes,
+        );
+        let transform_nodes = swap_with_recycled(
+            &mut tracker.pending_transform_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.transform_nodes,
+        );
+        let paint_nodes = swap_with_recycled(
+            &mut tracker.pending_paint_dirty_nodes,
+            &mut tracker.recycled_dirty_nodes.paint_nodes,
+        );
         LayoutDirtyNodes {
             measure_self_nodes,
             placement_self_nodes,
-            parent_data_nodes: std::mem::take(&mut tracker.pending_parent_data_dirty_nodes),
-            transform_nodes: std::mem::take(&mut tracker.pending_transform_dirty_nodes),
-            paint_nodes: std::mem::take(&mut tracker.pending_paint_dirty_nodes),
+            parent_data_nodes,
+            transform_nodes,
+            paint_nodes,
         }
     })
+}
+
+pub(crate) fn recycle_layout_dirty_nodes(nodes: LayoutDirtyNodes) {
+    with_layout_dirty_tracker_mut(|tracker| {
+        store_recycled(
+            nodes.measure_self_nodes,
+            &mut tracker.recycled_dirty_nodes.measure_self_nodes,
+        );
+        store_recycled(
+            nodes.placement_self_nodes,
+            &mut tracker.recycled_dirty_nodes.placement_self_nodes,
+        );
+        store_recycled(
+            nodes.parent_data_nodes,
+            &mut tracker.recycled_dirty_nodes.parent_data_nodes,
+        );
+        store_recycled(
+            nodes.transform_nodes,
+            &mut tracker.recycled_dirty_nodes.transform_nodes,
+        );
+        store_recycled(
+            nodes.paint_nodes,
+            &mut tracker.recycled_dirty_nodes.paint_nodes,
+        );
+    });
 }
 
 pub(crate) fn has_pending_layout_invalidations() -> bool {
@@ -1732,7 +1907,32 @@ pub(crate) fn remove_layout_structure(instance_keys: &HashSet<u64>) {
 }
 
 pub(crate) fn take_layout_structure_changes() -> StructureReconcileResult {
-    with_layout_dirty_tracker_mut(|tracker| std::mem::take(&mut tracker.structural_changes))
+    with_layout_dirty_tracker_mut(|tracker| StructureReconcileResult {
+        changed_nodes: swap_with_recycled(
+            &mut tracker.structural_changes.changed_nodes,
+            &mut tracker.recycled_structural_changes.changed_nodes,
+        ),
+        removed_nodes: swap_with_recycled(
+            &mut tracker.structural_changes.removed_nodes,
+            &mut tracker.recycled_structural_changes.removed_nodes,
+        ),
+    })
+}
+
+pub(crate) fn recycle_layout_structure_changes(
+    changed_nodes: HashSet<u64>,
+    removed_nodes: HashSet<u64>,
+) {
+    with_layout_dirty_tracker_mut(|tracker| {
+        store_recycled(
+            changed_nodes,
+            &mut tracker.recycled_structural_changes.changed_nodes,
+        );
+        store_recycled(
+            removed_nodes,
+            &mut tracker.recycled_structural_changes.removed_nodes,
+        );
+    });
 }
 
 /// Reactive state handle created by [`remember`], [`remember_with_key`], or
@@ -2159,6 +2359,7 @@ pub(crate) struct RuntimeGlobals {
     persistent_focus_handle_store: RefCell<PersistentFocusHandleStore>,
     frame_clock_tracker: RefCell<FrameClockTracker>,
     layout_dirty_tracker: RefCell<LayoutDirtyTracker>,
+    has_layout_state_reads: std::cell::Cell<bool>,
     state_write_batch: RefCell<StateWriteBatch>,
     pub(crate) has_nested_scroll_owners: std::cell::Cell<bool>,
     #[cfg(any(
@@ -2202,6 +2403,7 @@ impl RuntimeGlobals {
             persistent_focus_handle_store: RefCell::new(PersistentFocusHandleStore::default()),
             frame_clock_tracker: RefCell::new(FrameClockTracker::default()),
             layout_dirty_tracker: RefCell::new(LayoutDirtyTracker::default()),
+            has_layout_state_reads: std::cell::Cell::new(false),
             state_write_batch: RefCell::new(StateWriteBatch::default()),
             has_nested_scroll_owners: std::cell::Cell::new(false),
             #[cfg(any(
@@ -2735,41 +2937,58 @@ pub fn push_current_node(
     })
 }
 
-pub(crate) struct MeasureScopeGuard {
-    session: crate::RuntimeSession,
+pub(crate) enum MeasureScopeSession<'a> {
+    Borrowed(&'a crate::RuntimeSession),
+    Owned(crate::RuntimeSession),
+}
+
+pub(crate) struct MeasureScopeGuard<'a> {
+    session: MeasureScopeSession<'a>,
     popped: bool,
 }
 
-impl Drop for MeasureScopeGuard {
+impl Drop for MeasureScopeGuard<'_> {
     fn drop(&mut self) {
         if self.popped {
             return;
         }
         self.popped = true;
-        let mut context = self.session.execution_context().borrow_mut();
+        let session = match &self.session {
+            MeasureScopeSession::Borrowed(s) => *s,
+            MeasureScopeSession::Owned(s) => s,
+        };
+        let mut context = session.execution_context().borrow_mut();
         let _ = context.measured_node_instance_key_stack.pop();
         let _ = context.current_component_instance_stack.pop();
-        let _ = context.order_frame_stack.pop();
         let _ = context.instance_logic_id_stack.pop();
         let _ = context.node_context_stack.pop();
         let _ = context.phase_stack.pop();
     }
 }
 
-pub(crate) fn push_measure_scope(
+#[inline]
+pub(crate) fn push_measure_scope<'a>(
+    session: Option<&'a crate::RuntimeSession>,
     node_id: NodeId,
     instance_logic_id: u64,
     replay_boundary_instance_key: u64,
     state_reader_instance_key: u64,
-) -> MeasureScopeGuard {
-    let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+) -> MeasureScopeGuard<'a> {
+    let session_holder = match session {
+        Some(s) => MeasureScopeSession::Borrowed(s),
+        None => MeasureScopeSession::Owned(
+            crate::RuntimeSession::current().expect("a runtime session must be active"),
+        ),
+    };
     {
-        let mut context = session.execution_context().borrow_mut();
+        let s = match &session_holder {
+            MeasureScopeSession::Borrowed(s) => *s,
+            MeasureScopeSession::Owned(s) => s,
+        };
+        let mut context = s.execution_context().borrow_mut();
         context.phase_stack.push(RuntimePhase::Measure);
         context.node_context_stack.push(node_id);
-        next_child_instance_call_index(&mut context);
         context.instance_logic_id_stack.push(instance_logic_id);
-        context.order_frame_stack.push(OrderFrame::default());
         context
             .current_component_instance_stack
             .push(replay_boundary_instance_key);
@@ -2778,7 +2997,7 @@ pub(crate) fn push_measure_scope(
             .push(state_reader_instance_key);
     }
     MeasureScopeGuard {
-        session,
+        session: session_holder,
         popped: false,
     }
 }
@@ -2879,33 +3098,53 @@ impl Drop for ComponentNodeScope {
         if self.retained {
             return;
         }
-        TesseraRuntime::with_mut(|runtime| {
-            let tree = &mut runtime.component_tree;
-            let Some(EmittedNode { id, previous }) = tree.finish_call() else {
-                return;
-            };
-            let node = tree.get_mut(id).expect("emitted component node");
-            if node
-                .attached_modifiers
-                .needs_update(&node.modifier, &node.draw_node)
-            {
-                node.attached_modifiers.update(
-                    node.instance_logic_id,
-                    node.modifier.clone(),
-                    node.draw_node.clone(),
-                );
-            }
-            let changes = previous.as_ref().map(|previous| {
+        crate::session::with_current_session_state(|session| {
+            let globals = session.runtime_globals();
+            globals.with_runtime_mut(|runtime| {
+                let tree = &mut runtime.component_tree;
+                let Some(EmittedNode { id, previous }) = tree.finish_call() else {
+                    return;
+                };
+                let node = tree.get_mut(id).expect("emitted component node");
+                if node.attached_modifiers.is_some()
+                    || crate::modifier::AttachedModifierChain::needs_tracking(
+                        &node.modifier,
+                        &node.draw_node,
+                    )
+                {
+                    node.attached_modifiers
+                        .get_or_insert_with(Box::default)
+                        .update(
+                            node.instance_logic_id,
+                            node.modifier.clone(),
+                            node.draw_node.clone(),
+                        );
+                }
+                let changes = previous.as_ref().map(|previous| {
+                    let node = tree.get(id).expect("emitted component node");
+                    let changes = node.modifier.changes_from(&previous.modifier);
+                    tree.reconcile_build_node(id, previous, changes);
+                    (previous.policy.as_ref(), changes)
+                });
                 let node = tree.get(id).expect("emitted component node");
-                let changes = node.modifier.changes_from(&previous.modifier);
-                tree.reconcile_build_node(id, previous, changes);
-                (previous.policy.as_ref(), changes)
+                if node.role == NodeRole::Layout {
+                    record_layout_node_dirty_in(globals, changes, node);
+                }
+                tree.pop_node();
             });
-            let node = tree.get(id).expect("emitted component node");
-            if node.role == NodeRole::Layout {
-                record_layout_node_dirty(changes, node);
+            if let Some(mut ctx) = self._context.take() {
+                #[cfg(feature = "profiling")]
+                drop(ctx.profiling_guard.take());
+                if ctx.entered_stacks {
+                    ctx.entered_stacks = false;
+                    let mut context = session.execution_context().borrow_mut();
+                    let instance = context.current_component_instance_stack.pop();
+                    debug_assert!(instance.is_some(), "component instance must be active");
+                    pop_node_context(&mut context);
+                    let phase = context.phase_stack.pop();
+                    debug_assert_eq!(phase, Some(RuntimePhase::Build));
+                }
             }
-            tree.pop_node();
         });
     }
 }
@@ -2936,6 +3175,11 @@ pub fn begin_component_node_ref<P: Prop>(
 trait ScopeProps {
     fn erased(&self) -> &dyn ErasedComponent;
     fn share(&mut self) -> Rc<dyn ErasedComponent>;
+    fn try_swap_into(
+        &mut self,
+        slot: &mut Rc<dyn ErasedComponent>,
+    ) -> Option<Rc<dyn std::any::Any>>;
+    fn finish_swap(&mut self, shared: Rc<dyn std::any::Any>);
 }
 
 impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
@@ -2947,6 +3191,26 @@ impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
         let shared = self.take().expect("component props").into_shared();
         *self = Some(ComponentProps::Shared(shared.clone()));
         shared
+    }
+
+    fn try_swap_into(
+        &mut self,
+        slot: &mut Rc<dyn ErasedComponent>,
+    ) -> Option<Rc<dyn std::any::Any>> {
+        let Some(ComponentProps::Owned(new_val)) = self.as_mut() else {
+            return None;
+        };
+        let target = Rc::get_mut(slot)?;
+        let dst = target.as_any_mut().downcast_mut::<P>()?;
+        std::mem::swap(dst, new_val);
+        Some(Rc::clone(slot).clone_rc_any())
+    }
+
+    fn finish_swap(&mut self, shared: Rc<dyn std::any::Any>) {
+        let shared = shared
+            .downcast::<P>()
+            .expect("downcast matches verified concrete type");
+        *self = Some(ComponentProps::Shared(shared));
     }
 }
 
@@ -2992,6 +3256,7 @@ fn begin_erased_component_node(
         let dirty = pending_dirty || dirty_from_frame;
         #[cfg(feature = "profiling")]
         let mut profiling_guard = None;
+        let mut swapped_shared: Option<Rc<dyn std::any::Any>> = None;
         let (host, retained) = globals.with_runtime_mut(|runtime| {
             let tree = &mut runtime.component_tree;
             let (call, update) = tree.locate_call(instance_key, |previous, executed| {
@@ -3028,16 +3293,31 @@ fn begin_erased_component_node(
                     }
                 }),
                 SnapshotUpdate::Replace => {
-                    // Only changed props are moved to the heap.
-                    let replay = props.share();
-                    let snapshot = ReplayNodeSnapshot {
-                        instance_logic_id,
-                        group_path,
-                        instance_key_override,
-                        context: exec_ctx.borrow().context_map.clone(),
-                        replay,
-                    };
-                    tree.store_call_snapshot(id, snapshot);
+                    let replaced_in_place = tree.try_replace_call_snapshot(id, |snapshot| {
+                        let Some(shared) = props.try_swap_into(&mut snapshot.replay) else {
+                            return false;
+                        };
+                        swapped_shared = Some(shared);
+                        snapshot.instance_logic_id = instance_logic_id;
+                        snapshot.group_path = group_path;
+                        snapshot.instance_key_override = instance_key_override;
+                        if snapshot.context.ptr_addr() != context_ptr {
+                            snapshot.context = exec_ctx.borrow().context_map.clone();
+                        }
+                        true
+                    });
+                    if !replaced_in_place {
+                        // Only changed props are moved to the heap.
+                        let replay = props.share();
+                        let snapshot = ReplayNodeSnapshot {
+                            instance_logic_id,
+                            group_path,
+                            instance_key_override,
+                            context: exec_ctx.borrow().context_map.clone(),
+                            replay,
+                        };
+                        tree.store_call_snapshot(id, snapshot);
+                    }
                 }
             }
             if retained {
@@ -3071,6 +3351,9 @@ fn begin_erased_component_node(
             }
             (Some(host), false)
         });
+        if let Some(shared) = swapped_shared {
+            props.finish_swap(shared);
+        }
         if retained {
             #[cfg(feature = "profiling")]
             let context = Some(ComponentBuildContext {
@@ -3110,16 +3393,7 @@ pub(crate) fn emit_node<P>(role: NodeRole, policy: &P)
 where
     P: crate::modifier::LayoutPolicy + Clone + PartialEq,
 {
-    // Earlier declarations of this call precede the node in the tree.
-    if crate::session::with_current_session_state(|session| {
-        session
-            .runtime_globals()
-            .component_calls
-            .has_pending_in_current_scope()
-    }) {
-        crate::component_call::commit_pending();
-    }
-    crate::session::with_current_session_state(|session| {
+    let emit_in_session = |session: &crate::session::SessionState| {
         let globals = session.runtime_globals();
         let (instance_key, instance_logic_id) = {
             let context = session.execution_context().borrow();
@@ -3154,7 +3428,24 @@ where
             .node_context_stack
             .last_mut()
             .expect("component calls enter a node context") = id;
+    };
+    // Earlier declarations of this call precede the node in the tree.
+    let needs_commit = crate::session::with_current_session_state(|session| {
+        if session
+            .runtime_globals()
+            .component_calls
+            .has_pending_in_current_scope()
+        {
+            true
+        } else {
+            emit_in_session(session);
+            false
+        }
     });
+    if needs_commit {
+        crate::component_call::commit_pending();
+        crate::session::with_current_session_state(emit_in_session);
+    }
 }
 
 pub(crate) fn set_emitted_node_draw<N>(draw: N)
@@ -4120,17 +4411,37 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
     }
 
     let removed = with_slot_table_mut(|table| {
+        if table.slots_by_owner.is_empty() {
+            return Vec::new();
+        }
         let epoch = table.epoch;
         let mut freed = Vec::new();
 
-        for slot in table.slots_for_instances(instance_logic_ids) {
-            let Some(entry) = table.entries.get(slot) else {
-                continue;
-            };
-            if entry.last_alive_epoch == epoch || entry.retained {
-                continue;
+        if table.slots_by_owner.len() < instance_logic_ids.len() {
+            for (owner_id, slots) in &table.slots_by_owner {
+                if !instance_logic_ids.contains(owner_id) {
+                    continue;
+                }
+                for slot in slots.iter() {
+                    let Some(entry) = table.entries.get(slot) else {
+                        continue;
+                    };
+                    if entry.last_alive_epoch == epoch || entry.retained {
+                        continue;
+                    }
+                    freed.push(slot);
+                }
             }
-            freed.push(slot);
+        } else {
+            for slot in table.slots_for_instances(instance_logic_ids) {
+                let Some(entry) = table.entries.get(slot) else {
+                    continue;
+                };
+                if entry.last_alive_epoch == epoch || entry.retained {
+                    continue;
+                }
+                freed.push(slot);
+            }
         }
 
         let mut removed = Vec::with_capacity(freed.len());

@@ -138,6 +138,14 @@ impl LocalToWindow {
         self.translation
     }
 
+    #[inline]
+    pub(crate) fn translate_window(self, delta: PxPosition) -> Self {
+        Self {
+            scale: self.scale,
+            translation: self.translation + delta,
+        }
+    }
+
     /// Maps a local point into window coordinates.
     pub fn map_point(self, point: PxPosition) -> PxPosition {
         self.translation + self.map_vector(point)

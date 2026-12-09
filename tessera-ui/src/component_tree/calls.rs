@@ -92,6 +92,9 @@ pub(super) struct CallTable {
     pub(super) removed_logic_ids: rustc_hash::FxHashSet<u64>,
     retired: Vec<ReplayNodeSnapshot>,
     recycled_children: Vec<CallIds>,
+    scratch_output: CallOutput,
+    scratch_host_entries: HashMap<NodeId, (usize, NodeId, (u64, CallId))>,
+    scratch_by_node: HashMap<NodeId, (u64, CallId)>,
 }
 
 impl CallTable {
@@ -190,6 +193,57 @@ impl CallTable {
         output.extend(record.node);
     }
 
+    fn first_output(&self, id: CallId) -> Option<NodeId> {
+        let record = &self.records[id];
+        let hosted = match record.node {
+            Some(_) => &record.children[..record.leading],
+            None => &record.children[..],
+        };
+        for &child in hosted {
+            if let Some(node) = self.first_output(child) {
+                return Some(node);
+            }
+        }
+        record.node
+    }
+
+    fn last_output(&self, id: CallId) -> Option<NodeId> {
+        let record = &self.records[id];
+        if let Some(node) = record.node {
+            return Some(node);
+        }
+        for &child in record.children.iter().rev() {
+            if let Some(node) = self.last_output(child) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn single_output(&self, id: CallId) -> Option<NodeId> {
+        fn visit(calls: &CallTable, id: CallId, found: &mut Option<NodeId>) -> bool {
+            let record = &calls.records[id];
+            let hosted = match record.node {
+                Some(_) => &record.children[..record.leading],
+                None => &record.children[..],
+            };
+            for &child in hosted {
+                if !visit(calls, child, found) {
+                    return false;
+                }
+            }
+            if let Some(node) = record.node {
+                if found.is_some() {
+                    return false;
+                }
+                *found = Some(node);
+            }
+            true
+        }
+        let mut found = None;
+        visit(self, id, &mut found).then_some(found).flatten()
+    }
+
     fn inside_node(&self, parent: CallId, child: CallId) -> bool {
         let record = &self.records[parent];
         record.node.is_some() && !record.children[..record.leading].contains(&child)
@@ -216,10 +270,8 @@ impl CallTable {
             } else {
                 record.children.len()
             };
-            let mut output = CallOutput::new();
             for &sibling in &record.children[index + 1..end] {
-                self.output(sibling, &mut output);
-                if let Some(&first) = output.first() {
+                if let Some(first) = self.first_output(sibling) {
                     return Some(first);
                 }
             }
@@ -329,14 +381,17 @@ impl ComponentTree {
     }
 
     pub(crate) fn group_replay_roots(
-        &self,
-        roots: Vec<(u64, CallId)>,
-    ) -> Vec<SmallVec<[(u64, CallId); 2]>> {
+        &mut self,
+        roots: &[(u64, CallId)],
+        batches: &mut Vec<SmallVec<[(u64, CallId); 2]>>,
+    ) {
+        batches.clear();
         if roots.is_empty() {
-            return Vec::new();
+            return;
         }
         if roots.len() == 1 {
-            return vec![SmallVec::from_iter(roots)];
+            batches.push(SmallVec::from_elem(roots[0], 1));
+            return;
         }
         if roots.len() == 2 {
             let r0 = roots[0];
@@ -344,52 +399,61 @@ impl ComponentTree {
             let h0 = self.calls.host(r0.1);
             let h1 = self.calls.host(r1.1);
             if h0 != h1 || h0.is_none() {
-                return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+                batches.push(SmallVec::from_elem(r0, 1));
+                batches.push(SmallVec::from_elem(r1, 1));
+                return;
             }
             let host = h0.unwrap();
-            let mut o0 = CallOutput::new();
-            let mut o1 = CallOutput::new();
-            self.calls.output(r0.1, &mut o0);
-            self.calls.output(r1.1, &mut o1);
-            if o0.len() == 1
-                && o1.len() == 1
-                && self.tree[o0[0]].parent() == Some(host)
-                && self.tree[o1[0]].parent() == Some(host)
+            if let (Some(n0), Some(n1)) = (
+                self.calls.single_output(r0.1),
+                self.calls.single_output(r1.1),
+            ) && self.tree[n0].parent() == Some(host)
+                && self.tree[n1].parent() == Some(host)
             {
-                if o0[0].next_sibling(&self.tree) == Some(o1[0]) {
+                if n0.next_sibling(&self.tree) == Some(n1) {
                     let mut batch = SmallVec::new();
                     batch.push(r0);
                     batch.push(r1);
-                    return vec![batch];
+                    batches.push(batch);
+                    return;
                 }
-                if o1[0].next_sibling(&self.tree) == Some(o0[0]) {
+                if n1.next_sibling(&self.tree) == Some(n0) {
                     let mut batch = SmallVec::new();
                     batch.push(r1);
                     batch.push(r0);
-                    return vec![batch];
+                    batches.push(batch);
+                    return;
                 }
             }
-            return vec![SmallVec::from_elem(r0, 1), SmallVec::from_elem(r1, 1)];
+            batches.push(SmallVec::from_elem(r0, 1));
+            batches.push(SmallVec::from_elem(r1, 1));
+            return;
         }
-        let mut batches = Vec::with_capacity(roots.len());
-        let mut host_entries: HashMap<NodeId, (usize, NodeId, (u64, CallId))> = HashMap::default();
+        if batches.capacity() < roots.len() {
+            batches.reserve(roots.len() - batches.len());
+        }
+        let mut host_entries = std::mem::take(&mut self.calls.scratch_host_entries);
+        host_entries.clear();
         let mut multi_hosts: SmallVec<[NodeId; 4]> = SmallVec::new();
-        let mut by_node = HashMap::default();
-        for root @ (_, id) in roots {
-            let mut output = CallOutput::new();
-            self.calls.output(id, &mut output);
+        let mut by_node = std::mem::take(&mut self.calls.scratch_by_node);
+        by_node.clear();
+        for &root @ (_, id) in roots {
             let Some(host) = self.calls.host(id) else {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             };
             // Batched replacement uses one direct child per call to bound the range.
-            if output.len() != 1 || self.tree[output[0]].parent() != Some(host) {
+            let Some(node) = self.calls.single_output(id) else {
+                batches.push(SmallVec::from_elem(root, 1));
+                continue;
+            };
+            if self.tree[node].parent() != Some(host) {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             }
             match host_entries.entry(host) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((1, output[0], root));
+                    entry.insert((1, node, root));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (count, first_node, first_root) = *entry.get();
@@ -398,11 +462,11 @@ impl ComponentTree {
                         by_node.insert(first_node, first_root);
                     }
                     entry.get_mut().0 = count + 1;
-                    by_node.insert(output[0], root);
+                    by_node.insert(node, root);
                 }
             }
         }
-        for (_, (count, _, root)) in host_entries {
+        for (_, (count, _, root)) in host_entries.drain() {
             if count == 1 {
                 batches.push(SmallVec::from_elem(root, 1));
             }
@@ -421,7 +485,12 @@ impl ComponentTree {
             }
         }
         debug_assert!(by_node.is_empty());
-        batches
+        if host_entries.capacity() <= 1024 {
+            self.calls.scratch_host_entries = host_entries;
+        }
+        if by_node.capacity() <= 1024 {
+            self.calls.scratch_by_node = by_node;
+        }
     }
 
     pub(crate) fn call_ancestors(&self, key: u64) -> impl Iterator<Item = u64> + '_ {
@@ -458,6 +527,21 @@ impl ComponentTree {
         let record = &mut self.calls.records[id];
         record.snapshot_epoch = self.calls.epoch;
         self.calls.retired.extend(record.snapshot.replace(snapshot));
+    }
+
+    pub(crate) fn try_replace_call_snapshot(
+        &mut self,
+        id: CallId,
+        replace: impl FnOnce(&mut ReplayNodeSnapshot) -> bool,
+    ) -> bool {
+        let record = &mut self.calls.records[id];
+        if let Some(snapshot) = &mut record.snapshot
+            && replace(snapshot)
+        {
+            record.snapshot_epoch = self.calls.epoch;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn refresh_call_snapshot(
@@ -743,10 +827,15 @@ impl ComponentTree {
         {
             self.attach_retained_node(node);
         } else {
-            let mut output = CallOutput::new();
+            let mut output = std::mem::take(&mut self.calls.scratch_output);
+            output.clear();
             self.calls.output(id, &mut output);
-            for node in output {
+            for &node in &output {
                 self.attach_retained_node(node);
+            }
+            if output.capacity() <= 512 {
+                output.clear();
+                self.calls.scratch_output = output;
             }
         }
         let parent = self.calls.parent_of_new_call(Some(id));
@@ -762,17 +851,16 @@ impl ComponentTree {
     pub(crate) fn begin_replace_call(&mut self, id: CallId) -> ReplayReplaceContext {
         self.calls.clear_replay_results();
         let host = self.calls.host(id).expect("replayed call has a host");
-        let mut output = CallOutput::new();
-        self.calls.output(id, &mut output);
-        let next_sibling = match output.last() {
-            Some(&last) => last.next_sibling(&self.tree),
+        let first = self.calls.first_output(id);
+        let next_sibling = match self.calls.last_output(id) {
+            Some(last) => last.next_sibling(&self.tree),
             None => self.calls.anchor_after(id),
         };
         self.replay_range = Some(ReplayRange {
             parent: host,
             next_sibling,
         });
-        if let Some(&first) = output.first() {
+        if let Some(first) = first {
             self.queue_replay_children(host, first, next_sibling);
         }
         self.calls.replay_root = Some(id);
@@ -792,22 +880,25 @@ impl ComponentTree {
             .calls
             .host(roots[0].1)
             .expect("batched calls have a host");
-        let mut first = CallOutput::new();
-        let mut last = CallOutput::new();
-        self.calls.output(roots[0].1, &mut first);
-        self.calls
-            .output(roots.last().expect("nonempty batch").1, &mut last);
+        let first = self
+            .calls
+            .first_output(roots[0].1)
+            .expect("batched call emits a node");
+        let last = self
+            .calls
+            .last_output(roots.last().expect("nonempty batch").1)
+            .expect("batched call emits a node");
         debug_assert!(
             roots
                 .iter()
                 .all(|&(_, id)| self.calls.host(id) == Some(host))
         );
-        let next_sibling = last[0].next_sibling(&self.tree);
+        let next_sibling = last.next_sibling(&self.tree);
         self.replay_range = Some(ReplayRange {
             parent: host,
             next_sibling,
         });
-        self.queue_replay_children(host, first[0], next_sibling);
+        self.queue_replay_children(host, first, next_sibling);
         self.calls.replay_root = Some(roots[0].1);
         let previous_queue =
             (!self.node_queue.is_empty()).then(|| std::mem::take(&mut self.node_queue));

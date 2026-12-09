@@ -20,6 +20,11 @@ impl<K, R> Default for ReadDependencies<K, R> {
 }
 
 impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys_by_reader.is_empty()
+    }
+
     pub(crate) fn record(&mut self, key: K, reader: R) {
         if !InlineSet::insert_at(self.readers_by_key.entry(key), reader) {
             return;

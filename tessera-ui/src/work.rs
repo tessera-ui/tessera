@@ -139,7 +139,7 @@ mod collector {
         let Some(session) = crate::RuntimeSession::current() else {
             return;
         };
-        if frame.executions.capacity() <= 1024 {
+        if frame.executions.capacity() <= 16_384 {
             frame.executions.clear();
             let mut slot = session
                 .runtime_globals()
@@ -151,10 +151,13 @@ mod collector {
         }
     }
 
-    pub(crate) fn record(instance: u64, phase: WorkPhase, target: &'static str) {
-        let Some(session) = crate::RuntimeSession::current() else {
-            return;
-        };
+    #[inline]
+    pub(crate) fn record_in(
+        session: &crate::RuntimeSession,
+        instance: u64,
+        phase: WorkPhase,
+        target: &'static str,
+    ) {
         if let Some(frame) = session
             .runtime_globals()
             .work_observer
@@ -167,6 +170,23 @@ mod collector {
                 target,
             });
         }
+    }
+
+    pub(crate) fn record(instance: u64, phase: WorkPhase, target: &'static str) {
+        crate::session::try_with_current_session_state(|session| {
+            if let Some(frame) = session
+                .runtime_globals()
+                .work_observer
+                .borrow_mut()
+                .as_mut()
+            {
+                frame.executions.push(WorkExecution {
+                    instance,
+                    phase,
+                    target,
+                });
+            }
+        });
     }
 
     pub(crate) fn record_policy<T>(phase: WorkPhase) {
@@ -191,7 +211,7 @@ pub use collector::{FrameWork, WorkTotals};
     feature = "testing",
     all(feature = "headless", not(target_family = "wasm"))
 ))]
-pub(crate) use collector::{begin, finish, record, record_policy};
+pub(crate) use collector::{begin, finish, record, record_in, record_policy};
 
 #[cfg(any(
     test,
@@ -201,6 +221,20 @@ pub(crate) use collector::{begin, finish, record, record_policy};
 pub use collector::WorkExecution;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use collector::recycle;
+
+#[cfg(not(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+)))]
+#[inline]
+pub(crate) fn record_in(
+    _session: &crate::RuntimeSession,
+    _instance: u64,
+    _phase: WorkPhase,
+    _target: &'static str,
+) {
+}
 
 #[cfg(not(any(
     test,

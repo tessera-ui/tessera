@@ -123,24 +123,52 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children: SmallVec<[LayoutChild; 8]> = input.children_iter().collect();
-        let mut result = LayoutResult::with_capacity(ComputedData::ZERO, children.len());
-        let child_weights = collect_child_weights(input, &children);
-        let n = child_weights.len();
-        assert_eq!(
-            children.len(),
-            n,
-            "Mismatch between children defined in scope and runtime children count"
-        );
-
+        let children = crate::layout_flex::PooledLayoutChildren::from_iter(input.children_iter());
+        let n = children.len();
+        let mut result = LayoutResult::with_capacity(ComputedData::ZERO, n);
         let column_parent_constraint = *input.parent_constraint().as_ref();
 
-        let mut children_sizes: SmallVec<[Option<ComputedData>; 8]> = smallvec![None; n];
-        let mut max_child_width = Px(0);
+        let should_use_weight_for_height = column_parent_constraint.height.resolve_max().is_some()
+            && children.iter().any(|child_id| {
+                child_id
+                    .parent_data::<tessera_foundation::modifier::WeightParentData>(input)
+                    .is_some_and(|data| data.weight > 0.0)
+            });
 
-        let has_weighted_children = child_weights.iter().any(|&weight| weight > 0.0);
-        let should_use_weight_for_height =
-            has_weighted_children && column_parent_constraint.height.resolve_max().is_some();
+        if !should_use_weight_for_height
+            && self.main_axis_alignment == MainAxisAlignment::Start
+            && self.cross_axis_alignment == CrossAxisAlignment::Start
+        {
+            let child_constraint = Constraint::new(
+                cross_axis_child_constraint(
+                    column_parent_constraint.width,
+                    self.cross_axis_alignment,
+                ),
+                column_parent_constraint.height.without_min(),
+            );
+            let mut total_height = Px(0);
+            let mut max_child_width = Px(0);
+            for child_id in &children {
+                let child_result = child_id.measure(input, &child_constraint)?;
+                result.place_child(*child_id, PxPosition::new(Px::ZERO, total_height));
+                total_height += child_result.height;
+                max_child_width = max_child_width.max(child_result.width);
+            }
+            let final_column_width = column_parent_constraint.width.clamp(max_child_width);
+            let final_column_height = column_parent_constraint.height.clamp(total_height);
+            return Ok(result.with_size(ComputedData {
+                width: final_column_width,
+                height: final_column_height,
+            }));
+        }
+
+        let child_weights = if should_use_weight_for_height {
+            collect_child_weights(input, &children)
+        } else {
+            SmallVec::new()
+        };
+        let mut children_sizes: SmallVec<[Option<ComputedData>; 16]> = smallvec![None; n];
+        let mut max_child_width = Px(0);
 
         let (final_column_width, final_column_height, total_measured_children_height) =
             if should_use_weight_for_height {
