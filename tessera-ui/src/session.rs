@@ -215,6 +215,11 @@ pub(crate) fn with_current_session_state<R>(access: impl FnOnce(&SessionState) -
     })
 }
 
+#[cfg(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+))]
 #[inline]
 pub(crate) fn try_with_current_session_state<R>(
     access: impl FnOnce(&SessionState) -> R,

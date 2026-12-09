@@ -227,6 +227,20 @@ pub(crate) use collector::recycle;
     feature = "testing",
     all(feature = "headless", not(target_family = "wasm"))
 )))]
+#[inline]
+pub(crate) fn record_in(
+    _session: &crate::RuntimeSession,
+    _instance: u64,
+    _phase: WorkPhase,
+    _target: &'static str,
+) {
+}
+
+#[cfg(not(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+)))]
 pub(crate) fn record(_instance: u64, _phase: WorkPhase, _target: &'static str) {}
 
 #[cfg(not(any(

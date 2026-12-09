@@ -139,21 +139,16 @@ impl tessera_ui::LayoutPolicy for ColumnLayout {
             && self.main_axis_alignment == MainAxisAlignment::Start
             && self.cross_axis_alignment == CrossAxisAlignment::Start
         {
-            let cross_constraint = cross_axis_child_constraint(
-                column_parent_constraint.width,
-                self.cross_axis_alignment,
+            let child_constraint = Constraint::new(
+                cross_axis_child_constraint(
+                    column_parent_constraint.width,
+                    self.cross_axis_alignment,
+                ),
+                column_parent_constraint.height.without_min(),
             );
-            let max_height = column_parent_constraint.height.resolve_max();
             let mut total_height = Px(0);
             let mut max_child_width = Px(0);
             for child_id in &children {
-                let child_constraint = Constraint::new(
-                    cross_constraint,
-                    AxisConstraint::new(
-                        Px::ZERO,
-                        max_height.map(|max| (max - total_height).max(Px::ZERO)),
-                    ),
-                );
                 let child_result = child_id.measure(input, &child_constraint)?;
                 result.place_child(*child_id, PxPosition::new(Px::ZERO, total_height));
                 total_height += child_result.height;

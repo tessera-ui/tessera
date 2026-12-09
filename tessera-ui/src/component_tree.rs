@@ -2954,7 +2954,9 @@ impl ComponentTree {
                 }
             }
             if !used_boundaries || !escalated.is_empty() {
-                if !escalated.is_empty() {
+                if !used_boundaries && !relayout_roots.is_empty() {
+                    expand_escalated_boundaries(&self.tree, &relayout_roots, &mut dirty_paths);
+                } else if !escalated.is_empty() {
                     expand_escalated_boundaries(&self.tree, &escalated, &mut dirty_paths);
                 }
                 let layout_ctx = LayoutContext::new(
@@ -4610,6 +4612,8 @@ fn collect_dirty_layout_paths(
                 && node_id != root_node
                 && !path.measure
                 && !path.placement
+                && !measure_self.contains(&data.instance_key)
+                && !placement_self.contains(&data.instance_key)
                 && let Some((snapshots, metadatas)) = boundary_check
                 && is_relayout_boundary(node_id, data.instance_key, snapshots, metadatas)
             {
