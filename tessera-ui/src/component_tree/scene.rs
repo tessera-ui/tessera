@@ -54,6 +54,7 @@ struct RetainedBranch {
     clip: Option<Arc<SceneClip>>,
     bounds: Option<PxRect>,
     base_bounds: Option<PxRect>,
+    base_origin: Option<PxPosition>,
     last_origin: Option<PxPosition>,
     subtree_offset: PxPosition,
     partial_redraw: bool,
@@ -431,7 +432,7 @@ impl FrameScene {
                 let new_partial = prepared.cumulative_opacity == 1.0
                     && node_meta.fragment.supports_partial_redraw();
                 let window_bounds = existing_draw.geometry.window_bounds().outward();
-                let new_bounds = fragment_bounds_with_window_bounds(
+                let (new_bounds, new_relative_only) = fragment_bounds_and_relative(
                     &node_meta.fragment,
                     existing_draw.geometry,
                     window_bounds,
@@ -440,8 +441,7 @@ impl FrameScene {
                 if new_bounds == existing_draw.bounds && new_partial == existing_draw.partial_redraw
                 {
                     existing_draw.fragment = node_meta.fragment.clone();
-                    existing_draw.relative_region_only =
-                        fragment_is_relative_region_only(&existing_draw.fragment);
+                    existing_draw.relative_region_only = new_relative_only;
                     if let Some(b) = new_bounds {
                         damage = Some(damage.map_or(b, |rect: PxRect| rect.union(&b)));
                     }
@@ -481,14 +481,15 @@ impl FrameScene {
                             .outward()
                             .is_orthogonal(&viewport_rect)
                 } else {
+                    let expected = d.geometry.local_to_window.translation() + total_offset;
+                    let actual = cp.local_to_window.translation();
                     d.relative_region_only
                         && cp.size == d.geometry.local_size
                         && cp.cumulative_opacity == d.opacity
                         && !cp.clips_children
                         && cp.local_to_window.scale() == 1.0
-                        && cp.local_to_window.translation()
-                            - d.geometry.local_to_window.translation()
-                            == total_offset
+                        && (actual.x - expected.x).abs() <= 1e-3
+                        && (actual.y - expected.y).abs() <= 1e-3
                         && !DrawGeometry::new(cp.size, cp.local_to_window)
                             .window_bounds()
                             .outward()
@@ -541,7 +542,12 @@ impl FrameScene {
                     continue;
                 }
                 tested.push(cand_id);
-                let total_offset = cand_branch.subtree_offset + delta;
+                let cand_new_origin = cand_branch.last_origin.map_or(delta, |prev| prev + delta);
+                let total_offset = cand_branch
+                    .base_origin
+                    .map_or(cand_branch.subtree_offset + delta, |base| {
+                        cand_new_origin - base
+                    });
                 let mut all_ok = true;
                 if let Some(d) = cand_branch.draw.as_ref() {
                     let Some(cp) = metadata.get(&cand_id).and_then(|m| m.prepared_layout) else {
@@ -771,7 +777,9 @@ impl FrameScene {
                     && let Some(branch) = scene.branches.get_mut(node_id)
                     && let Some(old_bounds) = branch.bounds
                 {
-                    let new_offset = branch.subtree_offset + delta;
+                    let new_offset = branch
+                        .base_origin
+                        .map_or(branch.subtree_offset + delta, |base| new_origin - base);
                     let shifted_bounds =
                         shift_rect(branch.base_bounds.unwrap_or(old_bounds), new_offset);
                     damage =
@@ -855,18 +863,16 @@ impl FrameScene {
                                 existing_draw.bounds = bounds;
                             } else {
                                 let fragment = node_meta.fragment.clone();
-                                let bounds = if visible {
-                                    fragment_bounds_with_window_bounds(
+                                let (bounds, relative_region_only) = if visible {
+                                    fragment_bounds_and_relative(
                                         &fragment,
                                         geometry,
                                         window_bounds,
                                         viewport_rect,
                                     )
                                 } else {
-                                    None
+                                    (None, fragment_is_relative_region_only(&fragment))
                                 };
-                                let relative_region_only =
-                                    fragment_is_relative_region_only(&fragment);
                                 branch.draw = Some(SceneDraw {
                                     partial_redraw: prepared.cumulative_opacity == 1.0
                                         && fragment.supports_partial_redraw(),
@@ -905,9 +911,11 @@ impl FrameScene {
                         }
                     }
                     branch.culled = fully_clipped(node.get().role, node_metadata, viewport_rect);
-                    branch.last_origin = node_metadata
+                    let origin = node_metadata
                         .and_then(|m| m.prepared_layout)
                         .map(|p| p.local_to_window.translation());
+                    branch.base_origin = origin;
+                    branch.last_origin = origin;
                     branch.subtree_offset = PxPosition::ZERO;
                     let is_consumer =
                         branch.draw.is_some() || branch.clip.is_some() || branch.culled;
@@ -1109,6 +1117,71 @@ fn op_bounds_with_window_bounds(
         return (!bounds.is_orthogonal(&viewport)).then_some(bounds);
     }
     op_bounds(op, geometry, viewport)
+}
+
+#[inline]
+fn op_bounds_and_relative(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let has_override = op.size_override.is_some() || op.position_override.is_some();
+    if !has_override {
+        let (bounds, relative) = match &op.command {
+            Command::Draw(command) => match command.draw_region() {
+                DrawRegion::Global => (viewport, false),
+                DrawRegion::Absolute(rect) => (rect, false),
+                DrawRegion::PaddedLocal(padding) => {
+                    let b = if padding.top.0 == 0
+                        && padding.bottom.0 == 0
+                        && padding.left.0 == 0
+                        && padding.right.0 == 0
+                    {
+                        window_bounds
+                    } else {
+                        geometry.padded_window_bounds(padding).outward()
+                    };
+                    (b, true)
+                }
+            },
+            Command::Compute(_) | Command::PlatformView(_) => (window_bounds, true),
+            _ => return (None, true),
+        };
+        return (
+            (!bounds.is_orthogonal(&viewport)).then_some(bounds),
+            relative,
+        );
+    }
+    let relative = !matches!(
+        &op.command,
+        Command::Draw(cmd)
+            if matches!(cmd.draw_region(), DrawRegion::Global | DrawRegion::Absolute(_))
+    );
+    (op_bounds(op, geometry, viewport), relative)
+}
+
+#[inline]
+fn fragment_bounds_and_relative(
+    fragment: &RenderFragment,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let ops = fragment.ops();
+    if ops.len() == 1 {
+        return op_bounds_and_relative(&ops[0], geometry, window_bounds, viewport);
+    }
+    let mut bounds: Option<PxRect> = None;
+    let mut relative = true;
+    for op in ops {
+        let (op_b, op_rel) = op_bounds_and_relative(op, geometry, window_bounds, viewport);
+        relative &= op_rel;
+        if let Some(b) = op_b {
+            bounds = Some(bounds.map_or(b, |acc| acc.union(&b)));
+        }
+    }
+    (bounds, relative)
 }
 
 #[inline]

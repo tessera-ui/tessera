@@ -376,6 +376,11 @@ impl ComponentTree {
             .sum()
     }
 
+    #[cfg(test)]
+    pub(crate) fn call_id(&self, key: u64) -> Option<CallId> {
+        self.calls.id(key)
+    }
+
     pub(crate) fn plan_dirty_roots(
         &mut self,
         dirty_instance_keys: &rustc_hash::FxHashSet<u64>,

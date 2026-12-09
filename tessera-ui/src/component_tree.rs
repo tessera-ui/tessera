@@ -5104,6 +5104,39 @@ fn prepare_layout_metadata_for_node(
     is_root: bool,
     reuse_local_placement: bool,
 ) -> (Option<PreparedLayoutMetadata>, bool) {
+    if reuse_local_placement
+        && parent.transform.scale() == 1.0
+        && node.children_scale == 1.0
+        && !metadata.clips_children
+        && metadata.clip_regions.is_none()
+        && metadata.input_transforms.is_none()
+        && metadata.opacity == 1.0
+        && let Some(rel_pos) = metadata.rel_position
+        && let Some(previous) = metadata.prepared_layout
+    {
+        let local_position = previous.local_position;
+        let base_self_position = parent.transform.translation() + rel_pos;
+        let local_to_window = parent.transform.with_local_origin(local_position);
+        let self_position = local_to_window.translation();
+        metadata.has_shape_clipping = parent.has_shape_clipping;
+        metadata.local_to_window = Some(local_to_window);
+        metadata.base_abs_position = Some(base_self_position);
+        metadata.abs_position = Some(self_position);
+        metadata.event_clip_bounds = parent.clip_bounds;
+        let prepared = PreparedLayoutMetadata {
+            local_position,
+            local_to_window,
+            child_local_to_window: local_to_window,
+            child_clip_bounds: parent.clip_bounds,
+            size: previous.size,
+            clips_children: false,
+            cumulative_opacity: parent.opacity,
+            has_shape_clipping: parent.has_shape_clipping,
+        };
+        metadata.prepared_layout = Some(prepared);
+        metadata.geometry_initialized = true;
+        return (Some(prepared), false);
+    }
     metadata.has_shape_clipping = parent.has_shape_clipping || metadata.clip_region().is_some();
     let rel_pos = match metadata.rel_position {
         Some(pos) => pos,
