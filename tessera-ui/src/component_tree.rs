@@ -1296,7 +1296,8 @@ impl ComponentTree {
                     let same_parent = old_parent.map(parent_key) == new.parent().map(parent_key);
                     let metadata = self.metadatas.entry_or_default(new_id);
                     metadata.computed_data = previous.computed_data;
-                    metadata.draw_layout = previous.draw_layout;
+                    metadata.draw_layout_layers = previous.draw_layout_layers;
+                    metadata.draw_base_size = previous.draw_base_size;
                     metadata.rel_position = previous.rel_position;
                     metadata.placement_order = previous.placement_order;
                     metadata.base_abs_position = previous.base_abs_position;

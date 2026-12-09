@@ -190,7 +190,8 @@ pub(crate) struct ComponentNodeMetaData {
     pub(super) paint_dirty: bool,
     accessibility_written: bool,
     pub computed_data: Option<ComputedData>,
-    pub draw_layout: NodeDrawLayout,
+    pub draw_layout_layers: super::DrawLayoutLayers,
+    pub draw_base_size: ComputedData,
     pub layout_cache_hit: bool,
     pub(super) measured_pass_epoch: u64,
     pub placement_order: Option<u64>,
@@ -230,7 +231,8 @@ impl ComponentNodeMetaData {
             paint_dirty: true,
             accessibility_written: false,
             computed_data: None,
-            draw_layout: NodeDrawLayout::default(),
+            draw_layout_layers: super::DrawLayoutLayers::Empty,
+            draw_base_size: ComputedData::ZERO,
             layout_cache_hit: false,
             measured_pass_epoch: 0,
             placement_order: None,
@@ -1866,17 +1868,21 @@ pub(crate) fn measure_node(
                                 &**children,
                                 component_node_metadatas,
                             );
-                            if component_node_metadatas
-                                .get(&node_id)
-                                .is_some_and(|metadata| metadata.draw_layout != draw_layout)
-                            {
-                                component_node_metadatas.mark_paint_dirty(node_id);
-                            }
+                            let mut paint_changed = false;
                             if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
                                 metadata.computed_data = Some(cached_size);
-                                metadata.paint_dirty |= metadata.draw_layout != draw_layout;
-                                metadata.draw_layout = draw_layout.clone();
+                                if metadata.draw_layout_layers != draw_layout.layers
+                                    || metadata.draw_base_size != draw_layout.base_size
+                                {
+                                    metadata.draw_layout_layers = draw_layout.layers.clone();
+                                    metadata.draw_base_size = draw_layout.base_size;
+                                    metadata.paint_dirty = true;
+                                    paint_changed = true;
+                                }
                                 metadata.layout_cache_hit = true;
+                            }
+                            if paint_changed {
+                                component_node_metadatas.mark_paint_dirty(node_id);
                             }
                             let should_store = !same_constraint
                                 || placements != cached_result.placements
@@ -1930,19 +1936,21 @@ pub(crate) fn measure_node(
                                 &**children,
                                 component_node_metadatas,
                             );
-                            if component_node_metadatas
-                                .get(&node_id)
-                                .is_some_and(|metadata| metadata.draw_layout != entry.draw_layout)
-                            {
-                                component_node_metadatas.mark_paint_dirty(node_id);
-                            }
+                            let mut paint_changed = false;
                             if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
                                 metadata.computed_data = Some(cached_size);
-                                metadata.paint_dirty |= metadata.draw_layout != entry.draw_layout;
-                                if metadata.draw_layout != entry.draw_layout {
-                                    metadata.draw_layout = entry.draw_layout.clone();
+                                if metadata.draw_layout_layers != entry.draw_layout.layers
+                                    || metadata.draw_base_size != entry.draw_layout.base_size
+                                {
+                                    metadata.draw_layout_layers = entry.draw_layout.layers.clone();
+                                    metadata.draw_base_size = entry.draw_layout.base_size;
+                                    metadata.paint_dirty = true;
+                                    paint_changed = true;
                                 }
                                 metadata.layout_cache_hit = true;
+                            }
+                            if paint_changed {
+                                component_node_metadatas.mark_paint_dirty(node_id);
                             }
                         }
                         layout_ctx.acknowledge_deferred_invalidation(node_data.instance_key);
@@ -2067,8 +2075,11 @@ pub(crate) fn measure_node(
         if mark_measured && pass_epoch != 0 {
             metadata.measured_pass_epoch = pass_epoch;
         }
-        let changed = if metadata.draw_layout != measured.draw_layout {
-            metadata.draw_layout = measured.draw_layout.clone();
+        let changed = if metadata.draw_layout_layers != measured.draw_layout.layers
+            || metadata.draw_base_size != measured.draw_layout.base_size
+        {
+            metadata.draw_layout_layers = measured.draw_layout.layers.clone();
+            metadata.draw_base_size = measured.draw_layout.base_size;
             true
         } else {
             false

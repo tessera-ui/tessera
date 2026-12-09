@@ -87,6 +87,7 @@ pub(super) struct PointerIndex {
     hovered: Rc<[NodeId]>,
     changed: HashSet<NodeId>,
     removed: HashSet<NodeId>,
+    updates_scratch: Vec<NodeId>,
     hit_cache: RefCell<HitCache>,
     modal: Option<NodeId>,
     popups: Vec<NodeId>,
@@ -210,8 +211,10 @@ impl PointerIndex {
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
-        let removed = std::mem::take(&mut self.removed);
-        let structural = std::mem::take(&mut self.changed);
+        let mut removed = std::mem::take(&mut self.removed);
+        let mut structural = std::mem::take(&mut self.changed);
+        let mut updates = std::mem::take(&mut self.updates_scratch);
+        updates.clear();
         let geometry = &metadatas.geometry_changed;
         // Retire removals before registering current structural nodes.
         // A tree reset can reuse identities present in both journals.
@@ -228,29 +231,27 @@ impl PointerIndex {
                 .filter(|id| !removed.contains(id))
                 .collect();
         }
-        let mut updates = HashSet::default();
         for &id in &structural {
             if has_pointer_input(tree, id) {
                 self.eligible.insert(id);
-                updates.insert(id);
+                updates.push(id);
             } else if self.eligible.remove(&id) {
                 self.remove(id);
             }
         }
+        let has_structural = !structural.is_empty();
         if self.eligible.len() < geometry.len() {
-            updates.extend(
-                self.eligible
-                    .iter()
-                    .filter(|id| geometry.contains(id))
-                    .copied(),
-            );
+            for &id in &self.eligible {
+                if geometry.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                    updates.push(id);
+                }
+            }
         } else {
-            updates.extend(
-                geometry
-                    .iter()
-                    .filter(|id| self.eligible.contains(id))
-                    .copied(),
-            );
+            for &id in geometry {
+                if self.eligible.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                    updates.push(id);
+                }
+            }
         }
         if tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::TRACE) {
             let mut structural_nodes = HashMap::default();
@@ -439,7 +440,18 @@ impl PointerIndex {
         }
         record_frame_stage(&mut stage_timer, "pointer_index");
         tracing::debug!(target: "tessera_ui::frame_cost", additions = self.grid_additions, removals = self.grid_removals, "pointer_grid_changes");
-        updates.len()
+        let update_count = updates.len();
+        updates.clear();
+        self.updates_scratch = updates;
+        removed.clear();
+        if self.removed.is_empty() {
+            self.removed = removed;
+        }
+        structural.clear();
+        if self.changed.is_empty() {
+            self.changed = structural;
+        }
+        update_count
     }
 
     fn remove(&mut self, id: NodeId) -> Option<Entry> {

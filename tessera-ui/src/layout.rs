@@ -1090,8 +1090,7 @@ impl<'a> RenderInput<'a> {
         self.metadatas
             .get(&self.current_node_id)
             .expect("record metadata")
-            .draw_layout
-            .layers
+            .draw_layout_layers
             .as_slice()
     }
 
