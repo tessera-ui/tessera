@@ -311,8 +311,7 @@ impl PendingCalls {
             self.entries[idx as usize] = Some(entry);
             idx
         } else {
-            let idx =
-                u32::try_from(self.entries.len()).expect("pending calls capacity exhausted");
+            let idx = u32::try_from(self.entries.len()).expect("pending calls capacity exhausted");
             self.entries.push(Some(entry));
             idx
         };
@@ -420,9 +419,7 @@ impl<P: Prop> ComponentCall<P> {
             );
             let calls = &session.runtime_globals().component_calls.pending;
             let mut pending = calls.borrow_mut();
-            let PendingCalls {
-                entries, props, ..
-            } = &mut *pending;
+            let PendingCalls { entries, props, .. } = &mut *pending;
             let configuration = pending_configuration(entries, self.id);
             if !configuration.updates.is_empty()
                 && configuration
@@ -734,7 +731,11 @@ impl Drop for ScopeGuard {
             return;
         }
         let abandoned = with_current_session_state(|session| {
-            let mut calls = session.runtime_globals().component_calls.pending.borrow_mut();
+            let mut calls = session
+                .runtime_globals()
+                .component_calls
+                .pending
+                .borrow_mut();
             let scope = calls.scopes.pop().expect("balanced build fragments");
             let abandoned = if scope.cursor < calls.queue.len() {
                 let mut list = Vec::with_capacity(calls.queue.len() - scope.cursor);
@@ -772,7 +773,11 @@ pub fn with_pending_scope<R>(build: impl FnOnce() -> R) -> R {
     // Fast path for leaf scopes (zero pending child calls): pop scope in a
     // single TLS + RefCell borrow without touching `commit_pending` or Drop.
     let done = with_current_session_state(|session| {
-        let mut calls = session.runtime_globals().component_calls.pending.borrow_mut();
+        let mut calls = session
+            .runtime_globals()
+            .component_calls
+            .pending
+            .borrow_mut();
         let is_empty = calls
             .scopes
             .last()
@@ -811,7 +816,11 @@ fn begin_pending_scope() -> ScopeGuard {
                 false
             }
         };
-        let mut calls = session.runtime_globals().component_calls.pending.borrow_mut();
+        let mut calls = session
+            .runtime_globals()
+            .component_calls
+            .pending
+            .borrow_mut();
         let start = calls.queue.len();
         calls.scopes.push(PendingScope {
             start,

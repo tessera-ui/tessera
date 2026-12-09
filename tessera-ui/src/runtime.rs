@@ -1083,7 +1083,10 @@ pub(crate) fn with_replay_scope_in_session<R>(
         let previous_map = if context.context_map.ptr_eq(context_map) {
             None
         } else {
-            Some(std::mem::replace(&mut context.context_map, context_map.clone()))
+            Some(std::mem::replace(
+                &mut context.context_map,
+                context_map.clone(),
+            ))
         };
         ReplayScopeGuard {
             session,
@@ -1229,7 +1232,11 @@ fn track_state_read_dependency(slot: SlotHandle, generation: u64) {
             };
             crate::session::with_current_session_state(|session| {
                 let globals = session.runtime_globals();
-                globals.layout_dirty_tracker.borrow_mut().state_reads.record(key, reader);
+                globals
+                    .layout_dirty_tracker
+                    .borrow_mut()
+                    .state_reads
+                    .record(key, reader);
                 globals.has_layout_state_reads.set(true);
             });
         }
@@ -3168,7 +3175,10 @@ pub fn begin_component_node_ref<P: Prop>(
 trait ScopeProps {
     fn erased(&self) -> &dyn ErasedComponent;
     fn share(&mut self) -> Rc<dyn ErasedComponent>;
-    fn try_swap_into(&mut self, slot: &mut Rc<dyn ErasedComponent>) -> Option<Rc<dyn std::any::Any>>;
+    fn try_swap_into(
+        &mut self,
+        slot: &mut Rc<dyn ErasedComponent>,
+    ) -> Option<Rc<dyn std::any::Any>>;
     fn finish_swap(&mut self, shared: Rc<dyn std::any::Any>);
 }
 
@@ -3183,7 +3193,10 @@ impl<P: Prop> ScopeProps for Option<ComponentProps<P>> {
         shared
     }
 
-    fn try_swap_into(&mut self, slot: &mut Rc<dyn ErasedComponent>) -> Option<Rc<dyn std::any::Any>> {
+    fn try_swap_into(
+        &mut self,
+        slot: &mut Rc<dyn ErasedComponent>,
+    ) -> Option<Rc<dyn std::any::Any>> {
         let Some(ComponentProps::Owned(new_val)) = self.as_mut() else {
             return None;
         };

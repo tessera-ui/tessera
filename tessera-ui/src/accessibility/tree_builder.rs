@@ -209,9 +209,7 @@ impl AccessibilityIndex {
                 continue;
             };
             let key = AccessKitNodeId(component.get().instance_key);
-            let semantics = metadatas
-                .get(&id)
-                .and_then(|node| node.accessibility());
+            let semantics = metadatas.get(&id).and_then(|node| node.accessibility());
             if id != root && semantics.is_none() {
                 if self.components.remove(&id).is_some() {
                     self.remove(key, &mut child_changes);
@@ -259,9 +257,7 @@ impl AccessibilityIndex {
                 } else if !skip_composition_order {
                     path.push(sibling_index(ancestor, tree));
                 }
-                if let Some(semantics) =
-                    metadata.and_then(|metadata| metadata.accessibility())
-                {
+                if let Some(semantics) = metadata.and_then(|metadata| metadata.accessibility()) {
                     let (traverses, hint) = semantics.descendant_context();
                     tooltip = tooltip.or(hint);
                     if ancestor != id {
@@ -488,9 +484,7 @@ fn build_node(
     inherited_tooltip: Option<&str>,
 ) -> Option<(Node, bool)> {
     let metadata = metadatas.get(&node_id)?;
-    let accessibility_node = metadata
-        .accessibility()
-        .map(StoredSemantics::snapshot);
+    let accessibility_node = metadata.accessibility().map(StoredSemantics::snapshot);
     let tooltip_description = accessibility_node.as_ref().and_then(|node| {
         (node.focusable && node.description.is_none())
             .then(|| inherited_tooltip.map(str::to_owned))
@@ -1573,15 +1567,15 @@ mod tests {
             .get_mut(&slider)
             .expect("test fixture entry exists")
             .set_accessibility_action_handler(Some(Box::new(move |action| {
-            assert_eq!(action, Action::Increment);
-            observed.with_mut(|calls| *calls += 1);
-        })));
+                assert_eq!(action, Action::Increment);
+                observed.with_mut(|calls| *calls += 1);
+            })));
         metadatas
             .get_mut(&decoration)
             .expect("test fixture entry exists")
             .set_accessibility_action_handler(Some(Box::new(|_| {
-            panic!("an arena index must not receive another control's action")
-        })));
+                panic!("an arena index must not receive another control's action")
+            })));
         let mut focus_owner = FocusOwner::new();
         let request = || accesskit::ActionRequest {
             action: Action::Increment,
@@ -1772,9 +1766,9 @@ mod tests {
             .get_mut(&target)
             .expect("test fixture entry exists")
             .set_accessibility_action_handler(Some(Box::new(move |action| {
-            assert_eq!(action, Action::Click);
-            observed.with_mut(|calls| *calls += 1);
-        })));
+                assert_eq!(action, Action::Click);
+                observed.with_mut(|calls| *calls += 1);
+            })));
         let mut owner = FocusOwner::new();
         let request = || accesskit::ActionRequest {
             action: Action::Click,
@@ -1864,8 +1858,8 @@ mod tests {
             .get_mut(&target)
             .expect("semantic fixture")
             .set_accessibility_action_handler(Some(Box::new(|_| {
-            panic!("a focus action must not activate a control");
-        })));
+                panic!("a focus action must not activate a control");
+            })));
         let mut owner = FocusOwner::new();
         owner.sync_from_component_tree(root, &tree);
         owner.sync_layout_from_component_tree(&tree, &metadatas);

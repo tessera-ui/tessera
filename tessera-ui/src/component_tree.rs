@@ -452,7 +452,12 @@ impl LayoutContext<'_> {
     pub(crate) fn snapshot_ref(&self, instance_key: u64) -> Option<&LayoutSnapshotEntry> {
         // SAFETY: Layout snapshots are owned by the single-threaded compute
         // pass; caller must not mutate `self.snapshots` while holding this ref.
-        unsafe { (*self.snapshots).entries.get(&instance_key).map(Arc::as_ref) }
+        unsafe {
+            (*self.snapshots)
+                .entries
+                .get(&instance_key)
+                .map(Arc::as_ref)
+        }
     }
 
     #[inline]

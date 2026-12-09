@@ -1173,7 +1173,9 @@ fn measure_leaf_with_layout_modifiers_inner(
     modifiers: &[&dyn LayoutModifier],
     layout_ctx: &MeasureLayoutContext<'_, '_>,
     constraint: &Constraint,
-    base: &mut dyn FnMut(&Constraint) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+    base: &mut dyn FnMut(
+        &Constraint,
+    ) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
     layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
 ) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError> {
     if modifiers.is_empty() {
@@ -1181,10 +1183,12 @@ fn measure_leaf_with_layout_modifiers_inner(
     }
 
     struct LeafModifierChildRunner<'b> {
-        next: &'b mut dyn FnMut(
-            &Constraint,
-            &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
-        ) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+        next:
+            &'b mut dyn FnMut(
+                &Constraint,
+                &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+            )
+                -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
         layers: &'b mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
         tail_start: usize,
         last: Option<(ComputedData, Constraint, ComputedData)>,

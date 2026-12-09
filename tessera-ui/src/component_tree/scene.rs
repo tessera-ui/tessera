@@ -413,8 +413,8 @@ impl FrameScene {
                 && !prepared.clips_children
                 && prepared.cumulative_opacity == existing_draw.opacity
             {
-                let new_partial =
-                    prepared.cumulative_opacity == 1.0 && node_meta.fragment.supports_partial_redraw();
+                let new_partial = prepared.cumulative_opacity == 1.0
+                    && node_meta.fragment.supports_partial_redraw();
                 let window_bounds = existing_draw.geometry.window_bounds().outward();
                 let new_bounds = fragment_bounds_with_window_bounds(
                     &node_meta.fragment,
@@ -668,7 +668,9 @@ impl FrameScene {
         // If any branch currently holds a deferred `subtree_offset` and this
         // frame has non-translation changes, resync all offset subtrees so
         // their leaves have exact world coordinates again.
-        if scene.has_any_subtree_offset && translated_roots.is_empty() && !changes.touched.is_empty()
+        if scene.has_any_subtree_offset
+            && translated_roots.is_empty()
+            && !changes.touched.is_empty()
         {
             let mut offset_roots = SmallVec::<[NodeId; 4]>::new();
             for (id, branch) in scene.branches.iter() {
@@ -742,7 +744,8 @@ impl FrameScene {
                 let affects_pixels = (change_flags & CHANGE_AFFECTS_PIXELS) != 0;
 
                 if is_translated_only
-                    && let Some(&(_, delta)) = translated_roots.iter().find(|&&(tid, _)| tid == node_id)
+                    && let Some(&(_, delta)) =
+                        translated_roots.iter().find(|&&(tid, _)| tid == node_id)
                     && let Some(new_origin) = metadata
                         .get(&node_id)
                         .and_then(|m| m.prepared_layout)
@@ -790,9 +793,7 @@ impl FrameScene {
                 // Update own fields (draw, clip, culled, last_origin).
                 {
                     let branch = scene.branches.get_mut(node_id).expect("branch inserted");
-                    if affects_pixels
-                        && let Some(bounds) = branch.bounds
-                    {
+                    if affects_pixels && let Some(bounds) = branch.bounds {
                         damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
                     }
                     branch.parent = parent;
@@ -814,9 +815,7 @@ impl FrameScene {
                             let visible = geometry.local_size.width.0 > 0
                                 && geometry.local_size.height.0 > 0
                                 && !window_bounds.is_orthogonal(&viewport_rect);
-                            if !fragment_changed
-                                && let Some(existing_draw) = branch.draw.as_mut()
-                            {
+                            if !fragment_changed && let Some(existing_draw) = branch.draw.as_mut() {
                                 let bounds = if visible {
                                     fragment_bounds_with_window_bounds(
                                         &existing_draw.fragment,
@@ -829,7 +828,8 @@ impl FrameScene {
                                 };
                                 if existing_draw.opacity != prepared.cumulative_opacity {
                                     existing_draw.opacity = prepared.cumulative_opacity;
-                                    existing_draw.partial_redraw = prepared.cumulative_opacity == 1.0
+                                    existing_draw.partial_redraw = prepared.cumulative_opacity
+                                        == 1.0
                                         && existing_draw.fragment.supports_partial_redraw();
                                 }
                                 existing_draw.geometry = geometry;
@@ -860,24 +860,25 @@ impl FrameScene {
                         } else {
                             branch.draw = None;
                         }
-                        let clip = prepared
-                            .filter(|prepared| prepared.clips_children)
-                            .map(|prepared| {
-                                node_metadata
-                                    .and_then(|metadata| metadata.prepared_clip_region())
-                                    .copied()
-                                    .map_or_else(
-                                        || {
-                                            SceneClip::Rect(
-                                                prepared
-                                                    .child_clip_bounds
-                                                    .map(crate::FloatRect::outward)
-                                                    .unwrap_or(PxRect::ZERO),
-                                            )
-                                        },
-                                        SceneClip::Shape,
-                                    )
-                            });
+                        let clip =
+                            prepared
+                                .filter(|prepared| prepared.clips_children)
+                                .map(|prepared| {
+                                    node_metadata
+                                        .and_then(|metadata| metadata.prepared_clip_region())
+                                        .copied()
+                                        .map_or_else(
+                                            || {
+                                                SceneClip::Rect(
+                                                    prepared
+                                                        .child_clip_bounds
+                                                        .map(crate::FloatRect::outward)
+                                                        .unwrap_or(PxRect::ZERO),
+                                                )
+                                            },
+                                            SceneClip::Shape,
+                                        )
+                                });
                         if branch.clip.as_deref() != clip.as_ref() {
                             branch.clip = clip.map(Arc::new);
                         }
@@ -915,9 +916,7 @@ impl FrameScene {
                                 && branch.draw.as_ref().is_none_or(|d| d.visible);
                         }
                         any_changed = true;
-                        if affects_pixels
-                            && let Some(bounds) = branch.bounds
-                        {
+                        if affects_pixels && let Some(bounds) = branch.bounds {
                             damage =
                                 Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
                         }
@@ -928,20 +927,14 @@ impl FrameScene {
                 // Recompute aggregate bounds, partial_redraw, has_output, subtree_all_visible
                 // for container branches.
                 {
-                    let (
-                        new_bounds,
-                        new_partial_redraw,
-                        new_has_output,
-                        new_all_visible,
-                    ) = {
+                    let (new_bounds, new_partial_redraw, new_has_output, new_all_visible) = {
                         let branch = scene.branches.get(node_id).expect("branch present");
                         if branch.culled {
                             (None, true, false, false)
                         } else {
                             let visible_draw = branch.draw.as_ref().filter(|d| d.visible);
                             let mut bounds = visible_draw.and_then(|d| d.bounds);
-                            let mut partial_redraw =
-                                visible_draw.is_none_or(|d| d.partial_redraw);
+                            let mut partial_redraw = visible_draw.is_none_or(|d| d.partial_redraw);
                             let mut has_output = visible_draw.is_some();
                             let mut all_visible = branch.clip.is_none()
                                 && branch.draw.as_ref().is_none_or(|d| d.visible);
@@ -974,9 +967,7 @@ impl FrameScene {
                     branch.has_output = new_has_output;
                     branch.subtree_all_visible = new_all_visible;
                     any_changed = true;
-                    if affects_pixels
-                        && let Some(bounds) = branch.bounds
-                    {
+                    if affects_pixels && let Some(bounds) = branch.bounds {
                         damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
                     }
                 }

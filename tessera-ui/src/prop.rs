@@ -2,14 +2,12 @@
 
 use std::{any::Any, marker::PhantomData, ptr, rc::Rc};
 
-use crate::{
-    runtime::{
-        FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
-        invoke_render_slot_with_handle, remember_callback_handle, remember_callback_with_handle,
-        remember_captured_render_slot_handle, remember_captured_render_slot_with_handle,
-        remember_render_slot_handle, remember_render_slot_with_handle,
-        track_render_slot_read_dependency,
-    },
+use crate::runtime::{
+    FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
+    invoke_render_slot_with_handle, remember_callback_handle, remember_callback_with_handle,
+    remember_captured_render_slot_handle, remember_captured_render_slot_with_handle,
+    remember_render_slot_handle, remember_render_slot_with_handle,
+    track_render_slot_read_dependency,
 };
 
 /// Stable, comparable callback handle for `Fn()`.
