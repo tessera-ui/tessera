@@ -1456,7 +1456,6 @@ impl ComponentTree {
                     metadata.placement_order = previous.placement_order;
                     metadata.base_abs_position = previous.base_abs_position;
                     metadata.input_transforms = previous.input_transforms;
-                    metadata.event_clip_bounds = previous.event_clip_bounds;
                     metadata.abs_position = previous.abs_position;
                     metadata.prepared_layout = previous.prepared_layout;
                     metadata.clip_regions = previous.clip_regions;
@@ -2160,7 +2159,7 @@ impl ComponentTree {
                 },
                 precise,
                 visible: precise
-                    .intersection(metadata.event_clip_bounds.unwrap_or(precise))
+                    .intersection(metadata.event_clip_bounds().unwrap_or(precise))
                     .and_then(|bounds| {
                         bounds.intersection(crate::FloatRect::from_position_size(
                             PxPosition::ZERO,
@@ -3715,7 +3714,7 @@ fn resolve_node_input_context(
             crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
         }),
         input_transforms: metadata.input_transforms.as_deref().cloned(),
-        event_clip_bounds: metadata.event_clip_bounds,
+        event_clip_bounds: metadata.event_clip_bounds(),
         base_abs_pos,
         abs_pos,
         event_clip_rect,
@@ -3800,7 +3799,7 @@ fn bounds_hit_path(
         return None;
     }
     if metadata
-        .event_clip_bounds
+        .event_clip_bounds()
         .is_some_and(|bounds| !bounds.contains(position))
     {
         return None;
@@ -4658,7 +4657,7 @@ fn dispatch_focus_reveal_request(
             let viewport_bounds = component_node_bounds_precise(metadatas, node_id)
                 .and_then(|bounds| {
                     metadata
-                        .event_clip_bounds
+                        .event_clip_bounds()
                         .map_or(Some(bounds), |clip| clip.intersection(bounds))
                 })
                 .unwrap_or_else(|| viewport_rect.into());
@@ -5125,7 +5124,6 @@ struct PreparedLayoutMetadata {
     local_position: PxPosition,
     local_to_window: crate::LocalToWindow,
     child_local_to_window: crate::LocalToWindow,
-    child_clip_bounds: Option<crate::FloatRect>,
     size: PxSize,
     clips_children: bool,
     cumulative_opacity: f32,
@@ -5135,7 +5133,6 @@ struct PreparedLayoutMetadata {
 impl PreparedLayoutMetadata {
     fn child_geometry_eq(&self, other: &Self) -> bool {
         self.child_local_to_window == other.child_local_to_window
-            && self.child_clip_bounds == other.child_clip_bounds
             && self.cumulative_opacity == other.cumulative_opacity
             && self.has_shape_clipping == other.has_shape_clipping
     }
@@ -5308,12 +5305,16 @@ fn prepare_layout_metadata_for_node(
     parent: InheritedGeometry,
     is_root: bool,
     reuse_local_placement: bool,
-) -> (Option<PreparedLayoutMetadata>, bool) {
+) -> (
+    Option<PreparedLayoutMetadata>,
+    Option<crate::FloatRect>,
+    bool,
+) {
     if reuse_local_placement
         && parent.transform.scale() == 1.0
         && node.children_scale == 1.0
         && !metadata.clips_children
-        && metadata.clip_regions.is_none()
+        && !metadata.has_clip_regions()
         && metadata.input_transforms.is_none()
         && metadata.opacity == 1.0
         && let Some(rel_pos) = metadata.rel_position
@@ -5326,12 +5327,12 @@ fn prepare_layout_metadata_for_node(
         metadata.has_shape_clipping = parent.has_shape_clipping;
         metadata.base_abs_position = Some(base_self_position);
         metadata.abs_position = Some(self_position);
-        metadata.event_clip_bounds = parent.clip_bounds;
+        metadata.set_event_clip_bounds(parent.clip_bounds);
+        metadata.set_child_clip_bounds(parent.clip_bounds);
         let prepared = PreparedLayoutMetadata {
             local_position,
             local_to_window,
             child_local_to_window: local_to_window,
-            child_clip_bounds: parent.clip_bounds,
             size: previous.size,
             clips_children: false,
             cumulative_opacity: parent.opacity,
@@ -5339,7 +5340,7 @@ fn prepare_layout_metadata_for_node(
         };
         metadata.prepared_layout = Some(prepared);
         metadata.geometry_initialized = true;
-        return (Some(prepared), false);
+        return (Some(prepared), parent.clip_bounds, false);
     }
     metadata.has_shape_clipping = parent.has_shape_clipping || metadata.clip_region().is_some();
     let rel_pos = match metadata.rel_position {
@@ -5348,11 +5349,12 @@ fn prepare_layout_metadata_for_node(
         _ => {
             metadata.base_abs_position = None;
             metadata.abs_position = None;
-            metadata.event_clip_bounds = None;
+            metadata.set_event_clip_bounds(None);
+            metadata.set_child_clip_bounds(None);
             metadata.prepared_layout = None;
             metadata.set_prepared_clip_region(None);
             metadata.geometry_initialized = true;
-            return (None, false);
+            return (None, None, false);
         }
     };
     let base_self_position = parent.transform.map_point(rel_pos);
@@ -5411,7 +5413,7 @@ fn prepare_layout_metadata_for_node(
     let cumulative_opacity = parent.opacity * metadata.opacity;
     metadata.base_abs_position = Some(base_self_position);
     metadata.abs_position = Some(self_position);
-    metadata.event_clip_bounds = parent.clip_bounds;
+    metadata.set_event_clip_bounds(parent.clip_bounds);
 
     let size = metadata
         .computed_data
@@ -5464,16 +5466,16 @@ fn prepare_layout_metadata_for_node(
         local_position,
         local_to_window,
         child_local_to_window,
-        child_clip_bounds,
         size,
         clips_children,
         cumulative_opacity,
         has_shape_clipping: metadata.has_shape_clipping,
     };
     metadata.prepared_layout = Some(prepared);
+    metadata.set_child_clip_bounds(child_clip_bounds);
     metadata.set_prepared_clip_region(clip_region);
     metadata.geometry_initialized = true;
-    (Some(prepared), shape_changed)
+    (Some(prepared), child_clip_bounds, shape_changed)
 }
 
 fn popup_position(
@@ -5495,7 +5497,7 @@ fn popup_position(
     let bounds = crate::FloatRect::from_position_size(PxPosition::ZERO, window_size);
     let anchor_bounds = anchor.window_bounds();
     let visible_anchor = anchor_metadata
-        .event_clip_bounds
+        .event_clip_bounds()
         .map_or(Some(anchor_bounds), |clip| clip.intersection(anchor_bounds))
         .and_then(|visible| visible.intersection(bounds));
     Some(config.position.position(&crate::popup::PopupPositionInput {
@@ -5641,7 +5643,7 @@ fn populate_layers(
                     && metadata.opacity == 1.0
                     && !metadata.observes_size
                     && !metadata.paint_dirty
-                    && metadata.clip_regions.is_none()
+                    && !metadata.has_clip_regions()
                     && metadata.input_transforms.is_none()
                     && let Some(rel_pos) = metadata.rel_position
                     && let Some(previous) = metadata.prepared_layout.as_mut()
@@ -5655,9 +5657,9 @@ fn populate_layers(
                     metadata.abs_position = Some(self_position);
                     previous.local_to_window = local_to_window;
                     previous.child_local_to_window = local_to_window;
-                    debug_assert_eq!(previous.child_clip_bounds, ctx.parent_clip);
                     debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
                     debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
+                    debug_assert_eq!(metadata.child_clip_bounds(), ctx.parent_clip);
                     let publishes = !metadata.fragment.ops().is_empty()
                         || metadata.observes_geometry
                         || metadata.accessibility_data.is_some();
@@ -5721,7 +5723,7 @@ fn populate_layers(
                             .prepared_layout
                             .map_or(parent, |prepared| InheritedGeometry {
                                 transform: prepared.child_local_to_window,
-                                clip_bounds: prepared.child_clip_bounds,
+                                clip_bounds: metadata.child_clip_bounds(),
                                 opacity: prepared.cumulative_opacity,
                                 has_shape_clipping: prepared.has_shape_clipping,
                             });
@@ -5733,10 +5735,12 @@ fn populate_layers(
             }
             let (
                 previous,
+                previous_child_clip_bounds,
                 was_hidden,
                 initialized,
                 paint_dirty,
                 prepared,
+                child_clip_bounds,
                 publishes_geometry,
                 size_changed,
                 own_shape_changed,
@@ -5746,16 +5750,18 @@ fn populate_layers(
                     return;
                 }
                 let previous = metadata.prepared_layout;
+                let previous_child_clip_bounds = metadata.child_clip_bounds();
                 let was_placed = metadata.abs_position.is_some();
                 let was_hidden = metadata.prepared_layout.is_none();
                 let paint_dirty = metadata.paint_dirty;
-                let (prepared, own_shape_changed) = prepare_layout_metadata_for_node(
-                    node,
-                    metadata,
-                    parent,
-                    node_id == self.root,
-                    initialized && !self_dirty,
-                );
+                let (prepared, child_clip_bounds, own_shape_changed) =
+                    prepare_layout_metadata_for_node(
+                        node,
+                        metadata,
+                        parent,
+                        node_id == self.root,
+                        initialized && !self_dirty,
+                    );
                 let publishes_geometry = metadata.observes_geometry
                     || metadata.accessibility().is_some()
                     || metadata.clips_children
@@ -5767,16 +5773,20 @@ fn populate_layers(
                             != prepared.map(|layout| layout.size));
                 (
                     previous,
+                    previous_child_clip_bounds,
                     was_hidden,
                     initialized,
                     paint_dirty,
                     prepared,
+                    child_clip_bounds,
                     publishes_geometry,
                     size_changed,
                     own_shape_changed,
                 )
             } else {
-                (None, true, false, false, None, false, false, false)
+                (
+                    None, None, true, false, false, None, None, false, false, false,
+                )
             };
             self.updates += 1;
             if size_changed {
@@ -5794,6 +5804,7 @@ fn populate_layers(
             let changed = inherited_changed
                 || !initialized
                 || prepared != previous
+                || child_clip_bounds != previous_child_clip_bounds
                 || order_changed
                 || own_shape_changed;
             if changed && publishes_geometry {
@@ -5814,7 +5825,7 @@ fn populate_layers(
                         let size_hidden = metadata.observes_size && metadata.abs_position.is_some();
                         metadata.base_abs_position = None;
                         metadata.abs_position = None;
-                        metadata.event_clip_bounds = None;
+                        metadata.set_event_clip_bounds(None);
                         size_hidden
                     } else {
                         false
@@ -5828,7 +5839,7 @@ fn populate_layers(
             }
             let child_geometry = prepared.map_or(parent, |prepared| InheritedGeometry {
                 transform: prepared.child_local_to_window,
-                clip_bounds: prepared.child_clip_bounds,
+                clip_bounds: child_clip_bounds,
                 opacity: prepared.cumulative_opacity,
                 has_shape_clipping: prepared.has_shape_clipping,
             });
@@ -5838,6 +5849,7 @@ fn populate_layers(
             let children_changed = !initialized
                 || order_changed
                 || shape_clip_changed
+                || child_clip_bounds != previous_child_clip_bounds
                 || match (previous, prepared) {
                     (Some(previous), Some(prepared)) => !previous.child_geometry_eq(&prepared),
                     (None, None) => false,
@@ -5857,7 +5869,7 @@ fn populate_layers(
                     && !curr.clips_children
                     && prev.cumulative_opacity == curr.cumulative_opacity
                     && prev.has_shape_clipping == curr.has_shape_clipping
-                    && prev.child_clip_bounds == curr.child_clip_bounds
+                    && previous_child_clip_bounds == child_clip_bounds
                     && prev.local_to_window.scale() == 1.0
                     && curr.local_to_window.scale() == 1.0
                     && prev.child_local_to_window.scale() == 1.0
@@ -5868,7 +5880,7 @@ fn populate_layers(
                     if delta != PxPosition::ZERO {
                         let parent_tx = curr.child_local_to_window.translation();
                         let ctx = PureTranslationCtx {
-                            parent_clip: curr.child_clip_bounds,
+                            parent_clip: child_clip_bounds,
                             parent_opacity: curr.cumulative_opacity,
                             parent_shape_clip: curr.has_shape_clipping,
                         };
@@ -7219,7 +7231,7 @@ mod tests {
         tree.metadatas
             .get_mut(&target)
             .expect("test fixture entry exists")
-            .event_clip_bounds = Some(crate::FloatRect::ZERO);
+            .set_event_clip_bounds(Some(crate::FloatRect::ZERO));
         tree.metadatas.geometry_changed.insert(target);
         log.lock().expect("test lock is not poisoned").clear();
         let mut release = [PointerChange::new(

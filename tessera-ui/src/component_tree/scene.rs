@@ -1371,25 +1371,26 @@ impl FrameScene {
                             scene.draws.remove(node_id);
                             branch.set_has_draw(false);
                         }
-                        let clip =
-                            prepared
-                                .filter(|prepared| prepared.clips_children)
-                                .map(|prepared| {
-                                    node_metadata
-                                        .and_then(|metadata| metadata.prepared_clip_region())
-                                        .copied()
-                                        .map_or_else(
-                                            || {
-                                                SceneClip::Rect(
-                                                    prepared
-                                                        .child_clip_bounds
-                                                        .map(crate::FloatRect::outward)
-                                                        .unwrap_or(PxRect::ZERO),
-                                                )
-                                            },
-                                            SceneClip::Shape,
-                                        )
-                                });
+                        let clip = prepared
+                            .filter(|prepared| prepared.clips_children)
+                            .map(|_| {
+                                node_metadata
+                                    .and_then(|metadata| metadata.prepared_clip_region())
+                                    .copied()
+                                    .map_or_else(
+                                        || {
+                                            SceneClip::Rect(
+                                                node_metadata
+                                                    .and_then(|metadata| {
+                                                        metadata.child_clip_bounds()
+                                                    })
+                                                    .map(crate::FloatRect::outward)
+                                                    .unwrap_or(PxRect::ZERO),
+                                            )
+                                        },
+                                        SceneClip::Shape,
+                                    )
+                            });
                         if branch.clip.as_deref() != clip.as_ref() {
                             branch.clip = clip.map(Arc::new);
                         }
@@ -1851,8 +1852,8 @@ fn fully_clipped(
 ) -> bool {
     (role == NodeRole::Layout && metadata.is_none_or(|node| node.abs_position.is_none()))
         || metadata
-            .and_then(|node| node.prepared_layout)
-            .and_then(|prepared| prepared.child_clip_bounds)
+            .filter(|node| node.prepared_layout.is_some())
+            .and_then(|node| node.child_clip_bounds())
             .is_some_and(|bounds| {
                 bounds.width <= 0.0
                     || bounds.height <= 0.0

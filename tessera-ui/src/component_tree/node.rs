@@ -258,7 +258,6 @@ pub(crate) struct ComponentNodeMetaData {
     pub rel_position: Option<PxPosition>,
     pub base_abs_position: Option<PxPosition>,
     pub(super) input_transforms: Option<Box<InputTransforms>>,
-    pub event_clip_bounds: Option<crate::FloatRect>,
     pub abs_position: Option<PxPosition>,
     pub(crate) fragment: RenderFragment,
     pub clips_children: bool,
@@ -276,6 +275,18 @@ pub(crate) struct NodeAccessibility {
 pub(super) struct ClipRegions {
     local: Option<ClipRegion>,
     prepared: Option<ClipRegion>,
+    event_clip_bounds: Option<crate::FloatRect>,
+    child_clip_bounds: Option<crate::FloatRect>,
+}
+
+impl ClipRegions {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.local.is_none()
+            && self.prepared.is_none()
+            && self.event_clip_bounds.is_none()
+            && self.child_clip_bounds.is_none()
+    }
 }
 
 impl ComponentNodeMetaData {
@@ -298,7 +309,6 @@ impl ComponentNodeMetaData {
             rel_position: None,
             base_abs_position: None,
             input_transforms: None,
-            event_clip_bounds: None,
             abs_position: None,
             fragment: RenderFragment::default(),
             clips_children: false,
@@ -422,8 +432,46 @@ impl ComponentNodeMetaData {
         &mut self.fragment
     }
 
+    #[inline]
+    pub(crate) fn event_clip_bounds(&self) -> Option<crate::FloatRect> {
+        self.clip_regions.as_ref()?.event_clip_bounds
+    }
+
+    #[inline]
+    pub(crate) fn set_event_clip_bounds(&mut self, bounds: Option<crate::FloatRect>) {
+        if let Some(bounds) = bounds {
+            self.clip_regions
+                .get_or_insert_with(Box::default)
+                .event_clip_bounds = Some(bounds);
+        } else if let Some(regions) = &mut self.clip_regions {
+            regions.event_clip_bounds = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn child_clip_bounds(&self) -> Option<crate::FloatRect> {
+        self.clip_regions.as_ref()?.child_clip_bounds
+    }
+
+    #[inline]
+    pub(crate) fn set_child_clip_bounds(&mut self, bounds: Option<crate::FloatRect>) {
+        if let Some(bounds) = bounds {
+            self.clip_regions
+                .get_or_insert_with(Box::default)
+                .child_clip_bounds = Some(bounds);
+        } else if let Some(regions) = &mut self.clip_regions {
+            regions.child_clip_bounds = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
+        }
+    }
+
     pub(crate) fn event_clip_rect(&self) -> Option<PxRect> {
-        self.event_clip_bounds.map(crate::FloatRect::outward)
+        self.event_clip_bounds().map(crate::FloatRect::outward)
     }
 
     pub(super) fn set_input_transforms(
@@ -446,6 +494,13 @@ impl ComponentNodeMetaData {
         }
     }
 
+    #[inline]
+    pub(super) fn has_clip_regions(&self) -> bool {
+        self.clip_regions
+            .as_deref()
+            .is_some_and(|regions| regions.local.is_some() || regions.prepared.is_some())
+    }
+
     pub(crate) fn clip_region(&self) -> Option<&ClipRegion> {
         self.clip_regions.as_ref()?.local.as_ref()
     }
@@ -455,6 +510,9 @@ impl ComponentNodeMetaData {
             self.clip_regions.get_or_insert_with(Box::default).local = region;
         } else if let Some(regions) = &mut self.clip_regions {
             regions.local = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
         }
     }
 
@@ -467,7 +525,7 @@ impl ComponentNodeMetaData {
             if regions.prepared != region {
                 regions.prepared = region;
             }
-            if regions.local.is_none() && region.is_none() {
+            if regions.is_empty() {
                 self.clip_regions = None;
             }
         }

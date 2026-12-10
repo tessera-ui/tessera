@@ -768,7 +768,7 @@ fn clipped_shape_bounds(
             y1: bounds.y1.min(clip.y1).max(y0),
         }
     };
-    if let Some(clip) = metadata.event_clip_bounds {
+    if let Some(clip) = metadata.event_clip_bounds() {
         bounds = intersect(
             bounds,
             Rect {
