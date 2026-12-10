@@ -243,8 +243,7 @@ impl ComponentTree {
                     (node.instance_key, traverses, tooltip.map(str::to_owned))
                 }),
             focus: node
-                .interaction
-                .as_deref()
+                .interaction_opt()
                 .and_then(|interaction| interaction.focus_registration)
                 .map(|focus| (focus.id, focus.kind)),
             coordinate_space: (node.layout_coordinate_space && node.role == NodeRole::Layout)

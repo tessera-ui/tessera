@@ -1082,11 +1082,17 @@ where
             .as_policy()
             .isolate_measurement_state()
             .then(|| policy.as_policy().clone_box());
+        let extras = layout_node.map(|layout_node| {
+            Box::new(node::NodeExtras {
+                layout_node: Some(layout_node),
+                ..Default::default()
+            })
+        });
         ComponentNode {
             instance_logic_id: self.instance_logic_id,
             instance_key: self.instance_key,
             layout_policy_input: policy,
-            layout_node,
+            extras,
             ..ComponentNode::new(self.fn_name, self.role)
         }
     }
@@ -1094,7 +1100,7 @@ where
 
 fn has_frame_consumers(node: &ComponentNode) -> bool {
     node.role == NodeRole::Layout
-        || node.interaction.is_some()
+        || node.has_interaction()
         || !node.modifier.is_empty()
         || node.layout_coordinate_space
         || node.children_scale != 1.0
@@ -1591,18 +1597,30 @@ impl ComponentTree {
         let had_consumers = has_frame_consumers(self.tree[id].get());
         let old = self.tree[id].get_mut();
         // Attachment repopulates the remaining node-local state.
-        let interaction = old.interaction.take();
+        let (interaction, previous_draw, popup_sequence) =
+            if let Some(extras) = old.extras.as_deref_mut() {
+                (
+                    extras.interaction.take(),
+                    std::mem::take(&mut extras.draw_node),
+                    extras.popup.take().map(|popup| popup.sequence),
+                )
+            } else {
+                (None, crate::layout::DrawModifierHandle::default(), None)
+            };
         old.layout_coordinate_space = false;
-        let previous_draw = std::mem::take(&mut old.draw_node);
-        let popup_sequence = old.popup.take().map(|popup| popup.sequence);
         let previous_policy = if !old.layout_policy_input.matches(input.policy) {
             let prev = old.layout_policy_input.clone();
             old.layout_policy_input.update_if_changed(input.policy);
-            old.layout_node = old
+            let layout_node = old
                 .layout_policy_input
                 .as_policy()
                 .isolate_measurement_state()
                 .then(|| old.layout_policy_input.as_policy().clone_box());
+            if let Some(layout_node) = layout_node {
+                old.extras_mut().layout_node = Some(layout_node);
+            } else if let Some(extras) = old.extras.as_deref_mut() {
+                extras.layout_node = None;
+            }
             Some(prev)
         } else {
             None
@@ -1651,9 +1669,16 @@ impl ComponentTree {
         self.mark_replay_round_mutated();
         let input_changed = changes.input_geometry;
         let (role, draw_changed, children_scale, fn_name, had_consumers) = {
-            let node = self.tree[id].get();
+            let node = self.tree[id].get_mut();
+            if node
+                .extras
+                .as_deref()
+                .is_some_and(node::NodeExtras::is_empty)
+            {
+                node.extras = None;
+            }
             let draw_node_changed =
-                !previous.draw_reused && (previous.draw.has_node() || node.draw_node.has_node());
+                !previous.draw_reused && (previous.draw.has_node() || node.has_draw_node());
             (
                 node.role,
                 changes.draw
@@ -1799,7 +1824,7 @@ impl ComponentTree {
         let mut subtree_len = 1_usize;
         let first_child = node_id.first_child(&self.tree);
         let mut next_child = first_child;
-        let mut index = NonZero::<usize>::MIN;
+        let mut index = NonZero::<u32>::MIN;
         while let Some(child_id) = next_child {
             next_child = child_id.next_sibling(&self.tree);
             if self.tree[child_id]
@@ -1817,7 +1842,7 @@ impl ComponentTree {
             {
                 subtree_len = subtree_len.saturating_add(child.subtree_len);
             }
-            if child.popup.is_some() {
+            if child.has_popup() {
                 continue;
             } else if child.role == NodeRole::Layout {
                 children.push(child_id);
@@ -1933,7 +1958,7 @@ impl ComponentTree {
                         invalidation.children.clear();
                     }
                 }
-                if !visited.insert(id) || node.get().popup.is_some() {
+                if !visited.insert(id) || node.get().has_popup() {
                     break;
                 }
                 child = Some(key);
@@ -3474,12 +3499,11 @@ impl ComponentTree {
             placed(id)
                 && self.tree[*id]
                     .get()
-                    .popup
-                    .as_ref()
+                    .popup()
                     .is_some_and(|popup| popup.modal)
         });
         for &id in &self.popup_layers.ordered {
-            let popup = self.tree[id].get().popup.as_ref().expect("popup root");
+            let popup = self.tree[id].get().popup().expect("popup root");
             let callback = popup
                 .dismisses_on_back()
                 .then_some(popup.on_dismiss_request)
@@ -3507,7 +3531,7 @@ impl ComponentTree {
         dismisses: fn(&crate::popup::PopupConfig) -> bool,
     ) -> impl DoubleEndedIterator<Item = (NodeId, crate::Callback)> + '_ {
         self.popup_layers.ordered.iter().filter_map(move |&id| {
-            let config = self.tree.get(id)?.get().popup.as_ref()?;
+            let config = self.tree.get(id)?.get().popup()?;
             self.metadatas.get(&id)?.abs_position?;
             if !dismisses(config) || blocked_by_modal(&self.tree, self.popup_layers.modal, id) {
                 return None;
@@ -4720,11 +4744,11 @@ fn expand_escalated_boundaries(
         let mut layout_child = boundary_id;
         let mut current = tree
             .get(boundary_id)
-            .and_then(|node| node.parent().filter(|_| node.get().popup.is_none()));
+            .and_then(|node| node.parent().filter(|_| !node.get().has_popup()));
         while let Some(node_id) = current {
             let Some(node) = tree.get(node_id) else { break };
             let data = node.get();
-            current = node.parent().filter(|_| data.popup.is_none());
+            current = node.parent().filter(|_| !data.has_popup());
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
@@ -4765,7 +4789,7 @@ fn collect_dirty_layout_paths(
         while let Some(node_id) = current {
             let Some(node) = tree.get(node_id) else { break };
             let data = node.get();
-            current = node.parent().filter(|_| data.popup.is_none());
+            current = node.parent().filter(|_| !data.has_popup());
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
@@ -4894,7 +4918,7 @@ fn record_layout_commands(
         }
         let node_ref = node.get();
         let has_modifier_draw = node_ref.modifier.has_draw();
-        let node_draw = node_ref.draw_node.as_optional_ref();
+        let node_draw = node_ref.draw_node().and_then(|draw| draw.as_optional_ref());
         if !has_modifier_draw && node_draw.is_none() {
             let (had_ops, visual_changed) = if let Some(metadata) = metadatas.get_mut(&node_id) {
                 let had_ops = !metadata.fragment.ops().is_empty();
@@ -5157,8 +5181,7 @@ fn popup_anchor(tree: &ComponentNodeTree, node_id: NodeId) -> Option<NodeId> {
 }
 
 pub(crate) fn is_popup(tree: &ComponentNodeTree, node_id: NodeId) -> bool {
-    tree.get(node_id)
-        .is_some_and(|node| node.get().popup.is_some())
+    tree.get(node_id).is_some_and(|node| node.get().has_popup())
 }
 
 /// Ancestors of `node_id` up to and including the root of its layer, from
@@ -5198,7 +5221,7 @@ pub(crate) fn layer_order_prefix(
 ) -> SmallVec<[usize; 4]> {
     let mut prefix = SmallVec::new();
     for popup in popup_chain(tree, node_id) {
-        let config = tree[popup].get().popup.as_ref().expect("popup root");
+        let config = tree[popup].get().popup().expect("popup root");
         prefix.extend([
             1,
             usize::from(config.modal),
@@ -5242,7 +5265,7 @@ fn layout_rect_in_space(
         if node.role != NodeRole::Layout {
             continue;
         }
-        if node.popup.is_some() && !node.layout_coordinate_space {
+        if node.has_popup() && !node.layout_coordinate_space {
             // Popup layers are placed in window coordinates rather than
             // relative to their parent, so map across them through the window.
             let space = ancestors.find(|&id| {
@@ -5459,7 +5482,7 @@ fn popup_position(
     popup: NodeId,
     window_size: PxSize,
 ) -> Option<PxPosition> {
-    let config = tree.get(popup)?.get().popup.as_ref()?;
+    let config = tree.get(popup)?.get().popup()?;
     let anchor = popup_anchor(tree, popup)?;
     let anchor_metadata = metadatas.get(&anchor)?;
     anchor_metadata.abs_position?;
@@ -5587,7 +5610,7 @@ fn populate_layers(
                 };
                 cur = child_ref.previous_sibling();
                 let child = child_ref.get();
-                if child.popup.is_some() {
+                if child.has_popup() {
                     continue;
                 }
                 if child.role == NodeRole::Layout {

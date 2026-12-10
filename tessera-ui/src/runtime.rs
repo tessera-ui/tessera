@@ -3129,19 +3129,18 @@ impl Drop for ComponentNodeScope {
                     return;
                 };
                 let node = tree.get_mut(id).expect("emitted component node");
+                let empty_draw = crate::layout::DrawModifierHandle::default();
+                let draw_node = node.draw_node().unwrap_or(&empty_draw);
                 if node.attached_modifiers.is_some()
                     || crate::modifier::AttachedModifierChain::needs_tracking(
                         &node.modifier,
-                        &node.draw_node,
+                        draw_node,
                     )
                 {
+                    let draw_node = draw_node.clone();
                     node.attached_modifiers
                         .get_or_insert_with(Box::default)
-                        .update(
-                            node.instance_logic_id,
-                            node.modifier.clone(),
-                            node.draw_node.clone(),
-                        );
+                        .update(node.instance_logic_id, node.modifier.clone(), draw_node);
                 }
                 let is_layout = node.role == NodeRole::Layout;
                 if let Some(previous) = previous.as_ref() {

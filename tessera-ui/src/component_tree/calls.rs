@@ -746,7 +746,7 @@ impl ComponentTree {
                 marked = true;
                 for descendant in root.descendants(tree) {
                     let node = tree[descendant].get();
-                    if node.role == super::NodeRole::Layout && node.draw_node.has_node() {
+                    if node.role == super::NodeRole::Layout && node.has_draw_node() {
                         metadatas.mark_paint_dirty(descendant);
                     }
                 }
@@ -804,7 +804,7 @@ impl ComponentTree {
                 None
             }
         });
-        self.tree[emitted.id].get_mut().draw_node =
+        self.tree[emitted.id].get_mut().extras_mut().draw_node =
             previous.unwrap_or_else(|| crate::layout::DrawModifierHandle::new(draw));
     }
 
@@ -829,7 +829,7 @@ impl ComponentTree {
                 self.popup_sequence += 1;
                 self.popup_sequence
             });
-        self.tree[id].get_mut().popup = Some(Box::new(crate::popup::PopupConfig {
+        self.tree[id].get_mut().extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
             position,
             modal: false,
             dismiss_on_outside_press: true,
@@ -855,8 +855,9 @@ impl ComponentTree {
         update(
             self.tree[id]
                 .get_mut()
-                .popup
-                .as_mut()
+                .extras
+                .as_deref_mut()
+                .and_then(|extras| extras.popup.as_deref_mut())
                 .expect("the emitted node is a popup"),
         );
     }

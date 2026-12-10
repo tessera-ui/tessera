@@ -2025,7 +2025,7 @@ mod tests {
         let mut tree = ComponentTree::new();
         let popup_node = |name, sequence| {
             let mut node = ComponentNode::new(name, NodeRole::Layout);
-            node.popup = Some(Box::new(crate::popup::PopupConfig {
+            node.extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
                 position: Box::new(crate::popup::WindowOrigin),
                 modal: false,
                 dismiss_on_outside_press: true,

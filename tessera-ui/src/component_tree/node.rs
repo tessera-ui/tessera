@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroUsize,
+    num::NonZeroU32,
     ops::{Add, AddAssign, Deref},
     sync::Arc,
 };
@@ -42,26 +42,41 @@ pub(crate) enum NodeRole {
     Layout,
 }
 
+#[derive(Default)]
+pub(crate) struct NodeExtras {
+    pub(crate) interaction: Option<Box<NodeInteraction>>,
+    pub(crate) layout_node: Option<Box<dyn crate::layout::LayoutPolicyDyn>>,
+    pub(crate) draw_node: crate::layout::DrawModifierHandle,
+    /// Present when this node roots a popup layer.
+    pub(crate) popup: Option<Box<crate::popup::PopupConfig>>,
+}
+
+impl NodeExtras {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.interaction.is_none()
+            && self.layout_node.is_none()
+            && !self.draw_node.has_node()
+            && self.popup.is_none()
+    }
+}
+
 pub(crate) struct ComponentNode {
     pub(crate) fn_name: &'static str,
     pub(crate) role: NodeRole,
     pub(super) layout_children: Option<LayoutChildren>,
     pub(super) layout_children_dirty: bool,
-    pub(crate) sibling_index: Option<NonZeroUsize>,
+    pub(crate) sibling_index: Option<NonZeroU32>,
     #[cfg(feature = "profiling")]
     pub(crate) subtree_len: usize,
     pub(crate) children_scale: f32,
     pub(crate) instance_logic_id: u64,
     pub(crate) instance_key: u64,
-    pub(crate) interaction: Option<Box<NodeInteraction>>,
     pub(crate) layout_coordinate_space: bool,
     pub(crate) modifier: Modifier,
     pub(crate) attached_modifiers: Option<Box<crate::modifier::AttachedModifierChain>>,
-    pub(crate) layout_node: Option<Box<dyn crate::layout::LayoutPolicyDyn>>,
     pub(crate) layout_policy_input: LayoutPolicyHandle,
-    pub(crate) draw_node: crate::layout::DrawModifierHandle,
-    /// Present when this node roots a popup layer.
-    pub(crate) popup: Option<Box<crate::popup::PopupConfig>>,
+    pub(crate) extras: Option<Box<NodeExtras>>,
 }
 
 impl ComponentNode {
@@ -77,34 +92,82 @@ impl ComponentNode {
             children_scale: 1.0,
             instance_logic_id: 0,
             instance_key: 0,
-            interaction: None,
             layout_coordinate_space: false,
             modifier: Modifier::default(),
             attached_modifiers: None,
-            layout_node: None,
             layout_policy_input: LayoutPolicyHandle::default(),
-            draw_node: crate::layout::DrawModifierHandle::default(),
-            popup: None,
+            extras: None,
         }
     }
 
+    #[inline]
+    pub(crate) fn extras_mut(&mut self) -> &mut NodeExtras {
+        self.extras.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub(crate) fn has_interaction(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|extras| extras.interaction.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn interaction_opt(&self) -> Option<&NodeInteraction> {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.interaction.as_deref())
+    }
+
+    #[inline]
     pub(crate) fn interaction(&self) -> &NodeInteraction {
         struct Empty(NodeInteraction);
         // SAFETY: the empty interaction owns no handlers and is never mutated.
         unsafe impl Sync for Empty {}
         static EMPTY: Empty = Empty(NodeInteraction::EMPTY);
-        self.interaction.as_deref().unwrap_or(&EMPTY.0)
+        self.interaction_opt().unwrap_or(&EMPTY.0)
     }
 
+    #[inline]
     pub(crate) fn layout_policy(&self) -> &dyn crate::layout::LayoutPolicyDyn {
-        self.layout_node
+        self.extras
             .as_deref()
+            .and_then(|extras| extras.layout_node.as_deref())
             .unwrap_or_else(|| self.layout_policy_input.as_policy())
     }
 
+    #[inline]
     pub(crate) fn interaction_mut(&mut self) -> &mut NodeInteraction {
-        self.interaction
+        self.extras_mut()
+            .interaction
             .get_or_insert_with(|| Box::new(NodeInteraction::EMPTY))
+    }
+
+    #[inline]
+    pub(crate) fn draw_node(&self) -> Option<&crate::layout::DrawModifierHandle> {
+        self.extras
+            .as_deref()
+            .map(|extras| &extras.draw_node)
+            .filter(|draw| draw.has_node())
+    }
+
+    #[inline]
+    pub(crate) fn has_draw_node(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|extras| extras.draw_node.has_node())
+    }
+
+    #[inline]
+    pub(crate) fn popup(&self) -> Option<&crate::popup::PopupConfig> {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.popup.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn has_popup(&self) -> bool {
+        self.popup().is_some()
     }
 }
 
@@ -420,7 +483,7 @@ impl Default for ComponentNodeMetaData {
 pub(crate) fn sibling_index(id: NodeId, tree: &ComponentNodeTree) -> usize {
     tree[id].get().sibling_index.map_or_else(
         || id.preceding_siblings(tree).skip(1).count(),
-        |index| index.get() - 1,
+        |index| index.get() as usize - 1,
     )
 }
 
@@ -470,7 +533,7 @@ pub(crate) fn direct_layout_children(node_id: NodeId, tree: &ComponentNodeTree) 
         let Some(node_ref) = tree.get(node_id) else {
             return;
         };
-        if node_ref.get().popup.is_some() {
+        if node_ref.get().has_popup() {
             return;
         }
         if node_ref.get().role == NodeRole::Layout {
@@ -2100,8 +2163,7 @@ pub(crate) fn measure_node(
     let size_changed = previous_size != Some(size);
     let mark_measured = layout_ctx.is_some_and(|ctx| !ctx.intrinsic);
     let pass_epoch = component_node_metadatas.measure_pass_epoch;
-    let has_node_paint =
-        node_data.modifier.has_draw() || node_data.draw_node.as_optional_ref().is_some();
+    let has_node_paint = node_data.modifier.has_draw() || node_data.has_draw_node();
     let should_mark_paint = {
         let metadata = component_node_metadatas.entry_or_default(node_id);
         metadata.computed_data = Some(size);

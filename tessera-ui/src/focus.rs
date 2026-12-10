@@ -1366,7 +1366,7 @@ impl FocusOwner {
                 continue;
             };
             let node = node_ref.get();
-            let Some(interaction) = node.interaction.as_deref() else {
+            let Some(interaction) = node.interaction_opt() else {
                 continue;
             };
             let Some(registration) = interaction.focus_registration else {
