@@ -188,6 +188,11 @@ impl SessionState {
     }
 
     #[inline]
+    pub(crate) fn identity_raw(&self) -> u128 {
+        self.identity
+    }
+
+    #[inline]
     pub(crate) fn execution_context(&self) -> &RefCell<ExecutionContext> {
         self.execution_context.get_or_init(RefCell::default)
     }

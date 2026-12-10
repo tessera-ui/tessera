@@ -598,8 +598,17 @@ pub(crate) struct FunctorHandle {
 
 impl FunctorHandle {
     fn new(slot: SlotHandle, generation: u64) -> Self {
+        Self::new_in(
+            crate::session::current_session_identity().expect("active functor session"),
+            slot,
+            generation,
+        )
+    }
+
+    #[inline]
+    fn new_in(session: u128, slot: SlotHandle, generation: u64) -> Self {
         Self {
-            session: crate::session::current_session_identity().expect("active functor session"),
+            session,
             slot,
             generation,
         }
@@ -671,7 +680,108 @@ impl<C: Clone, T, F: Fn(C, T) -> Output, Output> InvokeRenderSlotWith<T>
 
 type CallbackCell = FunctorCell<dyn Fn(), crate::Callback>;
 type CallbackWithCell<T, R> = FunctorCell<dyn Fn(T) -> R, crate::CallbackWith<T, R>>;
-type RenderSlotCell = FunctorCell<dyn InvokeRenderSlot, crate::RenderSlot>;
+const CACHED_READER_EMPTY: u8 = 0;
+const CACHED_READER_SINGLE: u8 = 1;
+const CACHED_READER_MULTIPLE: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CachedSlotReader {
+    reader: u64,
+    epoch: u32,
+    state: u8,
+}
+
+struct RenderSlotCell {
+    functor: FunctorCell<dyn InvokeRenderSlot, crate::RenderSlot>,
+    cached_reader: std::cell::Cell<CachedSlotReader>,
+}
+
+impl RenderSlotCell {
+    fn new(current: Rc<dyn InvokeRenderSlot>, type_id: TypeId) -> Self {
+        Self {
+            functor: FunctorCell::new(current, type_id),
+            cached_reader: std::cell::Cell::new(CachedSlotReader::default()),
+        }
+    }
+
+    #[inline]
+    fn update<F: 'static>(&self, next: F, erase: fn(Rc<F>) -> Rc<dyn InvokeRenderSlot>) -> bool {
+        self.functor.update(next, erase)
+    }
+
+    #[inline]
+    fn update_comparable<F: PartialEq + 'static>(
+        &self,
+        next: F,
+        erase: fn(Rc<F>) -> Rc<dyn InvokeRenderSlot>,
+    ) -> bool {
+        self.functor.update_comparable(next, erase)
+    }
+
+    #[inline]
+    fn shared(&self) -> Rc<dyn InvokeRenderSlot> {
+        self.functor.shared()
+    }
+
+    #[inline]
+    fn cached_reader(&self, epoch: u32) -> CachedSlotReader {
+        let cached = self.cached_reader.get();
+        if cached.epoch == epoch {
+            cached
+        } else {
+            CachedSlotReader::default()
+        }
+    }
+
+    #[inline]
+    fn cached_reader_matches(&self, epoch: u32, reader: u64) -> bool {
+        let cached = self.cached_reader.get();
+        cached.epoch == epoch && cached.state == CACHED_READER_SINGLE && cached.reader == reader
+    }
+
+    #[inline]
+    fn record_cached_reader(&self, epoch: u32, reader: u64) {
+        let cached = self.cached_reader.get();
+        let next = if cached.epoch != epoch || cached.state == CACHED_READER_EMPTY {
+            CachedSlotReader {
+                reader,
+                epoch,
+                state: CACHED_READER_SINGLE,
+            }
+        } else if cached.state == CACHED_READER_SINGLE && cached.reader == reader {
+            return;
+        } else {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_MULTIPLE,
+            }
+        };
+        self.cached_reader.set(next);
+    }
+
+    #[inline]
+    fn on_reader_removed(&self, epoch: u32, is_empty: bool) {
+        let cached = self.cached_reader.get();
+        if cached.epoch != epoch {
+            return;
+        }
+        let next = if is_empty {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_EMPTY,
+            }
+        } else {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_MULTIPLE,
+            }
+        };
+        self.cached_reader.set(next);
+    }
+}
 type RenderSlotWithCell<T> = FunctorCell<dyn InvokeRenderSlotWith<T>, crate::RenderSlotWith<T>>;
 
 // Callback and slot closures are distinct types at every call site, so the
@@ -846,8 +956,9 @@ struct BuildInvalidationTracker {
 impl BuildInvalidationTracker {
     fn invalidate(&mut self, readers: impl IntoIterator<Item = u64>, writer: Option<u64>) -> bool {
         let mut wake = false;
+        let has_deferred = !self.deferred_instance_keys.is_empty();
         for reader in readers {
-            if self.deferred_instance_keys.contains(&reader) {
+            if has_deferred && self.deferred_instance_keys.contains(&reader) {
                 continue;
             }
             wake |= self.dirty_instance_keys.insert(reader);
@@ -1493,7 +1604,26 @@ pub(crate) fn remove_render_slot_read_dependencies(instance_keys: &HashSet<u64>)
     if instance_keys.is_empty() {
         return;
     }
-    with_render_slot_read_dependency_tracker_mut(|tracker| tracker.remove_readers(instance_keys));
+    with_runtime_globals(|globals| {
+        let epoch = globals.render_slot_read_epoch.get();
+        let table = globals.slot_table.borrow();
+        globals
+            .render_slot_read_dependency_tracker
+            .borrow_mut()
+            .remove_readers_with(instance_keys, |handle, is_empty| {
+                if let Some(entry) = table
+                    .entries
+                    .get(handle.slot)
+                    .filter(|entry| entry.alive && entry.generation == handle.generation)
+                    && let Some(cell) = entry
+                        .payload
+                        .as_functor()
+                        .and_then(|v| v.downcast_ref::<RenderSlotCell>())
+                {
+                    cell.on_reader_removed(epoch, is_empty);
+                }
+            });
+    });
 }
 
 pub(crate) fn reset_state_read_dependencies() {
@@ -1509,8 +1639,14 @@ pub(crate) fn reset_focus_read_dependencies() {
 }
 
 pub(crate) fn reset_render_slot_read_dependencies() {
-    with_render_slot_read_dependency_tracker_mut(|tracker| {
-        *tracker = RenderSlotReadDependencyTracker::default();
+    with_runtime_globals(|globals| {
+        let mut next = globals.render_slot_read_epoch.get().wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        globals.render_slot_read_epoch.set(next);
+        *globals.render_slot_read_dependency_tracker.borrow_mut() =
+            RenderSlotReadDependencyTracker::default();
     });
 }
 
@@ -2412,6 +2548,7 @@ pub(crate) struct RuntimeGlobals {
     state_read_dependency_tracker: RefCell<StateReadDependencyTracker>,
     focus_read_dependency_tracker: RefCell<FocusReadDependencyTracker>,
     render_slot_read_dependency_tracker: RefCell<RenderSlotReadDependencyTracker>,
+    render_slot_read_epoch: std::cell::Cell<u32>,
     redraw_waker: RefCell<Option<RedrawWaker>>,
     persistent_focus_handle_store: RefCell<PersistentFocusHandleStore>,
     frame_clock_tracker: RefCell<FrameClockTracker>,
@@ -2460,6 +2597,7 @@ impl RuntimeGlobals {
             render_slot_read_dependency_tracker: RefCell::new(
                 RenderSlotReadDependencyTracker::default(),
             ),
+            render_slot_read_epoch: std::cell::Cell::new(1),
             redraw_waker: RefCell::new(None),
             persistent_focus_handle_store: RefCell::new(PersistentFocusHandleStore::default()),
             frame_clock_tracker: RefCell::new(FrameClockTracker::default()),
@@ -4210,16 +4348,44 @@ fn remember_render_slot_cell_in(
     (
         creator_instance_key,
         cell,
-        FunctorHandle::new(slot, generation),
+        FunctorHandle::new_in(session.identity_raw(), slot, generation),
     )
 }
 
 fn invalidate_render_slot_readers_in(
     session: &crate::session::SessionState,
+    cell: &RenderSlotCell,
     handle: FunctorHandle,
     creator_instance_key: u64,
 ) {
     let globals = session.runtime_globals();
+    let epoch = globals.render_slot_read_epoch.get();
+    let cached = cell.cached_reader(epoch);
+    if cached.state == CACHED_READER_EMPTY {
+        return;
+    }
+    if cached.state == CACHED_READER_SINGLE {
+        let instance_key = cached.reader;
+        if instance_key == creator_instance_key {
+            return;
+        }
+        let already_dirty = session
+            .execution_context()
+            .borrow()
+            .build_dirty_instance_keys_stack
+            .last()
+            .is_some_and(|dirty| dirty.contains(&instance_key));
+        if already_dirty {
+            return;
+        }
+        let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
+        invalidations.invalidate([instance_key], None);
+        globals.has_pending_build_invalidations.set(
+            !invalidations.dirty_instance_keys.is_empty()
+                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
+        );
+        return;
+    }
     let readers = globals.render_slot_read_dependency_tracker.borrow();
     if let Some(readers) = readers.readers(&handle) {
         let context = session.execution_context().borrow();
@@ -4252,7 +4418,7 @@ where
         crate::session::with_current_session_state(|session| {
             let (creator_instance_key, cell, handle) = remember_render_slot_cell_in(session);
             if cell.update(render, |f| f) {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             }
             handle
         })
@@ -4261,7 +4427,7 @@ where
             crate::session::with_current_session_state(remember_render_slot_cell_in);
         if cell.update(render, |f| f) {
             crate::session::with_current_session_state(|session| {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             });
         }
         handle
@@ -4291,7 +4457,7 @@ where
                 cell.update(slot, |f| f)
             };
             if changed {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             }
             handle
         })
@@ -4305,7 +4471,7 @@ where
         };
         if changed {
             crate::session::with_current_session_state(|session| {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             });
         }
         handle
@@ -4333,24 +4499,28 @@ pub(crate) fn invoke_render_slot_boundary(handle: FunctorHandle) {
             }
         };
         let globals = session.runtime_globals();
-        if let Some(reader) = reader_instance_key {
-            globals
-                .render_slot_read_dependency_tracker
-                .borrow_mut()
-                .record(handle, reader);
-        }
         let table = globals.slot_table.borrow();
         let entry = table
             .entries
             .get(handle.slot)
             .filter(|entry| entry.alive && entry.generation == handle.generation)
             .unwrap_or_else(|| panic!("attempted to invoke an expired or unknown functor handle"));
-        entry
+        let cell = entry
             .payload
             .as_functor()
             .and_then(|v| v.downcast_ref::<RenderSlotCell>())
-            .expect("functor handle slot type mismatch")
-            .shared()
+            .expect("functor handle slot type mismatch");
+        if let Some(reader) = reader_instance_key {
+            let epoch = globals.render_slot_read_epoch.get();
+            if !cell.cached_reader_matches(epoch, reader) {
+                globals
+                    .render_slot_read_dependency_tracker
+                    .borrow_mut()
+                    .record(handle, reader);
+                cell.record_cached_reader(epoch, reader);
+            }
+        }
+        cell.shared()
     });
     render.invoke();
 }
