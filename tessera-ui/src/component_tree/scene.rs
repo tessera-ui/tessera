@@ -66,7 +66,7 @@ struct RigidSubtreeState {
 #[derive(Clone)]
 struct RetainedBranch {
     parent: Option<NodeId>,
-    children: SmallVec<[NodeId; 3]>,
+    children: SmallVec<[NodeId; 1]>,
     clip: Option<Arc<SceneClip>>,
     bounds: PxRect,
     last_origin: PxPosition,
@@ -1272,7 +1272,7 @@ impl FrameScene {
 
                 let node = &tree[node_id];
                 if has_structure {
-                    let mut children = SmallVec::<[NodeId; 3]>::new();
+                    let mut children = SmallVec::<[NodeId; 1]>::new();
                     for &child in direct_layout_children(node_id, tree).iter() {
                         children.push(child);
                         if let Some(child_branch) = scene.branches.get_mut(child) {

@@ -169,18 +169,56 @@ new_key_type! {
 }
 
 #[derive(Default)]
+enum SlotValue {
+    #[default]
+    Empty,
+    Functor(Rc<dyn Any>),
+    State(Box<dyn Any>),
+}
+
+impl SlotValue {
+    #[inline]
+    fn as_functor(&self) -> Option<&Rc<dyn Any>> {
+        match self {
+            Self::Functor(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_state(&self) -> Option<&dyn Any> {
+        match self {
+            Self::State(value) => Some(value.as_ref()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_state_mut(&mut self) -> Option<&mut dyn Any> {
+        match self {
+            Self::State(value) => Some(value.as_mut()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_state(&self) -> bool {
+        matches!(self, Self::State(_))
+    }
+}
+
+#[derive(Default)]
 struct SlotEntry {
     key: SlotKey,
     generation: u64,
     // Functor cells are independently shared while callbacks execute. State
     // values stay in reclaimable boxes and use the access counters below.
-    value: Option<Rc<dyn Any>>,
-    state_value: Option<Box<dyn Any>>,
-    active_reads: usize,
+    payload: SlotValue,
+    active_reads: u32,
     active_write: bool,
     alive: bool,
-    last_alive_epoch: u64,
     retained: bool,
+    last_alive_epoch: u64,
 }
 
 impl SlotEntry {
@@ -193,11 +231,12 @@ impl SlotEntry {
         debug_assert_eq!(self.key.type_id, TypeId::of::<T>());
         debug_assert!(self.alive);
         self.last_alive_epoch = epoch;
-        let value = self.value.get_or_insert_with(|| {
-            let value = Rc::new(init());
+        if !matches!(self.payload, SlotValue::Functor(_)) {
+            let value: Rc<dyn Any> = Rc::new(init());
             self.generation = self.generation.wrapping_add(1);
-            value
-        });
+            self.payload = SlotValue::Functor(value);
+        }
+        let value = self.payload.as_functor().expect("functor slot initialized");
         (clone_slot_value(value, slot), self.generation)
     }
 }
@@ -2190,8 +2229,8 @@ where
                 self.slot
             );
             let stored = entry
-                .state_value
-                .as_deref_mut()
+                .payload
+                .as_state_mut()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", self.slot))
                 .downcast_mut::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", self.slot));
@@ -2248,8 +2287,8 @@ where
                     state.slot
                 );
                 entry
-                    .state_value
-                    .as_ref()
+                    .payload
+                    .as_state()
                     .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                     .downcast_ref::<T>()
                     .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -2265,8 +2304,8 @@ where
                     .get_mut(state.slot)
                     .expect("state slot was validated");
                 let stored = entry
-                    .state_value
-                    .as_deref_mut()
+                    .payload
+                    .as_state_mut()
                     .expect("state slot was validated")
                     .downcast_mut::<T>()
                     .expect("state value type was validated");
@@ -3641,8 +3680,8 @@ fn borrow_state<T: 'static>(state: &State<T>, mutable: bool) -> (NonNull<T>, Sta
 
         if mutable {
             let value = entry
-                .state_value
-                .as_deref_mut()
+                .payload
+                .as_state_mut()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                 .downcast_mut::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -3650,8 +3689,8 @@ fn borrow_state<T: 'static>(state: &State<T>, mutable: bool) -> (NonNull<T>, Sta
             NonNull::from(value)
         } else {
             let value = entry
-                .state_value
-                .as_deref()
+                .payload
+                .as_state()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                 .downcast_ref::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -3723,7 +3762,7 @@ fn resolve_state_key<T: 'static>(
         entry.last_alive_epoch = epoch;
         entry.retained |= retained;
         if key.owned_owner.is_none() {
-            entry.state_value.as_ref()?;
+            entry.payload.as_state()?;
         }
         Some(State::from_slot(slot, entry.generation))
     }) {
@@ -3736,10 +3775,10 @@ fn resolve_state_key<T: 'static>(
             let entry = &mut table.entries[slot];
             entry.last_alive_epoch = epoch;
             entry.retained |= retained;
-            if entry.state_value.is_some() || key.owned_owner.is_some() {
+            if entry.payload.is_state() || key.owned_owner.is_some() {
                 return (State::from_slot(slot, entry.generation), Some(value));
             }
-            entry.state_value = Some(Box::new(value));
+            entry.payload = SlotValue::State(Box::new(value));
             entry.generation = entry
                 .generation
                 .checked_add(1)
@@ -3749,13 +3788,12 @@ fn resolve_state_key<T: 'static>(
         let slot = table.entries.insert(SlotEntry {
             key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(value)),
+            payload: SlotValue::State(Box::new(value)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: table.epoch,
             retained,
+            last_alive_epoch: table.epoch,
         });
         table.index_slot(slot);
         if ordered {
@@ -4037,13 +4075,12 @@ fn remember_functor_cell<T: 'static>(init: &mut dyn FnMut() -> T) -> (Rc<T>, Fun
         let slot = table.entries.insert(SlotEntry {
             key: slot_key,
             generation,
-            value: Some(value.clone()),
-            state_value: None,
+            payload: SlotValue::Functor(value.clone()),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: epoch,
             retained: false,
+            last_alive_epoch: epoch,
         });
         table.index_slot(slot);
         table.record_new_slot(&slot_key, slot, cursor);
@@ -4081,8 +4118,8 @@ fn load_functor_cell<T: 'static>(handle: FunctorHandle) -> Rc<T> {
         }
 
         let value = entry
-            .value
-            .as_ref()
+            .payload
+            .as_functor()
             .unwrap_or_else(|| panic!("Callback slot {:?} has been cleared", handle.slot));
         clone_slot_value::<T>(value, handle.slot)
     })
@@ -4158,13 +4195,12 @@ fn remember_render_slot_cell_in(
             let slot = table.entries.insert(SlotEntry {
                 key: slot_key,
                 generation,
-                value: Some(value.clone()),
-                state_value: None,
+                payload: SlotValue::Functor(value.clone()),
                 active_reads: 0,
                 active_write: false,
                 alive: true,
-                last_alive_epoch: epoch,
                 retained: false,
+                last_alive_epoch: epoch,
             });
             table.index_slot(slot);
             table.record_new_slot(&slot_key, slot, cursor);
@@ -4310,8 +4346,8 @@ pub(crate) fn invoke_render_slot_boundary(handle: FunctorHandle) {
             .filter(|entry| entry.alive && entry.generation == handle.generation)
             .unwrap_or_else(|| panic!("attempted to invoke an expired or unknown functor handle"));
         entry
-            .value
-            .as_ref()
+            .payload
+            .as_functor()
             .and_then(|v| v.downcast_ref::<RenderSlotCell>())
             .expect("functor handle slot type mismatch")
             .shared()
@@ -4950,8 +4986,8 @@ mod tests {
         let address = || {
             with_slot_table(|table| {
                 table.entries[state.slot]
-                    .state_value
-                    .as_deref()
+                    .payload
+                    .as_state()
                     .and_then(|value| value.downcast_ref::<u32>())
                     .expect("remembered value") as *const u32
             })
@@ -6025,24 +6061,22 @@ mod tests {
         let keep_slot = table.entries.insert(SlotEntry {
             key: keep_key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(10_i32)),
+            payload: SlotValue::State(Box::new(10_i32)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: 0,
             retained: true,
+            last_alive_epoch: 0,
         });
         let drop_slot = table.entries.insert(SlotEntry {
             key: drop_key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(20_i32)),
+            payload: SlotValue::State(Box::new(20_i32)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: 0,
             retained: false,
+            last_alive_epoch: 0,
         });
         table.index_slot(keep_slot);
         table.index_slot(drop_slot);
