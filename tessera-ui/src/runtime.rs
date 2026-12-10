@@ -3360,15 +3360,15 @@ fn push_node_context(
     parent
 }
 
+#[cfg(feature = "profiling")]
 struct ComponentBuildContext {
     entered_stacks: bool,
-    #[cfg(feature = "profiling")]
     profiling_guard: Option<crate::profiler::ScopeGuard>,
 }
 
+#[cfg(feature = "profiling")]
 impl Drop for ComponentBuildContext {
     fn drop(&mut self) {
-        #[cfg(feature = "profiling")]
         drop(self.profiling_guard.take());
         if !self.entered_stacks {
             return;
@@ -3387,6 +3387,7 @@ impl Drop for ComponentBuildContext {
 pub struct ComponentNodeScope {
     instance_logic_id: u64,
     retained: bool,
+    #[cfg(feature = "profiling")]
     _context: Option<ComponentBuildContext>,
 }
 
@@ -3415,15 +3416,14 @@ impl Drop for ComponentNodeScope {
                     return;
                 };
                 let node = tree.get_mut(id).expect("emitted component node");
-                let empty_draw = crate::layout::DrawModifierHandle::default();
-                let draw_node = node.draw_node().unwrap_or(&empty_draw);
+                let draw_node_opt = node.draw_node();
                 if node.attached_modifiers.is_some()
-                    || crate::modifier::AttachedModifierChain::needs_tracking(
+                    || crate::modifier::AttachedModifierChain::needs_tracking_opt(
                         &node.modifier,
-                        draw_node,
+                        draw_node_opt,
                     )
                 {
-                    let draw_node = draw_node.clone();
+                    let draw_node = draw_node_opt.cloned().unwrap_or_default();
                     node.attached_modifiers
                         .get_or_insert_with(Box::default)
                         .update(node.instance_logic_id, node.modifier.clone(), draw_node);
@@ -3445,18 +3445,27 @@ impl Drop for ComponentNodeScope {
                 }
                 tree.pop_node();
             });
-            if let Some(mut ctx) = self._context.take() {
-                #[cfg(feature = "profiling")]
+            #[cfg(feature = "profiling")]
+            let should_pop = if let Some(mut ctx) = self._context.take() {
                 drop(ctx.profiling_guard.take());
                 if ctx.entered_stacks {
                     ctx.entered_stacks = false;
-                    let mut context = session.execution_context().borrow_mut();
-                    let instance = context.current_component_instance_stack.pop();
-                    debug_assert!(instance.is_some(), "component instance must be active");
-                    pop_node_context(&mut context);
-                    let phase = context.phase_stack.pop();
-                    debug_assert_eq!(phase, Some(RuntimePhase::Build));
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "profiling"))]
+            let should_pop = true;
+            if should_pop {
+                let mut context = session.execution_context().borrow_mut();
+                let instance = context.current_component_instance_stack.pop();
+                debug_assert!(instance.is_some(), "component instance must be active");
+                pop_node_context(&mut context);
+                let phase = context.phase_stack.pop();
+                debug_assert_eq!(phase, Some(RuntimePhase::Build));
             }
         });
     }
@@ -3672,25 +3681,22 @@ fn begin_erased_component_node(
             props.finish_swap(shared);
         }
         if retained {
-            #[cfg(feature = "profiling")]
-            let context = Some(ComponentBuildContext {
-                entered_stacks: false,
-                profiling_guard,
-            });
-            #[cfg(not(feature = "profiling"))]
-            let context = None;
             return ComponentNodeScope {
                 instance_logic_id,
                 retained: true,
-                _context: context,
+                #[cfg(feature = "profiling")]
+                _context: Some(ComponentBuildContext {
+                    entered_stacks: false,
+                    profiling_guard,
+                }),
             };
         }
         ComponentNodeScope {
             instance_logic_id,
             retained: false,
+            #[cfg(feature = "profiling")]
             _context: Some(ComponentBuildContext {
                 entered_stacks: true,
-                #[cfg(feature = "profiling")]
                 profiling_guard,
             }),
         }

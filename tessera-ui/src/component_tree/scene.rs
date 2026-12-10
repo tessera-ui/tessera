@@ -1352,20 +1352,33 @@ impl FrameScene {
                                 } else {
                                     (None, fragment_is_relative_region_only(&fragment))
                                 };
-                                scene.draws.insert(
-                                    node_id,
-                                    SceneDraw {
-                                        partial_redraw: prepared.cumulative_opacity == 1.0
-                                            && fragment.supports_partial_redraw(),
-                                        relative_region_only,
-                                        bounds,
-                                        fragment,
-                                        geometry,
-                                        opacity: prepared.cumulative_opacity,
-                                        visible,
-                                    },
-                                );
-                                branch.set_has_draw(true);
+                                let partial_redraw = prepared.cumulative_opacity == 1.0
+                                    && fragment.supports_partial_redraw();
+                                if branch.has_draw()
+                                    && let Some(existing_draw) = scene.draws.get_mut(node_id)
+                                {
+                                    existing_draw.partial_redraw = partial_redraw;
+                                    existing_draw.relative_region_only = relative_region_only;
+                                    existing_draw.bounds = bounds;
+                                    existing_draw.fragment = fragment;
+                                    existing_draw.geometry = geometry;
+                                    existing_draw.opacity = prepared.cumulative_opacity;
+                                    existing_draw.visible = visible;
+                                } else {
+                                    scene.draws.insert(
+                                        node_id,
+                                        SceneDraw {
+                                            partial_redraw,
+                                            relative_region_only,
+                                            bounds,
+                                            fragment,
+                                            geometry,
+                                            opacity: prepared.cumulative_opacity,
+                                            visible,
+                                        },
+                                    );
+                                    branch.set_has_draw(true);
+                                }
                             }
                         } else if branch.has_draw() {
                             scene.draws.remove(node_id);

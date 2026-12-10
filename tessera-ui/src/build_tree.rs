@@ -344,15 +344,21 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             mut dirty_roots,
             mut replay_batches,
         ) = BUILD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        let mut live_dirty_instance_keys = TesseraRuntime::with_mut(|runtime| {
-            plan_dirty_replay_in(
+        let (mut live_dirty_instance_keys, replace_result) = TesseraRuntime::with_mut(|runtime| {
+            let live = plan_dirty_replay_in(
                 &mut runtime.component_tree,
                 &dirty_instance_keys,
                 &mut dirty_roots,
                 &mut replay_batches,
-            )
+            );
+            let replace_result = if dirty_roots.is_empty() {
+                None
+            } else {
+                Some(runtime.component_tree.take_replay_replace_result())
+            };
+            (live, replace_result)
         });
-        if dirty_roots.is_empty() {
+        let Some(mut replace_result) = replace_result else {
             BUILD_SCRATCH.with(|cell| {
                 *cell.borrow_mut() = (
                     stale_instance_keys,
@@ -368,7 +374,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             #[cfg(feature = "debug-dirty-overlay")]
             let result = result.with_dirty_replay_info(had_invalidations, Vec::new());
             return result;
-        }
+        };
 
         let tree_timer = Instant::now();
         debug!("Building dirty subtrees with replay...");
@@ -386,10 +392,9 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             recomposed_instance_logic_ids.reserve(capacity);
         }
         let mut pending_dirty_instance_keys = Arc::clone(&dirty_instance_keys);
+        let mut replace_result_recycled = false;
         #[cfg(feature = "debug-dirty-overlay")]
         let mut replay_roots_for_debug = Vec::new();
-        let mut replace_result =
-            TesseraRuntime::with_mut(|runtime| runtime.component_tree.take_replay_replace_result());
         #[cfg(feature = "profiling")]
         let mut replayed_nodes = 0_u64;
         #[cfg(feature = "profiling")]
@@ -572,11 +577,19 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     .is_empty()
                 && dirty_roots.len() == pending_dirty_instance_keys.len()
             {
-                TesseraRuntime::with_mut(|runtime| runtime.component_tree.finish_replay_round());
+                let mut recycled_replace = Some(replace_result);
+                TesseraRuntime::with_mut(|runtime| {
+                    runtime.component_tree.finish_replay_round();
+                    if let Some(rr) = recycled_replace.take() {
+                        runtime.component_tree.recycle_replay_replace_result(rr);
+                    }
+                });
                 recycle_build_invalidation_set(
                     round_invalidations.dirty_instance_keys,
                     round_invalidations.cross_instance_dirty_instance_keys,
                 );
+                replace_result = Default::default();
+                replace_result_recycled = true;
                 break;
             }
             let next_live = TesseraRuntime::with_mut(|runtime| {
@@ -660,11 +673,13 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             }
         }
 
-        TesseraRuntime::with_mut(|runtime| {
-            runtime
-                .component_tree
-                .recycle_replay_replace_result(replace_result)
-        });
+        if !replace_result_recycled {
+            TesseraRuntime::with_mut(|runtime| {
+                runtime
+                    .component_tree
+                    .recycle_replay_replace_result(replace_result)
+            });
+        }
         release_retired_replay_snapshots();
         finalize_frame_layout_dirty_tracking();
         if !stale_instance_keys.is_empty() {
@@ -684,12 +699,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
             drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
         }
-        crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
-            &recomposed_instance_logic_ids,
-        );
-        crate::context::recycle_recomposed_context_slots_for_instance_logic_ids(
-            &recomposed_instance_logic_ids,
-        );
+        if !recomposed_instance_logic_ids.is_empty() {
+            crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
+                &recomposed_instance_logic_ids,
+            );
+            crate::context::recycle_recomposed_context_slots_for_instance_logic_ids(
+                &recomposed_instance_logic_ids,
+            );
+        }
         stale_instance_keys.clear();
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();

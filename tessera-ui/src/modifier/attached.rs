@@ -265,6 +265,18 @@ impl AttachedModifierChain {
             || draw.has_node()
     }
 
+    #[inline]
+    pub(crate) fn needs_tracking_opt(
+        modifier: &Modifier,
+        draw: Option<&crate::layout::DrawModifierHandle>,
+    ) -> bool {
+        draw.is_some_and(crate::layout::DrawModifierHandle::has_node)
+            || modifier
+                .element
+                .kinds()
+                .intersects(super::ActionKinds::NODE_LIFECYCLE)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn needs_update(
         &self,
