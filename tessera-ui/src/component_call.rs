@@ -30,17 +30,17 @@ struct PendingCall {
 
 impl PendingCall {
     fn execute(
-        self,
+        mut self,
         session: &RuntimeSession,
         pending: RefMut<'_, PendingCalls>,
-        scope_context: Option<ContextMap>,
+        scope_ctx_addr: Option<usize>,
     ) {
         let PendingConfiguration { props, updates } = self.configuration;
-        (props.execute)(
+        (props.vtable.execute)(
             session,
             pending,
-            self.declaration,
-            scope_context,
+            &mut self.declaration,
+            scope_ctx_addr,
             updates,
             props.slab_index,
             props.index,
@@ -50,7 +50,7 @@ impl PendingCall {
     fn discard(self) {
         let PendingConfiguration { props, updates } = self.configuration;
         drop(updates);
-        (props.discard)(props.slab_index, props.index);
+        (props.vtable.discard)(props.slab_index, props.index);
     }
 }
 
@@ -73,16 +73,12 @@ struct PendingConfiguration {
     updates: Option<Box<PropUpdates>>,
 }
 
-/// Declared props stored in the per-type slab until execution.
-#[derive(Clone, Copy)]
-struct PropsSlot {
-    slab_index: u32,
-    index: u32,
+struct PropsVTable {
     execute: fn(
         &RuntimeSession,
         RefMut<'_, PendingCalls>,
-        PendingDeclaration,
-        Option<ContextMap>,
+        &mut PendingDeclaration,
+        Option<usize>,
         Option<Box<PropUpdates>>,
         u32,
         u32,
@@ -90,18 +86,35 @@ struct PropsSlot {
     discard: fn(u32, u32),
 }
 
+trait PropVTable: Prop {
+    const VTABLE: &'static PropsVTable = &PropsVTable {
+        execute: execute_pending::<Self>,
+        discard: discard_pending::<Self>,
+    };
+}
+
+impl<P: Prop> PropVTable for P {}
+
+/// Declared props stored in the per-type slab until execution.
+#[derive(Clone, Copy)]
+struct PropsSlot {
+    slab_index: u32,
+    index: u32,
+    vtable: &'static PropsVTable,
+}
+
 fn execute_pending<P: Prop>(
     session: &RuntimeSession,
     mut pending: RefMut<'_, PendingCalls>,
-    declaration: PendingDeclaration,
-    scope_context: Option<ContextMap>,
+    declaration: &mut PendingDeclaration,
+    scope_ctx_addr: Option<usize>,
     updates: Option<Box<PropUpdates>>,
     slab_index: u32,
     index: u32,
 ) {
     let mut props = pending.props.slab_at::<P>(slab_index).take_option(index);
     drop(pending);
-    execute_call(session, declaration, scope_context, updates, &mut props);
+    execute_call(session, declaration, scope_ctx_addr, updates, &mut props);
 }
 
 fn discard_pending<P: Prop>(slab_index: u32, index: u32) {
@@ -294,8 +307,51 @@ fn pending_configuration(
 }
 
 impl PendingCalls {
-    #[inline]
-    fn push(&mut self, declaration: PendingDeclaration, props: PropsSlot) -> PendingToken {
+    #[track_caller]
+    fn declare_and_push(
+        &mut self,
+        exec_ctx: &RefCell<crate::execution_context::ExecutionContext>,
+        globals: &crate::runtime::RuntimeGlobals,
+        name: &'static str,
+        component_type_id: u64,
+        props: PropsSlot,
+    ) -> PendingToken {
+        let scope = self
+            .scopes
+            .last_mut()
+            .expect("component declarations require an active build fragment");
+        let declaration = {
+            let mut context = exec_ctx.borrow_mut();
+            ensure_build_phase_at(context.phase_stack.last().copied());
+
+            let identity = reserve_component_identity_in(&mut context, component_type_id);
+            let parent = globals.current_build_parent.get();
+            let decl_context = match &mut scope.base_context {
+                Some(base) if context.context_map.ptr_eq(base) => None,
+                Some(_) => Some(context.context_map.clone()),
+                None => {
+                    scope.base_context = Some(context.context_map.clone());
+                    None
+                }
+            };
+            PendingDeclaration {
+                name,
+                #[cfg(feature = "profiling")]
+                callsite: std::panic::Location::caller(),
+                parent,
+                execution_parent: context.node_context_stack.last().copied(),
+                identity,
+                prop_owner: context.instance_logic_id_stack.last().copied().unwrap_or(0),
+                creator: context
+                    .current_component_instance_stack
+                    .last()
+                    .copied()
+                    .unwrap_or(0),
+                group_path: context.group_path,
+                key_override: context.instance_key_override,
+                context: decl_context,
+            }
+        };
         let serial = self
             .next_serial
             .checked_add(1)
@@ -628,25 +684,16 @@ pub fn register_component_call<P: Prop>(
     with_current_session_state(|session| {
         let globals = session.runtime_globals();
         let mut pending = globals.component_calls.pending.borrow_mut();
-        let scope = pending
-            .scopes
-            .last_mut()
-            .expect("component declarations require an active build fragment");
-        let declaration = declare_call(
+        let (slab_index, index) = pending.props.insert(props);
+        let id = pending.declare_and_push(
             session.execution_context(),
             globals,
-            &mut scope.base_context,
             name,
             component_type_id,
-        );
-        let (slab_index, index) = pending.props.insert(props);
-        let id = pending.push(
-            declaration,
             PropsSlot {
                 slab_index,
                 index,
-                execute: execute_pending::<P>,
-                discard: discard_pending::<P>,
+                vtable: P::VTABLE,
             },
         );
         ComponentCall {
@@ -667,25 +714,16 @@ pub fn register_component_call_default<P: Prop + Default>(
     with_current_session_state(|session| {
         let globals = session.runtime_globals();
         let mut pending = globals.component_calls.pending.borrow_mut();
-        let scope = pending
-            .scopes
-            .last_mut()
-            .expect("component declarations require an active build fragment");
-        let declaration = declare_call(
+        let (slab_index, index) = pending.props.insert_default::<P>();
+        let id = pending.declare_and_push(
             session.execution_context(),
             globals,
-            &mut scope.base_context,
             name,
             component_type_id,
-        );
-        let (slab_index, index) = pending.props.insert_default::<P>();
-        let id = pending.push(
-            declaration,
             PropsSlot {
                 slab_index,
                 index,
-                execute: execute_pending::<P>,
-                discard: discard_pending::<P>,
+                vtable: P::VTABLE,
             },
         );
         ComponentCall {
@@ -694,46 +732,6 @@ pub fn register_component_call_default<P: Prop + Default>(
             marker: PhantomData,
         }
     })
-}
-
-#[track_caller]
-fn declare_call(
-    exec_ctx: &RefCell<crate::execution_context::ExecutionContext>,
-    globals: &crate::runtime::RuntimeGlobals,
-    scope_base_context: &mut Option<ContextMap>,
-    name: &'static str,
-    component_type_id: u64,
-) -> PendingDeclaration {
-    let mut context = exec_ctx.borrow_mut();
-    ensure_build_phase_at(context.phase_stack.last().copied());
-
-    let identity = reserve_component_identity_in(&mut context, component_type_id);
-    let parent = globals.current_build_parent.get();
-    let decl_context = match scope_base_context {
-        Some(base) if context.context_map.ptr_eq(base) => None,
-        Some(_) => Some(context.context_map.clone()),
-        None => {
-            *scope_base_context = Some(context.context_map.clone());
-            None
-        }
-    };
-    PendingDeclaration {
-        name,
-        #[cfg(feature = "profiling")]
-        callsite: std::panic::Location::caller(),
-        parent,
-        execution_parent: context.node_context_stack.last().copied(),
-        identity,
-        prop_owner: context.instance_logic_id_stack.last().copied().unwrap_or(0),
-        creator: context
-            .current_component_instance_stack
-            .last()
-            .copied()
-            .unwrap_or(0),
-        group_path: context.group_path,
-        key_override: context.instance_key_override,
-        context: decl_context,
-    }
 }
 
 struct ScopeGuard {
@@ -818,11 +816,7 @@ pub fn with_pending_scope<R>(build: impl FnOnce() -> R) -> R {
     } else {
         let session = RuntimeSession::current().expect("a runtime session must be active");
         let calls = &session.runtime_globals().component_calls.pending;
-        while take_and_execute_next(&session, calls).is_some() {}
-        let mut pending = calls.borrow_mut();
-        let scope = pending.scopes.pop().expect("balanced build fragments");
-        pending.queue.truncate(scope.start);
-        drop(pending);
+        while take_and_execute_next_or_pop_scope(&session, calls) {}
         if guard.root_order_frame {
             session
                 .execution_context()
@@ -902,6 +896,21 @@ pub(crate) fn commit_pending_for_render_slot() {
     }
 }
 
+#[inline]
+fn scope_base_context_addr(pending: &PendingCalls, call: &PendingCall) -> Option<usize> {
+    if call.declaration.context.is_none() {
+        pending
+            .scopes
+            .last()
+            .expect("active build fragment")
+            .base_context
+            .as_ref()
+            .map(ContextMap::ptr_addr)
+    } else {
+        None
+    }
+}
+
 fn take_and_execute_next(
     session: &RuntimeSession,
     calls: &RefCell<PendingCalls>,
@@ -916,19 +925,32 @@ fn take_and_execute_next(
     scope.cursor = idx + 1;
     let id = pending.queue[idx];
     if let Some(call) = pending.remove(id) {
-        let base_ctx = if call.declaration.context.is_none() {
-            pending
-                .scopes
-                .last()
-                .expect("active build fragment")
-                .base_context
-                .clone()
-        } else {
-            None
-        };
-        call.execute(session, pending, base_ctx);
+        let scope_ctx_addr = scope_base_context_addr(&pending, &call);
+        call.execute(session, pending, scope_ctx_addr);
     }
     Some(id)
+}
+
+fn take_and_execute_next_or_pop_scope(
+    session: &RuntimeSession,
+    calls: &RefCell<PendingCalls>,
+) -> bool {
+    let mut pending = calls.borrow_mut();
+    let queue_len = pending.queue.len();
+    let scope = pending.scopes.last_mut().expect("active build fragment");
+    if scope.cursor >= queue_len {
+        let scope = pending.scopes.pop().expect("balanced build fragments");
+        pending.queue.truncate(scope.start);
+        return false;
+    }
+    let idx = scope.cursor;
+    scope.cursor = idx + 1;
+    let id = pending.queue[idx];
+    if let Some(call) = pending.remove(id) {
+        let scope_ctx_addr = scope_base_context_addr(&pending, &call);
+        call.execute(session, pending, scope_ctx_addr);
+    }
+    true
 }
 
 struct ParentQueueGuard<'a> {
@@ -978,24 +1000,22 @@ impl Drop for CallScopeGuard<'_> {
 
 fn execute_call(
     session: &RuntimeSession,
-    declaration: PendingDeclaration,
-    scope_context: Option<ContextMap>,
+    declaration: &mut PendingDeclaration,
+    scope_ctx_addr: Option<usize>,
     mut updates: Option<Box<PropUpdates>>,
     props: &mut dyn PendingProps,
 ) {
-    let PendingDeclaration {
-        name,
-        #[cfg(feature = "profiling")]
-        callsite,
-        parent,
-        execution_parent,
-        identity,
-        prop_owner,
-        creator,
-        group_path,
-        key_override,
-        context,
-    } = declaration;
+    let name = declaration.name;
+    #[cfg(feature = "profiling")]
+    let callsite = declaration.callsite;
+    let parent = declaration.parent;
+    let execution_parent = declaration.execution_parent;
+    let identity = declaration.identity;
+    let prop_owner = declaration.prop_owner;
+    let creator = declaration.creator;
+    let group_path = declaration.group_path;
+    let key_override = declaration.key_override;
+    let context = declaration.context.take();
     let globals = session.runtime_globals();
     let _parent_queue_guard = ParentQueueGuard {
         session,
@@ -1024,12 +1044,25 @@ fn execute_call(
                 execution_parent.into_iter().collect(),
             ))
         };
-        let target_context = context.or(scope_context);
-        let previous_map = match target_context {
-            Some(ctx) if !exec_ctx.context_map.ptr_eq(&ctx) => {
+        let previous_map = if let Some(ctx) = context {
+            if !exec_ctx.context_map.ptr_eq(&ctx) {
                 Some(std::mem::replace(&mut exec_ctx.context_map, ctx))
+            } else {
+                None
             }
-            _ => None,
+        } else if let Some(expected_addr) = scope_ctx_addr
+            && exec_ctx.context_map.ptr_addr() != expected_addr
+        {
+            let ctx = globals
+                .component_calls
+                .pending
+                .borrow()
+                .scopes
+                .last()
+                .and_then(|scope| scope.base_context.clone());
+            ctx.map(|ctx| std::mem::replace(&mut exec_ctx.context_map, ctx))
+        } else {
+            None
         };
         let saved_group_path = exec_ctx.group_path;
         let saved_key_override =
@@ -1065,10 +1098,11 @@ fn execute_call(
                 (identity, name, property, occurrence).hash(&mut hasher);
                 let prop_group_path = GroupPath::default().extend(hasher.finish());
                 let mut exec_ctx = session.execution_context().borrow_mut();
-                *exec_ctx
+                exec_ctx
                     .order_frame_stack
                     .last_mut()
-                    .expect("prop order frame") = OrderFrame::default();
+                    .expect("prop order frame")
+                    .reset();
                 exec_ctx.group_path = prop_group_path;
                 exec_ctx.instance_key_override = key_override;
             }

@@ -55,6 +55,19 @@ pub(crate) struct OrderFrame {
     pub(crate) group_occurrences: SmallVec<[(u64, u64); 4]>,
 }
 
+impl OrderFrame {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.remember = 0;
+        self.functor = 0;
+        self.context = 0;
+        self.instance = 0;
+        self.modifier_attachment = 0;
+        self.occurrence_salt = 0;
+        self.group_occurrences.clear();
+    }
+}
+
 pub(crate) fn with_execution_context<R>(f: impl FnOnce(&ExecutionContext) -> R) -> R {
     with_active_execution_context(|context| f(&context.borrow()))
 }
