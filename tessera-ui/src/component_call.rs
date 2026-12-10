@@ -73,16 +73,18 @@ struct PendingConfiguration {
     updates: Option<Box<PropUpdates>>,
 }
 
+type ExecutePendingFn = fn(
+    &RuntimeSession,
+    RefMut<'_, PendingCalls>,
+    &mut PendingDeclaration,
+    Option<usize>,
+    Option<Box<PropUpdates>>,
+    u32,
+    u32,
+);
+
 struct PropsVTable {
-    execute: fn(
-        &RuntimeSession,
-        RefMut<'_, PendingCalls>,
-        &mut PendingDeclaration,
-        Option<usize>,
-        Option<Box<PropUpdates>>,
-        u32,
-        u32,
-    ),
+    execute: ExecutePendingFn,
     discard: fn(u32, u32),
 }
 

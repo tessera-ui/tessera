@@ -151,6 +151,7 @@ struct Fragment {
     entries: SmallVec<[Entry; 3]>,
     // Declared before `inline` and `arena` so registered destructors run while
     // backing storage is still alive.
+    #[allow(clippy::box_collection)] // Keeps Fragment compact when no destructors are registered.
     destructors: Option<Box<Vec<Destructor>>>,
     inline: UnsafeCell<MaybeUninit<[u64; INLINE_WORDS]>>,
     arena: Option<Box<Bump>>,
