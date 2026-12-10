@@ -1208,6 +1208,48 @@ pub(crate) fn with_replay_scope<R>(
     )
 }
 
+pub(crate) fn with_replay_scope_in_session_reuse_context<R>(
+    session: &crate::RuntimeSession,
+    instance_logic_id: u64,
+    group_path: GroupPath,
+    instance_key_override: Option<u64>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ReplayScopeGuard<'a> {
+        session: &'a crate::RuntimeSession,
+        group_path: GroupPath,
+        key_override: Option<u64>,
+        logic_id_override: Option<u64>,
+    }
+
+    impl Drop for ReplayScopeGuard<'_> {
+        fn drop(&mut self) {
+            let mut context = self.session.execution_context().borrow_mut();
+            context.group_path = self.group_path;
+            context.instance_key_override = self.key_override;
+            context.next_node_instance_logic_id_override = self.logic_id_override;
+        }
+    }
+
+    let _guard = {
+        let mut context = session.execution_context().borrow_mut();
+        ReplayScopeGuard {
+            session,
+            group_path: std::mem::replace(&mut context.group_path, group_path),
+            key_override: std::mem::replace(
+                &mut context.instance_key_override,
+                instance_key_override,
+            ),
+            logic_id_override: context
+                .next_node_instance_logic_id_override
+                .replace(instance_logic_id),
+        }
+    };
+
+    f()
+}
+
+#[allow(dead_code)]
 pub(crate) fn with_replay_scope_in_session<R>(
     session: &crate::RuntimeSession,
     instance_logic_id: u64,

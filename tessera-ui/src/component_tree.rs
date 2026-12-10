@@ -971,6 +971,7 @@ impl ReplayReplaceResult {
         self.insertions.clear_with_retained_limit(retained_limit);
     }
 
+    #[cfg(test)]
     pub(crate) fn executed_keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.executed_calls.iter().map(|&(key, _)| key)
     }
