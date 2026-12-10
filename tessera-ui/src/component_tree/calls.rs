@@ -571,7 +571,10 @@ impl ComponentTree {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             };
-            if self.tree[node].parent() != Some(host) {
+            let node_entry = &self.tree[node];
+            if node_entry.parent() != Some(host)
+                || (node_entry.previous_sibling().is_none() && node_entry.next_sibling().is_none())
+            {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             }

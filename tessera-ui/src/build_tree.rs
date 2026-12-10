@@ -39,7 +39,7 @@ use crate::{
         remove_state_read_dependencies, reset_focus_read_dependencies,
         reset_render_slot_read_dependencies, reset_state_read_dependencies,
         take_build_invalidations, with_build_dirty_instance_keys,
-        with_replay_scope_in_session_reuse_context,
+        with_replay_scope_in_session_reuse_context, with_single_build_dirty_scope,
     },
     time::Instant,
 };
@@ -209,10 +209,13 @@ fn plan_dirty_replay_in(
     dirty_instance_keys: &Arc<HashSet<u64>>,
     roots: &mut Vec<(u64, CallId)>,
     batches: &mut Vec<smallvec::SmallVec<[(u64, CallId); 2]>>,
-) -> Arc<HashSet<u64>> {
+) -> Option<Arc<HashSet<u64>>> {
     let all_live = component_tree.plan_dirty_roots(dirty_instance_keys, roots);
     component_tree.group_replay_roots(roots, batches);
-    if all_live {
+    if all_live && roots.len() == dirty_instance_keys.len() {
+        return None;
+    }
+    Some(if all_live {
         Arc::clone(dirty_instance_keys)
     } else {
         Arc::new(
@@ -222,7 +225,7 @@ fn plan_dirty_replay_in(
                 .filter(|&key| component_tree.has_call(key))
                 .collect(),
         )
-    }
+    })
 }
 
 fn missing_replay_snapshot_panic_message(instance_key: u64) -> String {
@@ -400,8 +403,10 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         loop {
             if tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG) {
                 let dirty = TesseraRuntime::with(|runtime| {
-                    live_dirty_instance_keys
-                        .iter()
+                    let keys = live_dirty_instance_keys
+                        .as_ref()
+                        .unwrap_or(&pending_dirty_instance_keys);
+                    keys.iter()
                         .map(|&key| (key, runtime.component_tree.call_name(key)))
                         .collect::<Vec<_>>()
                 });
@@ -415,7 +420,8 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
 
             let replay_session =
                 crate::RuntimeSession::current().expect("a runtime session must be active");
-            with_build_dirty_instance_keys(live_dirty_instance_keys, || {
+            let disjoint_roots = live_dirty_instance_keys.is_none();
+            let run_replay_batches = || {
                 let globals = replay_session.runtime_globals();
                 {
                     struct BatchContextGuard<'a> {
@@ -514,6 +520,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 replay_snapshot.instance_logic_id,
                                 replay_snapshot.group_path,
                                 replay_snapshot.instance_key_override,
+                                disjoint_roots.then_some(instance_key),
                                 || replay_snapshot.replay.run(),
                             );
                         }
@@ -550,7 +557,12 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         }
                     }
                 }
-            });
+            };
+            if let Some(live_keys) = live_dirty_instance_keys.take() {
+                with_build_dirty_instance_keys(live_keys, run_replay_batches);
+            } else {
+                with_single_build_dirty_scope(run_replay_batches);
+            }
 
             crate::nested_scroll::flush_attachment_changes();
             let mut round_invalidations = take_build_invalidations();

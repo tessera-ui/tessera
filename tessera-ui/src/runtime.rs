@@ -949,11 +949,17 @@ struct BuildInvalidationTracker {
     dirty_instance_keys: HashSet<u64>,
     cross_instance_dirty_instance_keys: HashSet<u64>,
     deferred_instance_keys: HashSet<u64>,
+    pending_bloom: [u64; 4],
     recycled_dirty_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
     recycled_cross_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
 }
 
 impl BuildInvalidationTracker {
+    #[inline]
+    fn record_bloom(&mut self, key: u64) {
+        self.pending_bloom[(key & 3) as usize] |= 1u64 << ((key >> 2) & 63);
+    }
+
     fn invalidate(&mut self, readers: impl IntoIterator<Item = u64>, writer: Option<u64>) -> bool {
         let mut wake = false;
         let has_deferred = !self.deferred_instance_keys.is_empty();
@@ -961,6 +967,7 @@ impl BuildInvalidationTracker {
             if has_deferred && self.deferred_instance_keys.contains(&reader) {
                 continue;
             }
+            self.record_bloom(reader);
             wake |= self.dirty_instance_keys.insert(reader);
             if writer.is_some_and(|writer| writer != reader) {
                 self.cross_instance_dirty_instance_keys.insert(reader);
@@ -968,6 +975,16 @@ impl BuildInvalidationTracker {
             }
         }
         wake
+    }
+
+    #[inline]
+    fn invalidate_single_no_writer(&mut self, reader: u64) -> bool {
+        if !self.deferred_instance_keys.is_empty() && self.deferred_instance_keys.contains(&reader)
+        {
+            return false;
+        }
+        self.record_bloom(reader);
+        self.dirty_instance_keys.insert(reader)
     }
 }
 
@@ -1012,10 +1029,7 @@ fn with_build_invalidation_tracker_mut<R>(f: impl FnOnce(&mut BuildInvalidationT
     with_runtime_globals(|globals| {
         let mut tracker = globals.build_invalidation_tracker.borrow_mut();
         let result = f(&mut tracker);
-        globals.has_pending_build_invalidations.set(
-            !tracker.dirty_instance_keys.is_empty()
-                || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut tracker);
         result
     })
 }
@@ -1213,6 +1227,7 @@ pub(crate) fn with_replay_scope_in_session_reuse_context<R>(
     instance_logic_id: u64,
     group_path: GroupPath,
     instance_key_override: Option<u64>,
+    single_dirty_key: Option<u64>,
     f: impl FnOnce() -> R,
 ) -> R {
     struct ReplayScopeGuard<'a> {
@@ -1233,6 +1248,11 @@ pub(crate) fn with_replay_scope_in_session_reuse_context<R>(
 
     let _guard = {
         let mut context = session.execution_context().borrow_mut();
+        if let Some(dirty_key) = single_dirty_key
+            && let Some(top) = context.build_dirty_instance_keys_stack.last_mut()
+        {
+            *top = crate::execution_context::BuildDirtyKeys::Single(dirty_key);
+        }
         ReplayScopeGuard {
             session,
             group_path: std::mem::replace(&mut context.group_path, group_path),
@@ -1309,6 +1329,20 @@ pub(crate) fn with_build_dirty_instance_keys<R>(
     dirty_instance_keys: Arc<HashSet<u64>>,
     f: impl FnOnce() -> R,
 ) -> R {
+    with_build_dirty_keys(
+        crate::execution_context::BuildDirtyKeys::Set(dirty_instance_keys),
+        f,
+    )
+}
+
+pub(crate) fn with_single_build_dirty_scope<R>(f: impl FnOnce() -> R) -> R {
+    with_build_dirty_keys(crate::execution_context::BuildDirtyKeys::Single(0), f)
+}
+
+fn with_build_dirty_keys<R>(
+    dirty_keys: crate::execution_context::BuildDirtyKeys,
+    f: impl FnOnce() -> R,
+) -> R {
     struct BuildDirtyScopeGuard {
         popped: bool,
     }
@@ -1330,9 +1364,7 @@ pub(crate) fn with_build_dirty_instance_keys<R>(
     }
 
     with_execution_context_mut(|context| {
-        context
-            .build_dirty_instance_keys_stack
-            .push(dirty_instance_keys);
+        context.build_dirty_instance_keys_stack.push(dirty_keys);
     });
     let _guard = BuildDirtyScopeGuard { popped: false };
     f()
@@ -1344,7 +1376,7 @@ pub(crate) fn is_instance_key_build_dirty(instance_key: u64) -> bool {
         context
             .build_dirty_instance_keys_stack
             .last()
-            .is_some_and(|dirty_instance_keys| dirty_instance_keys.contains(&instance_key))
+            .is_some_and(|dirty_instance_keys| dirty_instance_keys.contains(instance_key))
     })
 }
 
@@ -1615,15 +1647,12 @@ fn invalidate_render_slot_readers(handle: FunctorHandle, creator_instance_key: u
         let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
         for instance_key in readers {
             if instance_key != creator_instance_key
-                && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
+                && !dirty.is_some_and(|dirty| dirty.contains(instance_key))
             {
                 invalidations.invalidate([instance_key], None);
             }
         }
-        globals.has_pending_build_invalidations.set(
-            !invalidations.dirty_instance_keys.is_empty()
-                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut invalidations);
     });
 }
 
@@ -1739,9 +1768,12 @@ pub(crate) fn recycle_build_invalidation_set(
 
 pub(crate) fn begin_frame_build_invalidations() {
     with_build_invalidation_tracker_mut(|tracker| {
-        tracker
-            .dirty_instance_keys
-            .extend(tracker.deferred_instance_keys.drain());
+        let mut deferred = std::mem::take(&mut tracker.deferred_instance_keys);
+        for key in deferred.drain() {
+            tracker.record_bloom(key);
+            tracker.dirty_instance_keys.insert(key);
+        }
+        tracker.deferred_instance_keys = deferred;
     });
 }
 
@@ -2569,10 +2601,7 @@ fn publish_state_writes(keys: &[StateReadDependencyKey]) {
                 .readers(key)
                 .is_some_and(|readers| tracker.invalidate(readers, writer_instance_key))
         });
-        globals.has_pending_build_invalidations.set(
-            !tracker.dirty_instance_keys.is_empty()
-                || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut tracker);
         wake
     });
     let layout_dirty = mark_layout_state_readers_dirty(keys);
@@ -2587,6 +2616,7 @@ pub(crate) struct RuntimeGlobals {
     slot_table: RefCell<SlotTable>,
     build_invalidation_tracker: RefCell<BuildInvalidationTracker>,
     has_pending_build_invalidations: std::cell::Cell<bool>,
+    pending_dirty_bloom: [std::cell::Cell<u64>; 4],
     state_read_dependency_tracker: RefCell<StateReadDependencyTracker>,
     focus_read_dependency_tracker: RefCell<FocusReadDependencyTracker>,
     render_slot_read_dependency_tracker: RefCell<RenderSlotReadDependencyTracker>,
@@ -2625,6 +2655,37 @@ impl RuntimeGlobals {
         update(&mut self.runtime.borrow_mut())
     }
 
+    #[inline]
+    fn sync_pending_build_invalidations(&self, tracker: &mut BuildInvalidationTracker) {
+        let has_any = !tracker.dirty_instance_keys.is_empty()
+            || !tracker.cross_instance_dirty_instance_keys.is_empty();
+        self.has_pending_build_invalidations.set(has_any);
+        if !has_any {
+            tracker.pending_bloom = [0; 4];
+            for slot in &self.pending_dirty_bloom {
+                slot.set(0);
+            }
+        } else {
+            for (dst, &src) in self.pending_dirty_bloom.iter().zip(&tracker.pending_bloom) {
+                dst.set(src);
+            }
+        }
+    }
+
+    #[inline]
+    fn record_pending_dirty_key(&self, key: u64) {
+        let word = &self.pending_dirty_bloom[(key & 3) as usize];
+        word.set(word.get() | (1u64 << ((key >> 2) & 63)));
+        self.has_pending_build_invalidations.set(true);
+    }
+
+    #[inline]
+    fn may_have_pending_build_invalidation(&self, key: u64) -> bool {
+        self.has_pending_build_invalidations.get()
+            && (self.pending_dirty_bloom[(key & 3) as usize].get() & (1u64 << ((key >> 2) & 63)))
+                != 0
+    }
+
     fn new() -> Self {
         let runtime = TesseraRuntime::default();
         let current_build_parent = runtime.component_tree.build_parent_cell();
@@ -2634,6 +2695,12 @@ impl RuntimeGlobals {
             slot_table: RefCell::new(SlotTable::default()),
             build_invalidation_tracker: RefCell::new(BuildInvalidationTracker::default()),
             has_pending_build_invalidations: std::cell::Cell::new(false),
+            pending_dirty_bloom: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
             state_read_dependency_tracker: RefCell::new(StateReadDependencyTracker::default()),
             focus_read_dependency_tracker: RefCell::new(FocusReadDependencyTracker::default()),
             render_slot_read_dependency_tracker: RefCell::new(
@@ -3474,20 +3541,21 @@ fn begin_erased_component_node(
         let dirty_from_frame = context
             .build_dirty_instance_keys_stack
             .last()
-            .is_some_and(|keys| keys.contains(&instance_key));
+            .is_some_and(|keys| keys.contains(instance_key));
         let group_path = context.group_path;
         let instance_key_override = context.instance_key_override;
         let context_ptr = context.context_map.ptr_addr();
         #[cfg(feature = "profiling")]
         let callsite = crate::profiler::take_component_callsite();
         let globals = session.runtime_globals();
-        let pending_dirty = if globals.has_pending_build_invalidations.get() {
+        let pending_dirty = if globals.may_have_pending_build_invalidation(instance_key) {
             let mut tracker = globals.build_invalidation_tracker.borrow_mut();
             let dirty = consume_pending_build_invalidation_in_tracker(&mut tracker, instance_key);
-            globals.has_pending_build_invalidations.set(
-                !tracker.dirty_instance_keys.is_empty()
-                    || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-            );
+            if tracker.dirty_instance_keys.is_empty()
+                && tracker.cross_instance_dirty_instance_keys.is_empty()
+            {
+                globals.sync_pending_build_invalidations(&mut tracker);
+            }
             dirty
         } else {
             false
@@ -4416,16 +4484,14 @@ fn invalidate_render_slot_readers_in(
             .borrow()
             .build_dirty_instance_keys_stack
             .last()
-            .is_some_and(|dirty| dirty.contains(&instance_key));
+            .is_some_and(|dirty| dirty.contains(instance_key));
         if already_dirty {
             return;
         }
         let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
-        invalidations.invalidate([instance_key], None);
-        globals.has_pending_build_invalidations.set(
-            !invalidations.dirty_instance_keys.is_empty()
-                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        if invalidations.invalidate_single_no_writer(instance_key) {
+            globals.record_pending_dirty_key(instance_key);
+        }
         return;
     }
     let readers = globals.render_slot_read_dependency_tracker.borrow();
@@ -4435,15 +4501,12 @@ fn invalidate_render_slot_readers_in(
         let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
         for instance_key in readers {
             if instance_key != creator_instance_key
-                && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
+                && !dirty.is_some_and(|dirty| dirty.contains(instance_key))
             {
                 invalidations.invalidate([instance_key], None);
             }
         }
-        globals.has_pending_build_invalidations.set(
-            !invalidations.dirty_instance_keys.is_empty()
-                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut invalidations);
     }
 }
 

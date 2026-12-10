@@ -11,6 +11,22 @@ use crate::{
     session::with_active_execution_context,
 };
 
+#[derive(Clone, Debug)]
+pub(crate) enum BuildDirtyKeys {
+    Set(Arc<HashSet<u64>>),
+    Single(u64),
+}
+
+impl BuildDirtyKeys {
+    #[inline]
+    pub(crate) fn contains(&self, key: u64) -> bool {
+        match self {
+            Self::Set(set) => set.contains(&key),
+            Self::Single(single) => *single == key,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ExecutionContext {
     pub(crate) node_context_stack: Vec<NodeId>,
@@ -22,7 +38,7 @@ pub(crate) struct ExecutionContext {
     pub(crate) measured_node_instance_key_stack: Vec<u64>,
     pub(crate) current_component_instance_stack: Vec<u64>,
     pub(crate) next_node_instance_logic_id_override: Option<u64>,
-    pub(crate) build_dirty_instance_keys_stack: Vec<Arc<HashSet<u64>>>,
+    pub(crate) build_dirty_instance_keys_stack: Vec<BuildDirtyKeys>,
     pub(crate) context_map: ContextMap,
     pub(crate) current_focus_owner_stack: Vec<NonNull<FocusOwner>>,
     pub(crate) pointer_state_reader: Option<u64>,

@@ -426,14 +426,20 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(instance_l
             entry.last_alive_epoch = 0;
         };
         if slots_by_owner.len() <= 8 {
-            for (owner_id, slots) in slots_by_owner {
+            for (&owner_id, slots) in slots_by_owner {
                 let has_stale = slots.iter().any(|&slot| {
                     let entry = &entries[slot as usize];
                     entry.value.is_some() && entry.last_alive_epoch != epoch
                 });
-                if has_stale && instance_logic_ids.contains(owner_id) {
-                    for &slot in slots {
-                        recycle_slot(entries, slot, &mut freed, &mut removed);
+                if has_stale {
+                    let mut matched = false;
+                    for &id in instance_logic_ids {
+                        matched |= id == owner_id;
+                    }
+                    if matched {
+                        for &slot in slots {
+                            recycle_slot(entries, slot, &mut freed, &mut removed);
+                        }
                     }
                 }
             }
