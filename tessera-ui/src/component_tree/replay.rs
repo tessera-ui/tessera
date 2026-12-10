@@ -181,6 +181,45 @@ impl ComponentTree {
         })
     }
 
+    pub(super) fn claim_retained_node_candidate(&mut self, id: NodeId) -> ReplayCandidate {
+        if !self.replay_ancestry.pending_children.is_empty()
+            && let Some(parent) = self.current_build_node_id()
+            && let Some(index) = self
+                .replay_ancestry
+                .pending_children
+                .iter()
+                .rposition(|(pid, _)| *pid == parent)
+            && self.replay_ancestry.pending_children[index].1.first == id
+        {
+            let pending = &mut self.replay_ancestry.pending_children[index].1;
+            match id.next_sibling(&self.tree) {
+                Some(next) if Some(next) != pending.end => pending.first = next,
+                _ => {
+                    self.replay_ancestry.pending_children.remove(index);
+                }
+            }
+            return ReplayCandidate {
+                id,
+                keeps_link: true,
+            };
+        }
+        let mut branch = id;
+        while !self.replay_ancestry.detached_roots.contains_key(&branch) {
+            let Some(parent) = self.tree[branch].parent() else {
+                break;
+            };
+            self.detach_replay_suffix(parent);
+            if self.replay_ancestry.detached_roots.contains_key(&branch) {
+                break;
+            }
+            branch = parent;
+        }
+        ReplayCandidate {
+            id,
+            keeps_link: false,
+        }
+    }
+
     pub(super) fn capture_reused_ancestry(&mut self, root: NodeId) {
         let entry = &self.tree[root];
         let prev_parent = entry

@@ -466,6 +466,7 @@ const CHANGE_VISITED: u8 = 1 << 2;
 const CHANGE_DIRTY: u8 = 1 << 3;
 const CHANGE_TRANSLATED: u8 = 1 << 4;
 const CHANGE_SKIP_GEOM: u8 = 1 << 5;
+const CHANGE_AGG_DIRTY: u8 = 1 << 6;
 const CHANGE_AFFECTS_PIXELS: u8 = CHANGE_OWN | CHANGE_STRUCTURE | CHANGE_TRANSLATED;
 
 #[derive(Default)]
@@ -673,6 +674,8 @@ impl FrameScene {
             && self.structure_changed.is_empty()
             && changed.is_empty();
 
+        let no_structural_change =
+            removed.is_empty() && self.structure_changed.is_empty() && !root_changed;
         let can_fast_paint = can_fast_paint_base && !root_changed;
         for &id in &metadata.paint_changed {
             if can_fast_paint
@@ -726,7 +729,9 @@ impl FrameScene {
                     fast_updated += 1;
                     continue;
                 }
-            } else if !is_scene_node(root, tree, id) {
+            } else if !(no_structural_change && scene.branches.get(id).is_some())
+                && !is_scene_node(root, tree, id)
+            {
                 continue;
             }
             changes.set(id, CHANGE_OWN);
@@ -1139,10 +1144,11 @@ impl FrameScene {
             changes.set(id, CHANGE_STRUCTURE);
         }
         for &node_id in changed {
-            if (changes.get(node_id) & CHANGE_OWN) != 0 && scene.branches.get(node_id).is_some() {
+            let in_scene = scene.branches.get(node_id).is_some();
+            if (changes.get(node_id) & CHANGE_OWN) != 0 && in_scene {
                 continue;
             }
-            if !is_scene_node(root, tree, node_id) {
+            if !(no_structural_change && in_scene) && !is_scene_node(root, tree, node_id) {
                 continue;
             }
             changes.set(node_id, CHANGE_OWN);
@@ -1293,12 +1299,14 @@ impl FrameScene {
                 }
 
                 // Update own fields (draw, clip, culled, last_origin).
+                let had_rigid_state;
                 {
                     let branch = scene.branches.get_mut(node_id).expect("branch inserted");
                     if affects_pixels && let Some(bounds) = branch.bounds() {
                         damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
                     }
                     branch.parent = parent;
+                    had_rigid_state = branch.has_rigid_state();
                     let was_consumer =
                         branch.has_draw() || branch.clip.is_some() || branch.culled();
                     let node_metadata = metadata.get(&node_id);
@@ -1342,13 +1350,34 @@ impl FrameScene {
                                 existing_draw.bounds = bounds;
                             } else {
                                 let fragment = node_meta.fragment.clone();
+                                let ops = fragment.ops();
                                 let (bounds, relative_region_only) = if visible {
-                                    fragment_bounds_and_relative(
-                                        &fragment,
-                                        geometry,
-                                        window_bounds,
-                                        viewport_rect,
-                                    )
+                                    if ops.len() == 1 {
+                                        let op = &ops[0];
+                                        if op.size_override.is_some()
+                                            || op.position_override.is_some()
+                                        {
+                                            op_bounds_and_relative_override(
+                                                op,
+                                                geometry,
+                                                viewport_rect,
+                                            )
+                                        } else {
+                                            op_bounds_and_relative(
+                                                op,
+                                                geometry,
+                                                window_bounds,
+                                                viewport_rect,
+                                            )
+                                        }
+                                    } else {
+                                        fragment_bounds_and_relative(
+                                            &fragment,
+                                            geometry,
+                                            window_bounds,
+                                            viewport_rect,
+                                        )
+                                    }
                                 } else {
                                     (None, fragment_is_relative_region_only(&fragment))
                                 };
@@ -1426,12 +1455,15 @@ impl FrameScene {
                         }
                     }
                     if branch.children.is_empty() {
-                        if branch.culled() {
-                            branch.set_bounds(None);
-                            branch.set_partial_redraw(true);
-                            branch.set_has_output(false);
-                            branch.set_subtree_all_visible(false);
-                            branch.set_subtree_rigid_translatable(false);
+                        let old_summary = (
+                            branch.bounds(),
+                            branch.partial_redraw(),
+                            branch.has_output(),
+                            branch.subtree_all_visible(),
+                            branch.subtree_rigid_translatable(),
+                        );
+                        let new_summary = if branch.culled() {
+                            (None, true, false, false, false)
                         } else {
                             let draw = if branch.has_draw() {
                                 scene.draws.get(node_id)
@@ -1441,20 +1473,27 @@ impl FrameScene {
                             let visible_draw = draw.filter(|d| d.visible);
                             let bounds = visible_draw.and_then(|d| d.bounds);
                             let has_output = visible_draw.is_some();
-                            branch.set_bounds(if has_output { bounds } else { None });
-                            branch
-                                .set_partial_redraw(visible_draw.is_none_or(|d| d.partial_redraw));
-                            branch.set_has_output(has_output);
-                            branch.set_subtree_all_visible(
+                            (
+                                if has_output { bounds } else { None },
+                                visible_draw.is_none_or(|d| d.partial_redraw),
+                                has_output,
                                 branch.clip.is_none() && draw.is_none_or(|d| d.visible),
-                            );
-                            branch.set_subtree_rigid_translatable(
                                 branch.clip.is_none()
                                     && draw.is_none_or(|d| {
                                         d.relative_region_only
                                             && d.geometry.local_to_window.scale() == 1.0
                                     }),
-                            );
+                            )
+                        };
+                        branch.set_bounds(new_summary.0);
+                        branch.set_partial_redraw(new_summary.1);
+                        branch.set_has_output(new_summary.2);
+                        branch.set_subtree_all_visible(new_summary.3);
+                        branch.set_subtree_rigid_translatable(new_summary.4);
+                        if (has_structure || had_rigid_state || new_summary != old_summary)
+                            && let Some(p) = parent
+                        {
+                            changes.set(p, CHANGE_AGG_DIRTY);
                         }
                         any_changed = true;
                         if affects_pixels && let Some(bounds) = branch.bounds() {
@@ -1466,7 +1505,11 @@ impl FrameScene {
                 }
 
                 // Recompute aggregate bounds, partial_redraw, has_output, subtree_all_visible
-                // for container branches.
+                // for container branches only when structure, own state, or a child summary changed.
+                if has_structure
+                    || has_own
+                    || had_rigid_state
+                    || (change_flags & CHANGE_AGG_DIRTY) != 0
                 {
                     let (
                         new_bounds,
@@ -1522,11 +1565,30 @@ impl FrameScene {
                     };
 
                     let branch = scene.branches.get_mut(node_id).expect("branch present");
+                    let old_summary = (
+                        branch.bounds(),
+                        branch.partial_redraw(),
+                        branch.has_output(),
+                        branch.subtree_all_visible(),
+                        branch.subtree_rigid_translatable(),
+                    );
+                    let new_summary = (
+                        new_bounds,
+                        new_partial_redraw,
+                        new_has_output,
+                        new_all_visible,
+                        new_rigid_translatable,
+                    );
                     branch.set_bounds(new_bounds);
                     branch.set_partial_redraw(new_partial_redraw);
                     branch.set_has_output(new_has_output);
                     branch.set_subtree_all_visible(new_all_visible);
                     branch.set_subtree_rigid_translatable(new_rigid_translatable);
+                    if (has_structure || had_rigid_state || new_summary != old_summary)
+                        && let Some(p) = parent
+                    {
+                        changes.set(p, CHANGE_AGG_DIRTY);
+                    }
                     any_changed = true;
                     if affects_pixels && let Some(bounds) = branch.bounds() {
                         damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));

@@ -650,25 +650,18 @@ impl ComponentTree {
         (id, update)
     }
 
-    pub(crate) fn store_call_snapshot(&mut self, id: CallId, snapshot: ReplayNodeSnapshot) {
-        let record = &mut self.calls.records[id];
-        record.snapshot_epoch = self.calls.epoch;
-        self.calls.retired.extend(record.snapshot.replace(snapshot));
-    }
-
-    pub(crate) fn try_replace_call_snapshot(
+    pub(crate) fn replace_or_store_call_snapshot(
         &mut self,
         id: CallId,
-        replace: impl FnOnce(&mut ReplayNodeSnapshot) -> bool,
-    ) -> bool {
+        update: impl FnOnce(Option<&mut ReplayNodeSnapshot>) -> Option<ReplayNodeSnapshot>,
+    ) {
         let record = &mut self.calls.records[id];
-        if let Some(snapshot) = &mut record.snapshot
-            && replace(snapshot)
-        {
-            record.snapshot_epoch = self.calls.epoch;
-            return true;
+        record.snapshot_epoch = self.calls.epoch;
+        if let Some(replacement) = update(record.snapshot.as_mut()) {
+            self.calls
+                .retired
+                .extend(record.snapshot.replace(replacement));
         }
-        false
     }
 
     pub(crate) fn refresh_call_snapshot(
@@ -714,18 +707,21 @@ impl ComponentTree {
             .is_some_and(|call| call.output_paint_marked);
         let (id, previous_children, output_paint_marked) = match id {
             Some(id) => {
-                let record = &self.calls.records[id];
-                let prev_parent = self.calls.ancestry[id].parent;
+                let ancestry = &mut self.calls.ancestry[id];
+                let prev_parent = ancestry.parent;
+                ancestry.parent = parent;
+                let (node_is_none, previous_len) = {
+                    let record = &self.calls.records[id];
+                    (record.node.is_none(), record.children.len())
+                };
                 let output_paint_marked = if inherited_paint && prev_parent == parent {
                     true
-                } else if record.node.is_none() && self.has_emitted_draw_nodes {
+                } else if node_is_none && self.has_emitted_draw_nodes {
                     self.mark_call_output_paint_dirty(id)
                 } else {
                     false
                 };
-                let previous_len = self.calls.records[id].children.len();
                 let next_children = self.calls.take_children_buffer(previous_len);
-                self.calls.ancestry[id].parent = parent;
                 let record = &mut self.calls.records[id];
                 record.logic_id = logic_id;
                 // A re-executed call owns only the node it emits this time.
@@ -938,19 +934,14 @@ impl ComponentTree {
     }
 
     fn attach_retained_node(&mut self, node: NodeId) {
-        let (instance_key, instance_logic_id) = {
-            let n = self.tree[node].get();
-            (n.instance_key, n.instance_logic_id)
-        };
-        let candidate = self
-            .claim_replay_candidate(instance_key, |_| true)
-            .expect("retained call output stays live");
+        let candidate = self.claim_retained_node_candidate(node);
         self.capture_reused_ancestry(candidate.id);
         if candidate.keeps_link {
             if self.replay_range.is_some() {
+                let n = self.tree[node].get();
                 self.replay_insertions
                     .retained
-                    .push((instance_key, instance_logic_id));
+                    .push((n.instance_key, n.instance_logic_id));
             }
         } else {
             self.attach_replayed_node(candidate, true);

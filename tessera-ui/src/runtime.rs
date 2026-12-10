@@ -3609,31 +3609,28 @@ fn begin_erased_component_node(
                     }
                 }),
                 SnapshotUpdate::Replace => {
-                    let replaced_in_place = tree.try_replace_call_snapshot(id, |snapshot| {
-                        let Some(shared) = props.try_swap_into(&mut snapshot.replay) else {
-                            return false;
-                        };
-                        swapped_shared = Some(shared);
-                        snapshot.instance_logic_id = instance_logic_id;
-                        snapshot.group_path = group_path;
-                        snapshot.instance_key_override = instance_key_override;
-                        if snapshot.context.ptr_addr() != context_ptr {
-                            snapshot.context = context.context_map.clone();
+                    tree.replace_or_store_call_snapshot(id, |existing| {
+                        if let Some(snapshot) = existing
+                            && let Some(shared) = props.try_swap_into(&mut snapshot.replay)
+                        {
+                            swapped_shared = Some(shared);
+                            snapshot.instance_logic_id = instance_logic_id;
+                            snapshot.group_path = group_path;
+                            snapshot.instance_key_override = instance_key_override;
+                            if snapshot.context.ptr_addr() != context_ptr {
+                                snapshot.context = context.context_map.clone();
+                            }
+                            return None;
                         }
-                        true
-                    });
-                    if !replaced_in_place {
                         // Only changed props are moved to the heap.
-                        let replay = props.share();
-                        let snapshot = ReplayNodeSnapshot {
+                        Some(ReplayNodeSnapshot {
                             instance_logic_id,
                             group_path,
                             instance_key_override,
                             context: context.context_map.clone(),
-                            replay,
-                        };
-                        tree.store_call_snapshot(id, snapshot);
-                    }
+                            replay: props.share(),
+                        })
+                    });
                 }
             }
             if retained {
