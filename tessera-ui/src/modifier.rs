@@ -702,7 +702,7 @@ enum ModifierAction {
     ImeInput(NodeRef<dyn ImeInputModifierNode>),
     TerminalDraw(crate::layout::DrawModifierHandle),
     Focus(NodeRef<FocusModifierOp>),
-    GloballyPositioned(crate::component_tree::GloballyPositionedHandler),
+    GloballyPositioned(NodeRef<crate::component_tree::GloballyPositionedHandler>),
 }
 
 impl ModifierAction {
@@ -943,9 +943,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<crate::PxSize>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Size(handler.into()),
-        ))
+        )
     }
 
     /// Observes the window-space bounds remaining after ancestor rectangular
@@ -956,9 +956,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<Option<crate::FloatRect>>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Visible(handler.into()),
-        ))
+        )
     }
 
     /// Uses this layout's local units as a coordinate space for descendant
@@ -977,9 +977,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<crate::FloatRect>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::InSpace(handler.into()),
-        ))
+        )
     }
 
     /// Creates an empty modifier chain.
@@ -1242,9 +1242,21 @@ impl Modifier {
     }
 
     fn push_globally_positioned(self, handler: CallbackWith<crate::PxRect>) -> Self {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Pixels(handler),
-        ))
+        )
+    }
+
+    fn push_globally_positioned_handler(
+        self,
+        handler: crate::component_tree::GloballyPositionedHandler,
+    ) -> Self {
+        self.push_node(
+            handler,
+            |handler| handler,
+            ModifierAction::GloballyPositioned,
+            ActionKinds::POSITIONED,
+        )
     }
 
     fn push_focus_op(self, op: FocusModifierOp) -> Self {
@@ -1420,7 +1432,7 @@ impl Modifier {
                 }
                 ModifierAction::GloballyPositioned(handler) => {
                     session.runtime_globals().with_runtime_mut(|runtime| {
-                        runtime.push_current_globally_positioned_handler(*handler);
+                        runtime.push_current_globally_positioned_handler(*handler.as_ref());
                     });
                 }
                 _ => {}
@@ -2025,27 +2037,27 @@ impl FocusModifierExt for Modifier {
     where
         F: Into<CallbackWith<crate::FloatRect>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Precise(handler.into()),
-        ))
+        )
     }
 
     fn on_local_to_window<F>(self, handler: F) -> Modifier
     where
         F: Into<CallbackWith<crate::LocalToWindow>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Transform(handler.into()),
-        ))
+        )
     }
 
     fn on_layout_coordinates<F>(self, handler: F) -> Modifier
     where
         F: Into<CallbackWith<crate::LayoutCoordinates>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Coordinates(handler.into()),
-        ))
+        )
     }
 }
 
@@ -2098,7 +2110,7 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
         (ModifierAction::ImeInput(lhs), ModifierAction::ImeInput(rhs)) => NodeRef::ptr_eq(lhs, rhs),
         (ModifierAction::Focus(lhs), ModifierAction::Focus(rhs)) => lhs.as_ref() == rhs.as_ref(),
         (ModifierAction::GloballyPositioned(lhs), ModifierAction::GloballyPositioned(rhs)) => {
-            lhs == rhs
+            lhs.as_ref() == rhs.as_ref()
         }
         _ => false,
     }
@@ -2139,12 +2151,7 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
         ModifierAction::ImePreviewInput(node) => hash_rc(node, state),
         ModifierAction::ImeInput(node) => hash_rc(node, state),
         ModifierAction::Focus(op) => hash_focus_op(op.as_ref(), state),
-        ModifierAction::GloballyPositioned(handler) => {
-            std::ptr::hash(
-                handler as *const crate::component_tree::GloballyPositionedHandler,
-                state,
-            );
-        }
+        ModifierAction::GloballyPositioned(handler) => hash_rc(handler, state),
     }
 }
 
