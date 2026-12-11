@@ -27,7 +27,7 @@ use crate::{
         FocusDirection, FocusHandleId, FocusOwner, PendingFocusCallbackInvocation, bind_focus_owner,
     },
     keyboard_state::QueuedInput,
-    layout::{LayoutPolicyHandle, LayoutResult, RenderInput},
+    layout::{LayoutPolicyHandle, RenderInput},
     modifier::{
         DrawModifierContent, DrawModifierContext, Modifier, ModifierChanges, OrderedModifierAction,
         PointerInputModifierNode,
@@ -57,15 +57,44 @@ pub(crate) use scene::RetainedScene;
 #[cfg(feature = "profiling")]
 use crate::profiler::{NodeMeta, Phase as ProfilerPhase, ScopeGuard as ProfilerScopeGuard};
 
+#[derive(Clone, Default)]
+pub(crate) struct ContainerSnapshotData {
+    children: node::CachedLayoutChildren,
+    pub placements: Vec<(u64, PxPosition)>,
+    pub base_placements: Vec<(u64, PxPosition)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct LayoutSnapshotEntry {
     pub constraint_key: Constraint,
     pub consumed_insets: crate::Insets,
-    children: node::CachedLayoutChildren,
-    pub layout_result: LayoutResult,
-    pub base_placements: Vec<(u64, PxPosition)>,
+    pub size: ComputedData,
+    pub container: Option<Box<ContainerSnapshotData>>,
     pub intrinsic_dependencies: bool,
     pub draw_layout: NodeDrawLayout,
+}
+
+impl LayoutSnapshotEntry {
+    #[inline]
+    pub(crate) fn child_entries(&self) -> &[(u64, crate::layout::ChildMeasure)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.children.entries())
+    }
+
+    #[inline]
+    pub(crate) fn placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.placements.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn base_placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.base_placements.as_slice())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,46 +221,86 @@ impl LayoutSnapshotMap {
         let Some(existing) = self.entries.get_mut(&instance_key) else {
             return SnapshotUpdateResult::FallbackInsert;
         };
-        let same_scalar = existing.constraint_key == constraint
-            && existing.consumed_insets == consumed_insets
-            && existing.layout_result.size == size
-            && existing.intrinsic_dependencies == intrinsic_dependencies
-            && existing.layout_result.placements == *placements
-            && existing.base_placements == *base_placements
-            && existing.draw_layout == *draw_layout;
-        if same_scalar
-            && existing
-                .children
-                .matches_measured(layout_children, tree, measured)
-        {
+        let is_leaf =
+            layout_children.is_empty() && placements.is_empty() && base_placements.is_empty();
+        if is_leaf && existing.container.is_none() {
+            if existing.constraint_key == constraint
+                && existing.consumed_insets == consumed_insets
+                && existing.size == size
+                && existing.intrinsic_dependencies == intrinsic_dependencies
+                && existing.draw_layout == *draw_layout
+            {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
+            let Some(slot) = Arc::get_mut(existing) else {
+                return SnapshotUpdateResult::FallbackInsert;
+            };
             if !self.deferred.is_empty() {
                 self.deferred.remove(&instance_key);
             }
-            return SnapshotUpdateResult::Unchanged;
+            slot.constraint_key = constraint;
+            slot.consumed_insets = consumed_insets;
+            slot.size = size;
+            slot.intrinsic_dependencies = intrinsic_dependencies;
+            std::mem::swap(&mut slot.draw_layout, draw_layout);
+            return SnapshotUpdateResult::Updated;
+        }
+        let same_scalar = existing.constraint_key == constraint
+            && existing.consumed_insets == consumed_insets
+            && existing.size == size
+            && existing.intrinsic_dependencies == intrinsic_dependencies
+            && existing.placements() == placements.as_slice()
+            && existing.base_placements() == base_placements.as_slice()
+            && existing.draw_layout == *draw_layout;
+        if same_scalar {
+            let children_match = match existing.container.as_deref() {
+                Some(container) => {
+                    container
+                        .children
+                        .matches_measured(layout_children, tree, measured)
+                }
+                None => layout_children.is_empty(),
+            };
+            if children_match {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
         }
         let Some(slot) = Arc::get_mut(existing) else {
             return SnapshotUpdateResult::FallbackInsert;
         };
-        match slot
-            .children
-            .try_update_in_place(layout_children, tree, measured)
-        {
-            None => return SnapshotUpdateResult::NonCacheable,
-            Some(false) => return SnapshotUpdateResult::FallbackInsert,
-            Some(true) => {}
+        if is_leaf {
+            slot.container = None;
+        } else {
+            let container = slot
+                .container
+                .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+            match container
+                .children
+                .try_update_in_place(layout_children, tree, measured)
+            {
+                None => return SnapshotUpdateResult::NonCacheable,
+                Some(false) => return SnapshotUpdateResult::FallbackInsert,
+                Some(true) => {}
+            }
+            std::mem::swap(&mut container.placements, placements);
+            if base_placements.is_empty() {
+                container.base_placements.clear();
+            } else {
+                std::mem::swap(&mut container.base_placements, base_placements);
+            }
         }
         if !self.deferred.is_empty() {
             self.deferred.remove(&instance_key);
         }
         slot.constraint_key = constraint;
         slot.consumed_insets = consumed_insets;
-        slot.layout_result.size = size;
-        std::mem::swap(&mut slot.layout_result.placements, placements);
-        if base_placements.is_empty() {
-            slot.base_placements.clear();
-        } else {
-            std::mem::swap(&mut slot.base_placements, base_placements);
-        }
+        slot.size = size;
         slot.intrinsic_dependencies = intrinsic_dependencies;
         std::mem::swap(&mut slot.draw_layout, draw_layout);
         SnapshotUpdateResult::Updated
@@ -248,8 +317,10 @@ impl LayoutSnapshotMap {
     ) {
         if let Some(existing) = self.entries.get_mut(&instance_key) {
             let slot = Arc::make_mut(existing);
-            for &(index, size) in updates {
-                slot.children.update_child_size(index, size);
+            if let Some(container) = slot.container.as_deref_mut() {
+                for &(index, size) in updates {
+                    container.children.update_child_size(index, size);
+                }
             }
         }
     }
@@ -286,7 +357,7 @@ pub(crate) struct LayoutContext<'a> {
     pub state_reader_instance_key: Option<u64>,
     pub session: Option<&'a crate::RuntimeSession>,
     snapshots: *mut LayoutSnapshotMap,
-    dirty_paths: Option<&'a HashMap<NodeId, DirtyLayoutPath>>,
+    dirty_paths: Option<&'a node_map::DenseNodeMap<DirtyLayoutPath>>,
     diagnostics: *mut LayoutDiagnosticsCollector,
     pub intrinsic: bool,
 }
@@ -446,7 +517,7 @@ impl LayoutContext<'_> {
         consumed_insets: &'a Cell<crate::Insets>,
         session: Option<&'a crate::RuntimeSession>,
         snapshots: &'a mut LayoutSnapshotMap,
-        dirty_paths: &'a HashMap<NodeId, DirtyLayoutPath>,
+        dirty_paths: &'a node_map::DenseNodeMap<DirtyLayoutPath>,
         diagnostics: &'a mut LayoutDiagnosticsCollector,
     ) -> LayoutContext<'a> {
         LayoutContext {
@@ -563,9 +634,17 @@ impl LayoutContext<'_> {
             };
             entry.constraint_key = constraint;
             entry.consumed_insets = consumed_insets;
-            entry.layout_result.size = size;
-            std::mem::swap(&mut entry.layout_result.placements, placements);
-            std::mem::swap(&mut entry.base_placements, base_placements);
+            entry.size = size;
+            if !placements.is_empty() || !base_placements.is_empty() {
+                let container = entry
+                    .container
+                    .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+                std::mem::swap(&mut container.placements, placements);
+                std::mem::swap(&mut container.base_placements, base_placements);
+            } else if let Some(container) = entry.container.as_deref_mut() {
+                container.placements.clear();
+                container.base_placements.clear();
+            }
             std::mem::swap(&mut entry.draw_layout, draw_layout);
             (*self.snapshots).deferred.remove(&instance_key);
             true
@@ -821,7 +900,7 @@ pub struct ComponentTree {
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
     recycled_replace_result: ReplayReplaceResult,
-    dirty_layout_paths: HashMap<NodeId, DirtyLayoutPath>,
+    dirty_layout_paths: node_map::DenseNodeMap<DirtyLayoutPath>,
     recycled_dirty_path_vecs: Vec<SmallVec<[NodeId; 1]>>,
     relayout_roots: Vec<NodeId>,
     previous_replay_retained_count: usize,
@@ -892,6 +971,7 @@ impl ReplayReplaceResult {
         self.insertions.clear_with_retained_limit(retained_limit);
     }
 
+    #[cfg(test)]
     pub(crate) fn executed_keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.executed_calls.iter().map(|&(key, _)| key)
     }
@@ -1003,11 +1083,17 @@ where
             .as_policy()
             .isolate_measurement_state()
             .then(|| policy.as_policy().clone_box());
+        let extras = layout_node.map(|layout_node| {
+            Box::new(node::NodeExtras {
+                layout_node: Some(layout_node),
+                ..Default::default()
+            })
+        });
         ComponentNode {
             instance_logic_id: self.instance_logic_id,
             instance_key: self.instance_key,
             layout_policy_input: policy,
-            layout_node,
+            extras,
             ..ComponentNode::new(self.fn_name, self.role)
         }
     }
@@ -1015,7 +1101,7 @@ where
 
 fn has_frame_consumers(node: &ComponentNode) -> bool {
     node.role == NodeRole::Layout
-        || node.interaction.is_some()
+        || node.has_interaction()
         || !node.modifier.is_empty()
         || node.layout_coordinate_space
         || node.children_scale != 1.0
@@ -1048,7 +1134,7 @@ impl ComponentTree {
             replay_range: None,
             replay_insertions: ReplayInsertions::default(),
             recycled_replace_result: ReplayReplaceResult::default(),
-            dirty_layout_paths: HashMap::default(),
+            dirty_layout_paths: node_map::DenseNodeMap::default(),
             recycled_dirty_path_vecs: Vec::new(),
             relayout_roots: Vec::new(),
             previous_replay_retained_count: 0,
@@ -1370,9 +1456,7 @@ impl ComponentTree {
                     metadata.rel_position = previous.rel_position;
                     metadata.placement_order = previous.placement_order;
                     metadata.base_abs_position = previous.base_abs_position;
-                    metadata.local_to_window = previous.local_to_window;
                     metadata.input_transforms = previous.input_transforms;
-                    metadata.event_clip_bounds = previous.event_clip_bounds;
                     metadata.abs_position = previous.abs_position;
                     metadata.prepared_layout = previous.prepared_layout;
                     metadata.clip_regions = previous.clip_regions;
@@ -1513,18 +1597,30 @@ impl ComponentTree {
         let had_consumers = has_frame_consumers(self.tree[id].get());
         let old = self.tree[id].get_mut();
         // Attachment repopulates the remaining node-local state.
-        let interaction = old.interaction.take();
+        let (interaction, previous_draw, popup_sequence) =
+            if let Some(extras) = old.extras.as_deref_mut() {
+                (
+                    extras.interaction.take(),
+                    std::mem::take(&mut extras.draw_node),
+                    extras.popup.take().map(|popup| popup.sequence),
+                )
+            } else {
+                (None, crate::layout::DrawModifierHandle::default(), None)
+            };
         old.layout_coordinate_space = false;
-        let previous_draw = std::mem::take(&mut old.draw_node);
-        let popup_sequence = old.popup.take().map(|popup| popup.sequence);
         let previous_policy = if !old.layout_policy_input.matches(input.policy) {
             let prev = old.layout_policy_input.clone();
             old.layout_policy_input.update_if_changed(input.policy);
-            old.layout_node = old
+            let layout_node = old
                 .layout_policy_input
                 .as_policy()
                 .isolate_measurement_state()
                 .then(|| old.layout_policy_input.as_policy().clone_box());
+            if let Some(layout_node) = layout_node {
+                old.extras_mut().layout_node = Some(layout_node);
+            } else if let Some(extras) = old.extras.as_deref_mut() {
+                extras.layout_node = None;
+            }
             Some(prev)
         } else {
             None
@@ -1573,9 +1669,16 @@ impl ComponentTree {
         self.mark_replay_round_mutated();
         let input_changed = changes.input_geometry;
         let (role, draw_changed, children_scale, fn_name, had_consumers) = {
-            let node = self.tree[id].get();
+            let node = self.tree[id].get_mut();
+            if node
+                .extras
+                .as_deref()
+                .is_some_and(node::NodeExtras::is_empty)
+            {
+                node.extras = None;
+            }
             let draw_node_changed =
-                !previous.draw_reused && (previous.draw.has_node() || node.draw_node.has_node());
+                !previous.draw_reused && (previous.draw.has_node() || node.has_draw_node());
             (
                 node.role,
                 changes.draw
@@ -1721,7 +1824,7 @@ impl ComponentTree {
         let mut subtree_len = 1_usize;
         let first_child = node_id.first_child(&self.tree);
         let mut next_child = first_child;
-        let mut index = NonZero::<usize>::MIN;
+        let mut index = NonZero::<u32>::MIN;
         while let Some(child_id) = next_child {
             next_child = child_id.next_sibling(&self.tree);
             if self.tree[child_id]
@@ -1739,7 +1842,7 @@ impl ComponentTree {
             {
                 subtree_len = subtree_len.saturating_add(child.subtree_len);
             }
-            if child.popup.is_some() {
+            if child.has_popup() {
                 continue;
             } else if child.role == NodeRole::Layout {
                 children.push(child_id);
@@ -1818,7 +1921,9 @@ impl ComponentTree {
         keys: impl Iterator<Item = u64>,
         placement_only: bool,
     ) {
-        if self.layout_snapshots.entries.is_empty() {
+        if self.layout_snapshots.entries.is_empty()
+            || self.metadatas.unplaced_layout_roots.is_empty()
+        {
             return;
         }
         let mut visited = HashSet::default();
@@ -1853,7 +1958,7 @@ impl ComponentTree {
                         invalidation.children.clear();
                     }
                 }
-                if !visited.insert(id) || node.get().popup.is_some() {
+                if !visited.insert(id) || node.get().has_popup() {
                     break;
                 }
                 child = Some(key);
@@ -2040,7 +2145,7 @@ impl ComponentTree {
                 width: size.width,
                 height: size.height,
             };
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, position).expect("unit scale is a valid transform")
             });
             let precise = transform.map_rect(crate::FloatRect::from_position_size(
@@ -2055,7 +2160,7 @@ impl ComponentTree {
                 },
                 precise,
                 visible: precise
-                    .intersection(metadata.event_clip_bounds.unwrap_or(precise))
+                    .intersection(metadata.event_clip_bounds().unwrap_or(precise))
                     .and_then(|bounds| {
                         bounds.intersection(crate::FloatRect::from_position_size(
                             PxPosition::ZERO,
@@ -2273,7 +2378,7 @@ impl ComponentTree {
                     metadata.computed_data?,
                     final_position?,
                     metadata
-                        .local_to_window
+                        .local_to_window()
                         .map_or(1.0, |transform| transform.scale()),
                     metadata.input_transforms.as_deref(),
                 )
@@ -2972,7 +3077,7 @@ impl ComponentTree {
                         && self
                             .metadatas
                             .get(&root_node)
-                            .is_some_and(|m| m.computed_data == Some(entry.layout_result.size))
+                            .is_some_and(|m| m.computed_data == Some(entry.size))
                 });
         let mut relayout_roots = std::mem::take(&mut self.relayout_roots);
         relayout_roots.clear();
@@ -3004,8 +3109,7 @@ impl ComponentTree {
                 .extend(self.changed_frame_nodes.iter().copied());
             self.profiler_dirty_nodes
                 .extend(self.removed_frame_nodes.iter().copied());
-            self.profiler_dirty_nodes
-                .extend(dirty_paths.keys().copied());
+            self.profiler_dirty_nodes.extend(dirty_paths.keys());
             self.profiler_dirty_nodes.insert(root_node);
         }
         self.pointer_index.invalidate(
@@ -3031,7 +3135,7 @@ impl ComponentTree {
             let used_boundaries = can_use_relayout_boundaries
                 && self.popup_layers.ordered.is_empty()
                 && !relayout_roots.is_empty()
-                && !dirty_paths.contains_key(&root_node);
+                && !dirty_paths.contains_key(root_node);
             if used_boundaries {
                 let layout_ctx = LayoutContext::new(
                     &consumed_insets,
@@ -3042,14 +3146,9 @@ impl ComponentTree {
                 );
                 for &boundary_id in &relayout_roots {
                     let key = self.tree[boundary_id].get().instance_key;
-                    let Some((constraint, insets, expected_size)) =
-                        layout_ctx.snapshot(key).map(|entry| {
-                            (
-                                entry.constraint_key,
-                                entry.consumed_insets,
-                                entry.layout_result.size,
-                            )
-                        })
+                    let Some((constraint, insets, expected_size)) = layout_ctx
+                        .snapshot(key)
+                        .map(|entry| (entry.constraint_key, entry.consumed_insets, entry.size))
                     else {
                         escalated.push(boundary_id);
                         continue;
@@ -3164,12 +3263,14 @@ impl ComponentTree {
             layout_dirty_nodes.placement_self_nodes.iter().copied(),
             true,
         );
-        for key in &layout_dirty_nodes.transform_nodes {
-            if let Some(id) = self.node_ids_by_instance_key.get(key)
-                && let Some(metadata) = self.metadatas.get_mut(id)
-                && metadata.abs_position.is_none()
-            {
-                metadata.geometry_initialized = false;
+        if !self.metadatas.unplaced_layout_roots.is_empty() {
+            for key in &layout_dirty_nodes.transform_nodes {
+                if let Some(id) = self.node_ids_by_instance_key.get(key)
+                    && let Some(metadata) = self.metadatas.get_mut(id)
+                    && metadata.abs_position.is_none()
+                {
+                    metadata.geometry_initialized = false;
+                }
             }
         }
         crate::runtime::recycle_layout_dirty_nodes(crate::runtime::LayoutDirtyNodes {
@@ -3398,12 +3499,11 @@ impl ComponentTree {
             placed(id)
                 && self.tree[*id]
                     .get()
-                    .popup
-                    .as_ref()
+                    .popup()
                     .is_some_and(|popup| popup.modal)
         });
         for &id in &self.popup_layers.ordered {
-            let popup = self.tree[id].get().popup.as_ref().expect("popup root");
+            let popup = self.tree[id].get().popup().expect("popup root");
             let callback = popup
                 .dismisses_on_back()
                 .then_some(popup.on_dismiss_request)
@@ -3431,7 +3531,7 @@ impl ComponentTree {
         dismisses: fn(&crate::popup::PopupConfig) -> bool,
     ) -> impl DoubleEndedIterator<Item = (NodeId, crate::Callback)> + '_ {
         self.popup_layers.ordered.iter().filter_map(move |&id| {
-            let config = self.tree.get(id)?.get().popup.as_ref()?;
+            let config = self.tree.get(id)?.get().popup()?;
             self.metadatas.get(&id)?.abs_position?;
             if !dismisses(config) || blocked_by_modal(&self.tree, self.popup_layers.modal, id) {
                 return None;
@@ -3611,11 +3711,11 @@ fn resolve_node_input_context(
     let parent_id = node_ref.parent();
 
     Some(NodeInputContext {
-        local_to_window: metadata.local_to_window.unwrap_or_else(|| {
+        local_to_window: metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
         }),
         input_transforms: metadata.input_transforms.as_deref().cloned(),
-        event_clip_bounds: metadata.event_clip_bounds,
+        event_clip_bounds: metadata.event_clip_bounds(),
         base_abs_pos,
         abs_pos,
         event_clip_rect,
@@ -3675,7 +3775,7 @@ fn inside_shape_clips(
         let (Some(&region), Some(origin)) = (metadata.clip_region(), metadata.abs_position) else {
             return true;
         };
-        let transform = metadata.local_to_window.unwrap_or_else(|| {
+        let transform = metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
         });
         map_clip_region(region, transform).contains(position)
@@ -3700,7 +3800,7 @@ fn bounds_hit_path(
         return None;
     }
     if metadata
-        .event_clip_bounds
+        .event_clip_bounds()
         .is_some_and(|bounds| !bounds.contains(position))
     {
         return None;
@@ -3713,7 +3813,7 @@ fn bounds_hit_path(
     if !inside_shape_clips(tree, metadatas, node_id, position) {
         return None;
     }
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
     });
     let bounds = transform.map_rect(crate::FloatRect::from_position_size(
@@ -4552,13 +4652,13 @@ fn dispatch_focus_reveal_request(
                 .get(&node_id)
                 .expect("Reveal container must have metadata");
             let origin = metadata.abs_position.unwrap_or(PxPosition::ZERO);
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
             });
             let viewport_bounds = component_node_bounds_precise(metadatas, node_id)
                 .and_then(|bounds| {
                     metadata
-                        .event_clip_bounds
+                        .event_clip_bounds()
                         .map_or(Some(bounds), |clip| clip.intersection(bounds))
                 })
                 .unwrap_or_else(|| viewport_rect.into());
@@ -4582,7 +4682,7 @@ fn component_node_bounds_precise(
     let metadata = metadatas.get(&node_id)?;
     let origin = metadata.abs_position?;
     let size = metadata.computed_data?;
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
     });
     Some(transform.map_rect(crate::FloatRect::from_position_size(
@@ -4630,40 +4730,33 @@ fn is_relayout_boundary(
     if base.width.max != Some(base.width.min) || base.height.max != Some(base.height.min) {
         return false;
     }
-    metadatas.get(&node_id).is_some_and(|m| {
-        m.computed_data == Some(entry.layout_result.size) && m.abs_position.is_some()
-    })
+    metadatas
+        .get(&node_id)
+        .is_some_and(|m| m.computed_data == Some(entry.size) && m.abs_position.is_some())
 }
 
 fn expand_escalated_boundaries(
     tree: &ComponentNodeTree,
     escalated: &[NodeId],
-    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
 ) {
-    use std::collections::hash_map::Entry;
     for &boundary_id in escalated {
         let mut layout_child = boundary_id;
         let mut current = tree
             .get(boundary_id)
-            .and_then(|node| node.parent().filter(|_| node.get().popup.is_none()));
+            .and_then(|node| node.parent().filter(|_| !node.get().has_popup()));
         while let Some(node_id) = current {
             let Some(node) = tree.get(node_id) else { break };
             let data = node.get();
-            current = node.parent().filter(|_| data.popup.is_none());
+            current = node.parent().filter(|_| !data.has_popup());
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
-            let (path, new) = match paths.entry(node_id) {
-                Entry::Occupied(entry) => (entry.into_mut(), false),
-                Entry::Vacant(entry) => (
-                    entry.insert(DirtyLayoutPath {
-                        measure: false,
-                        placement: false,
-                        children: SmallVec::new(),
-                    }),
-                    true,
-                ),
-            };
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: false,
+                placement: false,
+                children: SmallVec::new(),
+            });
             if !path.measure && !path.children.contains(&layout_child) {
                 path.children.push(layout_child);
             }
@@ -4682,12 +4775,11 @@ fn collect_dirty_layout_paths(
     node_ids: &HashMap<u64, indextree::NodeId>,
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
-    paths: &mut HashMap<NodeId, DirtyLayoutPath>,
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
     recycled_vecs: &mut Vec<SmallVec<[NodeId; 1]>>,
     boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
     relayout_roots: &mut Vec<NodeId>,
 ) {
-    use std::collections::hash_map::Entry;
     for dirty_key in measure_self
         .iter()
         .chain(placement_self.difference(measure_self))
@@ -4697,21 +4789,15 @@ fn collect_dirty_layout_paths(
         while let Some(node_id) = current {
             let Some(node) = tree.get(node_id) else { break };
             let data = node.get();
-            current = node.parent().filter(|_| data.popup.is_none());
+            current = node.parent().filter(|_| !data.has_popup());
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
-            let (path, new) = match paths.entry(node_id) {
-                Entry::Occupied(entry) => (entry.into_mut(), false),
-                Entry::Vacant(entry) => (
-                    entry.insert(DirtyLayoutPath {
-                        measure: measure_self.contains(&data.instance_key),
-                        placement: placement_self.contains(&data.instance_key),
-                        children: SmallVec::new(),
-                    }),
-                    true,
-                ),
-            };
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: measure_self.contains(&data.instance_key),
+                placement: placement_self.contains(&data.instance_key),
+                children: SmallVec::new(),
+            });
             if let Some(child) = layout_child
                 && !path.measure
             {
@@ -4732,8 +4818,6 @@ fn collect_dirty_layout_paths(
                 && node_id != root_node
                 && !path.measure
                 && !path.placement
-                && !measure_self.contains(&data.instance_key)
-                && !placement_self.contains(&data.instance_key)
                 && let Some((snapshots, metadatas)) = boundary_check
                 && is_relayout_boundary(node_id, data.instance_key, snapshots, metadatas)
             {
@@ -4834,7 +4918,7 @@ fn record_layout_commands(
         }
         let node_ref = node.get();
         let has_modifier_draw = node_ref.modifier.has_draw();
-        let node_draw = node_ref.draw_node.as_optional_ref();
+        let node_draw = node_ref.draw_node().and_then(|draw| draw.as_optional_ref());
         if !has_modifier_draw && node_draw.is_none() {
             let (had_ops, visual_changed) = if let Some(metadata) = metadatas.get_mut(&node_id) {
                 let had_ops = !metadata.fragment.ops().is_empty();
@@ -5041,7 +5125,6 @@ struct PreparedLayoutMetadata {
     local_position: PxPosition,
     local_to_window: crate::LocalToWindow,
     child_local_to_window: crate::LocalToWindow,
-    child_clip_bounds: Option<crate::FloatRect>,
     size: PxSize,
     clips_children: bool,
     cumulative_opacity: f32,
@@ -5051,7 +5134,6 @@ struct PreparedLayoutMetadata {
 impl PreparedLayoutMetadata {
     fn child_geometry_eq(&self, other: &Self) -> bool {
         self.child_local_to_window == other.child_local_to_window
-            && self.child_clip_bounds == other.child_clip_bounds
             && self.cumulative_opacity == other.cumulative_opacity
             && self.has_shape_clipping == other.has_shape_clipping
     }
@@ -5097,8 +5179,7 @@ fn popup_anchor(tree: &ComponentNodeTree, node_id: NodeId) -> Option<NodeId> {
 }
 
 pub(crate) fn is_popup(tree: &ComponentNodeTree, node_id: NodeId) -> bool {
-    tree.get(node_id)
-        .is_some_and(|node| node.get().popup.is_some())
+    tree.get(node_id).is_some_and(|node| node.get().has_popup())
 }
 
 /// Ancestors of `node_id` up to and including the root of its layer, from
@@ -5138,7 +5219,7 @@ pub(crate) fn layer_order_prefix(
 ) -> SmallVec<[usize; 4]> {
     let mut prefix = SmallVec::new();
     for popup in popup_chain(tree, node_id) {
-        let config = tree[popup].get().popup.as_ref().expect("popup root");
+        let config = tree[popup].get().popup().expect("popup root");
         prefix.extend([
             1,
             usize::from(config.modal),
@@ -5182,7 +5263,7 @@ fn layout_rect_in_space(
         if node.role != NodeRole::Layout {
             continue;
         }
-        if node.popup.is_some() && !node.layout_coordinate_space {
+        if node.has_popup() && !node.layout_coordinate_space {
             // Popup layers are placed in window coordinates rather than
             // relative to their parent, so map across them through the window.
             let space = ancestors.find(|&id| {
@@ -5191,9 +5272,9 @@ fn layout_rect_in_space(
             })?;
             let rect = metadata
                 .get(&node_id)?
-                .local_to_window?
+                .local_to_window()?
                 .map_rect(crate::FloatRect::from_position_size(PxPosition::ZERO, size));
-            return Some(metadata.get(&space)?.local_to_window?.inverse_rect(rect));
+            return Some(metadata.get(&space)?.local_to_window()?.inverse_rect(rect));
         }
         let prepared = metadata.get(&id)?.prepared_layout?;
         if let Some(position) = child_position {
@@ -5225,12 +5306,16 @@ fn prepare_layout_metadata_for_node(
     parent: InheritedGeometry,
     is_root: bool,
     reuse_local_placement: bool,
-) -> (Option<PreparedLayoutMetadata>, bool) {
+) -> (
+    Option<PreparedLayoutMetadata>,
+    Option<crate::FloatRect>,
+    bool,
+) {
     if reuse_local_placement
         && parent.transform.scale() == 1.0
         && node.children_scale == 1.0
         && !metadata.clips_children
-        && metadata.clip_regions.is_none()
+        && !metadata.has_clip_regions()
         && metadata.input_transforms.is_none()
         && metadata.opacity == 1.0
         && let Some(rel_pos) = metadata.rel_position
@@ -5241,15 +5326,14 @@ fn prepare_layout_metadata_for_node(
         let local_to_window = parent.transform.with_local_origin(local_position);
         let self_position = local_to_window.translation();
         metadata.has_shape_clipping = parent.has_shape_clipping;
-        metadata.local_to_window = Some(local_to_window);
         metadata.base_abs_position = Some(base_self_position);
         metadata.abs_position = Some(self_position);
-        metadata.event_clip_bounds = parent.clip_bounds;
+        metadata.set_event_clip_bounds(parent.clip_bounds);
+        metadata.set_child_clip_bounds(parent.clip_bounds);
         let prepared = PreparedLayoutMetadata {
             local_position,
             local_to_window,
             child_local_to_window: local_to_window,
-            child_clip_bounds: parent.clip_bounds,
             size: previous.size,
             clips_children: false,
             cumulative_opacity: parent.opacity,
@@ -5257,7 +5341,7 @@ fn prepare_layout_metadata_for_node(
         };
         metadata.prepared_layout = Some(prepared);
         metadata.geometry_initialized = true;
-        return (Some(prepared), false);
+        return (Some(prepared), parent.clip_bounds, false);
     }
     metadata.has_shape_clipping = parent.has_shape_clipping || metadata.clip_region().is_some();
     let rel_pos = match metadata.rel_position {
@@ -5266,12 +5350,12 @@ fn prepare_layout_metadata_for_node(
         _ => {
             metadata.base_abs_position = None;
             metadata.abs_position = None;
-            metadata.local_to_window = None;
-            metadata.event_clip_bounds = None;
+            metadata.set_event_clip_bounds(None);
+            metadata.set_child_clip_bounds(None);
             metadata.prepared_layout = None;
             metadata.set_prepared_clip_region(None);
             metadata.geometry_initialized = true;
-            return (None, false);
+            return (None, None, false);
         }
     };
     let base_self_position = parent.transform.map_point(rel_pos);
@@ -5327,11 +5411,10 @@ fn prepare_layout_metadata_for_node(
             )
             .expect("Composed child transform must remain finite and invertible")
     };
-    metadata.local_to_window = Some(local_to_window);
     let cumulative_opacity = parent.opacity * metadata.opacity;
     metadata.base_abs_position = Some(base_self_position);
     metadata.abs_position = Some(self_position);
-    metadata.event_clip_bounds = parent.clip_bounds;
+    metadata.set_event_clip_bounds(parent.clip_bounds);
 
     let size = metadata
         .computed_data
@@ -5384,16 +5467,16 @@ fn prepare_layout_metadata_for_node(
         local_position,
         local_to_window,
         child_local_to_window,
-        child_clip_bounds,
         size,
         clips_children,
         cumulative_opacity,
         has_shape_clipping: metadata.has_shape_clipping,
     };
     metadata.prepared_layout = Some(prepared);
+    metadata.set_child_clip_bounds(child_clip_bounds);
     metadata.set_prepared_clip_region(clip_region);
     metadata.geometry_initialized = true;
-    (Some(prepared), shape_changed)
+    (Some(prepared), child_clip_bounds, shape_changed)
 }
 
 fn popup_position(
@@ -5402,7 +5485,7 @@ fn popup_position(
     popup: NodeId,
     window_size: PxSize,
 ) -> Option<PxPosition> {
-    let config = tree.get(popup)?.get().popup.as_ref()?;
+    let config = tree.get(popup)?.get().popup()?;
     let anchor = popup_anchor(tree, popup)?;
     let anchor_metadata = metadatas.get(&anchor)?;
     anchor_metadata.abs_position?;
@@ -5415,7 +5498,7 @@ fn popup_position(
     let bounds = crate::FloatRect::from_position_size(PxPosition::ZERO, window_size);
     let anchor_bounds = anchor.window_bounds();
     let visible_anchor = anchor_metadata
-        .event_clip_bounds
+        .event_clip_bounds()
         .map_or(Some(anchor_bounds), |clip| clip.intersection(anchor_bounds))
         .and_then(|visible| visible.intersection(bounds));
     Some(config.position.position(&crate::popup::PopupPositionInput {
@@ -5489,8 +5572,7 @@ fn populate_layers(
             let mut id = seed;
             while let Some(parent) = geometry_parent(tree, id) {
                 dirty_children
-                    .entry(parent)
-                    .or_insert_with(|| metadatas.take_dirty_children_vec())
+                    .get_or_insert_with(parent, || metadatas.take_dirty_children_vec())
                     .push(id);
                 if dirty.contains(&parent) || !routed.insert(parent) {
                     break;
@@ -5510,7 +5592,7 @@ fn populate_layers(
         tree: &'a ComponentNodeTree,
         metadatas: &'a mut ComponentNodeMetaDatas,
         dirty: &'a mut node_map::DenseNodeSet,
-        dirty_children: &'a HashMap<NodeId, SmallVec<[NodeId; 8]>>,
+        dirty_children: &'a node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
         root: NodeId,
         updates: u64,
         allow_rigid_translation: bool,
@@ -5531,7 +5613,7 @@ fn populate_layers(
                 };
                 cur = child_ref.previous_sibling();
                 let child = child_ref.get();
-                if child.popup.is_some() {
+                if child.has_popup() {
                     continue;
                 }
                 if child.role == NodeRole::Layout {
@@ -5562,7 +5644,7 @@ fn populate_layers(
                     && metadata.opacity == 1.0
                     && !metadata.observes_size
                     && !metadata.paint_dirty
-                    && metadata.clip_regions.is_none()
+                    && !metadata.has_clip_regions()
                     && metadata.input_transforms.is_none()
                     && let Some(rel_pos) = metadata.rel_position
                     && let Some(previous) = metadata.prepared_layout.as_mut()
@@ -5572,14 +5654,13 @@ fn populate_layers(
                     let self_position = parent_tx + local_position;
                     let local_to_window =
                         crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
-                    metadata.local_to_window = Some(local_to_window);
                     metadata.base_abs_position = Some(base_self_position);
                     metadata.abs_position = Some(self_position);
                     previous.local_to_window = local_to_window;
                     previous.child_local_to_window = local_to_window;
-                    debug_assert_eq!(previous.child_clip_bounds, ctx.parent_clip);
                     debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
                     debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
+                    debug_assert_eq!(metadata.child_clip_bounds(), ctx.parent_clip);
                     let publishes = !metadata.fragment.ops().is_empty()
                         || metadata.observes_geometry
                         || metadata.accessibility_data.is_some();
@@ -5637,13 +5718,13 @@ fn populate_layers(
                 && let Some(metadata) = metadatas.get(&node_id)
                 && metadata.geometry_initialized
             {
-                if let Some(children) = self.dirty_children.get(&node_id) {
+                if let Some(children) = self.dirty_children.get(node_id) {
                     let child_geometry =
                         metadata
                             .prepared_layout
                             .map_or(parent, |prepared| InheritedGeometry {
                                 transform: prepared.child_local_to_window,
-                                clip_bounds: prepared.child_clip_bounds,
+                                clip_bounds: metadata.child_clip_bounds(),
                                 opacity: prepared.cumulative_opacity,
                                 has_shape_clipping: prepared.has_shape_clipping,
                             });
@@ -5655,10 +5736,12 @@ fn populate_layers(
             }
             let (
                 previous,
+                previous_child_clip_bounds,
                 was_hidden,
                 initialized,
                 paint_dirty,
                 prepared,
+                child_clip_bounds,
                 publishes_geometry,
                 size_changed,
                 own_shape_changed,
@@ -5668,16 +5751,18 @@ fn populate_layers(
                     return;
                 }
                 let previous = metadata.prepared_layout;
+                let previous_child_clip_bounds = metadata.child_clip_bounds();
                 let was_placed = metadata.abs_position.is_some();
                 let was_hidden = metadata.prepared_layout.is_none();
                 let paint_dirty = metadata.paint_dirty;
-                let (prepared, own_shape_changed) = prepare_layout_metadata_for_node(
-                    node,
-                    metadata,
-                    parent,
-                    node_id == self.root,
-                    initialized && !self_dirty,
-                );
+                let (prepared, child_clip_bounds, own_shape_changed) =
+                    prepare_layout_metadata_for_node(
+                        node,
+                        metadata,
+                        parent,
+                        node_id == self.root,
+                        initialized && !self_dirty,
+                    );
                 let publishes_geometry = metadata.observes_geometry
                     || metadata.accessibility().is_some()
                     || metadata.clips_children
@@ -5689,16 +5774,20 @@ fn populate_layers(
                             != prepared.map(|layout| layout.size));
                 (
                     previous,
+                    previous_child_clip_bounds,
                     was_hidden,
                     initialized,
                     paint_dirty,
                     prepared,
+                    child_clip_bounds,
                     publishes_geometry,
                     size_changed,
                     own_shape_changed,
                 )
             } else {
-                (None, true, false, false, None, false, false, false)
+                (
+                    None, None, true, false, false, None, None, false, false, false,
+                )
             };
             self.updates += 1;
             if size_changed {
@@ -5716,22 +5805,28 @@ fn populate_layers(
             let changed = inherited_changed
                 || !initialized
                 || prepared != previous
+                || child_clip_bounds != previous_child_clip_bounds
                 || order_changed
                 || own_shape_changed;
             if changed && publishes_geometry {
                 metadatas.geometry_changed.insert(node_id);
             }
-            if prepared.is_some() && paint_dirty {
-                metadatas.paint_dirty_nodes.insert(node_id);
+            if prepared.is_some() {
+                if !metadatas.unplaced_layout_roots.is_empty() {
+                    metadatas.unplaced_layout_roots.remove(&node_id);
+                }
+                if paint_dirty {
+                    metadatas.paint_dirty_nodes.insert(node_id);
+                }
             }
             if prepared.is_none() && node.role == NodeRole::Layout {
+                metadatas.unplaced_layout_roots.insert(node_id);
                 for descendant in node_id.descendants(tree) {
                     let size_hidden = if let Some(metadata) = metadatas.get_mut(&descendant) {
                         let size_hidden = metadata.observes_size && metadata.abs_position.is_some();
                         metadata.base_abs_position = None;
                         metadata.abs_position = None;
-                        metadata.local_to_window = None;
-                        metadata.event_clip_bounds = None;
+                        metadata.set_event_clip_bounds(None);
                         size_hidden
                     } else {
                         false
@@ -5745,7 +5840,7 @@ fn populate_layers(
             }
             let child_geometry = prepared.map_or(parent, |prepared| InheritedGeometry {
                 transform: prepared.child_local_to_window,
-                clip_bounds: prepared.child_clip_bounds,
+                clip_bounds: child_clip_bounds,
                 opacity: prepared.cumulative_opacity,
                 has_shape_clipping: prepared.has_shape_clipping,
             });
@@ -5755,6 +5850,7 @@ fn populate_layers(
             let children_changed = !initialized
                 || order_changed
                 || shape_clip_changed
+                || child_clip_bounds != previous_child_clip_bounds
                 || match (previous, prepared) {
                     (Some(previous), Some(prepared)) => !previous.child_geometry_eq(&prepared),
                     (None, None) => false,
@@ -5774,7 +5870,7 @@ fn populate_layers(
                     && !curr.clips_children
                     && prev.cumulative_opacity == curr.cumulative_opacity
                     && prev.has_shape_clipping == curr.has_shape_clipping
-                    && prev.child_clip_bounds == curr.child_clip_bounds
+                    && previous_child_clip_bounds == child_clip_bounds
                     && prev.local_to_window.scale() == 1.0
                     && curr.local_to_window.scale() == 1.0
                     && prev.child_local_to_window.scale() == 1.0
@@ -5785,7 +5881,7 @@ fn populate_layers(
                     if delta != PxPosition::ZERO {
                         let parent_tx = curr.child_local_to_window.translation();
                         let ctx = PureTranslationCtx {
-                            parent_clip: curr.child_clip_bounds,
+                            parent_clip: child_clip_bounds,
                             parent_opacity: curr.cumulative_opacity,
                             parent_shape_clip: curr.has_shape_clipping,
                         };
@@ -5833,7 +5929,7 @@ fn populate_layers(
                         );
                     }
                 }
-            } else if let Some(children) = dirty_children.get(&node_id) {
+            } else if let Some(children) = dirty_children.get(node_id) {
                 for &child in children {
                     self.visit(
                         child,
@@ -7136,7 +7232,7 @@ mod tests {
         tree.metadatas
             .get_mut(&target)
             .expect("test fixture entry exists")
-            .event_clip_bounds = Some(crate::FloatRect::ZERO);
+            .set_event_clip_bounds(Some(crate::FloatRect::ZERO));
         tree.metadatas.geometry_changed.insert(target);
         log.lock().expect("test lock is not poisoned").clear();
         let mut release = [PointerChange::new(

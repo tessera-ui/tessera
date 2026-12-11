@@ -397,9 +397,7 @@ pub(crate) fn begin_recompose_context_slot_epoch() {
     with_execution_context_mut(|context| context.context_map = ContextMap::new());
 }
 
-pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
-    instance_logic_ids: &HashSet<u64>,
-) {
+pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(instance_logic_ids: &[u64]) {
     if instance_logic_ids.is_empty() {
         return;
     }
@@ -414,7 +412,10 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
         let mut removed = Vec::new();
         let entries = &mut table.entries;
         let slots_by_owner = &table.slots_by_owner;
-        let mut check_slot = |slot: u32| {
+        let recycle_slot = |entries: &mut [SlotEntry],
+                            slot: u32,
+                            freed: &mut Vec<(u32, SlotKey)>,
+                            removed: &mut Vec<Option<Rc<dyn Any>>>| {
             let entry = &mut entries[slot as usize];
             if entry.value.is_none() || entry.last_alive_epoch == epoch {
                 return;
@@ -424,11 +425,21 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
             entry.generation = entry.generation.wrapping_add(1);
             entry.last_alive_epoch = 0;
         };
-        if slots_by_owner.len() < instance_logic_ids.len() {
-            for (owner_id, slots) in slots_by_owner {
-                if instance_logic_ids.contains(owner_id) {
-                    for &slot in slots {
-                        check_slot(slot);
+        if slots_by_owner.len() <= 8 {
+            for (&owner_id, slots) in slots_by_owner {
+                let has_stale = slots.iter().any(|&slot| {
+                    let entry = &entries[slot as usize];
+                    entry.value.is_some() && entry.last_alive_epoch != epoch
+                });
+                if has_stale {
+                    let mut matched = false;
+                    for &id in instance_logic_ids {
+                        matched |= id == owner_id;
+                    }
+                    if matched {
+                        for &slot in slots {
+                            recycle_slot(entries, slot, &mut freed, &mut removed);
+                        }
                     }
                 }
             }
@@ -436,7 +447,7 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
             for id in instance_logic_ids {
                 if let Some(slots) = slots_by_owner.get(id) {
                     for &slot in slots {
-                        check_slot(slot);
+                        recycle_slot(entries, slot, &mut freed, &mut removed);
                     }
                 }
             }
@@ -455,7 +466,7 @@ pub(crate) fn recycle_recomposed_context_slots_for_instance_logic_ids(
     drop(removed);
 }
 
-pub(crate) fn live_context_slot_instance_logic_ids() -> HashSet<u64> {
+pub(crate) fn live_context_slot_instance_logic_ids() -> Vec<u64> {
     with_slot_table(|table| table.slots_by_owner.keys().copied().collect())
 }
 
@@ -802,7 +813,7 @@ mod tests {
             if cleanup == 2 {
                 crate::runtime::reset_slots();
             } else if cleanup == 1 {
-                super::recycle_recomposed_context_slots_for_instance_logic_ids(&instances);
+                super::recycle_recomposed_context_slots_for_instance_logic_ids(&[42]);
             } else {
                 super::drop_context_slots_for_instance_logic_ids(&instances);
             }

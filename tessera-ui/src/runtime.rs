@@ -169,18 +169,56 @@ new_key_type! {
 }
 
 #[derive(Default)]
+enum SlotValue {
+    #[default]
+    Empty,
+    Functor(Rc<dyn Any>),
+    State(Box<dyn Any>),
+}
+
+impl SlotValue {
+    #[inline]
+    fn as_functor(&self) -> Option<&Rc<dyn Any>> {
+        match self {
+            Self::Functor(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_state(&self) -> Option<&dyn Any> {
+        match self {
+            Self::State(value) => Some(value.as_ref()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_state_mut(&mut self) -> Option<&mut dyn Any> {
+        match self {
+            Self::State(value) => Some(value.as_mut()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_state(&self) -> bool {
+        matches!(self, Self::State(_))
+    }
+}
+
+#[derive(Default)]
 struct SlotEntry {
     key: SlotKey,
     generation: u64,
     // Functor cells are independently shared while callbacks execute. State
     // values stay in reclaimable boxes and use the access counters below.
-    value: Option<Rc<dyn Any>>,
-    state_value: Option<Box<dyn Any>>,
-    active_reads: usize,
+    payload: SlotValue,
+    active_reads: u32,
     active_write: bool,
     alive: bool,
-    last_alive_epoch: u64,
     retained: bool,
+    last_alive_epoch: u64,
 }
 
 impl SlotEntry {
@@ -193,11 +231,12 @@ impl SlotEntry {
         debug_assert_eq!(self.key.type_id, TypeId::of::<T>());
         debug_assert!(self.alive);
         self.last_alive_epoch = epoch;
-        let value = self.value.get_or_insert_with(|| {
-            let value = Rc::new(init());
+        if !matches!(self.payload, SlotValue::Functor(_)) {
+            let value: Rc<dyn Any> = Rc::new(init());
             self.generation = self.generation.wrapping_add(1);
-            value
-        });
+            self.payload = SlotValue::Functor(value);
+        }
+        let value = self.payload.as_functor().expect("functor slot initialized");
         (clone_slot_value(value, slot), self.generation)
     }
 }
@@ -559,8 +598,17 @@ pub(crate) struct FunctorHandle {
 
 impl FunctorHandle {
     fn new(slot: SlotHandle, generation: u64) -> Self {
+        Self::new_in(
+            crate::session::current_session_identity().expect("active functor session"),
+            slot,
+            generation,
+        )
+    }
+
+    #[inline]
+    fn new_in(session: u128, slot: SlotHandle, generation: u64) -> Self {
         Self {
-            session: crate::session::current_session_identity().expect("active functor session"),
+            session,
             slot,
             generation,
         }
@@ -632,7 +680,108 @@ impl<C: Clone, T, F: Fn(C, T) -> Output, Output> InvokeRenderSlotWith<T>
 
 type CallbackCell = FunctorCell<dyn Fn(), crate::Callback>;
 type CallbackWithCell<T, R> = FunctorCell<dyn Fn(T) -> R, crate::CallbackWith<T, R>>;
-type RenderSlotCell = FunctorCell<dyn InvokeRenderSlot, crate::RenderSlot>;
+const CACHED_READER_EMPTY: u8 = 0;
+const CACHED_READER_SINGLE: u8 = 1;
+const CACHED_READER_MULTIPLE: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CachedSlotReader {
+    reader: u64,
+    epoch: u32,
+    state: u8,
+}
+
+struct RenderSlotCell {
+    functor: FunctorCell<dyn InvokeRenderSlot, crate::RenderSlot>,
+    cached_reader: std::cell::Cell<CachedSlotReader>,
+}
+
+impl RenderSlotCell {
+    fn new(current: Rc<dyn InvokeRenderSlot>, type_id: TypeId) -> Self {
+        Self {
+            functor: FunctorCell::new(current, type_id),
+            cached_reader: std::cell::Cell::new(CachedSlotReader::default()),
+        }
+    }
+
+    #[inline]
+    fn update<F: 'static>(&self, next: F, erase: fn(Rc<F>) -> Rc<dyn InvokeRenderSlot>) -> bool {
+        self.functor.update(next, erase)
+    }
+
+    #[inline]
+    fn update_comparable<F: PartialEq + 'static>(
+        &self,
+        next: F,
+        erase: fn(Rc<F>) -> Rc<dyn InvokeRenderSlot>,
+    ) -> bool {
+        self.functor.update_comparable(next, erase)
+    }
+
+    #[inline]
+    fn shared(&self) -> Rc<dyn InvokeRenderSlot> {
+        self.functor.shared()
+    }
+
+    #[inline]
+    fn cached_reader(&self, epoch: u32) -> CachedSlotReader {
+        let cached = self.cached_reader.get();
+        if cached.epoch == epoch {
+            cached
+        } else {
+            CachedSlotReader::default()
+        }
+    }
+
+    #[inline]
+    fn cached_reader_matches(&self, epoch: u32, reader: u64) -> bool {
+        let cached = self.cached_reader.get();
+        cached.epoch == epoch && cached.state == CACHED_READER_SINGLE && cached.reader == reader
+    }
+
+    #[inline]
+    fn record_cached_reader(&self, epoch: u32, reader: u64) {
+        let cached = self.cached_reader.get();
+        let next = if cached.epoch != epoch || cached.state == CACHED_READER_EMPTY {
+            CachedSlotReader {
+                reader,
+                epoch,
+                state: CACHED_READER_SINGLE,
+            }
+        } else if cached.state == CACHED_READER_SINGLE && cached.reader == reader {
+            return;
+        } else {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_MULTIPLE,
+            }
+        };
+        self.cached_reader.set(next);
+    }
+
+    #[inline]
+    fn on_reader_removed(&self, epoch: u32, is_empty: bool) {
+        let cached = self.cached_reader.get();
+        if cached.epoch != epoch {
+            return;
+        }
+        let next = if is_empty {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_EMPTY,
+            }
+        } else {
+            CachedSlotReader {
+                reader: 0,
+                epoch,
+                state: CACHED_READER_MULTIPLE,
+            }
+        };
+        self.cached_reader.set(next);
+    }
+}
 type RenderSlotWithCell<T> = FunctorCell<dyn InvokeRenderSlotWith<T>, crate::RenderSlotWith<T>>;
 
 // Callback and slot closures are distinct types at every call site, so the
@@ -800,17 +949,25 @@ struct BuildInvalidationTracker {
     dirty_instance_keys: HashSet<u64>,
     cross_instance_dirty_instance_keys: HashSet<u64>,
     deferred_instance_keys: HashSet<u64>,
+    pending_bloom: [u64; 4],
     recycled_dirty_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
     recycled_cross_sets: smallvec::SmallVec<[HashSet<u64>; 4]>,
 }
 
 impl BuildInvalidationTracker {
+    #[inline]
+    fn record_bloom(&mut self, key: u64) {
+        self.pending_bloom[(key & 3) as usize] |= 1u64 << ((key >> 2) & 63);
+    }
+
     fn invalidate(&mut self, readers: impl IntoIterator<Item = u64>, writer: Option<u64>) -> bool {
         let mut wake = false;
+        let has_deferred = !self.deferred_instance_keys.is_empty();
         for reader in readers {
-            if self.deferred_instance_keys.contains(&reader) {
+            if has_deferred && self.deferred_instance_keys.contains(&reader) {
                 continue;
             }
+            self.record_bloom(reader);
             wake |= self.dirty_instance_keys.insert(reader);
             if writer.is_some_and(|writer| writer != reader) {
                 self.cross_instance_dirty_instance_keys.insert(reader);
@@ -818,6 +975,16 @@ impl BuildInvalidationTracker {
             }
         }
         wake
+    }
+
+    #[inline]
+    fn invalidate_single_no_writer(&mut self, reader: u64) -> bool {
+        if !self.deferred_instance_keys.is_empty() && self.deferred_instance_keys.contains(&reader)
+        {
+            return false;
+        }
+        self.record_bloom(reader);
+        self.dirty_instance_keys.insert(reader)
     }
 }
 
@@ -862,10 +1029,7 @@ fn with_build_invalidation_tracker_mut<R>(f: impl FnOnce(&mut BuildInvalidationT
     with_runtime_globals(|globals| {
         let mut tracker = globals.build_invalidation_tracker.borrow_mut();
         let result = f(&mut tracker);
-        globals.has_pending_build_invalidations.set(
-            !tracker.dirty_instance_keys.is_empty()
-                || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut tracker);
         result
     })
 }
@@ -1058,6 +1222,54 @@ pub(crate) fn with_replay_scope<R>(
     )
 }
 
+pub(crate) fn with_replay_scope_in_session_reuse_context<R>(
+    session: &crate::RuntimeSession,
+    instance_logic_id: u64,
+    group_path: GroupPath,
+    instance_key_override: Option<u64>,
+    single_dirty_key: Option<u64>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ReplayScopeGuard<'a> {
+        session: &'a crate::RuntimeSession,
+        group_path: GroupPath,
+        key_override: Option<u64>,
+        logic_id_override: Option<u64>,
+    }
+
+    impl Drop for ReplayScopeGuard<'_> {
+        fn drop(&mut self) {
+            let mut context = self.session.execution_context().borrow_mut();
+            context.group_path = self.group_path;
+            context.instance_key_override = self.key_override;
+            context.next_node_instance_logic_id_override = self.logic_id_override;
+        }
+    }
+
+    let _guard = {
+        let mut context = session.execution_context().borrow_mut();
+        if let Some(dirty_key) = single_dirty_key
+            && let Some(top) = context.build_dirty_instance_keys_stack.last_mut()
+        {
+            *top = crate::execution_context::BuildDirtyKeys::Single(dirty_key);
+        }
+        ReplayScopeGuard {
+            session,
+            group_path: std::mem::replace(&mut context.group_path, group_path),
+            key_override: std::mem::replace(
+                &mut context.instance_key_override,
+                instance_key_override,
+            ),
+            logic_id_override: context
+                .next_node_instance_logic_id_override
+                .replace(instance_logic_id),
+        }
+    };
+
+    f()
+}
+
+#[allow(dead_code)]
 pub(crate) fn with_replay_scope_in_session<R>(
     session: &crate::RuntimeSession,
     instance_logic_id: u64,
@@ -1117,6 +1329,20 @@ pub(crate) fn with_build_dirty_instance_keys<R>(
     dirty_instance_keys: Arc<HashSet<u64>>,
     f: impl FnOnce() -> R,
 ) -> R {
+    with_build_dirty_keys(
+        crate::execution_context::BuildDirtyKeys::Set(dirty_instance_keys),
+        f,
+    )
+}
+
+pub(crate) fn with_single_build_dirty_scope<R>(f: impl FnOnce() -> R) -> R {
+    with_build_dirty_keys(crate::execution_context::BuildDirtyKeys::Single(0), f)
+}
+
+fn with_build_dirty_keys<R>(
+    dirty_keys: crate::execution_context::BuildDirtyKeys,
+    f: impl FnOnce() -> R,
+) -> R {
     struct BuildDirtyScopeGuard {
         popped: bool,
     }
@@ -1138,9 +1364,7 @@ pub(crate) fn with_build_dirty_instance_keys<R>(
     }
 
     with_execution_context_mut(|context| {
-        context
-            .build_dirty_instance_keys_stack
-            .push(dirty_instance_keys);
+        context.build_dirty_instance_keys_stack.push(dirty_keys);
     });
     let _guard = BuildDirtyScopeGuard { popped: false };
     f()
@@ -1152,7 +1376,7 @@ pub(crate) fn is_instance_key_build_dirty(instance_key: u64) -> bool {
         context
             .build_dirty_instance_keys_stack
             .last()
-            .is_some_and(|dirty_instance_keys| dirty_instance_keys.contains(&instance_key))
+            .is_some_and(|dirty_instance_keys| dirty_instance_keys.contains(instance_key))
     })
 }
 
@@ -1423,15 +1647,12 @@ fn invalidate_render_slot_readers(handle: FunctorHandle, creator_instance_key: u
         let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
         for instance_key in readers {
             if instance_key != creator_instance_key
-                && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
+                && !dirty.is_some_and(|dirty| dirty.contains(instance_key))
             {
                 invalidations.invalidate([instance_key], None);
             }
         }
-        globals.has_pending_build_invalidations.set(
-            !invalidations.dirty_instance_keys.is_empty()
-                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut invalidations);
     });
 }
 
@@ -1454,7 +1675,26 @@ pub(crate) fn remove_render_slot_read_dependencies(instance_keys: &HashSet<u64>)
     if instance_keys.is_empty() {
         return;
     }
-    with_render_slot_read_dependency_tracker_mut(|tracker| tracker.remove_readers(instance_keys));
+    with_runtime_globals(|globals| {
+        let epoch = globals.render_slot_read_epoch.get();
+        let table = globals.slot_table.borrow();
+        globals
+            .render_slot_read_dependency_tracker
+            .borrow_mut()
+            .remove_readers_with(instance_keys, |handle, is_empty| {
+                if let Some(entry) = table
+                    .entries
+                    .get(handle.slot)
+                    .filter(|entry| entry.alive && entry.generation == handle.generation)
+                    && let Some(cell) = entry
+                        .payload
+                        .as_functor()
+                        .and_then(|v| v.downcast_ref::<RenderSlotCell>())
+                {
+                    cell.on_reader_removed(epoch, is_empty);
+                }
+            });
+    });
 }
 
 pub(crate) fn reset_state_read_dependencies() {
@@ -1470,8 +1710,14 @@ pub(crate) fn reset_focus_read_dependencies() {
 }
 
 pub(crate) fn reset_render_slot_read_dependencies() {
-    with_render_slot_read_dependency_tracker_mut(|tracker| {
-        *tracker = RenderSlotReadDependencyTracker::default();
+    with_runtime_globals(|globals| {
+        let mut next = globals.render_slot_read_epoch.get().wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        globals.render_slot_read_epoch.set(next);
+        *globals.render_slot_read_dependency_tracker.borrow_mut() =
+            RenderSlotReadDependencyTracker::default();
     });
 }
 
@@ -1522,9 +1768,12 @@ pub(crate) fn recycle_build_invalidation_set(
 
 pub(crate) fn begin_frame_build_invalidations() {
     with_build_invalidation_tracker_mut(|tracker| {
-        tracker
-            .dirty_instance_keys
-            .extend(tracker.deferred_instance_keys.drain());
+        let mut deferred = std::mem::take(&mut tracker.deferred_instance_keys);
+        for key in deferred.drain() {
+            tracker.record_bloom(key);
+            tracker.dirty_instance_keys.insert(key);
+        }
+        tracker.deferred_instance_keys = deferred;
     });
 }
 
@@ -2190,8 +2439,8 @@ where
                 self.slot
             );
             let stored = entry
-                .state_value
-                .as_deref_mut()
+                .payload
+                .as_state_mut()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", self.slot))
                 .downcast_mut::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", self.slot));
@@ -2248,8 +2497,8 @@ where
                     state.slot
                 );
                 entry
-                    .state_value
-                    .as_ref()
+                    .payload
+                    .as_state()
                     .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                     .downcast_ref::<T>()
                     .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -2265,8 +2514,8 @@ where
                     .get_mut(state.slot)
                     .expect("state slot was validated");
                 let stored = entry
-                    .state_value
-                    .as_deref_mut()
+                    .payload
+                    .as_state_mut()
                     .expect("state slot was validated")
                     .downcast_mut::<T>()
                     .expect("state value type was validated");
@@ -2352,10 +2601,7 @@ fn publish_state_writes(keys: &[StateReadDependencyKey]) {
                 .readers(key)
                 .is_some_and(|readers| tracker.invalidate(readers, writer_instance_key))
         });
-        globals.has_pending_build_invalidations.set(
-            !tracker.dirty_instance_keys.is_empty()
-                || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut tracker);
         wake
     });
     let layout_dirty = mark_layout_state_readers_dirty(keys);
@@ -2370,9 +2616,11 @@ pub(crate) struct RuntimeGlobals {
     slot_table: RefCell<SlotTable>,
     build_invalidation_tracker: RefCell<BuildInvalidationTracker>,
     has_pending_build_invalidations: std::cell::Cell<bool>,
+    pending_dirty_bloom: [std::cell::Cell<u64>; 4],
     state_read_dependency_tracker: RefCell<StateReadDependencyTracker>,
     focus_read_dependency_tracker: RefCell<FocusReadDependencyTracker>,
     render_slot_read_dependency_tracker: RefCell<RenderSlotReadDependencyTracker>,
+    render_slot_read_epoch: std::cell::Cell<u32>,
     redraw_waker: RefCell<Option<RedrawWaker>>,
     persistent_focus_handle_store: RefCell<PersistentFocusHandleStore>,
     frame_clock_tracker: RefCell<FrameClockTracker>,
@@ -2407,6 +2655,37 @@ impl RuntimeGlobals {
         update(&mut self.runtime.borrow_mut())
     }
 
+    #[inline]
+    fn sync_pending_build_invalidations(&self, tracker: &mut BuildInvalidationTracker) {
+        let has_any = !tracker.dirty_instance_keys.is_empty()
+            || !tracker.cross_instance_dirty_instance_keys.is_empty();
+        self.has_pending_build_invalidations.set(has_any);
+        if !has_any {
+            tracker.pending_bloom = [0; 4];
+            for slot in &self.pending_dirty_bloom {
+                slot.set(0);
+            }
+        } else {
+            for (dst, &src) in self.pending_dirty_bloom.iter().zip(&tracker.pending_bloom) {
+                dst.set(src);
+            }
+        }
+    }
+
+    #[inline]
+    fn record_pending_dirty_key(&self, key: u64) {
+        let word = &self.pending_dirty_bloom[(key & 3) as usize];
+        word.set(word.get() | (1u64 << ((key >> 2) & 63)));
+        self.has_pending_build_invalidations.set(true);
+    }
+
+    #[inline]
+    fn may_have_pending_build_invalidation(&self, key: u64) -> bool {
+        self.has_pending_build_invalidations.get()
+            && (self.pending_dirty_bloom[(key & 3) as usize].get() & (1u64 << ((key >> 2) & 63)))
+                != 0
+    }
+
     fn new() -> Self {
         let runtime = TesseraRuntime::default();
         let current_build_parent = runtime.component_tree.build_parent_cell();
@@ -2416,11 +2695,18 @@ impl RuntimeGlobals {
             slot_table: RefCell::new(SlotTable::default()),
             build_invalidation_tracker: RefCell::new(BuildInvalidationTracker::default()),
             has_pending_build_invalidations: std::cell::Cell::new(false),
+            pending_dirty_bloom: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
             state_read_dependency_tracker: RefCell::new(StateReadDependencyTracker::default()),
             focus_read_dependency_tracker: RefCell::new(FocusReadDependencyTracker::default()),
             render_slot_read_dependency_tracker: RefCell::new(
                 RenderSlotReadDependencyTracker::default(),
             ),
+            render_slot_read_epoch: std::cell::Cell::new(1),
             redraw_waker: RefCell::new(None),
             persistent_focus_handle_store: RefCell::new(PersistentFocusHandleStore::default()),
             frame_clock_tracker: RefCell::new(FrameClockTracker::default()),
@@ -3074,15 +3360,15 @@ fn push_node_context(
     parent
 }
 
+#[cfg(feature = "profiling")]
 struct ComponentBuildContext {
     entered_stacks: bool,
-    #[cfg(feature = "profiling")]
     profiling_guard: Option<crate::profiler::ScopeGuard>,
 }
 
+#[cfg(feature = "profiling")]
 impl Drop for ComponentBuildContext {
     fn drop(&mut self) {
-        #[cfg(feature = "profiling")]
         drop(self.profiling_guard.take());
         if !self.entered_stacks {
             return;
@@ -3101,6 +3387,7 @@ impl Drop for ComponentBuildContext {
 pub struct ComponentNodeScope {
     instance_logic_id: u64,
     retained: bool,
+    #[cfg(feature = "profiling")]
     _context: Option<ComponentBuildContext>,
 }
 
@@ -3129,19 +3416,17 @@ impl Drop for ComponentNodeScope {
                     return;
                 };
                 let node = tree.get_mut(id).expect("emitted component node");
+                let draw_node_opt = node.draw_node();
                 if node.attached_modifiers.is_some()
-                    || crate::modifier::AttachedModifierChain::needs_tracking(
+                    || crate::modifier::AttachedModifierChain::needs_tracking_opt(
                         &node.modifier,
-                        &node.draw_node,
+                        draw_node_opt,
                     )
                 {
+                    let draw_node = draw_node_opt.cloned().unwrap_or_default();
                     node.attached_modifiers
                         .get_or_insert_with(Box::default)
-                        .update(
-                            node.instance_logic_id,
-                            node.modifier.clone(),
-                            node.draw_node.clone(),
-                        );
+                        .update(node.instance_logic_id, node.modifier.clone(), draw_node);
                 }
                 let is_layout = node.role == NodeRole::Layout;
                 if let Some(previous) = previous.as_ref() {
@@ -3160,18 +3445,27 @@ impl Drop for ComponentNodeScope {
                 }
                 tree.pop_node();
             });
-            if let Some(mut ctx) = self._context.take() {
-                #[cfg(feature = "profiling")]
+            #[cfg(feature = "profiling")]
+            let should_pop = if let Some(mut ctx) = self._context.take() {
                 drop(ctx.profiling_guard.take());
                 if ctx.entered_stacks {
                     ctx.entered_stacks = false;
-                    let mut context = session.execution_context().borrow_mut();
-                    let instance = context.current_component_instance_stack.pop();
-                    debug_assert!(instance.is_some(), "component instance must be active");
-                    pop_node_context(&mut context);
-                    let phase = context.phase_stack.pop();
-                    debug_assert_eq!(phase, Some(RuntimePhase::Build));
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "profiling"))]
+            let should_pop = true;
+            if should_pop {
+                let mut context = session.execution_context().borrow_mut();
+                let instance = context.current_component_instance_stack.pop();
+                debug_assert!(instance.is_some(), "component instance must be active");
+                pop_node_context(&mut context);
+                let phase = context.phase_stack.pop();
+                debug_assert_eq!(phase, Some(RuntimePhase::Build));
             }
         });
     }
@@ -3256,20 +3550,21 @@ fn begin_erased_component_node(
         let dirty_from_frame = context
             .build_dirty_instance_keys_stack
             .last()
-            .is_some_and(|keys| keys.contains(&instance_key));
+            .is_some_and(|keys| keys.contains(instance_key));
         let group_path = context.group_path;
         let instance_key_override = context.instance_key_override;
         let context_ptr = context.context_map.ptr_addr();
         #[cfg(feature = "profiling")]
         let callsite = crate::profiler::take_component_callsite();
         let globals = session.runtime_globals();
-        let pending_dirty = if globals.has_pending_build_invalidations.get() {
+        let pending_dirty = if globals.may_have_pending_build_invalidation(instance_key) {
             let mut tracker = globals.build_invalidation_tracker.borrow_mut();
             let dirty = consume_pending_build_invalidation_in_tracker(&mut tracker, instance_key);
-            globals.has_pending_build_invalidations.set(
-                !tracker.dirty_instance_keys.is_empty()
-                    || !tracker.cross_instance_dirty_instance_keys.is_empty(),
-            );
+            if tracker.dirty_instance_keys.is_empty()
+                && tracker.cross_instance_dirty_instance_keys.is_empty()
+            {
+                globals.sync_pending_build_invalidations(&mut tracker);
+            }
             dirty
         } else {
             false
@@ -3314,31 +3609,28 @@ fn begin_erased_component_node(
                     }
                 }),
                 SnapshotUpdate::Replace => {
-                    let replaced_in_place = tree.try_replace_call_snapshot(id, |snapshot| {
-                        let Some(shared) = props.try_swap_into(&mut snapshot.replay) else {
-                            return false;
-                        };
-                        swapped_shared = Some(shared);
-                        snapshot.instance_logic_id = instance_logic_id;
-                        snapshot.group_path = group_path;
-                        snapshot.instance_key_override = instance_key_override;
-                        if snapshot.context.ptr_addr() != context_ptr {
-                            snapshot.context = context.context_map.clone();
+                    tree.replace_or_store_call_snapshot(id, |existing| {
+                        if let Some(snapshot) = existing
+                            && let Some(shared) = props.try_swap_into(&mut snapshot.replay)
+                        {
+                            swapped_shared = Some(shared);
+                            snapshot.instance_logic_id = instance_logic_id;
+                            snapshot.group_path = group_path;
+                            snapshot.instance_key_override = instance_key_override;
+                            if snapshot.context.ptr_addr() != context_ptr {
+                                snapshot.context = context.context_map.clone();
+                            }
+                            return None;
                         }
-                        true
-                    });
-                    if !replaced_in_place {
                         // Only changed props are moved to the heap.
-                        let replay = props.share();
-                        let snapshot = ReplayNodeSnapshot {
+                        Some(ReplayNodeSnapshot {
                             instance_logic_id,
                             group_path,
                             instance_key_override,
                             context: context.context_map.clone(),
-                            replay,
-                        };
-                        tree.store_call_snapshot(id, snapshot);
-                    }
+                            replay: props.share(),
+                        })
+                    });
                 }
             }
             if retained {
@@ -3386,25 +3678,22 @@ fn begin_erased_component_node(
             props.finish_swap(shared);
         }
         if retained {
-            #[cfg(feature = "profiling")]
-            let context = Some(ComponentBuildContext {
-                entered_stacks: false,
-                profiling_guard,
-            });
-            #[cfg(not(feature = "profiling"))]
-            let context = None;
             return ComponentNodeScope {
                 instance_logic_id,
                 retained: true,
-                _context: context,
+                #[cfg(feature = "profiling")]
+                _context: Some(ComponentBuildContext {
+                    entered_stacks: false,
+                    profiling_guard,
+                }),
             };
         }
         ComponentNodeScope {
             instance_logic_id,
             retained: false,
+            #[cfg(feature = "profiling")]
             _context: Some(ComponentBuildContext {
                 entered_stacks: true,
-                #[cfg(feature = "profiling")]
                 profiling_guard,
             }),
         }
@@ -3555,15 +3844,18 @@ pub(crate) fn current_phase() -> Option<RuntimePhase> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct GroupPath(Option<u64>);
+pub(crate) struct GroupPath(Option<std::num::NonZeroU64>);
 
 impl GroupPath {
     pub(crate) fn extend(self, group_id: u64) -> Self {
-        Self(Some(hash_components(&[&(self.0, group_id)])))
+        let hash = hash_components(&[&(self.0.map(std::num::NonZeroU64::get), group_id)]);
+        Self(Some(
+            std::num::NonZeroU64::new(hash).unwrap_or(std::num::NonZeroU64::MIN),
+        ))
     }
 
     fn digest(self) -> u64 {
-        self.0.unwrap_or_default()
+        self.0.map_or(0, std::num::NonZeroU64::get)
     }
 
     fn is_empty(self) -> bool {
@@ -3639,8 +3931,8 @@ fn borrow_state<T: 'static>(state: &State<T>, mutable: bool) -> (NonNull<T>, Sta
 
         if mutable {
             let value = entry
-                .state_value
-                .as_deref_mut()
+                .payload
+                .as_state_mut()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                 .downcast_mut::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -3648,8 +3940,8 @@ fn borrow_state<T: 'static>(state: &State<T>, mutable: bool) -> (NonNull<T>, Sta
             NonNull::from(value)
         } else {
             let value = entry
-                .state_value
-                .as_deref()
+                .payload
+                .as_state()
                 .unwrap_or_else(|| panic!("State slot {:?} has been cleared", state.slot))
                 .downcast_ref::<T>()
                 .unwrap_or_else(|| panic!("State slot {:?} downcast failed", state.slot));
@@ -3721,7 +4013,7 @@ fn resolve_state_key<T: 'static>(
         entry.last_alive_epoch = epoch;
         entry.retained |= retained;
         if key.owned_owner.is_none() {
-            entry.state_value.as_ref()?;
+            entry.payload.as_state()?;
         }
         Some(State::from_slot(slot, entry.generation))
     }) {
@@ -3734,10 +4026,10 @@ fn resolve_state_key<T: 'static>(
             let entry = &mut table.entries[slot];
             entry.last_alive_epoch = epoch;
             entry.retained |= retained;
-            if entry.state_value.is_some() || key.owned_owner.is_some() {
+            if entry.payload.is_state() || key.owned_owner.is_some() {
                 return (State::from_slot(slot, entry.generation), Some(value));
             }
-            entry.state_value = Some(Box::new(value));
+            entry.payload = SlotValue::State(Box::new(value));
             entry.generation = entry
                 .generation
                 .checked_add(1)
@@ -3747,13 +4039,12 @@ fn resolve_state_key<T: 'static>(
         let slot = table.entries.insert(SlotEntry {
             key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(value)),
+            payload: SlotValue::State(Box::new(value)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: table.epoch,
             retained,
+            last_alive_epoch: table.epoch,
         });
         table.index_slot(slot);
         if ordered {
@@ -4035,13 +4326,12 @@ fn remember_functor_cell<T: 'static>(init: &mut dyn FnMut() -> T) -> (Rc<T>, Fun
         let slot = table.entries.insert(SlotEntry {
             key: slot_key,
             generation,
-            value: Some(value.clone()),
-            state_value: None,
+            payload: SlotValue::Functor(value.clone()),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: epoch,
             retained: false,
+            last_alive_epoch: epoch,
         });
         table.index_slot(slot);
         table.record_new_slot(&slot_key, slot, cursor);
@@ -4079,8 +4369,8 @@ fn load_functor_cell<T: 'static>(handle: FunctorHandle) -> Rc<T> {
         }
 
         let value = entry
-            .value
-            .as_ref()
+            .payload
+            .as_functor()
             .unwrap_or_else(|| panic!("Callback slot {:?} has been cleared", handle.slot));
         clone_slot_value::<T>(value, handle.slot)
     })
@@ -4156,13 +4446,12 @@ fn remember_render_slot_cell_in(
             let slot = table.entries.insert(SlotEntry {
                 key: slot_key,
                 generation,
-                value: Some(value.clone()),
-                state_value: None,
+                payload: SlotValue::Functor(value.clone()),
                 active_reads: 0,
                 active_write: false,
                 alive: true,
-                last_alive_epoch: epoch,
                 retained: false,
+                last_alive_epoch: epoch,
             });
             table.index_slot(slot);
             table.record_new_slot(&slot_key, slot, cursor);
@@ -4172,16 +4461,42 @@ fn remember_render_slot_cell_in(
     (
         creator_instance_key,
         cell,
-        FunctorHandle::new(slot, generation),
+        FunctorHandle::new_in(session.identity_raw(), slot, generation),
     )
 }
 
 fn invalidate_render_slot_readers_in(
     session: &crate::session::SessionState,
+    cell: &RenderSlotCell,
     handle: FunctorHandle,
     creator_instance_key: u64,
 ) {
     let globals = session.runtime_globals();
+    let epoch = globals.render_slot_read_epoch.get();
+    let cached = cell.cached_reader(epoch);
+    if cached.state == CACHED_READER_EMPTY {
+        return;
+    }
+    if cached.state == CACHED_READER_SINGLE {
+        let instance_key = cached.reader;
+        if instance_key == creator_instance_key {
+            return;
+        }
+        let already_dirty = session
+            .execution_context()
+            .borrow()
+            .build_dirty_instance_keys_stack
+            .last()
+            .is_some_and(|dirty| dirty.contains(instance_key));
+        if already_dirty {
+            return;
+        }
+        let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
+        if invalidations.invalidate_single_no_writer(instance_key) {
+            globals.record_pending_dirty_key(instance_key);
+        }
+        return;
+    }
     let readers = globals.render_slot_read_dependency_tracker.borrow();
     if let Some(readers) = readers.readers(&handle) {
         let context = session.execution_context().borrow();
@@ -4189,15 +4504,12 @@ fn invalidate_render_slot_readers_in(
         let mut invalidations = globals.build_invalidation_tracker.borrow_mut();
         for instance_key in readers {
             if instance_key != creator_instance_key
-                && !dirty.is_some_and(|dirty| dirty.contains(&instance_key))
+                && !dirty.is_some_and(|dirty| dirty.contains(instance_key))
             {
                 invalidations.invalidate([instance_key], None);
             }
         }
-        globals.has_pending_build_invalidations.set(
-            !invalidations.dirty_instance_keys.is_empty()
-                || !invalidations.cross_instance_dirty_instance_keys.is_empty(),
-        );
+        globals.sync_pending_build_invalidations(&mut invalidations);
     }
 }
 
@@ -4214,7 +4526,7 @@ where
         crate::session::with_current_session_state(|session| {
             let (creator_instance_key, cell, handle) = remember_render_slot_cell_in(session);
             if cell.update(render, |f| f) {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             }
             handle
         })
@@ -4223,7 +4535,7 @@ where
             crate::session::with_current_session_state(remember_render_slot_cell_in);
         if cell.update(render, |f| f) {
             crate::session::with_current_session_state(|session| {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             });
         }
         handle
@@ -4253,7 +4565,7 @@ where
                 cell.update(slot, |f| f)
             };
             if changed {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             }
             handle
         })
@@ -4267,7 +4579,7 @@ where
         };
         if changed {
             crate::session::with_current_session_state(|session| {
-                invalidate_render_slot_readers_in(session, handle, creator_instance_key);
+                invalidate_render_slot_readers_in(session, &cell, handle, creator_instance_key);
             });
         }
         handle
@@ -4295,24 +4607,28 @@ pub(crate) fn invoke_render_slot_boundary(handle: FunctorHandle) {
             }
         };
         let globals = session.runtime_globals();
-        if let Some(reader) = reader_instance_key {
-            globals
-                .render_slot_read_dependency_tracker
-                .borrow_mut()
-                .record(handle, reader);
-        }
         let table = globals.slot_table.borrow();
         let entry = table
             .entries
             .get(handle.slot)
             .filter(|entry| entry.alive && entry.generation == handle.generation)
             .unwrap_or_else(|| panic!("attempted to invoke an expired or unknown functor handle"));
-        entry
-            .value
-            .as_ref()
+        let cell = entry
+            .payload
+            .as_functor()
             .and_then(|v| v.downcast_ref::<RenderSlotCell>())
-            .expect("functor handle slot type mismatch")
-            .shared()
+            .expect("functor handle slot type mismatch");
+        if let Some(reader) = reader_instance_key {
+            let epoch = globals.render_slot_read_epoch.get();
+            if !cell.cached_reader_matches(epoch, reader) {
+                globals
+                    .render_slot_read_dependency_tracker
+                    .borrow_mut()
+                    .record(handle, reader);
+                cell.record_cached_reader(epoch, reader);
+            }
+        }
+        cell.shared()
     });
     render.invoke();
 }
@@ -4439,7 +4755,7 @@ pub fn reset_slots() {
     drop(removed);
 }
 
-pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids: &HashSet<u64>) {
+pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids: &[u64]) {
     if instance_logic_ids.is_empty() {
         return;
     }
@@ -4450,34 +4766,21 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
         }
         let epoch = table.epoch;
         let mut freed = Vec::new();
-
-        if table.slots_by_owner.len() < instance_logic_ids.len() {
-            for (owner_id, slots) in &table.slots_by_owner {
-                if !instance_logic_ids.contains(owner_id) {
-                    continue;
-                }
-                for slot in slots.iter() {
-                    let Some(entry) = table.entries.get(slot) else {
-                        continue;
-                    };
-                    if entry.last_alive_epoch == epoch || entry.retained {
-                        continue;
+        for &owner_id in instance_logic_ids {
+            if let Some(slots) = table.slots_by_owner.get(&owner_id) {
+                slots.for_each(|slot| {
+                    if let Some(entry) = table.entries.get(slot)
+                        && entry.last_alive_epoch != epoch
+                        && !entry.retained
+                    {
+                        freed.push(slot);
                     }
-                    freed.push(slot);
-                }
-            }
-        } else {
-            for slot in table.slots_for_instances(instance_logic_ids) {
-                let Some(entry) = table.entries.get(slot) else {
-                    continue;
-                };
-                if entry.last_alive_epoch == epoch || entry.retained {
-                    continue;
-                }
-                freed.push(slot);
+                });
             }
         }
-
+        if freed.is_empty() {
+            return Vec::new();
+        }
         let mut removed = Vec::with_capacity(freed.len());
         for slot in freed {
             removed.extend(table.remove_slot(slot));
@@ -4487,7 +4790,7 @@ pub(crate) fn recycle_recomposed_slots_for_instance_logic_ids(instance_logic_ids
     drop(removed);
 }
 
-pub(crate) fn live_slot_instance_logic_ids() -> HashSet<u64> {
+pub(crate) fn live_slot_instance_logic_ids() -> Vec<u64> {
     with_slot_table(|table| table.slots_by_owner.keys().copied().collect())
 }
 
@@ -4961,8 +5264,8 @@ mod tests {
         let address = || {
             with_slot_table(|table| {
                 table.entries[state.slot]
-                    .state_value
-                    .as_deref()
+                    .payload
+                    .as_state()
                     .and_then(|value| value.downcast_ref::<u32>())
                     .expect("remembered value") as *const u32
             })
@@ -6036,24 +6339,22 @@ mod tests {
         let keep_slot = table.entries.insert(SlotEntry {
             key: keep_key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(10_i32)),
+            payload: SlotValue::State(Box::new(10_i32)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: 0,
             retained: true,
+            last_alive_epoch: 0,
         });
         let drop_slot = table.entries.insert(SlotEntry {
             key: drop_key,
             generation: 1,
-            value: None,
-            state_value: Some(Box::new(20_i32)),
+            payload: SlotValue::State(Box::new(20_i32)),
             active_reads: 0,
             active_write: false,
             alive: true,
-            last_alive_epoch: 0,
             retained: false,
+            last_alive_epoch: 0,
         });
         table.index_slot(keep_slot);
         table.index_slot(drop_slot);

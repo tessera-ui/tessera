@@ -1,11 +1,9 @@
-use std::num::NonZeroUsize;
-
 use crate::NodeId;
 
 #[derive(Clone)]
 pub(super) struct DenseNodeMap<T> {
     entries: Vec<(NodeId, T)>,
-    indices: Vec<Option<NonZeroUsize>>,
+    indices: Vec<u32>,
 }
 
 impl<T> Default for DenseNodeMap<T> {
@@ -18,70 +16,154 @@ impl<T> Default for DenseNodeMap<T> {
 }
 
 impl<T> DenseNodeMap<T> {
+    #[inline]
     fn slot(id: NodeId) -> usize {
         usize::from(id) - 1
     }
 
+    #[inline]
     fn slot_index(&self, id: NodeId) -> Option<usize> {
-        self.indices
-            .get(Self::slot(id))?
-            .map(|index| index.get() - 1)
+        let idx = *self.indices.get(Self::slot(id))?;
+        idx.checked_sub(1).map(|index| index as usize)
     }
 
+    #[inline]
     fn index(&self, id: NodeId) -> Option<usize> {
         let index = self.slot_index(id)?;
         (self.entries[index].0 == id).then_some(index)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_indices(&mut self, slot: usize) {
+        self.indices.resize(slot + 1, 0);
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.entries.capacity().max(self.indices.capacity())
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, id: NodeId) -> bool {
+        self.index(id).is_some()
+    }
+
+    #[inline]
     pub(super) fn id_at_slot(&self, id: NodeId) -> Option<NodeId> {
         Some(self.entries[self.slot_index(id)?].0)
     }
 
+    #[inline]
     pub(super) fn get(&self, id: NodeId) -> Option<&T> {
         Some(&self.entries[self.index(id)?].1)
     }
 
+    #[inline]
     pub(super) fn get_mut(&mut self, id: NodeId) -> Option<&mut T> {
         let index = self.index(id)?;
         Some(&mut self.entries[index].1)
     }
 
-    pub(super) fn insert(&mut self, id: NodeId, value: T) -> &mut T {
-        if let Some(index) = self.slot_index(id) {
-            self.entries[index] = (id, value);
-            return &mut self.entries[index].1;
-        }
+    #[inline]
+    pub(super) fn get_or_insert_with(&mut self, id: NodeId, make: impl FnOnce() -> T) -> &mut T {
+        self.get_or_insert_with_flag(id, make).0
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_with_flag(
+        &mut self,
+        id: NodeId,
+        make: impl FnOnce() -> T,
+    ) -> (&mut T, bool) {
         let slot = Self::slot(id);
-        if self.indices.len() <= slot {
-            self.indices.resize(slot + 1, None);
+        if slot >= self.indices.len() {
+            self.grow_indices(slot);
+        } else {
+            let idx = self.indices[slot];
+            if idx != 0 {
+                let index = (idx - 1) as usize;
+                if self.entries[index].0 == id {
+                    return (&mut self.entries[index].1, false);
+                }
+                self.entries[index] = (id, make());
+                return (&mut self.entries[index].1, true);
+            }
+        }
+        let index = self.entries.len();
+        self.entries.push((id, make()));
+        self.indices[slot] = (index + 1) as u32;
+        (&mut self.entries[index].1, true)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, id: NodeId, value: T) -> &mut T {
+        let slot = Self::slot(id);
+        if slot >= self.indices.len() {
+            self.grow_indices(slot);
+        } else {
+            let idx = self.indices[slot];
+            if idx != 0 {
+                let index = (idx - 1) as usize;
+                self.entries[index] = (id, value);
+                return &mut self.entries[index].1;
+            }
         }
         let index = self.entries.len();
         self.entries.push((id, value));
-        self.indices[slot] = NonZeroUsize::new(index + 1);
+        self.indices[slot] = (index + 1) as u32;
         &mut self.entries[index].1
     }
 
+    #[inline]
     pub(super) fn remove(&mut self, id: NodeId) -> Option<T> {
         let index = self.index(id)?;
-        self.indices[Self::slot(id)] = None;
+        self.indices[Self::slot(id)] = 0;
         let (_, value) = self.entries.swap_remove(index);
         if let Some((moved, _)) = self.entries.get(index) {
-            self.indices[Self::slot(*moved)] = NonZeroUsize::new(index + 1);
+            self.indices[Self::slot(*moved)] = (index + 1) as u32;
         }
         Some(value)
     }
 
+    #[inline]
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.indices.clear();
+        for (id, _) in self.entries.drain(..) {
+            self.indices[Self::slot(id)] = 0;
+        }
     }
 
+    #[inline]
+    pub(super) fn drain(&mut self) -> impl Iterator<Item = (NodeId, T)> + '_ {
+        let indices = &mut self.indices;
+        self.entries.drain(..).inspect(move |(id, _)| {
+            indices[Self::slot(*id)] = 0;
+        })
+    }
+
+    #[inline]
     pub(super) fn iter(&self) -> impl Iterator<Item = (NodeId, &T)> {
         self.entries.iter().map(|(id, value)| (*id, value))
     }
 
+    #[cfg(feature = "profiling")]
+    #[inline]
+    pub(super) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.entries.iter().map(|(id, _)| *id)
+    }
+
+    #[inline]
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.iter_mut().map(|(_, value)| value)
+    }
+
     pub(super) fn trim_spare_capacity(&mut self) {
-        while self.indices.last().is_some_and(Option::is_none) {
+        while self.indices.last().is_some_and(|&idx| idx == 0) {
             self.indices.pop();
         }
         if self.indices.len() < self.indices.capacity() / 4 {

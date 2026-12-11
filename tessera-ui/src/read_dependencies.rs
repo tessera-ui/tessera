@@ -57,6 +57,30 @@ impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
             self.remove_reader(reader);
         }
     }
+
+    pub(crate) fn remove_readers_with(
+        &mut self,
+        readers: &HashSet<R>,
+        mut on_key_updated: impl FnMut(K, bool),
+    ) {
+        if self.keys_by_reader.is_empty() {
+            return;
+        }
+        for reader in readers {
+            let Some(keys) = self.keys_by_reader.remove(reader) else {
+                continue;
+            };
+            for key in keys {
+                if let Entry::Occupied(mut entry) = self.readers_by_key.entry(key) {
+                    let is_empty = entry.get_mut().remove_and_is_empty(reader);
+                    if is_empty {
+                        entry.remove();
+                    }
+                    on_key_updated(key, is_empty);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

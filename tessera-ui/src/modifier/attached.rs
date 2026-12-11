@@ -265,6 +265,18 @@ impl AttachedModifierChain {
             || draw.has_node()
     }
 
+    #[inline]
+    pub(crate) fn needs_tracking_opt(
+        modifier: &Modifier,
+        draw: Option<&crate::layout::DrawModifierHandle>,
+    ) -> bool {
+        draw.is_some_and(crate::layout::DrawModifierHandle::has_node)
+            || modifier
+                .element
+                .kinds()
+                .intersects(super::ActionKinds::NODE_LIFECYCLE)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn needs_update(
         &self,
@@ -424,9 +436,9 @@ impl ModifierAction {
             return false;
         }
         let kind = |action: &Self| match action {
-            Self::Layout(entry) => entry.type_id,
-            Self::Placement(entry) => entry.type_id,
-            Self::Draw(entry) => entry.type_id,
+            Self::Layout(entry) => entry.node.as_ref().concrete_type_id(),
+            Self::Placement(entry) => entry.node.as_ref().concrete_type_id(),
+            Self::Draw(entry) => entry.node.as_ref().concrete_type_id(),
             Self::ParentData(node) => node.as_ref().type_id(),
             Self::Build(node) => node.as_ref().type_id(),
             Self::BuildOwner(owner) => {

@@ -144,7 +144,7 @@ fn popup_contains(metadatas: &ComponentNodeMetaDatas, popup: NodeId, position: P
     metadatas.get(&popup).is_some_and(|metadata| {
         metadata.abs_position.is_some()
             && metadata
-                .local_to_window
+                .local_to_window()
                 .zip(metadata.computed_data)
                 .is_some_and(|(transform, size)| {
                     transform
@@ -628,8 +628,7 @@ fn has_pointer_input(tree: &ComponentNodeTree, id: NodeId) -> bool {
             let node = node.get();
             node.role == NodeRole::Layout
                 && (node
-                    .interaction
-                    .as_deref()
+                    .interaction_opt()
                     .is_some_and(|interaction| interaction.has_pointer_handlers())
                     || node.modifier.has_pointer_input())
         })

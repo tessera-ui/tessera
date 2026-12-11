@@ -1,8 +1,7 @@
 type BuildScratch = (
     HashSet<u64>,
     HashSet<u64>,
-    HashSet<u64>,
-    HashSet<u64>,
+    Vec<u64>,
     HashSet<u64>,
     Vec<(u64, CallId)>,
     Vec<smallvec::SmallVec<[(u64, CallId); 2]>>,
@@ -39,7 +38,8 @@ use crate::{
         remove_layout_state_read_dependencies, remove_render_slot_read_dependencies,
         remove_state_read_dependencies, reset_focus_read_dependencies,
         reset_render_slot_read_dependencies, reset_state_read_dependencies,
-        take_build_invalidations, with_build_dirty_instance_keys, with_replay_scope_in_session,
+        take_build_invalidations, with_build_dirty_instance_keys,
+        with_replay_scope_in_session_reuse_context, with_single_build_dirty_scope,
     },
     time::Instant,
 };
@@ -204,24 +204,27 @@ impl BuildTreeResult {
     }
 }
 
-fn plan_dirty_replay(
+fn plan_dirty_replay_in(
+    component_tree: &mut crate::component_tree::ComponentTree,
     dirty_instance_keys: &Arc<HashSet<u64>>,
     roots: &mut Vec<(u64, CallId)>,
-) -> Arc<HashSet<u64>> {
-    TesseraRuntime::with_mut(|runtime| {
-        let component_tree = &mut runtime.component_tree;
-        let all_live = component_tree.plan_dirty_roots(dirty_instance_keys, roots);
-        if all_live {
-            Arc::clone(dirty_instance_keys)
-        } else {
-            Arc::new(
-                dirty_instance_keys
-                    .iter()
-                    .copied()
-                    .filter(|&key| component_tree.has_call(key))
-                    .collect(),
-            )
-        }
+    batches: &mut Vec<smallvec::SmallVec<[(u64, CallId); 2]>>,
+) -> Option<Arc<HashSet<u64>>> {
+    let all_live = component_tree.plan_dirty_roots(dirty_instance_keys, roots);
+    component_tree.group_replay_roots(roots, batches);
+    if all_live && roots.len() == dirty_instance_keys.len() {
+        return None;
+    }
+    Some(if all_live {
+        Arc::clone(dirty_instance_keys)
+    } else {
+        Arc::new(
+            dirty_instance_keys
+                .iter()
+                .copied()
+                .filter(|&key| component_tree.has_call(key))
+                .collect(),
+        )
     })
 }
 
@@ -338,20 +341,30 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             mut stale_instance_logic_ids,
             mut recomposed_instance_logic_ids,
             mut deferred_backwards_instance_keys,
-            mut executed_instance_keys,
             mut dirty_roots,
             mut replay_batches,
         ) = BUILD_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        let mut live_dirty_instance_keys =
-            plan_dirty_replay(&dirty_instance_keys, &mut dirty_roots);
-        if dirty_roots.is_empty() {
+        let (mut live_dirty_instance_keys, replace_result) = TesseraRuntime::with_mut(|runtime| {
+            let live = plan_dirty_replay_in(
+                &mut runtime.component_tree,
+                &dirty_instance_keys,
+                &mut dirty_roots,
+                &mut replay_batches,
+            );
+            let replace_result = if dirty_roots.is_empty() {
+                None
+            } else {
+                Some(runtime.component_tree.take_replay_replace_result())
+            };
+            (live, replace_result)
+        });
+        let Some(mut replace_result) = replace_result else {
             BUILD_SCRATCH.with(|cell| {
                 *cell.borrow_mut() = (
                     stale_instance_keys,
                     stale_instance_logic_ids,
                     recomposed_instance_logic_ids,
                     deferred_backwards_instance_keys,
-                    executed_instance_keys,
                     dirty_roots,
                     replay_batches,
                 );
@@ -361,7 +374,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             #[cfg(feature = "debug-dirty-overlay")]
             let result = result.with_dirty_replay_info(had_invalidations, Vec::new());
             return result;
-        }
+        };
 
         let tree_timer = Instant::now();
         debug!("Building dirty subtrees with replay...");
@@ -374,19 +387,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();
         deferred_backwards_instance_keys.clear();
-        executed_instance_keys.clear();
         let capacity = dirty_instance_keys.len().saturating_mul(4);
         if recomposed_instance_logic_ids.capacity() < capacity {
             recomposed_instance_logic_ids.reserve(capacity);
         }
-        if executed_instance_keys.capacity() < capacity {
-            executed_instance_keys.reserve(capacity);
-        }
         let mut pending_dirty_instance_keys = Arc::clone(&dirty_instance_keys);
+        let mut replace_result_recycled = false;
         #[cfg(feature = "debug-dirty-overlay")]
         let mut replay_roots_for_debug = Vec::new();
-        let mut replace_result =
-            TesseraRuntime::with_mut(|runtime| runtime.component_tree.take_replay_replace_result());
         #[cfg(feature = "profiling")]
         let mut replayed_nodes = 0_u64;
         #[cfg(feature = "profiling")]
@@ -400,8 +408,10 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         loop {
             if tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG) {
                 let dirty = TesseraRuntime::with(|runtime| {
-                    live_dirty_instance_keys
-                        .iter()
+                    let keys = live_dirty_instance_keys
+                        .as_ref()
+                        .unwrap_or(&pending_dirty_instance_keys);
+                    keys.iter()
                         .map(|&key| (key, runtime.component_tree.call_name(key)))
                         .collect::<Vec<_>>()
                 });
@@ -415,14 +425,10 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
 
             let replay_session =
                 crate::RuntimeSession::current().expect("a runtime session must be active");
-            with_build_dirty_instance_keys(live_dirty_instance_keys, || {
+            let disjoint_roots = live_dirty_instance_keys.is_none();
+            let run_replay_batches = || {
                 let globals = replay_session.runtime_globals();
                 {
-                    globals.with_runtime_mut(|runtime| {
-                        runtime
-                            .component_tree
-                            .group_replay_roots(&dirty_roots, &mut replay_batches)
-                    });
                     struct BatchContextGuard<'a> {
                         session: &'a crate::RuntimeSession,
                         saved: Option<crate::context::ContextMap>,
@@ -438,20 +444,24 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         session: &replay_session,
                         saved: None,
                     };
+                    let mut installed_ctx_ptr: Option<usize> = None;
                     let replay_trace =
                         tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                     for batch in &replay_batches {
                         let detach_timer = replay_trace.then(Instant::now);
+                        let cached_ptr = last_normalized_context.as_ref().map(|(ptr, _)| *ptr);
                         let (first_snapshot, replace_context) =
                             globals.with_runtime_mut(|runtime| {
                                 let tree = &mut runtime.component_tree;
                                 let (instance_key, call) = batch[0];
-                                let snapshot = tree.live_call_snapshot(call).unwrap_or_else(|| {
-                                    panic!(
-                                        "{}",
-                                        missing_replay_snapshot_panic_message(instance_key)
-                                    )
-                                });
+                                let snapshot = tree
+                                    .live_call_snapshot_cached(call, cached_ptr)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "{}",
+                                            missing_replay_snapshot_panic_message(instance_key)
+                                        )
+                                    });
                                 let context = if batch.len() == 1 {
                                     tree.begin_replace_call(call)
                                 } else {
@@ -466,15 +476,18 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                             let replay_snapshot = if index == 0 {
                                 first_snapshot.take().expect("first replay snapshot")
                             } else {
+                                let cached_ptr =
+                                    last_normalized_context.as_ref().map(|(ptr, _)| *ptr);
                                 globals.with_runtime_mut(|runtime| {
                                     let tree = &mut runtime.component_tree;
                                     tree.select_replay_batch_call(call);
-                                    tree.live_call_snapshot(call).unwrap_or_else(|| {
-                                        panic!(
-                                            "{}",
-                                            missing_replay_snapshot_panic_message(instance_key)
-                                        )
-                                    })
+                                    tree.live_call_snapshot_cached(call, cached_ptr)
+                                        .unwrap_or_else(|| {
+                                            panic!(
+                                                "{}",
+                                                missing_replay_snapshot_panic_message(instance_key)
+                                            )
+                                        })
                                 })
                             };
                             #[cfg(feature = "profiling")]
@@ -485,23 +498,16 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                     }),
                                 );
                             }
-                            let normalized_ctx = {
-                                let ptr = replay_snapshot.context.ptr_addr();
-                                let needs_update = !matches!(
-                                    &last_normalized_context,
-                                    Some((cached_ptr, _)) if *cached_ptr == ptr
-                                );
-                                if needs_update {
-                                    let normalized =
-                                        normalize_context_snapshot(&replay_snapshot.context);
-                                    last_normalized_context = Some((ptr, normalized));
-                                }
-                                &last_normalized_context
-                                    .as_ref()
-                                    .expect("normalized context was just populated")
-                                    .1
-                            };
-                            {
+                            if let Some(ctx) = replay_snapshot.context {
+                                let ptr = ctx.ptr_addr();
+                                let normalized = normalize_context_snapshot(&ctx);
+                                last_normalized_context = Some((ptr, normalized));
+                                installed_ctx_ptr = None;
+                            }
+                            let (cached_ptr, normalized_ctx) = last_normalized_context
+                                .as_ref()
+                                .expect("normalized context was just populated");
+                            if installed_ctx_ptr != Some(*cached_ptr) {
                                 let mut exec_ctx = replay_session.execution_context().borrow_mut();
                                 if !exec_ctx.context_map.ptr_eq(normalized_ctx) {
                                     let prev = std::mem::replace(
@@ -512,13 +518,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                         batch_ctx_guard.saved = Some(prev);
                                     }
                                 }
+                                installed_ctx_ptr = Some(*cached_ptr);
                             }
-                            with_replay_scope_in_session(
+                            with_replay_scope_in_session_reuse_context(
                                 &replay_session,
                                 replay_snapshot.instance_logic_id,
                                 replay_snapshot.group_path,
                                 replay_snapshot.instance_key_override,
-                                normalized_ctx,
+                                disjoint_roots.then_some(instance_key),
                                 || replay_snapshot.replay.run(),
                             );
                         }
@@ -543,7 +550,6 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 "replay_batch_cpu"
                             );
                         }
-                        executed_instance_keys.extend(replace_result.executed_keys());
                         recomposed_instance_logic_ids.extend(replace_result.recomposed_logic_ids());
 
                         if !replace_result.removed_instance_keys.is_empty() {
@@ -556,68 +562,124 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         }
                     }
                 }
-            });
+            };
+            if let Some(live_keys) = live_dirty_instance_keys.take() {
+                with_build_dirty_instance_keys(live_keys, run_replay_batches);
+            } else {
+                with_single_build_dirty_scope(run_replay_batches);
+            }
 
-            TesseraRuntime::with_mut(|runtime| runtime.component_tree.finish_replay_round());
             crate::nested_scroll::flush_attachment_changes();
             let mut round_invalidations = take_build_invalidations();
-            // A write from another component after an instance was rebuilt in
-            // this frame means that instance observed a stale value. It cannot
-            // be replayed again in this frame (its replay snapshot
-            // is only recorded once the frame finishes), so it is
-            // deferred to the next frame.
-            deferred_backwards_instance_keys.extend(
-                round_invalidations
+            if round_invalidations.dirty_instance_keys.is_empty()
+                && round_invalidations
                     .cross_instance_dirty_instance_keys
-                    .drain()
-                    .filter(|instance_key| executed_instance_keys.contains(instance_key)),
-            );
-            let still_pending = |instance_key: &u64| {
-                !stale_instance_keys.contains(instance_key)
-                    && !executed_instance_keys.contains(instance_key)
-            };
-            let prev_all_done = pending_dirty_instance_keys
-                .iter()
-                .all(|key| !still_pending(key));
-            if prev_all_done {
-                let mut next = round_invalidations.dirty_instance_keys;
-                next.retain(still_pending);
-                if next.is_empty() {
-                    recycle_build_invalidation_set(
-                        next,
-                        round_invalidations.cross_instance_dirty_instance_keys,
-                    );
-                    break;
-                }
-                recycle_build_invalidation_set(
-                    Default::default(),
-                    round_invalidations.cross_instance_dirty_instance_keys,
-                );
-                let prev = std::mem::replace(&mut pending_dirty_instance_keys, Arc::new(next));
-                if let Ok(prev_set) = Arc::try_unwrap(prev) {
-                    recycle_build_invalidation_set(prev_set, Default::default());
-                }
-            } else {
-                let pending = Arc::make_mut(&mut pending_dirty_instance_keys);
-                pending.extend(round_invalidations.dirty_instance_keys.drain());
+                    .is_empty()
+                && dirty_roots.len() == pending_dirty_instance_keys.len()
+            {
+                let mut recycled_replace = Some(replace_result);
+                TesseraRuntime::with_mut(|runtime| {
+                    runtime.component_tree.finish_replay_round();
+                    if let Some(rr) = recycled_replace.take() {
+                        runtime.component_tree.recycle_replay_replace_result(rr);
+                    }
+                });
                 recycle_build_invalidation_set(
                     round_invalidations.dirty_instance_keys,
                     round_invalidations.cross_instance_dirty_instance_keys,
                 );
-                pending.retain(still_pending);
-                if pending.is_empty() {
+                replace_result = Default::default();
+                replace_result_recycled = true;
+                break;
+            }
+            let next_live = TesseraRuntime::with_mut(|runtime| {
+                let tree = &mut runtime.component_tree;
+                tree.finish_replay_round();
+                // A write from another component after an instance was rebuilt in
+                // this frame means that instance observed a stale value. It cannot
+                // be replayed again in this frame (its replay snapshot
+                // is only recorded once the frame finishes), so it is
+                // deferred to the next frame.
+                if !round_invalidations
+                    .cross_instance_dirty_instance_keys
+                    .is_empty()
+                {
+                    deferred_backwards_instance_keys.extend(
+                        round_invalidations
+                            .cross_instance_dirty_instance_keys
+                            .drain()
+                            .filter(|&instance_key| tree.was_executed_this_frame(instance_key)),
+                    );
+                }
+                let has_stale = !stale_instance_keys.is_empty();
+                let still_pending = |instance_key: &u64| {
+                    (!has_stale || !stale_instance_keys.contains(instance_key))
+                        && !tree.was_executed_this_frame(*instance_key)
+                };
+                let prev_all_done = pending_dirty_instance_keys
+                    .iter()
+                    .all(|key| !still_pending(key));
+                if prev_all_done {
+                    let mut next = round_invalidations.dirty_instance_keys;
+                    next.retain(still_pending);
+                    if next.is_empty() {
+                        return Err((next, round_invalidations.cross_instance_dirty_instance_keys));
+                    }
+                    let prev = std::mem::replace(&mut pending_dirty_instance_keys, Arc::new(next));
+                    let recycled_prev = Arc::try_unwrap(prev).unwrap_or_default();
+                    let live = plan_dirty_replay_in(
+                        tree,
+                        &pending_dirty_instance_keys,
+                        &mut dirty_roots,
+                        &mut replay_batches,
+                    );
+                    Ok((
+                        live,
+                        recycled_prev,
+                        round_invalidations.cross_instance_dirty_instance_keys,
+                    ))
+                } else {
+                    let pending = Arc::make_mut(&mut pending_dirty_instance_keys);
+                    pending.extend(round_invalidations.dirty_instance_keys.drain());
+                    pending.retain(still_pending);
+                    if pending.is_empty() {
+                        return Err((
+                            round_invalidations.dirty_instance_keys,
+                            round_invalidations.cross_instance_dirty_instance_keys,
+                        ));
+                    }
+                    let live = plan_dirty_replay_in(
+                        tree,
+                        &pending_dirty_instance_keys,
+                        &mut dirty_roots,
+                        &mut replay_batches,
+                    );
+                    Ok((
+                        live,
+                        round_invalidations.dirty_instance_keys,
+                        round_invalidations.cross_instance_dirty_instance_keys,
+                    ))
+                }
+            });
+            match next_live {
+                Ok((live, recycled_dirty, recycled_cross)) => {
+                    recycle_build_invalidation_set(recycled_dirty, recycled_cross);
+                    live_dirty_instance_keys = live;
+                }
+                Err((recycled_dirty, recycled_cross)) => {
+                    recycle_build_invalidation_set(recycled_dirty, recycled_cross);
                     break;
                 }
             }
-            live_dirty_instance_keys =
-                plan_dirty_replay(&pending_dirty_instance_keys, &mut dirty_roots);
         }
 
-        TesseraRuntime::with_mut(|runtime| {
-            runtime
-                .component_tree
-                .recycle_replay_replace_result(replace_result)
-        });
+        if !replace_result_recycled {
+            TesseraRuntime::with_mut(|runtime| {
+                runtime
+                    .component_tree
+                    .recycle_replay_replace_result(replace_result)
+            });
+        }
         release_retired_replay_snapshots();
         finalize_frame_layout_dirty_tracking();
         if !stale_instance_keys.is_empty() {
@@ -637,21 +699,21 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
             drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
             drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
         }
-        crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
-            &recomposed_instance_logic_ids,
-        );
-        crate::context::recycle_recomposed_context_slots_for_instance_logic_ids(
-            &recomposed_instance_logic_ids,
-        );
+        if !recomposed_instance_logic_ids.is_empty() {
+            crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
+                &recomposed_instance_logic_ids,
+            );
+            crate::context::recycle_recomposed_context_slots_for_instance_logic_ids(
+                &recomposed_instance_logic_ids,
+            );
+        }
         stale_instance_keys.clear();
         stale_instance_logic_ids.clear();
         recomposed_instance_logic_ids.clear();
         deferred_backwards_instance_keys.clear();
-        executed_instance_keys.clear();
         dirty_roots.clear();
         replay_batches.clear();
-        if executed_instance_keys.capacity() <= 16_384
-            && recomposed_instance_logic_ids.capacity() <= 16_384
+        if recomposed_instance_logic_ids.capacity() <= 16_384
             && dirty_roots.capacity() <= 4096
             && replay_batches.capacity() <= 4096
         {
@@ -661,7 +723,6 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                     stale_instance_logic_ids,
                     recomposed_instance_logic_ids,
                     deferred_backwards_instance_keys,
-                    executed_instance_keys,
                     dirty_roots,
                     replay_batches,
                 );

@@ -34,11 +34,12 @@ struct CallRecord {
     profile_callsite: Option<&'static std::panic::Location<'static>>,
     node: Option<NodeId>,
     // Calls declared before node emission are siblings of the node, not its children.
-    leading: usize,
+    leading: u32,
+    executed_epoch: u32,
     children: CallIds,
     snapshot: Option<ReplayNodeSnapshot>,
     snapshot_epoch: u64,
-    slots: InstanceSlotCursor,
+    slots: Option<Box<InstanceSlotCursor>>,
 }
 
 impl CallRecord {
@@ -53,10 +54,11 @@ impl CallRecord {
             profile_callsite: None,
             node: None,
             leading: 0,
+            executed_epoch: 0,
             children: CallIds::new(),
             snapshot: None,
             snapshot_epoch: 0,
-            slots: InstanceSlotCursor::default(),
+            slots: None,
         }
     }
 }
@@ -80,6 +82,14 @@ pub(crate) enum SnapshotUpdate {
     Replace,
 }
 
+pub(crate) struct CachedReplaySnapshot {
+    pub(crate) instance_logic_id: u64,
+    pub(crate) group_path: crate::runtime::GroupPath,
+    pub(crate) instance_key_override: Option<u64>,
+    pub(crate) context: Option<crate::context::ContextMap>,
+    pub(crate) replay: std::rc::Rc<dyn crate::prop::ErasedComponent>,
+}
+
 #[derive(Default)]
 pub(super) struct CallTable {
     records: SlotMap<CallId, CallRecord>,
@@ -89,6 +99,7 @@ pub(super) struct CallTable {
     active: Vec<ActiveCall>,
     replay_root: Option<CallId>,
     epoch: u64,
+    executed_epoch: u32,
     mark: u64,
     pub(super) executed: Vec<(u64, u64)>,
     pub(super) removed_keys: rustc_hash::FxHashSet<u64>,
@@ -196,7 +207,7 @@ impl CallTable {
     fn output(&self, id: CallId, output: &mut CallOutput) {
         let record = &self.records[id];
         let hosted = match record.node {
-            Some(_) => &record.children[..record.leading],
+            Some(_) => &record.children[..record.leading as usize],
             None => &record.children[..],
         };
         for &child in hosted {
@@ -208,7 +219,7 @@ impl CallTable {
     fn first_output(&self, id: CallId) -> Option<NodeId> {
         let record = &self.records[id];
         let hosted = match record.node {
-            Some(_) => &record.children[..record.leading],
+            Some(_) => &record.children[..record.leading as usize],
             None => &record.children[..],
         };
         for &child in hosted {
@@ -233,10 +244,16 @@ impl CallTable {
     }
 
     fn single_output(&self, id: CallId) -> Option<NodeId> {
+        let record = &self.records[id];
+        if let Some(node) = record.node
+            && record.leading == 0
+        {
+            return Some(node);
+        }
         fn visit(calls: &CallTable, id: CallId, found: &mut Option<NodeId>) -> bool {
             let record = &calls.records[id];
             let hosted = match record.node {
-                Some(_) => &record.children[..record.leading],
+                Some(_) => &record.children[..record.leading as usize],
                 None => &record.children[..],
             };
             for &child in hosted {
@@ -258,7 +275,7 @@ impl CallTable {
 
     fn inside_node(&self, parent: CallId, child: CallId) -> bool {
         let record = &self.records[parent];
-        record.node.is_some() && !record.children[..record.leading].contains(&child)
+        record.node.is_some() && !record.children[..record.leading as usize].contains(&child)
     }
 
     pub(super) fn host(&self, id: CallId) -> Option<NodeId> {
@@ -278,7 +295,7 @@ impl CallTable {
             let index = record.children.iter().position(|&sibling| sibling == id)?;
             let inside = self.inside_node(parent, id);
             let end = if record.node.is_some() && !inside {
-                record.leading
+                record.leading as usize
             } else {
                 record.children.len()
             };
@@ -354,6 +371,18 @@ impl ComponentTree {
 
     pub(crate) fn begin_call_epoch(&mut self) {
         self.calls.epoch = self.calls.epoch.wrapping_add(1);
+        let mut executed_epoch = self.calls.executed_epoch.wrapping_add(1);
+        if executed_epoch == 0 {
+            executed_epoch = 1;
+        }
+        self.calls.executed_epoch = executed_epoch;
+    }
+
+    #[inline]
+    pub(crate) fn was_executed_this_frame(&self, key: u64) -> bool {
+        self.calls
+            .id(key)
+            .is_some_and(|id| self.calls.records[id].executed_epoch == self.calls.executed_epoch)
     }
 
     pub(crate) fn take_retired_snapshots(&mut self) -> Vec<ReplayNodeSnapshot> {
@@ -430,8 +459,22 @@ impl ComponentTree {
             let ancestry = &mut calls.ancestry;
             let mut path = SmallVec::<[CallId; 16]>::new();
             roots.retain(|&(_, id)| {
+                let Some(first_anc) = ancestry[id].parent else {
+                    return true;
+                };
+                if Some(first_anc) == root_call {
+                    return true;
+                }
+                let first_entry = ancestry[first_anc];
+                if first_entry.mark == dirty_mark {
+                    return false;
+                }
+                if first_entry.mark == clean_mark {
+                    return true;
+                }
                 path.clear();
-                let mut cur = ancestry[id].parent;
+                path.push(first_anc);
+                let mut cur = first_entry.parent;
                 let mut has_dirty_ancestor = false;
                 while let Some(anc) = cur {
                     if Some(anc) == root_call {
@@ -448,17 +491,15 @@ impl ComponentTree {
                     path.push(anc);
                     cur = entry.parent;
                 }
-                if !has_dirty_ancestor {
-                    for &anc in &path {
-                        ancestry[anc].mark = clean_mark;
-                    }
-                    true
+                let mark = if has_dirty_ancestor {
+                    dirty_mark
                 } else {
-                    for &anc in &path {
-                        ancestry[anc].mark = dirty_mark;
-                    }
-                    false
+                    clean_mark
+                };
+                for &anc in &path {
+                    ancestry[anc].mark = mark;
                 }
+                !has_dirty_ancestor
             });
         }
         all_live
@@ -530,7 +571,10 @@ impl ComponentTree {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             };
-            if self.tree[node].parent() != Some(host) {
+            let node_entry = &self.tree[node];
+            if node_entry.parent() != Some(host)
+                || (node_entry.previous_sibling().is_none() && node_entry.next_sibling().is_none())
+            {
                 batches.push(SmallVec::from_elem(root, 1));
                 continue;
             }
@@ -606,25 +650,18 @@ impl ComponentTree {
         (id, update)
     }
 
-    pub(crate) fn store_call_snapshot(&mut self, id: CallId, snapshot: ReplayNodeSnapshot) {
-        let record = &mut self.calls.records[id];
-        record.snapshot_epoch = self.calls.epoch;
-        self.calls.retired.extend(record.snapshot.replace(snapshot));
-    }
-
-    pub(crate) fn try_replace_call_snapshot(
+    pub(crate) fn replace_or_store_call_snapshot(
         &mut self,
         id: CallId,
-        replace: impl FnOnce(&mut ReplayNodeSnapshot) -> bool,
-    ) -> bool {
+        update: impl FnOnce(Option<&mut ReplayNodeSnapshot>) -> Option<ReplayNodeSnapshot>,
+    ) {
         let record = &mut self.calls.records[id];
-        if let Some(snapshot) = &mut record.snapshot
-            && replace(snapshot)
-        {
-            record.snapshot_epoch = self.calls.epoch;
-            return true;
+        record.snapshot_epoch = self.calls.epoch;
+        if let Some(replacement) = update(record.snapshot.as_mut()) {
+            self.calls
+                .retired
+                .extend(record.snapshot.replace(replacement));
         }
-        false
     }
 
     pub(crate) fn refresh_call_snapshot(
@@ -645,7 +682,14 @@ impl ComponentTree {
     ) -> Option<&mut InstanceSlotCursor> {
         let id = self.calls.active.last()?.id;
         let record = &mut self.calls.records[id];
-        (record.logic_id == logic_id).then_some(&mut record.slots)
+        if record.logic_id != logic_id {
+            return None;
+        }
+        Some(
+            record
+                .slots
+                .get_or_insert_with(|| Box::new(InstanceSlotCursor::default())),
+        )
     }
 
     pub(crate) fn begin_call(
@@ -663,23 +707,27 @@ impl ComponentTree {
             .is_some_and(|call| call.output_paint_marked);
         let (id, previous_children, output_paint_marked) = match id {
             Some(id) => {
-                let record = &self.calls.records[id];
-                let prev_parent = self.calls.ancestry[id].parent;
+                let ancestry = &mut self.calls.ancestry[id];
+                let prev_parent = ancestry.parent;
+                ancestry.parent = parent;
+                let (node_is_none, previous_len) = {
+                    let record = &self.calls.records[id];
+                    (record.node.is_none(), record.children.len())
+                };
                 let output_paint_marked = if inherited_paint && prev_parent == parent {
                     true
-                } else if record.node.is_none() && self.has_emitted_draw_nodes {
+                } else if node_is_none && self.has_emitted_draw_nodes {
                     self.mark_call_output_paint_dirty(id)
                 } else {
                     false
                 };
-                let previous_len = self.calls.records[id].children.len();
                 let next_children = self.calls.take_children_buffer(previous_len);
-                self.calls.ancestry[id].parent = parent;
                 let record = &mut self.calls.records[id];
                 record.logic_id = logic_id;
                 // A re-executed call owns only the node it emits this time.
                 record.node = None;
                 record.leading = 0;
+                record.executed_epoch = self.calls.executed_epoch;
                 (
                     id,
                     std::mem::replace(&mut record.children, next_children),
@@ -687,10 +735,9 @@ impl ComponentTree {
                 )
             }
             None => {
-                let id = self
-                    .calls
-                    .records
-                    .insert(CallRecord::new(key, logic_id, name));
+                let mut record = CallRecord::new(key, logic_id, name);
+                record.executed_epoch = self.calls.executed_epoch;
+                let id = self.calls.records.insert(record);
                 self.calls
                     .ancestry
                     .insert(id, CallAncestry { parent, mark: 0 });
@@ -722,7 +769,7 @@ impl ComponentTree {
         ) -> bool {
             let record = &calls.records[id];
             let hosted = match record.node {
-                Some(_) => &record.children[..record.leading],
+                Some(_) => &record.children[..record.leading as usize],
                 None => &record.children[..],
             };
             let mut marked = false;
@@ -733,7 +780,7 @@ impl ComponentTree {
                 marked = true;
                 for descendant in root.descendants(tree) {
                     let node = tree[descendant].get();
-                    if node.role == super::NodeRole::Layout && node.draw_node.has_node() {
+                    if node.role == super::NodeRole::Layout && node.has_draw_node() {
                         metadatas.mark_paint_dirty(descendant);
                     }
                 }
@@ -758,7 +805,7 @@ impl ComponentTree {
         assert!(call.emitted.is_none(), "a call emits at most one node");
         let record = &mut self.calls.records[call.id];
         record.node = Some(id);
-        record.leading = record.children.len();
+        record.leading = u32::try_from(record.children.len()).expect("call child count overflow");
         call.emitted = Some(EmittedNode { id, previous });
     }
 
@@ -791,7 +838,7 @@ impl ComponentTree {
                 None
             }
         });
-        self.tree[emitted.id].get_mut().draw_node =
+        self.tree[emitted.id].get_mut().extras_mut().draw_node =
             previous.unwrap_or_else(|| crate::layout::DrawModifierHandle::new(draw));
     }
 
@@ -816,7 +863,7 @@ impl ComponentTree {
                 self.popup_sequence += 1;
                 self.popup_sequence
             });
-        self.tree[id].get_mut().popup = Some(Box::new(crate::popup::PopupConfig {
+        self.tree[id].get_mut().extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
             position,
             modal: false,
             dismiss_on_outside_press: true,
@@ -842,8 +889,9 @@ impl ComponentTree {
         update(
             self.tree[id]
                 .get_mut()
-                .popup
-                .as_mut()
+                .extras
+                .as_deref_mut()
+                .and_then(|extras| extras.popup.as_deref_mut())
                 .expect("the emitted node is a popup"),
         );
     }
@@ -860,7 +908,9 @@ impl ComponentTree {
     pub(crate) fn finish_call(&mut self) -> Option<EmittedNode> {
         let call = self.calls.active.pop().expect("balanced component calls");
         let calls = &mut self.calls;
-        calls.records[call.id].slots.finish_epoch();
+        if let Some(slots) = calls.records[call.id].slots.as_deref_mut() {
+            slots.finish_epoch();
+        }
         if calls.records[call.id].children != call.previous_children {
             calls.mark = calls.mark.wrapping_add(1);
             let mark = calls.mark;
@@ -884,19 +934,14 @@ impl ComponentTree {
     }
 
     fn attach_retained_node(&mut self, node: NodeId) {
-        let (instance_key, instance_logic_id) = {
-            let n = self.tree[node].get();
-            (n.instance_key, n.instance_logic_id)
-        };
-        let candidate = self
-            .claim_replay_candidate(instance_key, |_| true)
-            .expect("retained call output stays live");
+        let candidate = self.claim_retained_node_candidate(node);
         self.capture_reused_ancestry(candidate.id);
         if candidate.keeps_link {
             if self.replay_range.is_some() {
+                let n = self.tree[node].get();
                 self.replay_insertions
                     .retained
-                    .push((instance_key, instance_logic_id));
+                    .push((n.instance_key, n.instance_logic_id));
             }
         } else {
             self.attach_replayed_node(candidate, true);
@@ -931,8 +976,21 @@ impl ComponentTree {
         true
     }
 
-    pub(crate) fn live_call_snapshot(&self, id: CallId) -> Option<ReplayNodeSnapshot> {
-        self.calls.records.get(id)?.snapshot.clone()
+    pub(crate) fn live_call_snapshot_cached(
+        &self,
+        id: CallId,
+        cached_ctx_ptr: Option<usize>,
+    ) -> Option<CachedReplaySnapshot> {
+        let snapshot = self.calls.records.get(id)?.snapshot.as_ref()?;
+        let context =
+            (cached_ctx_ptr != Some(snapshot.context.ptr_addr())).then(|| snapshot.context.clone());
+        Some(CachedReplaySnapshot {
+            instance_logic_id: snapshot.instance_logic_id,
+            group_path: snapshot.group_path,
+            instance_key_override: snapshot.instance_key_override,
+            context,
+            replay: std::rc::Rc::clone(&snapshot.replay),
+        })
     }
 
     pub(crate) fn begin_replace_call(&mut self, id: CallId) -> ReplayReplaceContext {

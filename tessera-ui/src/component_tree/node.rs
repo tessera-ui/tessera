@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroUsize,
+    num::NonZeroU32,
     ops::{Add, AddAssign, Deref},
     sync::Arc,
 };
@@ -17,10 +17,7 @@ use crate::{
         FocusDirection, FocusRegistration, FocusRequester, FocusRevealRequest, FocusState,
         FocusTraversalPolicy,
     },
-    layout::{
-        ChildMeasure, LayoutInput, LayoutPolicyHandle, LayoutResult, PlacementResult,
-        PlacementScope,
-    },
+    layout::{ChildMeasure, LayoutInput, LayoutPolicyHandle, PlacementResult, PlacementScope},
     modifier::{LayoutModifier, LayoutModifierChild, LayoutModifierInput, Modifier},
     prop::CallbackWith,
     px::{PxPosition, PxRect, PxSize},
@@ -31,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    DrawLayoutBounds, LayoutContext, LayoutSnapshotEntry, NodeDrawLayout,
+    ContainerSnapshotData, DrawLayoutBounds, LayoutContext, LayoutSnapshotEntry, NodeDrawLayout,
     constraint::{Constraint, ParentConstraint},
     node_map::{DenseNodeMap, DenseNodeSet},
 };
@@ -45,26 +42,41 @@ pub(crate) enum NodeRole {
     Layout,
 }
 
+#[derive(Default)]
+pub(crate) struct NodeExtras {
+    pub(crate) interaction: Option<Box<NodeInteraction>>,
+    pub(crate) layout_node: Option<Box<dyn crate::layout::LayoutPolicyDyn>>,
+    pub(crate) draw_node: crate::layout::DrawModifierHandle,
+    /// Present when this node roots a popup layer.
+    pub(crate) popup: Option<Box<crate::popup::PopupConfig>>,
+}
+
+impl NodeExtras {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.interaction.is_none()
+            && self.layout_node.is_none()
+            && !self.draw_node.has_node()
+            && self.popup.is_none()
+    }
+}
+
 pub(crate) struct ComponentNode {
     pub(crate) fn_name: &'static str,
     pub(crate) role: NodeRole,
     pub(super) layout_children: Option<LayoutChildren>,
     pub(super) layout_children_dirty: bool,
-    pub(crate) sibling_index: Option<NonZeroUsize>,
+    pub(crate) sibling_index: Option<NonZeroU32>,
     #[cfg(feature = "profiling")]
     pub(crate) subtree_len: usize,
     pub(crate) children_scale: f32,
     pub(crate) instance_logic_id: u64,
     pub(crate) instance_key: u64,
-    pub(crate) interaction: Option<Box<NodeInteraction>>,
     pub(crate) layout_coordinate_space: bool,
     pub(crate) modifier: Modifier,
     pub(crate) attached_modifiers: Option<Box<crate::modifier::AttachedModifierChain>>,
-    pub(crate) layout_node: Option<Box<dyn crate::layout::LayoutPolicyDyn>>,
     pub(crate) layout_policy_input: LayoutPolicyHandle,
-    pub(crate) draw_node: crate::layout::DrawModifierHandle,
-    /// Present when this node roots a popup layer.
-    pub(crate) popup: Option<Box<crate::popup::PopupConfig>>,
+    pub(crate) extras: Option<Box<NodeExtras>>,
 }
 
 impl ComponentNode {
@@ -80,34 +92,82 @@ impl ComponentNode {
             children_scale: 1.0,
             instance_logic_id: 0,
             instance_key: 0,
-            interaction: None,
             layout_coordinate_space: false,
             modifier: Modifier::default(),
             attached_modifiers: None,
-            layout_node: None,
             layout_policy_input: LayoutPolicyHandle::default(),
-            draw_node: crate::layout::DrawModifierHandle::default(),
-            popup: None,
+            extras: None,
         }
     }
 
+    #[inline]
+    pub(crate) fn extras_mut(&mut self) -> &mut NodeExtras {
+        self.extras.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub(crate) fn has_interaction(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|extras| extras.interaction.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn interaction_opt(&self) -> Option<&NodeInteraction> {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.interaction.as_deref())
+    }
+
+    #[inline]
     pub(crate) fn interaction(&self) -> &NodeInteraction {
         struct Empty(NodeInteraction);
         // SAFETY: the empty interaction owns no handlers and is never mutated.
         unsafe impl Sync for Empty {}
         static EMPTY: Empty = Empty(NodeInteraction::EMPTY);
-        self.interaction.as_deref().unwrap_or(&EMPTY.0)
+        self.interaction_opt().unwrap_or(&EMPTY.0)
     }
 
+    #[inline]
     pub(crate) fn layout_policy(&self) -> &dyn crate::layout::LayoutPolicyDyn {
-        self.layout_node
+        self.extras
             .as_deref()
+            .and_then(|extras| extras.layout_node.as_deref())
             .unwrap_or_else(|| self.layout_policy_input.as_policy())
     }
 
+    #[inline]
     pub(crate) fn interaction_mut(&mut self) -> &mut NodeInteraction {
-        self.interaction
+        self.extras_mut()
+            .interaction
             .get_or_insert_with(|| Box::new(NodeInteraction::EMPTY))
+    }
+
+    #[inline]
+    pub(crate) fn draw_node(&self) -> Option<&crate::layout::DrawModifierHandle> {
+        self.extras
+            .as_deref()
+            .map(|extras| &extras.draw_node)
+            .filter(|draw| draw.has_node())
+    }
+
+    #[inline]
+    pub(crate) fn has_draw_node(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|extras| extras.draw_node.has_node())
+    }
+
+    #[inline]
+    pub(crate) fn popup(&self) -> Option<&crate::popup::PopupConfig> {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.popup.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn has_popup(&self) -> bool {
+        self.popup().is_some()
     }
 }
 
@@ -193,13 +253,11 @@ pub(crate) struct ComponentNodeMetaData {
     pub draw_layout_layers: super::DrawLayoutLayers,
     pub draw_base_size: ComputedData,
     pub layout_cache_hit: bool,
-    pub(super) measured_pass_epoch: u64,
-    pub placement_order: Option<u64>,
+    pub(super) measured_pass_epoch: u32,
+    pub placement_order: Option<u32>,
     pub rel_position: Option<PxPosition>,
     pub base_abs_position: Option<PxPosition>,
-    pub local_to_window: Option<crate::LocalToWindow>,
     pub(super) input_transforms: Option<Box<InputTransforms>>,
-    pub event_clip_bounds: Option<crate::FloatRect>,
     pub abs_position: Option<PxPosition>,
     pub(crate) fragment: RenderFragment,
     pub clips_children: bool,
@@ -217,6 +275,18 @@ pub(crate) struct NodeAccessibility {
 pub(super) struct ClipRegions {
     local: Option<ClipRegion>,
     prepared: Option<ClipRegion>,
+    event_clip_bounds: Option<crate::FloatRect>,
+    child_clip_bounds: Option<crate::FloatRect>,
+}
+
+impl ClipRegions {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.local.is_none()
+            && self.prepared.is_none()
+            && self.event_clip_bounds.is_none()
+            && self.child_clip_bounds.is_none()
+    }
 }
 
 impl ComponentNodeMetaData {
@@ -238,9 +308,7 @@ impl ComponentNodeMetaData {
             placement_order: None,
             rel_position: None,
             base_abs_position: None,
-            local_to_window: None,
             input_transforms: None,
-            event_clip_bounds: None,
             abs_position: None,
             fragment: RenderFragment::default(),
             clips_children: false,
@@ -248,6 +316,13 @@ impl ComponentNodeMetaData {
             opacity: 1.0,
             accessibility_data: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn local_to_window(&self) -> Option<crate::LocalToWindow> {
+        self.abs_position?;
+        self.prepared_layout
+            .map(|prepared| prepared.local_to_window)
     }
 
     #[inline]
@@ -357,8 +432,46 @@ impl ComponentNodeMetaData {
         &mut self.fragment
     }
 
+    #[inline]
+    pub(crate) fn event_clip_bounds(&self) -> Option<crate::FloatRect> {
+        self.clip_regions.as_ref()?.event_clip_bounds
+    }
+
+    #[inline]
+    pub(crate) fn set_event_clip_bounds(&mut self, bounds: Option<crate::FloatRect>) {
+        if let Some(bounds) = bounds {
+            self.clip_regions
+                .get_or_insert_with(Box::default)
+                .event_clip_bounds = Some(bounds);
+        } else if let Some(regions) = &mut self.clip_regions {
+            regions.event_clip_bounds = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn child_clip_bounds(&self) -> Option<crate::FloatRect> {
+        self.clip_regions.as_ref()?.child_clip_bounds
+    }
+
+    #[inline]
+    pub(crate) fn set_child_clip_bounds(&mut self, bounds: Option<crate::FloatRect>) {
+        if let Some(bounds) = bounds {
+            self.clip_regions
+                .get_or_insert_with(Box::default)
+                .child_clip_bounds = Some(bounds);
+        } else if let Some(regions) = &mut self.clip_regions {
+            regions.child_clip_bounds = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
+        }
+    }
+
     pub(crate) fn event_clip_rect(&self) -> Option<PxRect> {
-        self.event_clip_bounds.map(crate::FloatRect::outward)
+        self.event_clip_bounds().map(crate::FloatRect::outward)
     }
 
     pub(super) fn set_input_transforms(
@@ -381,6 +494,13 @@ impl ComponentNodeMetaData {
         }
     }
 
+    #[inline]
+    pub(super) fn has_clip_regions(&self) -> bool {
+        self.clip_regions
+            .as_deref()
+            .is_some_and(|regions| regions.local.is_some() || regions.prepared.is_some())
+    }
+
     pub(crate) fn clip_region(&self) -> Option<&ClipRegion> {
         self.clip_regions.as_ref()?.local.as_ref()
     }
@@ -390,6 +510,9 @@ impl ComponentNodeMetaData {
             self.clip_regions.get_or_insert_with(Box::default).local = region;
         } else if let Some(regions) = &mut self.clip_regions {
             regions.local = None;
+            if regions.is_empty() {
+                self.clip_regions = None;
+            }
         }
     }
 
@@ -402,7 +525,7 @@ impl ComponentNodeMetaData {
             if regions.prepared != region {
                 regions.prepared = region;
             }
-            if regions.local.is_none() && region.is_none() {
+            if regions.is_empty() {
                 self.clip_regions = None;
             }
         }
@@ -418,7 +541,7 @@ impl Default for ComponentNodeMetaData {
 pub(crate) fn sibling_index(id: NodeId, tree: &ComponentNodeTree) -> usize {
     tree[id].get().sibling_index.map_or_else(
         || id.preceding_siblings(tree).skip(1).count(),
-        |index| index.get() - 1,
+        |index| index.get() as usize - 1,
     )
 }
 
@@ -468,7 +591,7 @@ pub(crate) fn direct_layout_children(node_id: NodeId, tree: &ComponentNodeTree) 
         let Some(node_ref) = tree.get(node_id) else {
             return;
         };
-        if node_ref.get().popup.is_some() {
+        if node_ref.get().has_popup() {
             return;
         }
         if node_ref.get().role == NodeRole::Layout {
@@ -504,11 +627,11 @@ pub(crate) struct ComponentNodeMetaDatas {
     nodes: DenseNodeMap<ComponentNodeMetaData>,
     #[cfg(feature = "profiling")]
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
-    pub(super) measure_pass_epoch: u64,
+    pub(super) measure_pass_epoch: u32,
     pub(super) geometry_visits: u64,
     pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
     pub(super) geometry_dirty: DenseNodeSet,
-    pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
+    pub(super) geometry_dirty_children: super::node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
     pub(super) geometry_routed: DenseNodeSet,
     pub(super) geometry_changed: DenseNodeSet,
@@ -518,6 +641,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
     pub(super) paint_dirty_nodes: DenseNodeSet,
     pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
+    pub(super) unplaced_layout_roots: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl ComponentNodeMetaDatas {
@@ -538,6 +662,7 @@ impl ComponentNodeMetaDatas {
         self.placement_order_dirty.clear();
         self.placement_order_changed.clear();
         self.platform_view_nodes.clear();
+        self.unplaced_layout_roots.clear();
     }
 
     pub(crate) fn remove(&mut self, node_id: &NodeId) -> Option<ComponentNodeMetaData> {
@@ -551,6 +676,9 @@ impl ComponentNodeMetaDatas {
         self.placement_order_dirty.remove(node_id);
         self.placement_order_changed.remove(node_id);
         self.platform_view_nodes.remove(node_id);
+        if !self.unplaced_layout_roots.is_empty() {
+            self.unplaced_layout_roots.remove(node_id);
+        }
         self.nodes.remove(*node_id)
     }
 
@@ -954,7 +1082,7 @@ fn apply_layout_placements(
         for (order, (&(_, position), &child_id)) in
             placements.iter().zip(children.iter()).enumerate()
         {
-            place_node(child_id, position, order as u64, component_node_metadatas);
+            place_node(child_id, position, order as u32, component_node_metadatas);
         }
         return;
     }
@@ -970,7 +1098,7 @@ fn apply_layout_placements(
                     .map(|(order, (_, pos))| (*pos, order as u64))
             });
             if let Some((position, order)) = placement {
-                place_node(child_id, position, order, component_node_metadatas);
+                place_node(child_id, position, order as u32, component_node_metadatas);
                 continue;
             }
             let metadata = component_node_metadatas.entry_or_default(child_id);
@@ -994,7 +1122,7 @@ fn apply_layout_placements(
             .and_then(|child| positions.get(&child.get().instance_key))
             .copied();
         if let Some((position, order)) = placement {
-            place_node(*child_id, position, order, component_node_metadatas);
+            place_node(*child_id, position, order as u32, component_node_metadatas);
             continue;
         }
         let metadata = component_node_metadatas.entry_or_default(*child_id);
@@ -1046,7 +1174,7 @@ impl CachedLayoutChildren {
         }))
     }
 
-    fn entries(&self) -> &[(u64, ChildMeasure)] {
+    pub(super) fn entries(&self) -> &[(u64, ChildMeasure)] {
         match self {
             Self::Empty => &[],
             Self::Inline(entries) => entries.as_slice(),
@@ -1490,11 +1618,11 @@ fn relayout_base_layout(
 ) -> Option<MeasuredNodeLayout> {
     let _phase = push_phase(RuntimePhase::Place);
     let children = layout_ctx.children;
-    if entry.children.entries().len() != children.len() {
+    let child_entries = entry.child_entries();
+    if child_entries.len() != children.len() {
         return None;
     }
 
-    let child_entries = entry.children.entries();
     let scope = PlacementScope::new(
         layout_ctx.tree,
         ParentConstraint::new(&entry.draw_layout.base_constraint),
@@ -1507,10 +1635,10 @@ fn relayout_base_layout(
             .place_dyn(&scope, &PlacementResult::new())?
             .into_placements()
     } else {
-        if entry.base_placements.is_empty() {
-            entry.layout_result.placements.clone()
+        if entry.base_placements().is_empty() {
+            entry.placements().to_vec()
         } else {
-            entry.base_placements.clone()
+            entry.base_placements().to_vec()
         }
     };
     if modifiers.is_empty() {
@@ -1560,7 +1688,7 @@ fn relayout_base_layout(
         &mut base,
     )
     .ok()?;
-    (measured.size == entry.layout_result.size).then_some(measured)
+    (measured.size == entry.size).then_some(measured)
 }
 
 fn save_measured_snapshot(
@@ -1621,17 +1749,27 @@ fn save_measured_snapshot(
         })
         .collect();
     if let Some(children) = collected {
+        let container = if children.is_empty()
+            && measured.placements.is_empty()
+            && measured.base_placements.is_empty()
+        {
+            crate::layout::recycle_placements(measured.placements);
+            crate::layout::recycle_placements(measured.base_placements);
+            None
+        } else {
+            Some(Box::new(ContainerSnapshotData {
+                children: CachedLayoutChildren::new(children),
+                placements: measured.placements,
+                base_placements: measured.base_placements,
+            }))
+        };
         layout_ctx.insert_snapshot(
             instance_key,
             LayoutSnapshotEntry {
                 constraint_key: *constraint,
                 consumed_insets,
-                children: CachedLayoutChildren::new(children),
-                layout_result: LayoutResult {
-                    size: measured.size,
-                    placements: measured.placements,
-                },
-                base_placements: measured.base_placements,
+                size: measured.size,
+                container,
                 intrinsic_dependencies: measured.intrinsic_dependencies,
                 draw_layout: measured.draw_layout,
             },
@@ -1676,7 +1814,7 @@ pub(crate) fn measure_node(
             && entry.constraint_key == *parent_constraint
             && entry.consumed_insets == layout_ctx.consumed_insets.get()
         {
-            let size = entry.layout_result.size;
+            let size = entry.size;
             component_node_metadatas
                 .entry_or_default(node_id)
                 .layout_cache_hit = true;
@@ -1699,7 +1837,7 @@ pub(crate) fn measure_node(
     };
     let mut measurement = None;
     if let Some(layout_ctx) = layout_ctx {
-        let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(&node_id));
+        let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(node_id));
         if path.is_some_and(|path| path.measure) {
             layout_ctx.inc_cache_miss_dirty_self();
         } else if let Some(entry_ref) = layout_ctx.snapshot_ref(node_data.instance_key) {
@@ -1720,11 +1858,9 @@ pub(crate) fn measure_node(
                 && !node_effective_dirty
                 && component_node_metadatas
                     .get(&node_id)
-                    .is_some_and(|metadata| {
-                        metadata.computed_data == Some(entry_ref.layout_result.size)
-                    })
+                    .is_some_and(|metadata| metadata.computed_data == Some(entry_ref.size))
             {
-                let cached_size = entry_ref.layout_result.size;
+                let cached_size = entry_ref.size;
                 component_node_metadatas
                     .entry_or_default(node_id)
                     .layout_cache_hit = true;
@@ -1736,67 +1872,70 @@ pub(crate) fn measure_node(
                 && children_cache
                     .get_or_insert_with(|| direct_layout_children(node_id, tree))
                     .len()
-                    == entry_ref.children.entries().len();
+                    == entry_ref.child_entries().len();
             if can_try_reuse {
                 let mut snapshot = layout_ctx.snapshot(node_data.instance_key);
                 let entry = snapshot.as_deref().expect("snapshot present");
-                let cached_children = entry.children.entries();
                 let children = children_cache.as_ref().expect("children populated");
-                let dirty_children = path
-                    .map(|path| path.children.as_slice())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|&id| {
-                        layout_ctx.inc_dirty_child_checked();
-                        let index = entry.children.index_of(tree[id].get().instance_key)?;
-                        Some((index, id))
-                    })
-                    .chain(
-                        deferred
-                            .iter()
-                            .flat_map(|pending| pending.children.iter())
-                            .filter_map(|key| {
-                                let index = entry.children.index_of(*key)?;
-                                let &id = children.get(index)?;
-                                if tree[id].get().instance_key != *key
-                                    || layout_ctx
-                                        .dirty_paths
-                                        .is_some_and(|paths| paths.contains_key(&id))
-                                {
-                                    return None;
-                                }
-                                layout_ctx.inc_dirty_child_checked();
-                                Some((index, id))
-                            }),
-                    );
-
                 let mut child_size_changed = false;
                 let mut updated_child_sizes = SmallVec::<[(usize, ComputedData); 2]>::new();
-                for (index, child_id) in dirty_children {
-                    let (_, previous) = cached_children[index];
-                    let size = layout_ctx.with_consumed_insets(previous.consumed_insets, || {
-                        measure_node(
-                            child_id,
-                            &previous.constraint,
-                            tree,
-                            component_node_metadatas,
-                            Some(layout_ctx),
-                        )
-                    })?;
-                    if size != previous.size {
-                        if layout_node.child_size_change_invalidates(
-                            &entry.draw_layout.base_constraint,
-                            previous.size,
-                            size,
-                        ) {
-                            child_size_changed = true;
-                            break;
+                if let Some(container) = entry.container.as_deref() {
+                    let cached_children = container.children.entries();
+                    let dirty_children = path
+                        .map(|path| path.children.as_slice())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&id| {
+                            layout_ctx.inc_dirty_child_checked();
+                            let index = container.children.index_of(tree[id].get().instance_key)?;
+                            Some((index, id))
+                        })
+                        .chain(
+                            deferred
+                                .iter()
+                                .flat_map(|pending| pending.children.iter())
+                                .filter_map(|key| {
+                                    let index = container.children.index_of(*key)?;
+                                    let &id = children.get(index)?;
+                                    if tree[id].get().instance_key != *key
+                                        || layout_ctx
+                                            .dirty_paths
+                                            .is_some_and(|paths| paths.contains_key(id))
+                                    {
+                                        return None;
+                                    }
+                                    layout_ctx.inc_dirty_child_checked();
+                                    Some((index, id))
+                                }),
+                        );
+
+                    for (index, child_id) in dirty_children {
+                        let (_, previous) = cached_children[index];
+                        let size =
+                            layout_ctx.with_consumed_insets(previous.consumed_insets, || {
+                                measure_node(
+                                    child_id,
+                                    &previous.constraint,
+                                    tree,
+                                    component_node_metadatas,
+                                    Some(layout_ctx),
+                                )
+                            })?;
+                        if size != previous.size {
+                            if layout_node.child_size_change_invalidates(
+                                &entry.draw_layout.base_constraint,
+                                previous.size,
+                                size,
+                            ) {
+                                child_size_changed = true;
+                                break;
+                            }
+                            updated_child_sizes.push((index, size));
                         }
-                        updated_child_sizes.push((index, size));
                     }
                 }
                 if !child_size_changed {
-                    let cached_size = entry.layout_result.size;
+                    let cached_size = entry.size;
                     if same_constraint
                         && !node_self_placement_dirty
                         && component_node_metadatas
@@ -1830,7 +1969,6 @@ pub(crate) fn measure_node(
                     } else {
                         entry
                     };
-                    let cached_result = &entry.layout_result;
                     let needs_relayout = node_self_placement_dirty || !same_constraint;
                     let relayout = if needs_relayout {
                         let (_, layout_modifiers) =
@@ -1859,7 +1997,7 @@ pub(crate) fn measure_node(
                             layout_ctx.inc_cache_miss_dirty_self();
                         }
                     } else {
-                        let cached_size = cached_result.size;
+                        let cached_size = entry.size;
                         if let Some(measured) = relayout {
                             let mut placements = measured.placements;
                             let mut draw_layout = measured.draw_layout;
@@ -1887,9 +2025,9 @@ pub(crate) fn measure_node(
                                 component_node_metadatas.mark_paint_dirty(node_id);
                             }
                             let should_store = !same_constraint
-                                || placements != cached_result.placements
+                                || placements.as_slice() != entry.placements()
                                 || draw_layout != entry.draw_layout
-                                || base_placements != entry.base_placements;
+                                || base_placements.as_slice() != entry.base_placements();
                             if should_store {
                                 let consumed_insets = layout_ctx.consumed_insets.get();
                                 drop(snapshot);
@@ -1907,20 +2045,34 @@ pub(crate) fn measure_node(
                                 } else if let Some(existing) =
                                     layout_ctx.snapshot(node_data.instance_key)
                                 {
-                                    let cached_children_clone = existing.children.clone();
+                                    let cached_children_clone = existing
+                                        .container
+                                        .as_deref()
+                                        .map(|c| c.children.clone())
+                                        .unwrap_or_default();
                                     let intrinsic_dependencies = existing.intrinsic_dependencies;
                                     drop(existing);
+                                    let container = if cached_children_clone.entries().is_empty()
+                                        && placements.is_empty()
+                                        && base_placements.is_empty()
+                                    {
+                                        crate::layout::recycle_placements(placements);
+                                        crate::layout::recycle_placements(base_placements);
+                                        None
+                                    } else {
+                                        Some(Box::new(ContainerSnapshotData {
+                                            children: cached_children_clone,
+                                            placements,
+                                            base_placements,
+                                        }))
+                                    };
                                     layout_ctx.insert_snapshot(
                                         node_data.instance_key,
                                         LayoutSnapshotEntry {
                                             constraint_key: *parent_constraint,
                                             consumed_insets,
-                                            children: cached_children_clone,
-                                            layout_result: LayoutResult {
-                                                size: cached_size,
-                                                placements,
-                                            },
-                                            base_placements,
+                                            size: cached_size,
+                                            container,
                                             intrinsic_dependencies,
                                             draw_layout,
                                         },
@@ -1933,7 +2085,7 @@ pub(crate) fn measure_node(
                             }
                         } else {
                             apply_layout_placements(
-                                &cached_result.placements,
+                                entry.placements(),
                                 tree,
                                 children,
                                 component_node_metadatas,
@@ -2069,8 +2221,7 @@ pub(crate) fn measure_node(
     let size_changed = previous_size != Some(size);
     let mark_measured = layout_ctx.is_some_and(|ctx| !ctx.intrinsic);
     let pass_epoch = component_node_metadatas.measure_pass_epoch;
-    let has_node_paint =
-        node_data.modifier.has_draw() || node_data.draw_node.as_optional_ref().is_some();
+    let has_node_paint = node_data.modifier.has_draw() || node_data.has_draw_node();
     let should_mark_paint = {
         let metadata = component_node_metadatas.entry_or_default(node_id);
         metadata.computed_data = Some(size);
@@ -2136,7 +2287,7 @@ pub(crate) fn measure_node(
 pub(crate) fn place_node(
     node: indextree::NodeId,
     rel_position: PxPosition,
-    placement_order: u64,
+    placement_order: u32,
     component_node_metadatas: &mut ComponentNodeMetaDatas,
 ) {
     let metadata = component_node_metadatas.entry_or_default(node);

@@ -96,7 +96,7 @@ impl ComponentSnapshot {
                     let coordinates = data.and_then(|data| {
                         let size = data.computed_data?;
                         let origin = data.abs_position?;
-                        let transform = data.local_to_window.unwrap_or_else(|| {
+                        let transform = data.local_to_window().unwrap_or_else(|| {
                             LocalToWindow::new(1.0, origin).expect("finite placed origin")
                         });
                         Some(LayoutCoordinates {

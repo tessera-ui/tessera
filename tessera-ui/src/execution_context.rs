@@ -11,6 +11,22 @@ use crate::{
     session::with_active_execution_context,
 };
 
+#[derive(Clone, Debug)]
+pub(crate) enum BuildDirtyKeys {
+    Set(Arc<HashSet<u64>>),
+    Single(u64),
+}
+
+impl BuildDirtyKeys {
+    #[inline]
+    pub(crate) fn contains(&self, key: u64) -> bool {
+        match self {
+            Self::Set(set) => set.contains(&key),
+            Self::Single(single) => *single == key,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ExecutionContext {
     pub(crate) node_context_stack: Vec<NodeId>,
@@ -22,7 +38,7 @@ pub(crate) struct ExecutionContext {
     pub(crate) measured_node_instance_key_stack: Vec<u64>,
     pub(crate) current_component_instance_stack: Vec<u64>,
     pub(crate) next_node_instance_logic_id_override: Option<u64>,
-    pub(crate) build_dirty_instance_keys_stack: Vec<Arc<HashSet<u64>>>,
+    pub(crate) build_dirty_instance_keys_stack: Vec<BuildDirtyKeys>,
     pub(crate) context_map: ContextMap,
     pub(crate) current_focus_owner_stack: Vec<NonNull<FocusOwner>>,
     pub(crate) pointer_state_reader: Option<u64>,
@@ -37,6 +53,19 @@ pub(crate) struct OrderFrame {
     pub(crate) modifier_attachment: u64,
     pub(crate) occurrence_salt: u64,
     pub(crate) group_occurrences: SmallVec<[(u64, u64); 4]>,
+}
+
+impl OrderFrame {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.remember = 0;
+        self.functor = 0;
+        self.context = 0;
+        self.instance = 0;
+        self.modifier_attachment = 0;
+        self.occurrence_salt = 0;
+        self.group_occurrences.clear();
+    }
 }
 
 pub(crate) fn with_execution_context<R>(f: impl FnOnce(&ExecutionContext) -> R) -> R {

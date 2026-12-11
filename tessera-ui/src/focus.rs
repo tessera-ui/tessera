@@ -1366,7 +1366,7 @@ impl FocusOwner {
                 continue;
             };
             let node = node_ref.get();
-            let Some(interaction) = node.interaction.as_deref() else {
+            let Some(interaction) = node.interaction_opt() else {
                 continue;
             };
             let Some(registration) = interaction.focus_registration else {
@@ -1499,7 +1499,7 @@ impl FocusOwner {
             let rect = metadatas.get(node_id).and_then(|metadata| {
                 let position = metadata.abs_position?;
                 let size = metadata.computed_data?;
-                let transform = metadata.local_to_window.unwrap_or_else(|| {
+                let transform = metadata.local_to_window().unwrap_or_else(|| {
                     crate::LocalToWindow::new(1.0, position)
                         .expect("unit scale is a valid transform")
                 });
@@ -1540,7 +1540,7 @@ impl FocusOwner {
                     Some((
                         metadatas
                             .get(&id)
-                            .and_then(|metadata| metadata.placement_order)
+                            .and_then(|metadata| metadata.placement_order.map(u64::from))
                             .unwrap_or(u64::MAX),
                         sibling_index(id, tree),
                     ))

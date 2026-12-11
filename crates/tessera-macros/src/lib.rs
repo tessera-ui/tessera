@@ -200,17 +200,22 @@ fn is_rc_type(ty: &Type) -> bool {
     type_last_segment_ident(ty).is_some_and(|ident| ident == "Rc")
 }
 
-fn field_compare_expr(field_ident: &Ident, ty: &Type) -> proc_macro2::TokenStream {
+fn field_compare_expr_on(
+    lhs_owner: &proc_macro2::TokenStream,
+    rhs_owner: &proc_macro2::TokenStream,
+    field_ident: &Ident,
+    ty: &Type,
+) -> proc_macro2::TokenStream {
     if is_arc_type(ty) {
-        return quote! { ::std::sync::Arc::ptr_eq(&self.#field_ident, &other.#field_ident) };
+        return quote! { ::std::sync::Arc::ptr_eq(&#lhs_owner.#field_ident, &#rhs_owner.#field_ident) };
     }
     if is_rc_type(ty) {
-        return quote! { ::std::rc::Rc::ptr_eq(&self.#field_ident, &other.#field_ident) };
+        return quote! { ::std::rc::Rc::ptr_eq(&#lhs_owner.#field_ident, &#rhs_owner.#field_ident) };
     }
     if let Some(inner_ty) = option_inner_type(ty) {
         if is_arc_type(&inner_ty) {
             return quote! {
-                match (&self.#field_ident, &other.#field_ident) {
+                match (&#lhs_owner.#field_ident, &#rhs_owner.#field_ident) {
                     (Some(lhs), Some(rhs)) => ::std::sync::Arc::ptr_eq(lhs, rhs),
                     (None, None) => true,
                     _ => false,
@@ -219,7 +224,7 @@ fn field_compare_expr(field_ident: &Ident, ty: &Type) -> proc_macro2::TokenStrea
         }
         if is_rc_type(&inner_ty) {
             return quote! {
-                match (&self.#field_ident, &other.#field_ident) {
+                match (&#lhs_owner.#field_ident, &#rhs_owner.#field_ident) {
                     (Some(lhs), Some(rhs)) => ::std::rc::Rc::ptr_eq(lhs, rhs),
                     (None, None) => true,
                     _ => false,
@@ -227,7 +232,20 @@ fn field_compare_expr(field_ident: &Ident, ty: &Type) -> proc_macro2::TokenStrea
             };
         }
     }
-    quote! { self.#field_ident == other.#field_ident }
+    quote! { #lhs_owner.#field_ident == #rhs_owner.#field_ident }
+}
+
+fn field_compare_expr(field_ident: &Ident, ty: &Type) -> proc_macro2::TokenStream {
+    field_compare_expr_on(&quote!(self), &quote!(other), field_ident, ty)
+}
+
+fn is_cold_prop_field(index: usize, total: usize, field: &PropFieldSpec) -> bool {
+    index >= 4
+        && index + 1 < total
+        && !field.is_model()
+        && !field.attrs.borrow
+        && !field.attrs.skip_setter
+        && option_inner_type(&field.ty).is_some()
 }
 
 #[cfg(feature = "shard")]
@@ -552,6 +570,7 @@ fn generate_props_clone_default_impls(
     field_idents: &[Ident],
     has_generic_marker: bool,
     use_set_mask: bool,
+    has_cold: bool,
 ) -> proc_macro2::TokenStream {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let clone_fields: Vec<_> = field_idents
@@ -574,6 +593,8 @@ fn generate_props_clone_default_impls(
     });
     let clone_mask = use_set_mask.then(|| quote!(__tessera_set_mask: self.__tessera_set_mask,));
     let default_mask = use_set_mask.then(|| quote!(__tessera_set_mask: 0u64,));
+    let clone_cold = has_cold.then(|| quote!(__tessera_cold: self.__tessera_cold.clone(),));
+    let default_cold = has_cold.then(|| quote!(__tessera_cold: ::core::option::Option::None,));
 
     quote! {
         impl #impl_generics ::core::clone::Clone for #type_name #ty_generics #where_clause {
@@ -581,6 +602,7 @@ fn generate_props_clone_default_impls(
                 Self {
                     #(#clone_fields,)*
                     #clone_mask
+                    #clone_cold
                     #clone_marker
                 }
             }
@@ -591,6 +613,7 @@ fn generate_props_clone_default_impls(
                 Self {
                     #(#default_fields,)*
                     #default_mask
+                    #default_cold
                     #default_marker
                 }
             }
@@ -604,6 +627,7 @@ fn generate_prop_like_impls(
     generics: &Generics,
     fields: &[PropFieldSpec],
     use_set_mask: bool,
+    cold_flags: &[bool],
     crate_path: &Path,
 ) -> proc_macro2::TokenStream {
     let prop_eq_body = if use_set_mask {
@@ -615,12 +639,36 @@ fn generate_prop_like_impls(
             }
             let bit = index as u32;
             eq_mask |= 1u64 << bit;
-            let cmp = field_compare_expr(&field.ident, &stored_field_ty(&field.ty));
-            match_arms.push(quote! {
-                #bit => {
+            let stored_ty = stored_field_ty(&field.ty);
+            let arm_body = if cold_flags.get(index).copied().unwrap_or(false) {
+                let cmp = field_compare_expr_on(
+                    &quote!(__lhs_cold),
+                    &quote!(__rhs_cold),
+                    &field.ident,
+                    &stored_ty,
+                );
+                quote! {
+                    let (Some(__lhs_cold), Some(__rhs_cold)) = (
+                        self.__tessera_cold.as_deref(),
+                        other.__tessera_cold.as_deref(),
+                    ) else {
+                        return false;
+                    };
                     if !(#cmp) {
                         return false;
                     }
+                }
+            } else {
+                let cmp = field_compare_expr(&field.ident, &stored_ty);
+                quote! {
+                    if !(#cmp) {
+                        return false;
+                    }
+                }
+            };
+            match_arms.push(quote! {
+                #bit => {
+                    #arm_body
                 }
             });
         }
@@ -686,6 +734,7 @@ fn generate_prop_like_impls(
 fn generate_builder_methods(
     fields: &[PropFieldSpec],
     use_set_mask: bool,
+    cold_flags: &[bool],
     crate_path: &syn::Path,
 ) -> syn::Result<Vec<proc_macro2::TokenStream>> {
     let mut methods = Vec::new();
@@ -704,7 +753,13 @@ fn generate_builder_methods(
                 }
             }
         });
+        let is_cold = cold_flags.get(field_index).copied().unwrap_or(false);
         let ident = &field.ident;
+        let field_slot = if is_cold {
+            quote!(props.__tessera_cold_mut().#ident)
+        } else {
+            quote!(props.#ident)
+        };
         let ty = stored_value_ty(&field.ty);
         let method_doc = format!("Configure `{ident}` before this component executes.");
         if let Some(helper) = &field.helper {
@@ -746,7 +801,7 @@ fn generate_builder_methods(
                 #[track_caller]
                 pub fn #ident #generics (&self, value: F) -> Self where #bound {
                     self.props.configure_deferred(stringify!(#ident), move |props| {
-                        props.#ident = Some(#value);
+                        #field_slot = Some(#value);
                         #set_bit
                     });
                     Self { props: self.props }
@@ -754,7 +809,7 @@ fn generate_builder_methods(
                 #[doc = #method_doc]
                 #[track_caller]
                 pub fn #shared(&self, value: impl Into<#ty> + 'static) -> Self {
-                    self.props.configure_deferred(stringify!(#ident), move |props| { props.#ident = Some(value.into()); #set_bit });
+                    self.props.configure_deferred(stringify!(#ident), move |props| { #field_slot = Some(value.into()); #set_bit });
                     Self { props: self.props }
                 }
             });
@@ -771,7 +826,7 @@ fn generate_builder_methods(
                             Output: 'static,
                         {
                             self.props.configure_deferred(stringify!(#ident), move |props| {
-                                props.#ident = Some(#crate_path::RenderSlot::__from_captured(captures, value));
+                                #field_slot = Some(#crate_path::RenderSlot::__from_captured(captures, value));
                                 #set_bit
                             });
                             Self { props: self.props }
@@ -790,7 +845,7 @@ fn generate_builder_methods(
                             Output: 'static,
                         {
                             self.props.configure_deferred(stringify!(#ident), move |props| {
-                                props.#ident = Some(#crate_path::RenderSlotWith::__from_captured(captures, value));
+                                #field_slot = Some(#crate_path::RenderSlotWith::__from_captured(captures, value));
                                 #set_bit
                             });
                             Self { props: self.props }
@@ -817,20 +872,36 @@ fn generate_builder_methods(
                     let value = #value;
                     self.props.configure_value(stringify!(#ident), move |props| {
                         #set_bit
-                        props.#ident.replace(value)
+                        #field_slot.replace(value)
                     });
                     Self { props: self.props }
                 }
             });
         }
         let optional = format_ident!("{}_optional", ident);
+        let optional_body = if is_cold {
+            quote! {
+                #set_optional_bit
+                if value.is_some() {
+                    ::core::mem::replace(&mut props.__tessera_cold_mut().#ident, value)
+                } else if let Some(cold) = props.__tessera_cold.as_deref_mut() {
+                    cold.#ident.take()
+                } else {
+                    ::core::option::Option::None
+                }
+            }
+        } else {
+            quote! {
+                #set_optional_bit
+                ::core::mem::replace(&mut props.#ident, value)
+            }
+        };
         methods.push(quote! {
             #[doc = #method_doc]
             #[track_caller]
             pub fn #optional(&self, value: Option<#ty>) -> Self {
                 self.props.configure_value(stringify!(#ident), move |props| {
-                    #set_optional_bit
-                    ::core::mem::replace(&mut props.#ident, value)
+                    #optional_body
                 });
                 Self { props: self.props }
             }
@@ -1088,7 +1159,6 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
         } else {
             (quote! {}, uncached_type_id)
         };
-        let field_idents: Vec<_> = fields.iter().map(|field| field.ident.clone()).collect();
         let required_fields: Vec<_> = fields
             .iter()
             .filter(|field| is_required_component_field(field))
@@ -1186,27 +1256,50 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
                 )
             }
         };
-        let field_defs: Vec<_> = fields
+        let candidate_cold_count = if use_set_mask && generics.params.is_empty() {
+            fields
+                .iter()
+                .enumerate()
+                .filter(|(idx, field)| is_cold_prop_field(*idx, fields.len(), field))
+                .count()
+        } else {
+            0
+        };
+        let has_cold = candidate_cold_count >= 6;
+        let cold_flags: Vec<bool> = fields
             .iter()
-            .map(|field| {
-                let ident = &field.ident;
-                let ty = stored_field_ty(&field.ty);
-                quote!(#ident: #ty)
-            })
+            .enumerate()
+            .map(|(idx, field)| has_cold && is_cold_prop_field(idx, fields.len(), field))
             .collect();
+        let cold_props_ident = format_ident!("{}Cold", props_ident);
+        let mut hot_field_defs = Vec::new();
+        let mut hot_field_idents = Vec::new();
+        let mut cold_field_defs = Vec::new();
+        let mut cold_field_idents = Vec::new();
+        for (idx, field) in fields.iter().enumerate() {
+            let ident = &field.ident;
+            let ty = stored_field_ty(&field.ty);
+            if cold_flags[idx] {
+                cold_field_defs.push(quote!(#ident: #ty));
+                cold_field_idents.push(ident.clone());
+            } else {
+                hot_field_defs.push(quote!(#ident: #ty));
+                hot_field_idents.push(ident.clone());
+            }
+        }
+        let cold_binding = has_cold
+            .then(|| quote!(let __tessera_cold = __tessera_props.__tessera_cold.as_deref();));
         let field_resolutions: Vec<_> = fields
             .iter()
-            .map(|field| {
+            .enumerate()
+            .map(|(idx, field)| {
                 let ident = &field.ident;
                 let ty = &field.ty;
                 if field.is_model() {
                     let Some(model_ty) = model_value_type(ty) else {
                         unreachable!("model fields have a `Model<T>` type");
                     };
-                    let model_index = fields
-                        .iter()
-                        .position(|candidate| candidate.ident == field.ident)
-                        .unwrap_or_default() as u64;
+                    let model_index = idx as u64;
                     return quote! {
                         let #ident: #ty = __tessera_props.#ident.clone().unwrap_or_else(|| {
                             #crate_path::__private::inject_model::<#model_ty>(#model_index)
@@ -1223,6 +1316,11 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
                     };
                 }
                 if option_inner_type(ty).is_some() {
+                    if cold_flags[idx] {
+                        return quote! {
+                            let #ident: #ty = __tessera_cold.and_then(|__c| __c.#ident.clone());
+                        };
+                    }
                     return quote! {
                         let #ident: #ty = __tessera_props.#ident.clone();
                     };
@@ -1245,31 +1343,66 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
             generics,
             fields,
             use_set_mask,
+            &cold_flags,
             &crate_path,
         );
-        let builder_methods = match generate_builder_methods(fields, use_set_mask, &crate_path) {
-            Ok(methods) => methods,
-            Err(err) => return err.to_compile_error().into(),
-        };
+        let builder_methods =
+            match generate_builder_methods(fields, use_set_mask, &cold_flags, &crate_path) {
+                Ok(methods) => methods,
+                Err(err) => return err.to_compile_error().into(),
+            };
         let prop_assert_tokens = prop_assert_tokens(&crate_path, &prop_type);
         let marker_field_def = marker_field_def
             .map(|field| quote!(#field,))
             .unwrap_or_default();
         let mask_field_def = use_set_mask.then(|| quote!(__tessera_set_mask: u64,));
+        let cold_field_def = has_cold
+            .then(|| quote!(__tessera_cold: ::core::option::Option<::std::boxed::Box<#cold_props_ident>>,));
+        let cold_struct_and_impls = has_cold.then(|| {
+            let empty_generics = Generics::default();
+            let cold_cd = generate_props_clone_default_impls(
+                &cold_props_ident,
+                &empty_generics,
+                &cold_field_idents,
+                false,
+                false,
+                false,
+            );
+            quote! {
+                struct #cold_props_ident {
+                    #(#cold_field_defs,)*
+                }
+
+                #cold_cd
+
+                impl #props_ident {
+                    #[inline]
+                    fn __tessera_cold_mut(&mut self) -> &mut #cold_props_ident {
+                        self.__tessera_cold.get_or_insert_with(|| {
+                            ::std::boxed::Box::new(<#cold_props_ident as ::core::default::Default>::default())
+                        })
+                    }
+                }
+            }
+        });
         let props_clone_default_impls = generate_props_clone_default_impls(
             &props_ident,
             generics,
-            &field_idents,
+            &hot_field_idents,
             has_generic_marker,
             use_set_mask,
+            has_cold,
         );
 
         quote! {
             #(#const_marker_defs)*
 
+            #cold_struct_and_impls
+
             struct #props_ident #item_generics #where_clause {
-                #(#field_defs,)*
+                #(#hot_field_defs,)*
                 #mask_field_def
+                #cold_field_def
                 #marker_field_def
             }
 
@@ -1313,7 +1446,8 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
                         stringify!(#fn_name),
                         __tessera_scope.instance_logic_id(),
                     );
-                    #(#field_resolutions)*
+                    #cold_binding
+                #(#field_resolutions)*
                     #fn_block;
                 });
             }
