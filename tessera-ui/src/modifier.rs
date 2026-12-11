@@ -510,35 +510,33 @@ enum FocusModifierOp {
 pub(crate) trait ErasedLayoutModifierNode: 'static {
     fn node(&self) -> &dyn LayoutModifier;
 
-    fn eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+    /// # Safety
+    /// `other` must point to a live value of the exact same concrete `Self` type.
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
 
-    fn measure_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+    /// # Safety
+    /// `other` must point to a live value of the exact same concrete `Self` type.
+    unsafe fn measure_eq_same_type(&self, other: *const ()) -> bool;
 
-    fn placement_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
-
-    fn hash_node(&self, state: &mut dyn Hasher);
-
-    fn as_any(&self) -> &dyn Any;
+    /// # Safety
+    /// `other` must point to a live value of the exact same concrete `Self` type.
+    unsafe fn placement_eq_same_type(&self, other: *const ()) -> bool;
 }
 
 pub(crate) trait ErasedPlacementModifierNode: 'static {
     fn node(&self) -> &dyn PlacementModifierNode;
 
-    fn eq(&self, other: &dyn ErasedPlacementModifierNode) -> bool;
-
-    fn hash_node(&self, state: &mut dyn Hasher);
-
-    fn as_any(&self) -> &dyn Any;
+    /// # Safety
+    /// `other` must point to a live value of the exact same concrete `Self` type.
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
 }
 
 pub(crate) trait ErasedDrawModifierNode: 'static {
     fn node(&self) -> &dyn DrawModifierNode;
 
-    fn eq(&self, other: &dyn ErasedDrawModifierNode) -> bool;
-
-    fn hash_node(&self, state: &mut dyn Hasher);
-
-    fn as_any(&self) -> &dyn Any;
+    /// # Safety
+    /// `other` must point to a live value of the exact same concrete `Self` type.
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool;
 }
 
 struct ComparableLayoutModifierNode<N>
@@ -556,37 +554,22 @@ where
         &self.node
     }
 
-    fn eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node == other.node)
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
+        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
+        let other = unsafe { &*(other as *const Self) };
+        self.node == other.node
     }
 
-    fn measure_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node.measure_eq(&other.node))
+    unsafe fn measure_eq_same_type(&self, other: *const ()) -> bool {
+        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
+        let other = unsafe { &*(other as *const Self) };
+        self.node.measure_eq(&other.node)
     }
 
-    fn placement_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node.placement_eq(&other.node))
-    }
-
-    fn hash_node(&self, state: &mut dyn Hasher) {
-        // Hash by concrete node type. Equal nodes share a type and therefore a
-        // hash, which is all the hash/equality contract requires.
-        let mut concrete = std::collections::hash_map::DefaultHasher::new();
-        TypeId::of::<N>().hash(&mut concrete);
-        state.write_u64(concrete.finish());
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+    unsafe fn placement_eq_same_type(&self, other: *const ()) -> bool {
+        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
+        let other = unsafe { &*(other as *const Self) };
+        self.node.placement_eq(&other.node)
     }
 }
 
@@ -605,23 +588,10 @@ where
         &self.node
     }
 
-    fn eq(&self, other: &dyn ErasedPlacementModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node == other.node)
-    }
-
-    fn hash_node(&self, state: &mut dyn Hasher) {
-        // Hash by concrete node type. Equal nodes share a type and therefore a
-        // hash, which is all the hash/equality contract requires.
-        let mut concrete = std::collections::hash_map::DefaultHasher::new();
-        TypeId::of::<N>().hash(&mut concrete);
-        state.write_u64(concrete.finish());
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
+        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
+        let other = unsafe { &*(other as *const Self) };
+        self.node == other.node
     }
 }
 
@@ -640,30 +610,83 @@ where
         &self.node
     }
 
-    fn eq(&self, other: &dyn ErasedDrawModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node == other.node)
+    unsafe fn eq_same_type(&self, other: *const ()) -> bool {
+        // SAFETY: caller verified `TypeId::of::<Self>()` matches.
+        let other = unsafe { &*(other as *const Self) };
+        self.node == other.node
+    }
+}
+
+struct TypedNodeRef<T: ?Sized> {
+    node: NodeRef<T>,
+    type_id: TypeId,
+}
+
+impl TypedNodeRef<dyn ErasedLayoutModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || (self.type_id == other.type_id
+                && unsafe {
+                    self.node
+                        .as_ref()
+                        .eq_same_type(other.node.as_ptr() as *const ())
+                })
     }
 
-    fn hash_node(&self, state: &mut dyn Hasher) {
-        // Hash by concrete node type. Equal nodes share a type and therefore a
-        // hash, which is all the hash/equality contract requires.
-        let mut concrete = std::collections::hash_map::DefaultHasher::new();
-        TypeId::of::<N>().hash(&mut concrete);
-        state.write_u64(concrete.finish());
+    #[inline]
+    fn measure_eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || (self.type_id == other.type_id
+                && unsafe {
+                    self.node
+                        .as_ref()
+                        .measure_eq_same_type(other.node.as_ptr() as *const ())
+                })
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    #[inline]
+    fn placement_eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || (self.type_id == other.type_id
+                && unsafe {
+                    self.node
+                        .as_ref()
+                        .placement_eq_same_type(other.node.as_ptr() as *const ())
+                })
+    }
+}
+
+impl TypedNodeRef<dyn ErasedPlacementModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || (self.type_id == other.type_id
+                && unsafe {
+                    self.node
+                        .as_ref()
+                        .eq_same_type(other.node.as_ptr() as *const ())
+                })
+    }
+}
+
+impl TypedNodeRef<dyn ErasedDrawModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || (self.type_id == other.type_id
+                && unsafe {
+                    self.node
+                        .as_ref()
+                        .eq_same_type(other.node.as_ptr() as *const ())
+                })
     }
 }
 
 enum ModifierAction {
-    Layout(NodeRef<dyn ErasedLayoutModifierNode>),
-    Placement(NodeRef<dyn ErasedPlacementModifierNode>),
-    Draw(NodeRef<dyn ErasedDrawModifierNode>),
+    Layout(TypedNodeRef<dyn ErasedLayoutModifierNode>),
+    Placement(TypedNodeRef<dyn ErasedPlacementModifierNode>),
+    Draw(TypedNodeRef<dyn ErasedDrawModifierNode>),
     ParentData(NodeRef<dyn ParentDataModifierNode>),
     Build(NodeRef<dyn BuildModifierNode>),
     BuildOwner(Modifier),
@@ -685,16 +708,16 @@ enum ModifierAction {
 impl ModifierAction {
     fn kind(&self) -> ActionKinds {
         match self {
-            Self::Layout(node) => {
-                if node.node().has_lifecycle_hooks() {
+            Self::Layout(entry) => {
+                if entry.node.node().has_lifecycle_hooks() {
                     ActionKinds::LAYOUT.union(ActionKinds::NODE_LIFECYCLE)
                 } else {
                     ActionKinds::LAYOUT
                 }
             }
             Self::Placement(_) => ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
-            Self::Draw(node) => {
-                if node.node().has_lifecycle_hooks() {
+            Self::Draw(entry) => {
+                if entry.node.node().has_lifecycle_hooks() {
                     ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
                 } else {
                     ActionKinds::DRAW
@@ -974,10 +997,11 @@ impl Modifier {
         self,
         node: N,
         erase: fn(&N) -> &T,
-        action: fn(NodeRef<T>) -> ModifierAction,
+        action: impl FnOnce(NodeRef<T>) -> ModifierAction,
+        action_kind: ActionKinds,
     ) -> Self {
         Self {
-            element: self.element.push_node(node, erase, action),
+            element: self.element.push_node(node, erase, action, action_kind),
         }
     }
 
@@ -992,10 +1016,21 @@ impl Modifier {
     where
         N: LayoutModifier + PartialEq,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::LAYOUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::LAYOUT
+        };
         self.push_node(
             ComparableLayoutModifierNode { node },
             |node| node as &dyn ErasedLayoutModifierNode,
-            ModifierAction::Layout,
+            |node| {
+                ModifierAction::Layout(TypedNodeRef {
+                    node,
+                    type_id: TypeId::of::<ComparableLayoutModifierNode<N>>(),
+                })
+            },
+            action_kind,
         )
     }
 
@@ -1006,7 +1041,13 @@ impl Modifier {
         self.push_node(
             ComparablePlacementModifierNode { node },
             |node| node as &dyn ErasedPlacementModifierNode,
-            ModifierAction::Placement,
+            |node| {
+                ModifierAction::Placement(TypedNodeRef {
+                    node,
+                    type_id: TypeId::of::<ComparablePlacementModifierNode<N>>(),
+                })
+            },
+            ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1014,10 +1055,21 @@ impl Modifier {
     where
         N: DrawModifierNode + PartialEq,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::DRAW
+        };
         self.push_node(
             ComparableDrawModifierNode { node },
             |node| node as &dyn ErasedDrawModifierNode,
-            ModifierAction::Draw,
+            |node| {
+                ModifierAction::Draw(TypedNodeRef {
+                    node,
+                    type_id: TypeId::of::<ComparableDrawModifierNode<N>>(),
+                })
+            },
+            action_kind,
         )
     }
 
@@ -1025,10 +1077,16 @@ impl Modifier {
     where
         N: ParentDataModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::PARENT_DATA.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::PARENT_DATA
+        };
         self.push_node(
             node,
             |node| node as &dyn ParentDataModifierNode,
             ModifierAction::ParentData,
+            action_kind,
         )
     }
 
@@ -1040,6 +1098,7 @@ impl Modifier {
             node,
             |node| node as &dyn BuildModifierNode,
             ModifierAction::Build,
+            ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1051,6 +1110,7 @@ impl Modifier {
             node,
             |node| node as &dyn SemanticsModifierNode,
             ModifierAction::Semantics,
+            ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1062,6 +1122,7 @@ impl Modifier {
             node,
             |node| node as &dyn CursorModifierNode,
             ModifierAction::Cursor,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1073,6 +1134,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerPreviewInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1084,6 +1146,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1095,6 +1158,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerFinalInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1106,6 +1170,7 @@ impl Modifier {
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardPreviewInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1117,6 +1182,7 @@ impl Modifier {
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1128,6 +1194,7 @@ impl Modifier {
             node,
             |node| node as &dyn ClipboardInputModifierNode,
             ModifierAction::ClipboardInput,
+            ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1139,6 +1206,7 @@ impl Modifier {
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImePreviewInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1150,6 +1218,7 @@ impl Modifier {
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImeInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1410,7 +1479,7 @@ impl Modifier {
         }
         self.element.fold_actions(&mut |action| match action {
             ModifierAction::Layout(_) => visitor(None),
-            ModifierAction::Draw(node) => visitor(Some(node.node())),
+            ModifierAction::Draw(entry) => visitor(Some(entry.node.node())),
             _ => {}
         });
     }
@@ -1420,7 +1489,9 @@ impl Modifier {
         self.element.fold_actions(&mut |action| {
             let action = match action {
                 ModifierAction::Layout(_) => OrderedModifierAction::Layout,
-                ModifierAction::Placement(node) => OrderedModifierAction::Placement(node.as_ref()),
+                ModifierAction::Placement(entry) => {
+                    OrderedModifierAction::Placement(entry.node.as_ref())
+                }
                 ModifierAction::Draw(_) => OrderedModifierAction::Draw,
                 ModifierAction::ParentData(_) => OrderedModifierAction::ParentData,
                 ModifierAction::Cursor(node) => OrderedModifierAction::Cursor(node.as_ref()),
@@ -1571,21 +1642,21 @@ impl Modifier {
                             if layout_both =>
                         {
                             if !fast_changes.measure {
-                                fast_changes.measure = !lhs.measure_eq(rhs.as_ref());
+                                fast_changes.measure = !lhs.measure_eq_node(rhs);
                             }
                             if !fast_changes.placement {
-                                fast_changes.placement = !lhs.placement_eq(rhs.as_ref());
+                                fast_changes.placement = !lhs.placement_eq_node(rhs);
                             }
                         }
                         (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs))
                             if placement_both && !fast_changes.transform =>
                         {
-                            fast_changes.transform = !lhs.eq(rhs.as_ref());
+                            fast_changes.transform = !lhs.eq_node(rhs);
                         }
                         (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs))
                             if draw_both && !fast_changes.draw =>
                         {
-                            fast_changes.draw = !NodeRef::ptr_eq(lhs, rhs) && !lhs.eq(rhs.as_ref());
+                            fast_changes.draw = !lhs.eq_node(rhs);
                         }
                         (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs))
                             if parent_data_both && !fast_changes.parent_data =>
@@ -1610,10 +1681,10 @@ impl Modifier {
                 match (lhs.next(), rhs.next()) {
                     (Some(ModifierAction::Layout(lhs)), Some(ModifierAction::Layout(rhs))) => {
                         if !changes.measure {
-                            changes.measure = !lhs.measure_eq(rhs.as_ref());
+                            changes.measure = !lhs.measure_eq_node(rhs);
                         }
                         if !changes.placement {
-                            changes.placement = !lhs.placement_eq(rhs.as_ref());
+                            changes.placement = !lhs.placement_eq_node(rhs);
                         }
                         if changes.measure && changes.placement {
                             break;
@@ -1635,7 +1706,7 @@ impl Modifier {
                 ActionKinds::PLACEMENT,
                 |lhs, rhs| match (lhs, rhs) {
                     (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => {
-                        !lhs.eq(rhs.as_ref())
+                        !lhs.eq_node(rhs)
                     }
                     _ => true,
                 },
@@ -1644,9 +1715,7 @@ impl Modifier {
         if draw_both {
             changes.draw = filtered_differs(&current, &previous, ActionKinds::DRAW, |lhs, rhs| {
                 match (lhs, rhs) {
-                    (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
-                        !NodeRef::ptr_eq(lhs, rhs) && !lhs.eq(rhs.as_ref())
-                    }
+                    (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => !lhs.eq_node(rhs),
                     _ => true,
                 }
             });
@@ -1707,9 +1776,9 @@ impl Modifier {
                 crate::work::record(
                     instance,
                     crate::work::WorkPhase::Transform,
-                    node.node().diagnostic_name(),
+                    node.node.node().diagnostic_name(),
                 );
-                position = node.node().transform_position(position);
+                position = node.node.node().transform_position(position);
             }
             if pointer && !action.kind().intersects(ActionKinds::ATTACH_EFFECTS) {
                 positions.push(position);
@@ -1736,7 +1805,7 @@ impl Modifier {
             return SmallVec::new();
         }
         self.select_actions(|action| match action {
-            ModifierAction::Layout(node) => Some(node.node()),
+            ModifierAction::Layout(entry) => Some(entry.node.node()),
             _ => None,
         })
     }
@@ -1999,11 +2068,9 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
     match (lhs, rhs) {
         (ModifierAction::TerminalDraw(lhs), ModifierAction::TerminalDraw(rhs)) => lhs == rhs,
         (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => lhs == rhs,
-        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.as_ref().eq(rhs.as_ref()),
-        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq(rhs.as_ref()),
-        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
-            NodeRef::ptr_eq(lhs, rhs) || lhs.eq(rhs.as_ref())
-        }
+        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.eq_node(rhs),
+        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq_node(rhs),
+        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => lhs.eq_node(rhs),
         (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs)) => {
             NodeRef::ptr_eq(lhs, rhs)
         }
@@ -2061,9 +2128,9 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
     match action {
         ModifierAction::TerminalDraw(node) => node.concrete_type_id().hash(state),
         ModifierAction::BuildOwner(node) => node.hash(state),
-        ModifierAction::Layout(node) => node.as_ref().hash_node(state),
-        ModifierAction::Placement(node) => node.hash_node(state),
-        ModifierAction::Draw(node) => node.hash_node(state),
+        ModifierAction::Layout(entry) => entry.type_id.hash(state),
+        ModifierAction::Placement(entry) => entry.type_id.hash(state),
+        ModifierAction::Draw(entry) => entry.type_id.hash(state),
         ModifierAction::ParentData(node) => hash_rc(node, state),
         ModifierAction::Build(node) => hash_rc(node, state),
         ModifierAction::Semantics(node) => hash_rc(node, state),

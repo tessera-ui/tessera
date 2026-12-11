@@ -190,7 +190,8 @@ pub(crate) struct ComponentNodeMetaData {
     pub(super) paint_dirty: bool,
     accessibility_written: bool,
     pub computed_data: Option<ComputedData>,
-    pub draw_layout: NodeDrawLayout,
+    pub draw_layout_layers: super::DrawLayoutLayers,
+    pub draw_base_size: ComputedData,
     pub layout_cache_hit: bool,
     pub(super) measured_pass_epoch: u64,
     pub placement_order: Option<u64>,
@@ -230,7 +231,8 @@ impl ComponentNodeMetaData {
             paint_dirty: true,
             accessibility_written: false,
             computed_data: None,
-            draw_layout: NodeDrawLayout::default(),
+            draw_layout_layers: super::DrawLayoutLayers::Empty,
+            draw_base_size: ComputedData::ZERO,
             layout_cache_hit: false,
             measured_pass_epoch: 0,
             placement_order: None,
@@ -1068,6 +1070,30 @@ impl CachedLayoutChildren {
         }
     }
 
+    pub(super) fn matches_measured(
+        &self,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+    ) -> bool {
+        let entries = self.entries();
+        if entries.len() != layout_children.len() {
+            return false;
+        }
+        for (idx, (slot, &child_id)) in entries.iter().zip(layout_children.iter()).enumerate() {
+            if slot.0 != tree[child_id].get().instance_key {
+                return false;
+            }
+            let Some(measurement) = measured.get_at_index(idx, &child_id) else {
+                return false;
+            };
+            if !measurement.consistent || slot.1 != *measurement {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn try_update_in_place(
         &mut self,
         layout_children: &[NodeId],
@@ -1091,18 +1117,18 @@ impl CachedLayoutChildren {
                 &mut list.entries
             }
         };
-        for (slot, &child_id) in entries.iter().zip(layout_children.iter()) {
+        for (idx, (slot, &child_id)) in entries.iter().zip(layout_children.iter()).enumerate() {
             let key = tree[child_id].get().instance_key;
             if slot.0 != key {
                 return Some(false);
             }
-            let measurement = measured.get(&child_id)?;
+            let measurement = measured.get_at_index(idx, &child_id)?;
             if !measurement.consistent {
                 return None;
             }
         }
-        for (slot, &child_id) in entries.iter_mut().zip(layout_children.iter()) {
-            if let Some(measurement) = measured.get(&child_id) {
+        for (idx, (slot, &child_id)) in entries.iter_mut().zip(layout_children.iter()).enumerate() {
+            if let Some(measurement) = measured.get_at_index(idx, &child_id) {
                 slot.1 = *measurement;
             }
         }
@@ -1541,39 +1567,12 @@ fn save_measured_snapshot(
     instance_key: u64,
     constraint: &Constraint,
     layout: &MeasureLayoutContext<'_, '_>,
-    previous: Option<Arc<LayoutSnapshotEntry>>,
     measured: MeasuredNodeLayout,
 ) {
     let Some(layout_ctx) = layout.layout_ctx else {
         return;
     };
     let consumed_insets = layout_ctx.consumed_insets.get();
-    let child_measurements = layout.children.iter().map(|id| {
-        let measurement = measured.measured_children.get(id)?;
-        measurement
-            .consistent
-            .then(|| (layout.tree[*id].get().instance_key, *measurement))
-    });
-    let unchanged = previous.as_deref().is_some_and(|previous| {
-        previous.constraint_key == *constraint
-            && previous.consumed_insets == consumed_insets
-            && previous.layout_result.size == measured.size
-            && previous.layout_result.placements == measured.placements
-            && previous.base_placements == measured.base_placements
-            && previous.intrinsic_dependencies == measured.intrinsic_dependencies
-            && previous.draw_layout == measured.draw_layout
-            && child_measurements
-                .clone()
-                .eq(previous.children.entries().iter().copied().map(Some))
-    });
-    if unchanged {
-        crate::layout::recycle_placements(measured.placements);
-        crate::layout::recycle_placements(measured.base_placements);
-        layout_ctx.acknowledge_deferred_invalidation(instance_key);
-        return;
-    }
-    // Release our local Arc reference so `LayoutSnapshots` can overwrite in place.
-    drop(previous);
     let mut measured = measured;
     {
         match layout_ctx.try_update_snapshot_in_place(
@@ -1589,28 +1588,33 @@ fn save_measured_snapshot(
             measured.intrinsic_dependencies,
             &mut measured.draw_layout,
         ) {
-            Some(true) => {
+            super::SnapshotUpdateResult::Unchanged => {
                 crate::layout::recycle_placements(measured.placements);
                 crate::layout::recycle_placements(measured.base_placements);
-                layout_ctx.acknowledge_deferred_invalidation(instance_key);
+                return;
+            }
+            super::SnapshotUpdateResult::Updated => {
+                crate::layout::recycle_placements(measured.placements);
+                crate::layout::recycle_placements(measured.base_placements);
                 layout_ctx.inc_cache_store_count();
                 return;
             }
-            None => {
+            super::SnapshotUpdateResult::NonCacheable => {
                 crate::layout::recycle_placements(measured.placements);
                 crate::layout::recycle_placements(measured.base_placements);
                 layout_ctx.remove_snapshot(instance_key);
                 layout_ctx.inc_cache_drop_non_cacheable_count();
                 return;
             }
-            Some(false) => {}
+            super::SnapshotUpdateResult::FallbackInsert => {}
         }
     }
     let collected: Option<SmallVec<[(u64, ChildMeasure); 4]>> = layout
         .children
         .iter()
-        .map(|id| {
-            let measurement = measured.measured_children.get(id)?;
+        .enumerate()
+        .map(|(idx, id)| {
+            let measurement = measured.measured_children.get_at_index(idx, id)?;
             measurement
                 .consistent
                 .then(|| (layout.tree[*id].get().instance_key, *measurement))
@@ -1680,19 +1684,6 @@ pub(crate) fn measure_node(
             return Ok(size);
         }
     }
-    let self_dirty_leaf = layout_ctx.is_some_and(|ctx| {
-        node_data_ref.first_child().is_none()
-            && ctx
-                .dirty_paths
-                .and_then(|paths| paths.get(&node_id))
-                .is_some_and(|path| path.measure)
-    });
-    let mut snapshot = if self_dirty_leaf {
-        None
-    } else {
-        layout_ctx.and_then(|context| context.snapshot(node_data.instance_key))
-    };
-
     let mut children_cache = None;
     let prepare_measurement = || {
         let guard = crate::runtime::push_measure_scope(
@@ -1708,12 +1699,14 @@ pub(crate) fn measure_node(
     };
     let mut measurement = None;
     if let Some(layout_ctx) = layout_ctx {
-        if let Some(entry) = snapshot.as_deref() {
-            let same_constraint = entry.constraint_key == *parent_constraint;
-            let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(&node_id));
+        let path = layout_ctx.dirty_paths.and_then(|paths| paths.get(&node_id));
+        if path.is_some_and(|path| path.measure) {
+            layout_ctx.inc_cache_miss_dirty_self();
+        } else if let Some(entry_ref) = layout_ctx.snapshot_ref(node_data.instance_key) {
+            let same_constraint = entry_ref.constraint_key == *parent_constraint;
             let deferred = layout_ctx.deferred_invalidation(node_data.instance_key);
-            let node_self_measure_dirty = entry.consumed_insets != layout_ctx.consumed_insets.get()
-                || path.is_some_and(|path| path.measure)
+            let node_self_measure_dirty = entry_ref.consumed_insets
+                != layout_ctx.consumed_insets.get()
                 || deferred.as_ref().is_some_and(|pending| pending.measure);
             let node_self_placement_dirty = path.is_some_and(|path| path.placement)
                 || deferred.as_ref().is_some_and(|pending| pending.placement);
@@ -1728,23 +1721,26 @@ pub(crate) fn measure_node(
                 && component_node_metadatas
                     .get(&node_id)
                     .is_some_and(|metadata| {
-                        metadata.computed_data == Some(entry.layout_result.size)
+                        metadata.computed_data == Some(entry_ref.layout_result.size)
                     })
             {
+                let cached_size = entry_ref.layout_result.size;
                 component_node_metadatas
                     .entry_or_default(node_id)
                     .layout_cache_hit = true;
                 layout_ctx.inc_cache_hit_direct();
-                return Ok(entry.layout_result.size);
+                return Ok(cached_size);
             }
-            let cached_children = entry.children.entries();
             let can_try_reuse = !node_self_measure_dirty
-                && (!node_effective_dirty || !entry.intrinsic_dependencies)
+                && (!node_effective_dirty || !entry_ref.intrinsic_dependencies)
                 && children_cache
                     .get_or_insert_with(|| direct_layout_children(node_id, tree))
                     .len()
-                    == cached_children.len();
+                    == entry_ref.children.entries().len();
             if can_try_reuse {
+                let mut snapshot = layout_ctx.snapshot(node_data.instance_key);
+                let entry = snapshot.as_deref().expect("snapshot present");
+                let cached_children = entry.children.entries();
                 let children = children_cache.as_ref().expect("children populated");
                 let dirty_children = path
                     .map(|path| path.children.as_slice())
@@ -1828,7 +1824,9 @@ pub(crate) fn measure_node(
                             &updated_child_sizes,
                         );
                         snapshot = layout_ctx.snapshot(node_data.instance_key);
-                        snapshot.as_deref().unwrap()
+                        snapshot
+                            .as_deref()
+                            .expect("updated layout snapshot must exist")
                     } else {
                         entry
                     };
@@ -1846,7 +1844,7 @@ pub(crate) fn measure_node(
                             layout_modifiers,
                             &MeasureLayoutContext {
                                 tree,
-                                children: &**children,
+                                children,
                                 layout_ctx: Some(layout_ctx),
                             },
                             entry,
@@ -1869,20 +1867,24 @@ pub(crate) fn measure_node(
                             apply_layout_placements(
                                 &placements,
                                 tree,
-                                &**children,
+                                children,
                                 component_node_metadatas,
                             );
-                            if component_node_metadatas
-                                .get(&node_id)
-                                .is_some_and(|metadata| metadata.draw_layout != draw_layout)
-                            {
-                                component_node_metadatas.mark_paint_dirty(node_id);
-                            }
+                            let mut paint_changed = false;
                             if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
                                 metadata.computed_data = Some(cached_size);
-                                metadata.paint_dirty |= metadata.draw_layout != draw_layout;
-                                metadata.draw_layout = draw_layout.clone();
+                                if metadata.draw_layout_layers != draw_layout.layers
+                                    || metadata.draw_base_size != draw_layout.base_size
+                                {
+                                    metadata.draw_layout_layers = draw_layout.layers.clone();
+                                    metadata.draw_base_size = draw_layout.base_size;
+                                    metadata.paint_dirty = true;
+                                    paint_changed = true;
+                                }
                                 metadata.layout_cache_hit = true;
+                            }
+                            if paint_changed {
+                                component_node_metadatas.mark_paint_dirty(node_id);
                             }
                             let should_store = !same_constraint
                                 || placements != cached_result.placements
@@ -1933,22 +1935,24 @@ pub(crate) fn measure_node(
                             apply_layout_placements(
                                 &cached_result.placements,
                                 tree,
-                                &**children,
+                                children,
                                 component_node_metadatas,
                             );
-                            if component_node_metadatas
-                                .get(&node_id)
-                                .is_some_and(|metadata| metadata.draw_layout != entry.draw_layout)
-                            {
-                                component_node_metadatas.mark_paint_dirty(node_id);
-                            }
+                            let mut paint_changed = false;
                             if let Some(metadata) = component_node_metadatas.get_mut(&node_id) {
                                 metadata.computed_data = Some(cached_size);
-                                metadata.paint_dirty |= metadata.draw_layout != entry.draw_layout;
-                                if metadata.draw_layout != entry.draw_layout {
-                                    metadata.draw_layout = entry.draw_layout.clone();
+                                if metadata.draw_layout_layers != entry.draw_layout.layers
+                                    || metadata.draw_base_size != entry.draw_layout.base_size
+                                {
+                                    metadata.draw_layout_layers = entry.draw_layout.layers.clone();
+                                    metadata.draw_base_size = entry.draw_layout.base_size;
+                                    metadata.paint_dirty = true;
+                                    paint_changed = true;
                                 }
                                 metadata.layout_cache_hit = true;
+                            }
+                            if paint_changed {
+                                component_node_metadatas.mark_paint_dirty(node_id);
                             }
                         }
                         layout_ctx.acknowledge_deferred_invalidation(node_data.instance_key);
@@ -2017,18 +2021,31 @@ pub(crate) fn measure_node(
             draw_layout: NodeDrawLayout {
                 layers: super::DrawLayoutLayers::from_slice(
                     layers.as_slice(),
-                    snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
+                    if layers.len() > 2 {
+                        layout_ctx
+                            .and_then(|ctx| ctx.snapshot_ref(node_data.instance_key))
+                            .map(|entry| &entry.draw_layout.layers)
+                    } else {
+                        None
+                    },
                 ),
                 base_constraint,
                 base_size,
             },
         }
     } else {
+        let prev_snapshot = if layout_modifiers.len() > 2 {
+            layout_ctx.and_then(|ctx| ctx.snapshot(node_data.instance_key))
+        } else {
+            None
+        };
         let measured = measure_with_layout_modifiers(
             layout_modifiers,
             &measure_layout_ctx,
             parent_constraint,
-            snapshot.as_deref().map(|entry| &entry.draw_layout.layers),
+            prev_snapshot
+                .as_deref()
+                .map(|entry| &entry.draw_layout.layers),
             &mut |constraint| {
                 measure_base_layout(
                     layout_node,
@@ -2052,27 +2069,38 @@ pub(crate) fn measure_node(
     let size_changed = previous_size != Some(size);
     let mark_measured = layout_ctx.is_some_and(|ctx| !ctx.intrinsic);
     let pass_epoch = component_node_metadatas.measure_pass_epoch;
-    let draw_layout_changed = {
+    let has_node_paint =
+        node_data.modifier.has_draw() || node_data.draw_node.as_optional_ref().is_some();
+    let should_mark_paint = {
         let metadata = component_node_metadatas.entry_or_default(node_id);
         metadata.computed_data = Some(size);
         if mark_measured && pass_epoch != 0 {
             metadata.measured_pass_epoch = pass_epoch;
         }
-        let changed = if metadata.draw_layout != measured.draw_layout {
-            metadata.draw_layout = measured.draw_layout.clone();
+        let changed = if metadata.draw_layout_layers != measured.draw_layout.layers
+            || metadata.draw_base_size != measured.draw_layout.base_size
+        {
+            metadata.draw_layout_layers = measured.draw_layout.layers.clone();
+            metadata.draw_base_size = measured.draw_layout.base_size;
             true
         } else {
             false
         };
-        if size_changed || changed {
+        let needs_paint = (size_changed || changed)
+            && (has_node_paint
+                || !metadata.fragment.ops().is_empty()
+                || metadata.clips_children
+                || metadata.clip_region().is_some()
+                || metadata.opacity != 1.0);
+        if needs_paint {
             metadata.paint_dirty = true;
         }
-        changed
+        needs_paint
     };
     if size_changed {
         component_node_metadatas.mark_geometry_dirty(node_id);
     }
-    if size_changed || draw_layout_changed {
+    if should_mark_paint {
         component_node_metadatas.paint_dirty_nodes.insert(node_id);
     }
 
@@ -2085,7 +2113,6 @@ pub(crate) fn measure_node(
         node_data.instance_key,
         parent_constraint,
         &measure_layout_ctx,
-        snapshot,
         measured,
     );
 

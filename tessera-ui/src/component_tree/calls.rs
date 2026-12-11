@@ -1,5 +1,5 @@
 use rustc_hash::FxHashMap as HashMap;
-use slotmap::{SlotMap, new_key_type};
+use slotmap::{SecondaryMap, SlotMap, new_key_type};
 use smallvec::SmallVec;
 
 use crate::{
@@ -18,9 +18,14 @@ pub(super) type CallOutput = SmallVec<[NodeId; 16]>;
 const MAX_RECYCLED_CHILDREN_BUFFERS: usize = 64;
 const MAX_RECYCLED_CHILDREN_CAPACITY: usize = 4096;
 
+#[derive(Clone, Copy)]
+struct CallAncestry {
+    parent: Option<CallId>,
+    mark: u64,
+}
+
 struct CallRecord {
     key: u64,
-    parent: Option<CallId>,
     logic_id: u64,
     name: &'static str,
     #[cfg(feature = "profiling")]
@@ -34,14 +39,12 @@ struct CallRecord {
     snapshot: Option<ReplayNodeSnapshot>,
     snapshot_epoch: u64,
     slots: InstanceSlotCursor,
-    mark: u64,
 }
 
 impl CallRecord {
-    fn new(key: u64, parent: Option<CallId>, logic_id: u64, name: &'static str) -> Self {
+    fn new(key: u64, logic_id: u64, name: &'static str) -> Self {
         Self {
             key,
-            parent,
             logic_id,
             name,
             #[cfg(feature = "profiling")]
@@ -54,7 +57,6 @@ impl CallRecord {
             snapshot: None,
             snapshot_epoch: 0,
             slots: InstanceSlotCursor::default(),
-            mark: 0,
         }
     }
 }
@@ -81,6 +83,7 @@ pub(crate) enum SnapshotUpdate {
 #[derive(Default)]
 pub(super) struct CallTable {
     records: SlotMap<CallId, CallRecord>,
+    ancestry: SecondaryMap<CallId, CallAncestry>,
     index: HashMap<u64, CallId>,
     root: Option<CallId>,
     active: Vec<ActiveCall>,
@@ -104,6 +107,7 @@ impl CallTable {
                 .drain()
                 .filter_map(|(_, record)| record.snapshot),
         );
+        self.ancestry.clear();
         self.index.clear();
         self.root = None;
         self.active.clear();
@@ -147,9 +151,17 @@ impl CallTable {
     }
 
     fn set_root(&mut self, root: NodeId) {
-        let mut record = CallRecord::new(0, None, 0, "layout");
+        let mut record = CallRecord::new(0, 0, "layout");
         record.node = Some(root);
-        self.root = Some(self.records.insert(record));
+        let id = self.records.insert(record);
+        self.ancestry.insert(
+            id,
+            CallAncestry {
+                parent: None,
+                mark: 0,
+            },
+        );
+        self.root = Some(id);
     }
 
     pub(super) fn id(&self, key: u64) -> Option<CallId> {
@@ -162,7 +174,7 @@ impl CallTable {
 
     fn parent_of_new_call(&self, id: Option<CallId>) -> Option<CallId> {
         match id {
-            Some(id) if self.replay_root == Some(id) => self.records[id].parent,
+            Some(id) if self.replay_root == Some(id) => self.ancestry[id].parent,
             _ => self.active.last().map(|call| call.id).or(self.root),
         }
     }
@@ -252,7 +264,7 @@ impl CallTable {
     pub(super) fn host(&self, id: CallId) -> Option<NodeId> {
         let mut id = id;
         loop {
-            let parent = self.records.get(id)?.parent?;
+            let parent = self.ancestry.get(id)?.parent?;
             if self.inside_node(parent, id) {
                 return self.records[parent].node;
             }
@@ -261,7 +273,7 @@ impl CallTable {
     }
 
     fn anchor_after(&self, mut id: CallId) -> Option<NodeId> {
-        while let Some(parent) = self.records[id].parent {
+        while let Some(parent) = self.ancestry[id].parent {
             let record = &self.records[parent];
             let index = record.children.iter().position(|&sibling| sibling == id)?;
             let inside = self.inside_node(parent, id);
@@ -290,6 +302,7 @@ impl CallTable {
         let Some(record) = self.records.remove(id) else {
             return;
         };
+        self.ancestry.remove(id);
         self.index.remove(&record.key);
         self.removed_keys.insert(record.key);
         self.removed_logic_ids.insert(record.logic_id);
@@ -408,38 +421,42 @@ impl ComponentTree {
                 all_live = false;
                 continue;
             };
-            calls.records[id].mark = dirty_mark;
+            calls.ancestry[id].mark = dirty_mark;
             roots.push((key, id));
         }
 
         if roots.len() > 1 {
             let root_call = calls.root;
+            let ancestry = &mut calls.ancestry;
             let mut path = SmallVec::<[CallId; 16]>::new();
             roots.retain(|&(_, id)| {
                 path.clear();
-                let mut cur = calls.records[id].parent;
+                let mut cur = ancestry[id].parent;
                 let mut has_dirty_ancestor = false;
                 while let Some(anc) = cur {
                     if Some(anc) == root_call {
                         break;
                     }
-                    let rec = &calls.records[anc];
-                    if rec.mark == dirty_mark {
+                    let entry = ancestry[anc];
+                    if entry.mark == dirty_mark {
                         has_dirty_ancestor = true;
                         break;
                     }
-                    if rec.mark == clean_mark {
+                    if entry.mark == clean_mark {
                         break;
                     }
                     path.push(anc);
-                    cur = rec.parent;
+                    cur = entry.parent;
                 }
                 if !has_dirty_ancestor {
                     for &anc in &path {
-                        calls.records[anc].mark = clean_mark;
+                        ancestry[anc].mark = clean_mark;
                     }
                     true
                 } else {
+                    for &anc in &path {
+                        ancestry[anc].mark = dirty_mark;
+                    }
                     false
                 }
             });
@@ -465,12 +482,11 @@ impl ComponentTree {
             let r1 = roots[1];
             let h0 = self.calls.host(r0.1);
             let h1 = self.calls.host(r1.1);
-            if h0 != h1 || h0.is_none() {
+            let Some(host) = h0.filter(|_| h0 == h1) else {
                 batches.push(SmallVec::from_elem(r0, 1));
                 batches.push(SmallVec::from_elem(r1, 1));
                 return;
-            }
-            let host = h0.unwrap();
+            };
             if let (Some(n0), Some(n1)) = (
                 self.calls.single_output(r0.1),
                 self.calls.single_output(r1.1),
@@ -565,8 +581,8 @@ impl ComponentTree {
     }
 
     pub(crate) fn call_ancestors_of(&self, id: Option<CallId>) -> impl Iterator<Item = u64> + '_ {
-        let start = id.and_then(|id| self.calls.records.get(id)?.parent);
-        std::iter::successors(start, |&id| self.calls.records[id].parent)
+        let start = id.and_then(|id| self.calls.ancestry.get(id)?.parent);
+        std::iter::successors(start, |&id| self.calls.ancestry[id].parent)
             .filter(|&id| Some(id) != self.calls.root)
             .map(|id| self.calls.records[id].key)
     }
@@ -648,7 +664,8 @@ impl ComponentTree {
         let (id, previous_children, output_paint_marked) = match id {
             Some(id) => {
                 let record = &self.calls.records[id];
-                let output_paint_marked = if inherited_paint && record.parent == parent {
+                let prev_parent = self.calls.ancestry[id].parent;
+                let output_paint_marked = if inherited_paint && prev_parent == parent {
                     true
                 } else if record.node.is_none() && self.has_emitted_draw_nodes {
                     self.mark_call_output_paint_dirty(id)
@@ -657,8 +674,8 @@ impl ComponentTree {
                 };
                 let previous_len = self.calls.records[id].children.len();
                 let next_children = self.calls.take_children_buffer(previous_len);
+                self.calls.ancestry[id].parent = parent;
                 let record = &mut self.calls.records[id];
-                record.parent = parent;
                 record.logic_id = logic_id;
                 // A re-executed call owns only the node it emits this time.
                 record.node = None;
@@ -673,7 +690,10 @@ impl ComponentTree {
                 let id = self
                     .calls
                     .records
-                    .insert(CallRecord::new(key, parent, logic_id, name));
+                    .insert(CallRecord::new(key, logic_id, name));
+                self.calls
+                    .ancestry
+                    .insert(id, CallAncestry { parent, mark: 0 });
                 self.calls.index.insert(key, id);
                 (id, CallIds::new(), false)
             }
@@ -846,14 +866,14 @@ impl ComponentTree {
             let mark = calls.mark;
             let current = std::mem::take(&mut calls.records[call.id].children);
             for &child in &current {
-                calls.records[child].mark = mark;
+                calls.ancestry[child].mark = mark;
             }
             calls.records[call.id].children = current;
             for &stale in &call.previous_children {
                 if calls
-                    .records
+                    .ancestry
                     .get(stale)
-                    .is_some_and(|record| record.mark != mark && record.parent == Some(call.id))
+                    .is_some_and(|entry| entry.mark != mark && entry.parent == Some(call.id))
                 {
                     calls.remove(stale);
                 }
@@ -906,7 +926,7 @@ impl ComponentTree {
             }
         }
         let parent = self.calls.parent_of_new_call(Some(id));
-        self.calls.records[id].parent = parent;
+        self.calls.ancestry[id].parent = parent;
         self.register_child_call(parent, id);
         true
     }
@@ -931,8 +951,7 @@ impl ComponentTree {
             self.queue_replay_children(host, first, next_sibling);
         }
         self.calls.replay_root = Some(id);
-        let previous_queue =
-            (!self.node_queue.is_empty()).then(|| std::mem::take(&mut self.node_queue));
+        let previous_queue = (!self.node_queue.is_empty()).then(|| self.node_queue.take_vec());
         self.node_queue.push(host);
         ReplayReplaceContext {
             parent_id: host,
@@ -967,8 +986,7 @@ impl ComponentTree {
         });
         self.queue_replay_children(host, first, next_sibling);
         self.calls.replay_root = Some(roots[0].1);
-        let previous_queue =
-            (!self.node_queue.is_empty()).then(|| std::mem::take(&mut self.node_queue));
+        let previous_queue = (!self.node_queue.is_empty()).then(|| self.node_queue.take_vec());
         self.node_queue.push(host);
         ReplayReplaceContext {
             parent_id: host,

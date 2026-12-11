@@ -136,11 +136,17 @@ impl DenseNodeSet {
         idx != 0 && self.items[(idx - 1) as usize] == *id
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_indices(&mut self, slot: usize) {
+        self.indices.resize(slot + 1, 0);
+    }
+
     #[inline]
     pub(crate) fn insert(&mut self, id: NodeId) -> bool {
         let slot = Self::slot(id);
         if slot >= self.indices.len() {
-            self.indices.resize(slot + 1, 0);
+            self.grow_indices(slot);
         } else {
             let idx = self.indices[slot];
             if idx != 0 {

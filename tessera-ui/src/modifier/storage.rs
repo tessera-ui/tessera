@@ -287,7 +287,10 @@ impl Chain {
         other: &Self,
         mut eq: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
     ) -> bool {
-        if self.len != other.len {
+        if self.is_same(other) {
+            return true;
+        }
+        if self.len != other.len || self.kinds != other.kinds {
             return false;
         }
         if self.len == 0 {
@@ -355,12 +358,12 @@ impl Chain {
         mut self,
         node: N,
         erase: fn(&N) -> &T,
-        action: fn(NodeRef<T>) -> ModifierAction,
+        action: impl FnOnce(NodeRef<T>) -> ModifierAction,
+        action_kind: ActionKinds,
     ) -> Self {
         let fragment = self.writable();
         let erased = fragment.allocate(node, erase);
         let action = action(erased);
-        let action_kind = action.kind();
         fragment.entries.push(Entry::Action(action));
         fragment.action_len += 1;
         self.len += 1;
@@ -606,7 +609,7 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         let mut chain = Modifier::new().push_draw(large(&drops));
         let first = match chain.element.actions().next().unwrap() {
-            ModifierAction::Draw(node) => node.as_ptr(),
+            ModifierAction::Draw(node) => node.node.as_ptr(),
             _ => unreachable!(),
         };
         assert_eq!((first as *const () as usize) % 64, 0);
@@ -616,8 +619,8 @@ mod tests {
         assert_eq!(chain.element.len(), 65);
         match chain.element.actions().next().unwrap() {
             ModifierAction::Draw(node) => {
-                assert!(std::ptr::addr_eq(first, node.as_ptr()));
-                assert_eq!(node.node().diagnostic_name(), "large user node");
+                assert!(std::ptr::addr_eq(first, node.node.as_ptr()));
+                assert_eq!(node.node.node().diagnostic_name(), "large user node");
             }
             _ => unreachable!(),
         }

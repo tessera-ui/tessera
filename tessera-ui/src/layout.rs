@@ -43,6 +43,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static PLACEMENTS_POOL: std::cell::RefCell<Vec<Vec<(u64, PxPosition)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static MEASURED_VEC_POOL: std::cell::RefCell<Vec<Vec<(crate::NodeId, ChildMeasure)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn clear_measured_map_pool() {
@@ -52,6 +54,11 @@ pub(crate) fn clear_measured_map_pool() {
         pool.shrink_to_fit();
     });
     let _ = PLACEMENTS_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+    let _ = MEASURED_VEC_POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.clear();
         pool.shrink_to_fit();
@@ -114,18 +121,48 @@ fn recycle_measured_map(mut map: FxHashMap<crate::NodeId, ChildMeasure>) {
     }
 }
 
+fn acquire_measured_vec(capacity_hint: usize) -> Vec<(crate::NodeId, ChildMeasure)> {
+    if let Some(mut vec) = MEASURED_VEC_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        if vec.capacity() < capacity_hint {
+            vec.reserve(capacity_hint - vec.len());
+        }
+        return vec;
+    }
+    Vec::with_capacity(capacity_hint.max(8))
+}
+
+fn recycle_measured_vec(mut vec: Vec<(crate::NodeId, ChildMeasure)>) {
+    if vec.capacity() > 0 && vec.capacity() <= 1024 {
+        vec.clear();
+        let _ = MEASURED_VEC_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_MEASURED_MAPS {
+                pool.push(vec);
+            }
+        });
+    }
+}
+
 #[derive(Clone, Default)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MeasuredChildren {
     #[default]
     Empty,
     Small(SmallVec<[(crate::NodeId, ChildMeasure); 4]>),
+    Ordered(Vec<(crate::NodeId, ChildMeasure)>),
     Map(FxHashMap<crate::NodeId, ChildMeasure>),
 }
 
 impl Drop for MeasuredChildren {
     fn drop(&mut self) {
-        if let Self::Map(map) = self {
-            recycle_measured_map(std::mem::take(map));
+        match self {
+            Self::Ordered(vec) => recycle_measured_vec(std::mem::take(vec)),
+            Self::Map(map) => recycle_measured_map(std::mem::take(map)),
+            Self::Empty | Self::Small(_) => {}
         }
     }
 }
@@ -135,7 +172,89 @@ impl MeasuredChildren {
         match self {
             Self::Empty => true,
             Self::Small(entries) => entries.is_empty(),
+            Self::Ordered(entries) => entries.is_empty(),
             Self::Map(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_next_sequential(
+        &self,
+        children_ids: &[crate::NodeId],
+        id: crate::NodeId,
+    ) -> bool {
+        let idx = match self {
+            Self::Empty => 0,
+            Self::Small(entries) => entries.len(),
+            Self::Ordered(entries) => entries.len(),
+            Self::Map(_) => return false,
+        };
+        children_ids.get(idx) == Some(&id)
+    }
+
+    #[inline]
+    pub(crate) fn push_sequential(
+        &mut self,
+        id: crate::NodeId,
+        value: ChildMeasure,
+        capacity_hint: usize,
+    ) {
+        match self {
+            Self::Empty => {
+                if capacity_hint > 4 {
+                    let mut vec = acquire_measured_vec(capacity_hint);
+                    vec.push((id, value));
+                    *self = Self::Ordered(vec);
+                } else {
+                    let mut entries = SmallVec::new();
+                    entries.push((id, value));
+                    *self = Self::Small(entries);
+                }
+            }
+            Self::Small(entries) => {
+                if entries.len() < 4 {
+                    entries.push((id, value));
+                } else {
+                    let mut vec = acquire_measured_vec(capacity_hint.max(entries.len() + 1));
+                    vec.extend(entries.drain(..));
+                    vec.push((id, value));
+                    *self = Self::Ordered(vec);
+                }
+            }
+            Self::Ordered(entries) => {
+                entries.push((id, value));
+            }
+            Self::Map(map) => {
+                map.insert(id, value);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_at_index(&self, index: usize, id: &crate::NodeId) -> Option<&ChildMeasure> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => {
+                if let Some((k, v)) = entries.get(index)
+                    && *k == *id
+                {
+                    return Some(v);
+                }
+                entries
+                    .iter()
+                    .find_map(|(key, value)| (*key == *id).then_some(value))
+            }
+            Self::Ordered(entries) => {
+                if let Some((k, v)) = entries.get(index)
+                    && *k == *id
+                {
+                    return Some(v);
+                }
+                entries
+                    .iter()
+                    .find_map(|(key, value)| (*key == *id).then_some(value))
+            }
+            Self::Map(map) => map.get(id),
         }
     }
 
@@ -143,6 +262,9 @@ impl MeasuredChildren {
         match self {
             Self::Empty => None,
             Self::Small(entries) => entries
+                .iter()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Ordered(entries) => entries
                 .iter()
                 .find_map(|(key, value)| (*key == *id).then_some(value)),
             Self::Map(map) => map.get(id),
@@ -153,6 +275,9 @@ impl MeasuredChildren {
         match self {
             Self::Empty => None,
             Self::Small(entries) => entries
+                .iter_mut()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Ordered(entries) => entries
                 .iter_mut()
                 .find_map(|(key, value)| (*key == *id).then_some(value)),
             Self::Map(map) => map.get_mut(id),
@@ -191,6 +316,16 @@ impl MeasuredChildren {
                     *self = Self::Map(map);
                 }
             }
+            Self::Ordered(entries) => {
+                let mut map = acquire_measured_map(capacity_hint.max(entries.len() + 1));
+                let mut taken = std::mem::take(entries);
+                for (k, v) in taken.drain(..) {
+                    map.insert(k, v);
+                }
+                recycle_measured_vec(taken);
+                map.insert(id, value);
+                *self = Self::Map(map);
+            }
             Self::Map(map) => {
                 map.insert(id, value);
             }
@@ -204,6 +339,13 @@ impl MeasuredChildren {
                 for (id, value) in entries.drain(..) {
                     self.insert(id, value);
                 }
+            }
+            Self::Ordered(entries) => {
+                let mut taken = std::mem::take(entries);
+                for (id, value) in taken.drain(..) {
+                    self.insert(id, value);
+                }
+                recycle_measured_vec(taken);
             }
             Self::Map(map) => {
                 let mut taken = std::mem::take(map);
@@ -514,7 +656,10 @@ impl<'a> MeasureScope<'a> {
                 height: size.height,
             });
         }
-        if let Some(prev) = self.measured_children.get(&node_id)
+        if !self
+            .measured_children
+            .is_next_sequential(self.children_ids, node_id)
+            && let Some(prev) = self.measured_children.get(&node_id)
             && prev.constraint == *constraint
             && prev.consumed_insets == consumed_insets
         {
@@ -564,7 +709,21 @@ impl<'a> MeasureScope<'a> {
         let consumed_insets = self
             .layout_ctx
             .map_or_else(Default::default, |context| context.consumed_insets.get());
-        if let Some(entry) = self.measured_children.get_mut(&node_id) {
+        if self
+            .measured_children
+            .is_next_sequential(self.children_ids, node_id)
+        {
+            self.measured_children.push_sequential(
+                node_id,
+                ChildMeasure {
+                    consumed_insets,
+                    constraint,
+                    size,
+                    consistent: true,
+                },
+                self.children_ids.len(),
+            );
+        } else if let Some(entry) = self.measured_children.get_mut(&node_id) {
             let consistent = entry.consistent
                 && entry.constraint == constraint
                 && entry.size == size
@@ -932,8 +1091,7 @@ impl<'a> RenderInput<'a> {
         self.metadatas
             .get(&self.current_node_id)
             .expect("record metadata")
-            .draw_layout
-            .layers
+            .draw_layout_layers
             .as_slice()
     }
 

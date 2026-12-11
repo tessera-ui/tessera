@@ -423,9 +423,24 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                             .component_tree
                             .group_replay_roots(&dirty_roots, &mut replay_batches)
                     });
+                    struct BatchContextGuard<'a> {
+                        session: &'a crate::RuntimeSession,
+                        saved: Option<crate::context::ContextMap>,
+                    }
+                    impl Drop for BatchContextGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(saved) = self.saved.take() {
+                                self.session.execution_context().borrow_mut().context_map = saved;
+                            }
+                        }
+                    }
+                    let mut batch_ctx_guard = BatchContextGuard {
+                        session: &replay_session,
+                        saved: None,
+                    };
+                    let replay_trace =
+                        tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                     for batch in &replay_batches {
-                        let replay_trace =
-                            tracing::enabled!(target: "tessera_ui::replay", tracing::Level::DEBUG);
                         let detach_timer = replay_trace.then(Instant::now);
                         let (first_snapshot, replace_context) =
                             globals.with_runtime_mut(|runtime| {
@@ -440,7 +455,7 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                 let context = if batch.len() == 1 {
                                     tree.begin_replace_call(call)
                                 } else {
-                                    tree.begin_replace_batch(&batch)
+                                    tree.begin_replace_batch(batch)
                                 };
                                 (snapshot, context)
                             });
@@ -470,24 +485,40 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                                     }),
                                 );
                             }
+                            let normalized_ctx = {
+                                let ptr = replay_snapshot.context.ptr_addr();
+                                let needs_update = !matches!(
+                                    &last_normalized_context,
+                                    Some((cached_ptr, _)) if *cached_ptr == ptr
+                                );
+                                if needs_update {
+                                    let normalized =
+                                        normalize_context_snapshot(&replay_snapshot.context);
+                                    last_normalized_context = Some((ptr, normalized));
+                                }
+                                &last_normalized_context
+                                    .as_ref()
+                                    .expect("normalized context was just populated")
+                                    .1
+                            };
+                            {
+                                let mut exec_ctx = replay_session.execution_context().borrow_mut();
+                                if !exec_ctx.context_map.ptr_eq(normalized_ctx) {
+                                    let prev = std::mem::replace(
+                                        &mut exec_ctx.context_map,
+                                        normalized_ctx.clone(),
+                                    );
+                                    if batch_ctx_guard.saved.is_none() {
+                                        batch_ctx_guard.saved = Some(prev);
+                                    }
+                                }
+                            }
                             with_replay_scope_in_session(
                                 &replay_session,
                                 replay_snapshot.instance_logic_id,
                                 replay_snapshot.group_path,
                                 replay_snapshot.instance_key_override,
-                                {
-                                    let ptr = replay_snapshot.context.ptr_addr();
-                                    let needs_update = !matches!(
-                                        &last_normalized_context,
-                                        Some((cached_ptr, _)) if *cached_ptr == ptr
-                                    );
-                                    if needs_update {
-                                        let normalized =
-                                            normalize_context_snapshot(&replay_snapshot.context);
-                                        last_normalized_context = Some((ptr, normalized));
-                                    }
-                                    &last_normalized_context.as_ref().unwrap().1
-                                },
+                                normalized_ctx,
                                 || replay_snapshot.replay.run(),
                             );
                         }
@@ -515,10 +546,14 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
                         executed_instance_keys.extend(replace_result.executed_keys());
                         recomposed_instance_logic_ids.extend(replace_result.recomposed_logic_ids());
 
-                        stale_instance_keys
-                            .extend(replace_result.removed_instance_keys.iter().copied());
-                        stale_instance_logic_ids
-                            .extend(replace_result.removed_instance_logic_ids.iter().copied());
+                        if !replace_result.removed_instance_keys.is_empty() {
+                            stale_instance_keys
+                                .extend(replace_result.removed_instance_keys.iter().copied());
+                        }
+                        if !replace_result.removed_instance_logic_ids.is_empty() {
+                            stale_instance_logic_ids
+                                .extend(replace_result.removed_instance_logic_ids.iter().copied());
+                        }
                     }
                 }
             });
@@ -585,17 +620,23 @@ pub(crate) fn build_component_tree<F: Fn() -> Output, Output>(entry_point: &F) -
         });
         release_retired_replay_snapshots();
         finalize_frame_layout_dirty_tracking();
-        remove_focus_read_dependencies(&stale_instance_keys);
-        remove_render_slot_read_dependencies(&stale_instance_keys);
-        remove_state_read_dependencies(&stale_instance_keys);
-        remove_layout_state_read_dependencies(&stale_instance_keys);
-        crate::runtime::remove_build_invalidations(&stale_instance_keys);
-        deferred_backwards_instance_keys
-            .retain(|instance_key| !stale_instance_keys.contains(instance_key));
-        crate::runtime::defer_build_invalidations(&deferred_backwards_instance_keys);
-        remove_context_read_dependencies(&stale_instance_keys);
-        drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
-        drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+        if !stale_instance_keys.is_empty() {
+            remove_focus_read_dependencies(&stale_instance_keys);
+            remove_render_slot_read_dependencies(&stale_instance_keys);
+            remove_state_read_dependencies(&stale_instance_keys);
+            remove_layout_state_read_dependencies(&stale_instance_keys);
+            crate::runtime::remove_build_invalidations(&stale_instance_keys);
+            deferred_backwards_instance_keys
+                .retain(|instance_key| !stale_instance_keys.contains(instance_key));
+            remove_context_read_dependencies(&stale_instance_keys);
+        }
+        if !deferred_backwards_instance_keys.is_empty() {
+            crate::runtime::defer_build_invalidations(&deferred_backwards_instance_keys);
+        }
+        if !stale_instance_logic_ids.is_empty() {
+            drop_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+            drop_context_slots_for_instance_logic_ids(&stale_instance_logic_ids);
+        }
         crate::runtime::recycle_recomposed_slots_for_instance_logic_ids(
             &recomposed_instance_logic_ids,
         );
