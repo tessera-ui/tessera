@@ -55,17 +55,17 @@ struct ConsumerAncestry {
     coordinate_space: Option<u64>,
 }
 
+fn recycle_node_map<T>(entries: &mut HashMap<NodeId, T>) {
+    if entries.capacity() > 2048 {
+        *entries = HashMap::default();
+    } else {
+        entries.clear();
+    }
+}
+
 impl ReplayAncestry {
     pub(super) fn clear_detached(&mut self) {
-        fn recycle<T>(entries: &mut HashMap<NodeId, T>) {
-            if entries.capacity() > 2048 {
-                *entries = HashMap::default();
-            } else {
-                entries.clear();
-            }
-        }
-        recycle(&mut self.detached_roots);
-        recycle(&mut self.replaced);
+        recycle_node_map(&mut self.detached_roots);
         self.last_captured = None;
         self.pending_children.clear();
         if self.pending_children.capacity() > 256 {
@@ -94,8 +94,10 @@ impl ComponentTree {
             // Retained descendants need the ancestor's old inherited metadata
             // even when the ancestor keeps its arena ID.
             self.mark_replay_round_mutated();
-            let previous = self.ancestor(id, true);
-            self.replay_ancestry.replaced.insert(id, previous);
+            if !self.replay_ancestry.replaced.contains_key(&id) {
+                let previous = self.ancestor(id, true);
+                self.replay_ancestry.replaced.insert(id, previous);
+            }
             self.queue_replay_children(id, first, None);
         }
     }
@@ -415,11 +417,8 @@ impl ComponentTree {
             if self.replay_ancestry.reused.capacity() > 2048 {
                 self.replay_ancestry.reused.shrink_to(2048);
             }
-            if self.replay_ancestry.prev_ancestors.capacity() > 2048 {
-                self.replay_ancestry.prev_ancestors = HashMap::default();
-            } else {
-                self.replay_ancestry.prev_ancestors.clear();
-            }
+            recycle_node_map(&mut self.replay_ancestry.prev_ancestors);
+            recycle_node_map(&mut self.replay_ancestry.replaced);
             return;
         }
         let mut reused = std::mem::take(&mut self.replay_ancestry.reused);
@@ -500,11 +499,8 @@ impl ComponentTree {
         }
         self.replay_ancestry.same_parent_diff = same_parent_diff;
         self.replay_ancestry.reused = reused;
-        if self.replay_ancestry.prev_ancestors.capacity() > 2048 {
-            self.replay_ancestry.prev_ancestors = HashMap::default();
-        } else {
-            self.replay_ancestry.prev_ancestors.clear();
-        }
+        recycle_node_map(&mut self.replay_ancestry.prev_ancestors);
+        recycle_node_map(&mut self.replay_ancestry.replaced);
         self.replay_ancestry.links_mutated = false;
     }
 }
