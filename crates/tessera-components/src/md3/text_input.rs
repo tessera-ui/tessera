@@ -279,7 +279,13 @@ impl TextInputBuilder {
     where
         F: Fn(&str) -> DisplayTransformText + 'static,
     {
-        self.display_transform(CallbackWith::new(move |value: String| transform(&value)))
+        self.props
+            .configure_deferred("display_transform", move |props| {
+                props.__tessera_cold_mut().display_transform =
+                    Some(CallbackWith::new(move |value: String| transform(&value)));
+                props.__tessera_set_mask |= 1u64 << 29;
+            });
+        Self { props: self.props }
     }
 }
 
