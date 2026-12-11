@@ -376,8 +376,75 @@ impl ComponentTree {
             .sum()
     }
 
+    #[cfg(test)]
     pub(crate) fn call_id(&self, key: u64) -> Option<CallId> {
         self.calls.id(key)
+    }
+
+    pub(crate) fn plan_dirty_roots(
+        &mut self,
+        dirty_instance_keys: &rustc_hash::FxHashSet<u64>,
+        roots: &mut Vec<(u64, CallId)>,
+    ) -> bool {
+        roots.clear();
+        if roots.capacity() < dirty_instance_keys.len() {
+            roots.reserve(dirty_instance_keys.len() - roots.len());
+        }
+        let calls = &mut self.calls;
+        let mut dirty_mark = calls.mark.wrapping_add(1);
+        if dirty_mark == 0 {
+            dirty_mark = 1;
+        }
+        let mut clean_mark = dirty_mark.wrapping_add(1);
+        if clean_mark == 0 {
+            clean_mark = 1;
+            dirty_mark = 2;
+        }
+        calls.mark = clean_mark;
+
+        let mut all_live = true;
+        for &key in dirty_instance_keys.iter() {
+            let Some(id) = calls.id(key) else {
+                all_live = false;
+                continue;
+            };
+            calls.records[id].mark = dirty_mark;
+            roots.push((key, id));
+        }
+
+        if roots.len() > 1 {
+            let root_call = calls.root;
+            let mut path = SmallVec::<[CallId; 16]>::new();
+            roots.retain(|&(_, id)| {
+                path.clear();
+                let mut cur = calls.records[id].parent;
+                let mut has_dirty_ancestor = false;
+                while let Some(anc) = cur {
+                    if Some(anc) == root_call {
+                        break;
+                    }
+                    let rec = &calls.records[anc];
+                    if rec.mark == dirty_mark {
+                        has_dirty_ancestor = true;
+                        break;
+                    }
+                    if rec.mark == clean_mark {
+                        break;
+                    }
+                    path.push(anc);
+                    cur = rec.parent;
+                }
+                if !has_dirty_ancestor {
+                    for &anc in &path {
+                        calls.records[anc].mark = clean_mark;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        all_live
     }
 
     pub(crate) fn group_replay_roots(

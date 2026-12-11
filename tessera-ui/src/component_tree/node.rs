@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     num::NonZeroUsize,
     ops::{Add, AddAssign, Deref},
     sync::Arc,
@@ -34,7 +33,7 @@ use crate::{
 use super::{
     DrawLayoutBounds, LayoutContext, LayoutSnapshotEntry, NodeDrawLayout,
     constraint::{Constraint, ParentConstraint},
-    node_map::DenseNodeMap,
+    node_map::{DenseNodeMap, DenseNodeSet},
 };
 
 #[cfg(feature = "profiling")]
@@ -505,16 +504,17 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(super) measure_pass_epoch: u64,
     pub(super) geometry_visits: u64,
-    pub(super) geometry_dirty: rustc_hash::FxHashSet<NodeId>,
+    pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
+    pub(super) geometry_dirty: DenseNodeSet,
     pub(super) geometry_dirty_children: rustc_hash::FxHashMap<NodeId, SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
-    pub(super) geometry_routed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) geometry_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) geometry_routed: DenseNodeSet,
+    pub(super) geometry_changed: DenseNodeSet,
     pub(super) size_changed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) paint_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) paint_changed: DenseNodeSet,
     pub(super) placement_order_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
-    pub(super) paint_dirty_nodes: rustc_hash::FxHashSet<NodeId>,
+    pub(super) paint_dirty_nodes: DenseNodeSet,
     pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
 }
 
@@ -529,6 +529,7 @@ impl ComponentNodeMetaDatas {
         self.profiling_dirty.clear();
         self.geometry_dirty.clear();
         self.geometry_changed.clear();
+        self.pure_rigid_translation_root = None;
         self.size_changed.clear();
         self.paint_dirty_nodes.clear();
         self.paint_changed.clear();
@@ -980,7 +981,7 @@ fn apply_layout_placements(
         }
         return;
     }
-    let positions: HashMap<_, _> = placements
+    let positions: rustc_hash::FxHashMap<_, _> = placements
         .iter()
         .enumerate()
         .map(|(order, (key, position))| (*key, (*position, order as u64)))
@@ -1015,7 +1016,7 @@ pub(super) enum CachedLayoutChildren {
 #[derive(Clone)]
 pub(super) struct CachedLayoutChildList {
     entries: Vec<(u64, ChildMeasure)>,
-    indices: HashMap<u64, usize>,
+    indices: rustc_hash::FxHashMap<u64, usize>,
 }
 
 impl CachedLayoutChildren {
@@ -1029,7 +1030,7 @@ impl CachedLayoutChildren {
             return Self::Inline(inline);
         }
         let indices = if entries.len() <= 4 {
-            HashMap::default()
+            rustc_hash::FxHashMap::default()
         } else {
             entries
                 .iter()

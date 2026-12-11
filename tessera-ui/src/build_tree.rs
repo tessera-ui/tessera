@@ -208,26 +208,9 @@ fn plan_dirty_replay(
     dirty_instance_keys: &Arc<HashSet<u64>>,
     roots: &mut Vec<(u64, CallId)>,
 ) -> Arc<HashSet<u64>> {
-    roots.clear();
-    TesseraRuntime::with(|runtime| {
-        let component_tree = &runtime.component_tree;
-        let mut all_live = true;
-        if roots.capacity() < dirty_instance_keys.len() {
-            roots.reserve(dirty_instance_keys.len() - roots.len());
-        }
-        for &key in dirty_instance_keys.iter() {
-            let Some(id) = component_tree.call_id(key) else {
-                all_live = false;
-                continue;
-            };
-            if dirty_instance_keys.len() == 1
-                || !component_tree
-                    .call_ancestors_of(Some(id))
-                    .any(|parent| dirty_instance_keys.contains(&parent))
-            {
-                roots.push((key, id));
-            }
-        }
+    TesseraRuntime::with_mut(|runtime| {
+        let component_tree = &mut runtime.component_tree;
+        let all_live = component_tree.plan_dirty_roots(dirty_instance_keys, roots);
         if all_live {
             Arc::clone(dirty_instance_keys)
         } else {

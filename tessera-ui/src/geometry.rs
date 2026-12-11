@@ -40,11 +40,12 @@ impl FloatRect {
     }
 
     /// Returns the smallest integer rectangle containing this rectangle.
+    #[inline]
     pub fn outward(self) -> PxRect {
-        let x = self.x.floor() as i32;
-        let y = self.y.floor() as i32;
-        let right = (self.x + self.width).ceil() as i32;
-        let bottom = (self.y + self.height).ceil() as i32;
+        let x = floor_to_i32(self.x);
+        let y = floor_to_i32(self.y);
+        let right = ceil_to_i32(self.x + self.width);
+        let bottom = ceil_to_i32(self.y + self.height);
         PxRect {
             x: Px(x),
             y: Px(y),
@@ -147,13 +148,23 @@ impl LocalToWindow {
     }
 
     /// Maps a local point into window coordinates.
+    #[inline]
     pub fn map_point(self, point: PxPosition) -> PxPosition {
-        self.translation + self.map_vector(point)
+        if self.scale == 1.0 {
+            self.translation + point
+        } else {
+            self.translation + self.map_vector(point)
+        }
     }
 
     /// Maps a local displacement into window coordinates.
+    #[inline]
     pub fn map_vector(self, vector: PxPosition) -> PxPosition {
-        PxPosition::from_f32_xy(vector.x * self.scale, vector.y * self.scale)
+        if self.scale == 1.0 {
+            vector
+        } else {
+            PxPosition::from_f32_xy(vector.x * self.scale, vector.y * self.scale)
+        }
     }
 
     /// Maps a window point into local coordinates.
@@ -188,13 +199,23 @@ impl LocalToWindow {
     }
 
     /// Maps a local rectangle into window coordinates.
+    #[inline]
     pub fn map_rect(self, rect: FloatRect) -> FloatRect {
-        let origin = self.map_point(PxPosition::from_f32_xy(rect.x, rect.y));
-        FloatRect {
-            x: origin.x,
-            y: origin.y,
-            width: rect.width * self.scale,
-            height: rect.height * self.scale,
+        if self.scale == 1.0 {
+            FloatRect {
+                x: self.translation.x + rect.x,
+                y: self.translation.y + rect.y,
+                width: rect.width,
+                height: rect.height,
+            }
+        } else {
+            let origin = self.map_point(PxPosition::from_f32_xy(rect.x, rect.y));
+            FloatRect {
+                x: origin.x,
+                y: origin.y,
+                width: rect.width * self.scale,
+                height: rect.height * self.scale,
+            }
         }
     }
 
@@ -364,3 +385,23 @@ mod tests {
 #[cfg(all(test, feature = "testing"))]
 #[path = "geometry_tests.rs"]
 mod layout_tests;
+
+#[inline]
+pub(crate) fn floor_to_i32(v: f32) -> i32 {
+    if v.abs() < 2_147_483_520.0 {
+        let t = v as i32;
+        if (t as f32) > v { t - 1 } else { t }
+    } else {
+        v.floor() as i32
+    }
+}
+
+#[inline]
+pub(crate) fn ceil_to_i32(v: f32) -> i32 {
+    if v.abs() < 2_147_483_520.0 {
+        let t = v as i32;
+        if (t as f32) < v { t + 1 } else { t }
+    } else {
+        v.ceil() as i32
+    }
+}

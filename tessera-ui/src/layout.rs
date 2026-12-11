@@ -6,10 +6,10 @@
 
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
     hash::{Hash, Hasher},
 };
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
@@ -39,7 +39,7 @@ const MAX_POOLED_PLACEMENTS_VECS: usize = 8;
 const MAX_POOLED_PLACEMENTS_CAP: usize = 512;
 
 thread_local! {
-    static MEASURED_MAP_POOL: std::cell::RefCell<Vec<HashMap<crate::NodeId, ChildMeasure>>> =
+    static MEASURED_MAP_POOL: std::cell::RefCell<Vec<FxHashMap<crate::NodeId, ChildMeasure>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static PLACEMENTS_POOL: std::cell::RefCell<Vec<Vec<(u64, PxPosition)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -88,7 +88,7 @@ pub(crate) fn recycle_placements(mut vec: Vec<(u64, PxPosition)>) {
     }
 }
 
-fn acquire_measured_map(capacity_hint: usize) -> HashMap<crate::NodeId, ChildMeasure> {
+fn acquire_measured_map(capacity_hint: usize) -> FxHashMap<crate::NodeId, ChildMeasure> {
     if let Some(mut map) = MEASURED_MAP_POOL
         .try_with(|pool| pool.borrow_mut().pop())
         .ok()
@@ -99,10 +99,10 @@ fn acquire_measured_map(capacity_hint: usize) -> HashMap<crate::NodeId, ChildMea
         }
         return map;
     }
-    HashMap::with_capacity_and_hasher(capacity_hint.max(8), Default::default())
+    FxHashMap::with_capacity_and_hasher(capacity_hint.max(8), Default::default())
 }
 
-fn recycle_measured_map(mut map: HashMap<crate::NodeId, ChildMeasure>) {
+fn recycle_measured_map(mut map: FxHashMap<crate::NodeId, ChildMeasure>) {
     if map.capacity() <= 1024 {
         map.clear();
         let _ = MEASURED_MAP_POOL.try_with(|pool| {
@@ -119,7 +119,7 @@ pub(crate) enum MeasuredChildren {
     #[default]
     Empty,
     Small(SmallVec<[(crate::NodeId, ChildMeasure); 4]>),
-    Map(HashMap<crate::NodeId, ChildMeasure>),
+    Map(FxHashMap<crate::NodeId, ChildMeasure>),
 }
 
 impl Drop for MeasuredChildren {
@@ -239,7 +239,7 @@ pub struct LayoutInput<'a> {
     children_ids: &'a [crate::NodeId],
     layout_ctx: Option<&'a LayoutContext<'a>>,
     measured_children: MeasuredChildren,
-    probes: HashMap<crate::NodeId, ChildProbe>,
+    probes: rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: bool,
 }
 
@@ -405,7 +405,7 @@ pub struct MeasureScope<'a> {
     metadatas: &'a mut ComponentNodeMetaDatas,
     layout_ctx: Option<&'a LayoutContext<'a>>,
     measured_children: &'a mut MeasuredChildren,
-    probes: &'a mut HashMap<crate::NodeId, ChildProbe>,
+    probes: &'a mut rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: &'a mut bool,
     parent_constraint: ParentConstraint<'a>,
     children_ids: &'a [crate::NodeId],
@@ -682,7 +682,7 @@ impl<'a> LayoutInput<'a> {
             children_ids,
             layout_ctx,
             measured_children: MeasuredChildren::Empty,
-            probes: HashMap::new(),
+            probes: rustc_hash::FxHashMap::default(),
             intrinsic_dependencies: false,
         }
     }

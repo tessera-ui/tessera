@@ -1465,7 +1465,7 @@ impl FocusOwner {
         &mut self,
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
-        geometry_changed: &HashSet<NodeId>,
+        geometry_changed: &crate::component_tree::node_map::DenseNodeSet,
         structure_changed: &HashSet<NodeId>,
     ) {
         if (geometry_changed.is_empty() && structure_changed.is_empty())
@@ -1484,7 +1484,11 @@ impl FocusOwner {
                 }
             }
         } else {
-            for &node_id in geometry_changed.union(structure_changed) {
+            for &node_id in geometry_changed.iter().chain(
+                structure_changed
+                    .iter()
+                    .filter(|id| !geometry_changed.contains(id)),
+            ) {
                 if let Some(&handle) = self.handles_by_component.get(&node_id) {
                     handle_nodes.push((node_id, handle));
                 }
