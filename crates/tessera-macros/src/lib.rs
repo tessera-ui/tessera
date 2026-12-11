@@ -244,7 +244,6 @@ fn is_cold_prop_field(index: usize, total: usize, field: &PropFieldSpec) -> bool
         && index + 1 < total
         && !field.is_model()
         && !field.attrs.borrow
-        && !field.attrs.skip_setter
         && option_inner_type(&field.ty).is_some()
 }
 
@@ -739,7 +738,7 @@ fn generate_builder_methods(
 ) -> syn::Result<Vec<proc_macro2::TokenStream>> {
     let mut methods = Vec::new();
     for (field_index, field) in fields.iter().enumerate() {
-        if field.attrs.skip_setter || is_required_component_field(field) {
+        if is_required_component_field(field) {
             continue;
         }
         let bit = 1u64 << (field_index as u32);
@@ -761,6 +760,65 @@ fn generate_builder_methods(
             quote!(props.#ident)
         };
         let ty = stored_value_ty(&field.ty);
+        let optional_body = if is_cold {
+            quote! {
+                #set_optional_bit
+                if value.is_some() {
+                    ::core::mem::replace(&mut props.__tessera_cold_mut().#ident, value)
+                } else if let Some(cold) = props.__tessera_cold.as_deref_mut() {
+                    cold.#ident.take()
+                } else {
+                    ::core::option::Option::None
+                }
+            }
+        } else {
+            quote! {
+                #set_optional_bit
+                ::core::mem::replace(&mut props.#ident, value)
+            }
+        };
+        if field.attrs.skip_setter {
+            let set_ident = format_ident!("set_{}", ident);
+            let set_deferred_ident = format_ident!("set_{}_deferred", ident);
+            let append_ident = format_ident!("append_{}", ident);
+            methods.push(quote! {
+                #[allow(dead_code)]
+                #[track_caller]
+                fn #set_ident(&self, value: Option<#ty>) -> Self {
+                    self.props.configure_value(stringify!(#ident), move |props| {
+                        #optional_body
+                    });
+                    Self { props: self.props }
+                }
+
+                #[allow(dead_code)]
+                #[track_caller]
+                fn #set_deferred_ident<F>(&self, value: F) -> Self
+                where
+                    F: FnOnce() -> Option<#ty> + 'static,
+                {
+                    self.props.configure_deferred(stringify!(#ident), move |props| {
+                        let value = value();
+                        let _ = { #optional_body };
+                    });
+                    Self { props: self.props }
+                }
+
+                #[allow(dead_code)]
+                #[track_caller]
+                fn #append_ident<F>(&self, update: F) -> Self
+                where
+                    F: FnOnce(&mut Option<#ty>) + 'static,
+                {
+                    self.props.append(stringify!(#ident), move |props| {
+                        update(&mut #field_slot);
+                        #set_bit
+                    });
+                    Self { props: self.props }
+                }
+            });
+            continue;
+        }
         let method_doc = format!("Configure `{ident}` before this component executes.");
         if let Some(helper) = &field.helper {
             let shared = format_ident!("{}_shared", ident);
@@ -879,23 +937,6 @@ fn generate_builder_methods(
             });
         }
         let optional = format_ident!("{}_optional", ident);
-        let optional_body = if is_cold {
-            quote! {
-                #set_optional_bit
-                if value.is_some() {
-                    ::core::mem::replace(&mut props.__tessera_cold_mut().#ident, value)
-                } else if let Some(cold) = props.__tessera_cold.as_deref_mut() {
-                    cold.#ident.take()
-                } else {
-                    ::core::option::Option::None
-                }
-            }
-        } else {
-            quote! {
-                #set_optional_bit
-                ::core::mem::replace(&mut props.#ident, value)
-            }
-        };
         methods.push(quote! {
             #[doc = #method_doc]
             #[track_caller]
@@ -1179,8 +1220,7 @@ pub fn tessera(attr: TokenStream, item: TokenStream) -> TokenStream {
             .take_while(|field| field.helper.is_none() && !field.attrs.into)
             .count();
         let (initial_fields, pending_fields) = required_fields.split_at(initial_count);
-        let use_set_mask =
-            fields.len() >= 8 && fields.len() <= 64 && fields.iter().all(|f| !f.attrs.skip_setter);
+        let use_set_mask = fields.len() >= 8 && fields.len() <= 64;
         let field_bit_for = |target: &PropFieldSpec| -> Option<u64> {
             use_set_mask.then(|| {
                 let idx = fields

@@ -224,17 +224,15 @@ macro_rules! impl_lazy_builder {
                 F: Fn() -> Output + 'static,
             {
                 let key = hash_key(key);
-                self.props.append("content", move |props| {
-                    props
-                        .content
+                self.append_content(move |content| {
+                    content
                         .get_or_insert_with($content::default)
                         .push(LazySlot::items(
                             1,
                             RenderSlotWith::new(move |_| builder()),
                             Some(CallbackWith::new(move |_| key)),
                         ));
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append a batch of indexed lazy items.
@@ -242,13 +240,11 @@ macro_rules! impl_lazy_builder {
             where
                 F: Fn(usize) -> Output + 'static,
             {
-                self.props.append("content", move |props| {
-                    props
-                        .content
+                self.append_content(move |content| {
+                    content
                         .get_or_insert_with($content::default)
                         .push(LazySlot::items(count, RenderSlotWith::new(builder), None));
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append indexed lazy items with stable keys.
@@ -263,9 +259,8 @@ macro_rules! impl_lazy_builder {
                 KF: Fn(usize) -> K + 'static,
                 F: Fn(usize) -> Output + 'static,
             {
-                self.props.append("content", move |props| {
-                    props
-                        .content
+                self.append_content(move |content| {
+                    content
                         .get_or_insert_with($content::default)
                         .push(LazySlot::items(
                             count,
@@ -274,8 +269,7 @@ macro_rules! impl_lazy_builder {
                                 hash_key(key_provider(index))
                             })),
                         ));
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append lazy items from an iterator, exposing index and element.
@@ -286,10 +280,9 @@ macro_rules! impl_lazy_builder {
                 F: Fn(usize, &T) -> Output + 'static,
             {
                 let items: Vec<T> = iter.into_iter().collect();
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     if !items.is_empty() {
-                        props
-                            .content
+                        content
                             .get_or_insert_with($content::default)
                             .push(LazySlot::items(
                                 items.len(),
@@ -297,8 +290,7 @@ macro_rules! impl_lazy_builder {
                                 None,
                             ));
                     }
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append lazy items from an iterator with stable keys.
@@ -316,11 +308,10 @@ macro_rules! impl_lazy_builder {
                 F: Fn(usize, &T) -> Output + 'static,
             {
                 let items: Arc<Vec<T>> = Arc::new(iter.into_iter().collect());
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     if !items.is_empty() {
                         let keys = items.clone();
-                        props
-                            .content
+                        content
                             .get_or_insert_with($content::default)
                             .push(LazySlot::items(
                                 items.len(),
@@ -330,8 +321,7 @@ macro_rules! impl_lazy_builder {
                                 })),
                             ));
                     }
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append lazy items from an iterator when only the element is used.

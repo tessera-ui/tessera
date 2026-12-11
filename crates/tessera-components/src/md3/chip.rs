@@ -407,36 +407,14 @@ impl ChipBuilder {
         self.variant(ChipVariant::Input).label(label.into())
     }
 
-    /// Sets the leading icon content using any supported icon source.
-    pub fn leading_icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = Some(icon.into());
-        self.props
-            .configure("leading_icon", move |props| props.leading_icon = value);
-        Self { props: self.props }
-    }
-
     /// Clears the leading icon content.
     pub fn clear_leading_icon(&self) -> Self {
-        let value = None;
-        self.props
-            .configure("leading_icon", move |props| props.leading_icon = value);
-        Self { props: self.props }
-    }
-
-    /// Sets the trailing icon content using any supported icon source.
-    pub fn trailing_icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = Some(icon.into());
-        self.props
-            .configure("trailing_icon", move |props| props.trailing_icon = value);
-        Self { props: self.props }
+        self.leading_icon_optional(None)
     }
 
     /// Clears the trailing icon content.
     pub fn clear_trailing_icon(&self) -> Self {
-        let value = None;
-        self.props
-            .configure("trailing_icon", move |props| props.trailing_icon = value);
-        Self { props: self.props }
+        self.trailing_icon_optional(None)
     }
 }
 
@@ -503,8 +481,8 @@ pub fn chip(
     variant: Option<ChipVariant>,
     style: Option<ChipStyle>,
     #[prop(into)] label: Option<String>,
-    #[prop(skip_setter)] leading_icon: Option<Painter>,
-    #[prop(skip_setter)] trailing_icon: Option<Painter>,
+    #[prop(into)] leading_icon: Option<Painter>,
+    #[prop(into)] trailing_icon: Option<Painter>,
     #[prop(into)] avatar: Option<Painter>,
     selected: Option<bool>,
     enabled: Option<bool>,

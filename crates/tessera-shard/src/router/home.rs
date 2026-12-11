@@ -41,9 +41,6 @@ pub fn shard_home(
 impl ShardHomeBuilder {
     /// Sets the initial destination used when `controller` is omitted.
     pub fn root(&self, root: impl RouterDestination) -> Self {
-        let value: Option<Rc<dyn RouterDestination>> = Some(Rc::new(root));
-        self.props
-            .configure("root", move |props| props.root = value);
-        Self { props: self.props }
+        self.set_root(Some(Rc::new(root)))
     }
 }
