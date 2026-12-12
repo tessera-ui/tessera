@@ -3785,12 +3785,8 @@ pub fn text_edit_core(
     tessera_ui::layout::layout(policy)
         .draw(draw)
         .child(move || {
-            let (focused, blink_epoch) = controller.with(|c| {
-                (
-                    c.focus_handler().is_focused(),
-                    c.blink_epoch(),
-                )
-            });
+            let (focused, blink_epoch) =
+                controller.with(|c| (c.focus_handler().is_focused(), c.blink_epoch()));
             if focused {
                 tessera_ui::launch(blink_epoch, async move {
                     blink.set_if_changed((blink_epoch, true));
