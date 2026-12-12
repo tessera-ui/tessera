@@ -385,6 +385,27 @@ pub fn with_frame_time<R>(
     async move { frame(next.await) }
 }
 
+/// Suspends the current UI task for at least `duration` without requesting
+/// continuous redraws while waiting.
+///
+/// In live windowed sessions (non-wasm), this awaits the shared Tokio timer
+/// reactor so the UI stays idle until the deadline expires. In headless or
+/// virtual-clock sessions without a redraw waker, it waits against the frame
+/// clock so deterministic tests can advance time via frame steps.
+pub async fn sleep(duration: std::time::Duration) {
+    #[cfg(not(target_family = "wasm"))]
+    if crate::runtime::has_redraw_waker() {
+        tokio::time::sleep(duration).await;
+        return;
+    }
+    let start = with_frame_time(|now| now).await;
+    while with_frame_time(|now| now)
+        .await
+        .saturating_duration_since(start)
+        < duration
+    {}
+}
+
 struct NextFrame {
     since: Option<u64>,
 }
