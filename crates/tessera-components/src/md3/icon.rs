@@ -39,16 +39,6 @@ fn placeholder_raster_data() -> Arc<ImageData> {
     Arc::clone(&tessera_ui::runtime_resource::<PlaceholderRaster>().0)
 }
 
-impl IconBuilder {
-    /// Sets icon content using a shared painter value.
-    pub fn painter(&self, painter: impl Into<Painter>) -> Self {
-        let value = Some(painter.into());
-        self.props
-            .configure("content", move |props| props.content = value);
-        Self { props: self.props }
-    }
-}
-
 #[derive(Clone, PartialEq)]
 struct IconLayout {
     content: Painter,
@@ -158,7 +148,7 @@ impl tessera_ui::DrawModifierNode for IconLayout {
 /// ```
 #[tessera]
 pub fn icon(
-    #[prop(skip_setter)] content: Option<Painter>,
+    #[prop(into)] painter: Option<Painter>,
     size: Option<Dp>,
     width: Option<AxisConstraint>,
     height: Option<AxisConstraint>,
@@ -166,7 +156,7 @@ pub fn icon(
     tint_mode: Option<TintMode>,
     rotation: Option<f32>,
 ) {
-    let content = content
+    let content = painter
         .and_then(Painter::resolve)
         .unwrap_or_else(|| Painter::Raster((*placeholder_raster_data()).clone()));
     let default_size = use_context::<IconSize>()

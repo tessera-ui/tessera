@@ -274,18 +274,27 @@ impl Default for TextInputProps {
 }
 
 impl TextInputBuilder {
+    /// Configure `display_transform` before this component executes.
+    #[track_caller]
+    pub fn display_transform(&self, value: DisplayTransform) -> Self {
+        self.set_display_transform(Some(value))
+    }
+
+    /// Configure `display_transform` before this component executes.
+    #[track_caller]
+    pub fn display_transform_optional(&self, value: Option<DisplayTransform>) -> Self {
+        self.set_display_transform(value)
+    }
+
     /// Set a display-only transform with explicit offset mapping.
+    #[track_caller]
     pub fn display_transform_mapped<F>(&self, transform: F) -> Self
     where
         F: Fn(&str) -> DisplayTransformText + 'static,
     {
-        self.props
-            .configure_deferred("display_transform", move |props| {
-                props.__tessera_cold_mut().display_transform =
-                    Some(CallbackWith::new(move |value: String| transform(&value)));
-                props.__tessera_set_mask |= 1u64 << 29;
-            });
-        Self { props: self.props }
+        self.set_display_transform_deferred(move || {
+            Some(CallbackWith::new(move |value: String| transform(&value)))
+        })
     }
 }
 
@@ -381,7 +390,7 @@ pub fn text_input(
     single_line: Option<bool>,
     show_scrollbar: Option<bool>,
     input_transform: Option<CallbackWith<String, String>>,
-    display_transform: Option<DisplayTransform>,
+    #[prop(skip_setter)] display_transform: Option<DisplayTransform>,
     controller: Option<State<TextInputController>>,
 ) {
     let theme = use_context::<MaterialTheme>()

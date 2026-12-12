@@ -429,55 +429,29 @@ impl TabBuilder {
     where
         F: Fn() -> Output + 'static,
     {
-        self.props.configure_deferred("title_slot", move |props| {
-            props.title_slot = Some(RenderSlot::new(title))
-        });
-        let value = None;
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        let value = None;
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot_deferred(move || Some(RenderSlot::new(title)))
+            .set_label_text(None)
+            .set_label_icon(None)
     }
 
     /// Set a shared custom title slot for the tab and clear built-in label
     /// state.
     pub fn title_shared(&self, title: impl Into<RenderSlot> + 'static) -> Self {
-        self.props.configure_deferred("title_slot", move |props| {
-            props.title_slot = Some(title.into())
-        });
-        let value = None;
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        let value = None;
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot_deferred(move || Some(title.into()))
+            .set_label_text(None)
+            .set_label_icon(None)
     }
 
     /// Set the built-in Material text label for the tab and clear any custom
     /// title slot.
     pub fn label(&self, label: impl Into<String>) -> Self {
-        let value = None;
-        self.props
-            .configure("title_slot", move |props| props.title_slot = value);
-        let value = Some(label.into());
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        Self { props: self.props }
+        self.set_title_slot(None).set_label_text(Some(label.into()))
     }
 
     /// Set the built-in Material icon for the tab and clear any custom title
     /// slot.
     pub fn icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = None;
-        self.props
-            .configure("title_slot", move |props| props.title_slot = value);
-        let value = Some(icon.into());
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot(None).set_label_icon(Some(icon.into()))
     }
 
     /// Set the built-in Material label and icon for the tab.

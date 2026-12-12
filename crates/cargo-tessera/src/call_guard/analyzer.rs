@@ -394,6 +394,15 @@ impl<'db> CallAnalyzer<'db> {
 
         for param in param_list.params() {
             if self.param_skips_setter(&param) {
+                if let (Some(type_path), Some(name)) = (&type_path, param_name(&param)) {
+                    let methods = self
+                        .index
+                        .pending_property_helper_methods_by_type_path
+                        .entry(type_path.clone())
+                        .or_default();
+                    methods.insert(format!("set_{name}_deferred"));
+                    methods.insert(format!("append_{name}"));
+                }
                 continue;
             }
             let Some(name) = param_name(&param) else {
@@ -1364,7 +1373,7 @@ impl<'db> CallAnalyzer<'db> {
         call: &ast::MethodCallExpr,
         index: usize,
     ) -> bool {
-        index == 1
+        if index == 1
             && self.method_call_variants(call).any(|call| {
                 self.sema
                     .resolve_method_call(&call)
@@ -1378,6 +1387,28 @@ impl<'db> CallAnalyzer<'db> {
                         )
                     })
             })
+        {
+            return true;
+        }
+        if index != 0 {
+            return false;
+        }
+        let Some(name) = call.name_ref() else {
+            return false;
+        };
+        let name = name.text();
+        self.method_call_variants(call).any(|variant| {
+            let receiver = variant
+                .receiver()
+                .and_then(|receiver| self.receiver_type_key(&receiver));
+            let implementation = self.method_call_implementing_type_key(&variant);
+            receiver.into_iter().chain(implementation).any(|path| {
+                self.index
+                    .pending_property_helper_methods_by_type_path
+                    .get(&path)
+                    .is_some_and(|methods| methods.contains(name))
+            })
+        })
     }
 
     fn call_resolves_to(&self, call: &ast::CallExpr, matches: impl Fn(Function) -> bool) -> bool {

@@ -530,7 +530,7 @@ macro_rules! impl_lazy_list_builder {
                 K: Hash,
                 KF: Fn(usize) -> K + 'static,
             {
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     let slot = {
                         let builder = builder.into();
                         LazySlot::Items(LazyItemsSlot {
@@ -541,12 +541,10 @@ macro_rules! impl_lazy_list_builder {
                             })),
                         })
                     };
-                    props
-                        .content
+                    content
                         .get_or_insert_with(LazyListContent::default)
                         .push(slot);
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append a sticky header item.
@@ -554,19 +552,17 @@ macro_rules! impl_lazy_list_builder {
             where
                 F: Fn() -> Output + 'static,
             {
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     let slot = LazySlot::sticky(
                         RenderSlotWith::new(move |_| {
                             builder();
                         }),
                         None,
                     );
-                    props
-                        .content
+                    content
                         .get_or_insert_with(LazyListContent::default)
                         .push(slot);
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append a sticky header item with a stable key.
@@ -576,19 +572,17 @@ macro_rules! impl_lazy_list_builder {
                 F: Fn() -> Output + 'static,
             {
                 let key = hash_key(key);
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     let slot = LazySlot::sticky(
                         RenderSlotWith::new(move |_| {
                             builder();
                         }),
                         Some(key),
                     );
-                    props
-                        .content
+                    content
                         .get_or_insert_with(LazyListContent::default)
                         .push(slot);
-                });
-                Self { props: self.props }
+                })
             }
 
             /// Append a sticky header with a stable key and a shared render slot.
@@ -601,17 +595,15 @@ macro_rules! impl_lazy_list_builder {
                 K: Hash,
             {
                 let key_hash = Some(hash_key(key));
-                self.props.append("content", move |props| {
+                self.append_content(move |content| {
                     let slot = {
                         let builder = builder.into();
                         LazySlot::Sticky(LazyStickySlot { builder, key_hash })
                     };
-                    props
-                        .content
+                    content
                         .get_or_insert_with(LazyListContent::default)
                         .push(slot);
-                });
-                Self { props: self.props }
+                })
             }
         }
     };

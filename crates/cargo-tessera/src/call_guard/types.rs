@@ -102,6 +102,8 @@ pub(crate) struct CallIndex {
     pub(crate) tessera_function_paths: BTreeSet<String>,
     pub(crate) render_slot_setter_indexes_by_type_path:
         BTreeMap<String, BTreeMap<String, BTreeSet<usize>>>,
+    #[serde(default)]
+    pub(crate) pending_property_helper_methods_by_type_path: BTreeMap<String, BTreeSet<String>>,
     pub(crate) render_slot_constructor_indexes_by_function_path: BTreeMap<String, BTreeSet<usize>>,
     #[serde(with = "file_ranges")]
     pub(crate) inactive_code_ranges: HashMap<FileId, Vec<Vec<TextRange>>>,
@@ -129,6 +131,12 @@ impl CallIndex {
             for (setter, arguments) in setters {
                 target.entry(setter).or_default().extend(arguments);
             }
+        }
+        for (path, methods) in partial.pending_property_helper_methods_by_type_path {
+            self.pending_property_helper_methods_by_type_path
+                .entry(path)
+                .or_default()
+                .extend(methods);
         }
         for (path, arguments) in partial.render_slot_constructor_indexes_by_function_path {
             self.render_slot_constructor_indexes_by_function_path
