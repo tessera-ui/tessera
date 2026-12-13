@@ -892,3 +892,5 @@ impl RenderCore {
         Ok(())
     }
 }
+
+pub(crate) use frame::RenderSurfaceOutcome;

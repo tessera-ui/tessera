@@ -86,6 +86,13 @@ struct SubmitBatchParams<'a, 'b> {
     damage: PxRect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderSurfaceOutcome {
+    Presented,
+    Retry,
+    Dropped,
+}
+
 impl RenderCore {
     #[cfg(all(feature = "headless", not(target_family = "wasm")))]
     pub(crate) fn invalidate_previous_graph(&mut self) {
@@ -96,7 +103,7 @@ impl RenderCore {
         &mut self,
         graph: RenderGraph,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-    ) {
+    ) -> RenderSurfaceOutcome {
         if self.surface.is_none() {
             let output_view = self.offscreen_copy().clone();
             self.render_into_view(
@@ -106,7 +113,7 @@ impl RenderCore {
                 dirty_overlay_rects,
                 std::time::Duration::ZERO,
             );
-            return;
+            return RenderSurfaceOutcome::Presented;
         }
 
         self.last_render_breakdown = None;
@@ -118,7 +125,7 @@ impl RenderCore {
         #[cfg(target_os = "android")]
         let android_slot = if let (Some(host), Some(window)) = (&android_host, &self.window) {
             let Some(slot) = host.next_slice_slot(window) else {
-                return;
+                return RenderSurfaceOutcome::Retry;
             };
             slot
         } else {
@@ -133,7 +140,7 @@ impl RenderCore {
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
             );
-            return;
+            return RenderSurfaceOutcome::Presented;
         }
         let acquire_start = Instant::now();
         #[cfg(target_os = "ios")]
@@ -194,25 +201,25 @@ impl RenderCore {
                 }
                 wgpu::CurrentSurfaceTexture::Timeout => {
                     warn!("Surface timeout. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Occluded => {
                     warn!("Surface occluded. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     debug!("Surface outdated, reconfiguring...");
                     self.resize_surface();
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     warn!("Surface lost, recreating surface...");
                     self.recreate_surface();
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Validation => {
                     error!("Surface validation error. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Dropped;
                 }
             }
         };
@@ -246,7 +253,7 @@ impl RenderCore {
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
-                        return;
+                        return RenderSurfaceOutcome::Retry;
                     };
                     for (frame, &index) in frames.into_iter().zip(&overlays) {
                         self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
@@ -305,7 +312,7 @@ impl RenderCore {
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
-                        return;
+                        return RenderSurfaceOutcome::Retry;
                     };
                     for (frame, &index) in frames.into_iter().zip(&overlays) {
                         self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
@@ -358,7 +365,7 @@ impl RenderCore {
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
-                        return;
+                        return RenderSurfaceOutcome::Retry;
                     };
                     for (frame, &index) in frames.into_iter().zip(&overlays) {
                         self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
@@ -414,7 +421,7 @@ impl RenderCore {
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
-                        return;
+                        return RenderSurfaceOutcome::Retry;
                     };
                     for (frame, &index) in frames.into_iter().zip(&overlays) {
                         self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
@@ -469,7 +476,7 @@ impl RenderCore {
                         .collect();
                     let Some(frames) = frames else {
                         warn!("Dropping incomplete Web platform-view frame");
-                        return;
+                        return RenderSurfaceOutcome::Retry;
                     };
                     for (frame, &index) in frames.into_iter().zip(&overlays) {
                         self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
@@ -524,6 +531,7 @@ impl RenderCore {
         if let Some(breakdown) = self.last_render_breakdown.as_mut() {
             breakdown.present = present_start.elapsed();
         }
+        RenderSurfaceOutcome::Presented
     }
 
     #[cfg(target_os = "android")]
