@@ -1651,7 +1651,9 @@ pub fn text_field(
             menu_anchor()
                 .placement(MenuPlacement::BelowStart)
                 .offset([Dp(0.0), Dp(4.0)])
-                .close_on_focus_loss(true)
+                // Keep the editor as the active focus/IME client while its
+                // context menu is open. The menu dismisses on outside press.
+                .focus_on_open(false)
                 .controller(menu_controller)
                 .anchor_content(move || {
                     text_field_content()
@@ -1938,6 +1940,36 @@ mod tests {
         });
     }
 
+    #[tessera_ui::tessera]
+    fn context_menu_focus_fixture(
+        probe: tessera_ui::testing::TestProbe<
+            Option<tessera_ui::State<crate::md3::text_input::TextInputController>>,
+        >,
+    ) {
+        use tessera_foundation::modifier::ModifierExt as _;
+
+        let controller = tessera_ui::remember(|| {
+            let mut controller = crate::md3::text_input::TextInputController::new(
+                tessera_ui::Dp(16.0),
+                Some(tessera_ui::Dp(24.0)),
+            );
+            controller.set_text("Existing text");
+            controller
+        });
+        probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            crate::boxed::boxed()
+                .modifier(tessera_ui::Modifier::new().fill_max_size())
+                .alignment(crate::alignment::Alignment::TopStart)
+                .children(move || {
+                    crate::md3::text_field::text_field()
+                        .outlined()
+                        .modifier(tessera_ui::Modifier::new().fill_max_width())
+                        .controller(controller);
+                });
+        });
+    }
+
     #[derive(Clone, Default, PartialEq)]
     struct PopupMenuProbe {
         controller: tessera_ui::testing::TestProbe<
@@ -2171,7 +2203,40 @@ mod tests {
     }
 
     #[test]
-    fn losing_focus_dismisses_text_field_context_menu() {
+    fn opening_context_menu_preserves_editor_focus_and_ime_client() {
+        use std::time::Duration;
+
+        use tessera_ui::{
+            MOUSE_POINTER_ID, PressKeyEventType, PxPosition, testing::UiTest, winit::event::Ime,
+        };
+
+        let editor_probe = tessera_ui::testing::TestProbe::default();
+        let fixture_probe = editor_probe.clone();
+        let mut session = UiTest::new()
+            .content(move || context_menu_focus_fixture(fixture_probe.clone()))
+            .viewport(400, 200);
+        session.frame();
+        let editor = editor_probe
+            .get()
+            .expect("fixture publishes its text editor");
+        let position = PxPosition::from_f32_xy(100.0, 28.0);
+        session.pointer_press(MOUSE_POINTER_ID, position, PressKeyEventType::Left);
+        session.frames(1);
+        session.advance(Duration::from_millis(500));
+        session.frames(1);
+        assert!(editor.with(|editor| editor.is_focused()));
+
+        session.inject_ime_event(Ime::Commit("!".into()));
+        session.frames(1);
+        assert_eq!(editor.with(|editor| editor.text()), "Existing tex!t");
+
+        session.pointer_release(MOUSE_POINTER_ID, position, PressKeyEventType::Left);
+        session.frames(2);
+        assert!(editor.with(|editor| editor.is_focused()));
+    }
+
+    #[test]
+    fn outside_press_dismisses_text_field_context_menu() {
         use tessera_ui::{
             MOUSE_POINTER_ID, PressKeyEventType, PxPosition, accesskit::Role, testing::UiTest,
         };
@@ -2194,17 +2259,20 @@ mod tests {
                 .any(|(_, node)| node.role() == Role::MenuItem)
         );
 
-        tessera_ui::focus::clear_focus(true);
-        session.frame();
+        let outside = PxPosition::from_f32_xy(380.0, 180.0);
+        session.pointer_press(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
+        session.frames(1);
+        session.pointer_release(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
+        session.frames(1);
 
         assert!(
             !session
                 .accessibility_snapshot()
-                .expect("tree after context menu loses focus")
+                .expect("tree after outside press")
                 .nodes
                 .iter()
                 .any(|(_, node)| node.role() == Role::MenuItem),
-            "the text-field context menu closes after focus leaves its menu scope"
+            "the text-field context menu closes on outside press"
         );
     }
 }
