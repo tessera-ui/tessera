@@ -2222,13 +2222,20 @@ mod tests {
         let position = PxPosition::from_f32_xy(100.0, 28.0);
         session.pointer_press(MOUSE_POINTER_ID, position, PressKeyEventType::Left);
         session.frames(1);
+        let cursor_before = editor.with(|editor| editor.selection_range());
         session.advance(Duration::from_millis(500));
         session.frames(1);
         assert!(editor.with(|editor| editor.is_focused()));
+        assert_eq!(
+            editor.with(|editor| editor.selection_range()),
+            cursor_before
+        );
 
         session.inject_ime_event(Ime::Commit("!".into()));
         session.frames(1);
-        assert_eq!(editor.with(|editor| editor.text()), "Existing tex!t");
+        let mut expected = "Existing text".to_owned();
+        expected.insert_str(cursor_before.start, "!");
+        assert_eq!(editor.with(|editor| editor.text()), expected);
 
         session.pointer_release(MOUSE_POINTER_ID, position, PressKeyEventType::Left);
         session.frames(2);
