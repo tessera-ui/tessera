@@ -413,7 +413,23 @@ impl TextMeasureInfo {
         let mut last_baseline = 0.0;
         let mut line_count = 0;
         for run in buffer.layout_runs() {
-            width = width.max(run.line_w);
+            let trailing_letter_spacing = run
+                .glyphs
+                .last()
+                .and_then(|glyph| {
+                    buffer
+                        .lines
+                        .get(run.line_i)
+                        .and_then(|line| line.attrs_list().get_span(glyph.start).letter_spacing_opt)
+                        .map(|spacing| spacing.0 * glyph.font_size)
+                })
+                .unwrap_or(0.0);
+            let run_width = if trailing_letter_spacing > 0.0 {
+                (run.line_w - trailing_letter_spacing).max(0.0)
+            } else {
+                run.line_w
+            };
+            width = width.max(run_width);
             if line_count == 0 {
                 first_baseline = run.line_y;
             }
@@ -861,5 +877,46 @@ mod tests {
         let runs: Vec<_> = long.layout.buffer.layout_runs().collect();
         assert!(runs.len() > 1);
         assert!(runs.iter().all(|run| run.line_w <= width + 1.0));
+    }
+
+    #[test]
+    fn measured_width_excludes_trailing_positive_letter_spacing() {
+        let session = tessera_ui::RuntimeSession::new();
+        let _session = session.enter();
+        let mut untracked = MaterialTypography::default().label_small;
+        untracked.letter_spacing = tessera_ui::Dp(0.0);
+        let mut tracked = untracked;
+        tracked.letter_spacing = tessera_ui::Dp(4.0);
+
+        let single_untracked = TextData::shape(
+            "1".into(),
+            Color::BLACK,
+            untracked,
+            TextConstraint::default(),
+        );
+        let single_tracked =
+            TextData::shape("1".into(), Color::BLACK, tracked, TextConstraint::default());
+        assert_eq!(
+            single_tracked.measure_info().size[0],
+            single_untracked.measure_info().size[0],
+            "trailing letter spacing on a single glyph must not widen measured bounds"
+        );
+
+        let pair_untracked = TextData::shape(
+            "11".into(),
+            Color::BLACK,
+            untracked,
+            TextConstraint::default(),
+        );
+        let pair_tracked = TextData::shape(
+            "11".into(),
+            Color::BLACK,
+            tracked,
+            TextConstraint::default(),
+        );
+        assert!(
+            pair_tracked.measure_info().size[0] >= pair_untracked.measure_info().size[0] + 3,
+            "inter-glyph letter spacing must still widen multi-glyph lines"
+        );
     }
 }
