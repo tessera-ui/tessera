@@ -820,6 +820,27 @@ mod tests {
     }
 
     #[test]
+    fn asynchronous_pointer_detector_hover_does_not_leave_pending_dispatch_work() {
+        let probe = AsyncPointerProbe::default();
+        let mut session = UiTest::new()
+            .content(|| async_pointer_control(probe.clone()))
+            .viewport(80, 80);
+        session.frame();
+        session.pointer_move(crate::MOUSE_POINTER_ID, PxPosition::new(Px(20), Px(20)));
+        session.frame();
+        assert!(
+            !session.run(crate::dispatcher::has_pending),
+            "hovering a pointer_input node must not leave pending dispatch work"
+        );
+        // Subsequent idle frame with cursor still inside the node must also stay quiet.
+        session.frame();
+        assert!(
+            !session.run(crate::dispatcher::has_pending),
+            "resting cursor on a pointer_input node must not schedule continuous redraws"
+        );
+    }
+
+    #[test]
     fn density_recomposition_keeps_pointer_targets_and_detectors_live() {
         let probe = AsyncPointerProbe::default();
         let mut session = UiTest::new()

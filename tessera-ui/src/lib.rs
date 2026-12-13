@@ -39,7 +39,7 @@ pub mod web_platform_views;
 pub mod windows_platform_views;
 mod work;
 
-pub use async_dispatch::{Dispatcher, Task, on, spawn, spawn_local, with_frame_time};
+pub use async_dispatch::{Dispatcher, Task, on, sleep, spawn, spawn_local, with_frame_time};
 
 pub mod pointer_input;
 mod session;

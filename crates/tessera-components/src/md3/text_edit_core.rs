@@ -13,7 +13,7 @@ use glyphon::{
 use tessera_platform::clipboard;
 use tessera_ui::{
     CallbackWith, Color, ComputedData, Dp, FocusRequester, LayoutResult, MeasurementError, Px,
-    PxPosition, State, launch_once, layout::MeasureScope, remember, tessera, time::Instant, winit,
+    PxPosition, State, layout::MeasureScope, remember, tessera, time::Instant, winit,
 };
 use winit::keyboard::NamedKey;
 
@@ -3785,33 +3785,20 @@ pub fn text_edit_core(
     tessera_ui::layout::layout(policy)
         .draw(draw)
         .child(move || {
-            let focused = controller.with(|c| c.focus_handler().is_focused());
+            let (focused, blink_epoch) =
+                controller.with(|c| (c.focus_handler().is_focused(), c.blink_epoch()));
             if focused {
-                launch_once(async move {
-                    let mut phase: Option<(u64, Instant)> = None;
+                tessera_ui::launch(blink_epoch, async move {
+                    blink.set_if_changed((blink_epoch, true));
                     loop {
-                        let now = tessera_ui::with_frame_time(|now| now).await;
-                        let (is_focused, epoch) = controller.with(|controller| {
-                            (
-                                controller.focus_handler().is_focused(),
-                                controller.blink_epoch(),
-                            )
-                        });
-                        if !is_focused {
+                        tessera_ui::sleep(std::time::Duration::from_millis(500)).await;
+                        if !controller.with(|c| c.focus_handler().is_focused()) {
                             break;
                         }
-                        let start = match phase {
-                            Some((phase_epoch, start)) if phase_epoch == epoch => start,
-                            _ => {
-                                phase = Some((epoch, now));
-                                now
-                            }
-                        };
-                        let elapsed = now.saturating_duration_since(start).as_nanos();
-                        let next = (epoch, elapsed % 1_000_000_000 < 500_000_000);
-                        if blink.get() != next {
-                            blink.set(next);
-                        }
+                        blink.with_mut(|(epoch, visible)| {
+                            *epoch = blink_epoch;
+                            *visible = !*visible;
+                        });
                     }
                 });
             }

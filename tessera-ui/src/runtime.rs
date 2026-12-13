@@ -1064,6 +1064,11 @@ fn with_redraw_waker_mut<R>(f: impl FnOnce(&mut Option<RedrawWaker>) -> R) -> R 
     with_runtime_globals(|globals| f(&mut globals.redraw_waker.borrow_mut()))
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn has_redraw_waker() -> bool {
+    with_redraw_waker(Option::is_some)
+}
+
 pub(crate) fn schedule_runtime_redraw() {
     let callback = with_redraw_waker(Clone::clone);
     if let Some(callback) = callback {

@@ -223,9 +223,12 @@ impl PointerEventQueue {
             return;
         }
         *self.event.borrow_mut() = Some(event);
-        if let Some(waker) = self.waiter.borrow_mut().take() {
-            waker.wake();
-        }
+        // The caller polls the owning pointer-input task synchronously via
+        // `async_dispatch::poll_now` immediately after publishing; waking the
+        // waker here would leave a stale ready entry in `DispatchQueue` and
+        // schedule a redundant redraw on every frame while the cursor hovers
+        // a pointer-input node.
+        self.waiter.borrow_mut().take();
     }
 
     fn cancel(&self) {
