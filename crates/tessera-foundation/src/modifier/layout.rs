@@ -240,8 +240,8 @@ impl LayoutModifier for MinimumInteractiveModifierNode {
         let height = parent_constraint
             .height
             .clamp(child_size.height.max(min_px));
-        let x = ((width - child_size.width) / 2).max(Px(0));
-        let y = ((height - child_size.height) / 2).max(Px(0));
+        let x = (width - child_size.width) / 2;
+        let y = (height - child_size.height) / 2;
         child.place(PxPosition::new(x, y));
         Ok(LayoutResult::new(ComputedData { width, height }))
     }
@@ -341,5 +341,73 @@ mod tests {
             constrain_axis_to_parent(AxisConstraint::exact(Px::new(50)), parent),
             AxisConstraint::exact(Px::new(50))
         );
+    }
+
+    #[test]
+    fn minimum_interactive_centers_child_when_parent_is_smaller_than_child() {
+        use tessera_ui::{
+            ComputedData, Dp, LayoutPolicy, LayoutResult, MeasurementError, Modifier,
+            layout::{MeasureScope, layout},
+            testing::UiTest,
+        };
+
+        use crate::modifier::{ModifierExt as _, SemanticsArgs};
+
+        #[derive(Clone, Copy, PartialEq)]
+        struct FixedChild {
+            width: i32,
+            height: i32,
+        }
+
+        impl LayoutPolicy for FixedChild {
+            fn measure(
+                &self,
+                _input: &mut MeasureScope<'_>,
+            ) -> Result<LayoutResult, MeasurementError> {
+                Ok(LayoutResult::new(ComputedData {
+                    width: Px::new(self.width),
+                    height: Px::new(self.height),
+                }))
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        struct PassThrough;
+
+        impl LayoutPolicy for PassThrough {
+            fn measure(
+                &self,
+                input: &mut MeasureScope<'_>,
+            ) -> Result<LayoutResult, MeasurementError> {
+                let child = input.children()[0];
+                let size = child.measure(input, input.parent_constraint().as_ref())?;
+                let mut result = LayoutResult::default();
+                result.place_child(child, tessera_ui::PxPosition::ZERO);
+                Ok(result.with_size(size.size()))
+            }
+        }
+
+        #[tessera_ui::tessera]
+        fn fixture() {
+            layout(PassThrough)
+                .modifier(
+                    Modifier::new()
+                        .required_size(Dp(40.0), Dp(22.0))
+                        .minimum_interactive_component_size(),
+                )
+                .child(|| {
+                    layout(FixedChild {
+                        width: 40,
+                        height: 40,
+                    })
+                    .modifier(Modifier::new().semantics(SemanticsArgs {
+                        test_tag: Some("child".into()),
+                        ..Default::default()
+                    }));
+                });
+        }
+
+        let test = UiTest::new().viewport(100, 100).content(fixture).frame();
+        test.node("child").rect(0, -9, 40, 40);
     }
 }
