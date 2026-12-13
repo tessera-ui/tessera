@@ -959,7 +959,9 @@ impl<'db> CallAnalyzer<'db> {
 
     fn is_free_function(&self, function: &ast::Fn) -> bool {
         function.syntax().parent().is_some_and(|parent| {
-            ast::SourceFile::can_cast(parent.kind()) || ast::ItemList::can_cast(parent.kind())
+            ast::SourceFile::can_cast(parent.kind())
+                || ast::ItemList::can_cast(parent.kind())
+                || ast::StmtList::can_cast(parent.kind())
         })
     }
 
@@ -3309,5 +3311,29 @@ pub trait ModifierExt {}
 
     fn toml_path(path: &Path) -> String {
         path.display().to_string().replace('\\', "\\\\")
+    }
+    #[test]
+    fn recognizes_local_tessera_function_inside_plain_function() {
+        let source = r#"
+use tessera_ui::remember;
+
+fn outer() {
+    #[tessera_ui::tessera]
+    fn local_component() {
+        let _ = remember(|| 1usize);
+    }
+}
+"#;
+        with_analyzer(source, |analyzer| {
+            let diagnostics = analyzer
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                diagnostics.is_empty(),
+                "local #[tessera] function should be recognized as a Tessera build context: {diagnostics:?}"
+            );
+        });
     }
 }
