@@ -2368,12 +2368,10 @@ where
             ));
         }
 
-        // Now show the window after AccessKit is initialized
-        window.set_visible(true);
-        self.update_native_window_shape(&window);
-
         #[cfg(target_family = "wasm")]
         {
+            window.set_visible(true);
+            self.update_native_window_shape(&window);
             self.begin_web_initialization(window);
             return;
         }
@@ -2435,17 +2433,45 @@ where
                     .focus_owner_mut()
                     .set_owner_focused(window.has_focus());
             });
-            self.apply_pending_window_size();
             self.install_runtime_redraw_waker();
-            #[cfg(feature = "profiling")]
-            self.request_redraw_with_reasons(WakeSource::Lifecycle, vec![RedrawReason::Startup]);
-            #[cfg(not(feature = "profiling"))]
-            self.request_redraw_now();
 
             if let Some(context) = self.plugin_context(event_loop) {
                 let _session = self.session.enter();
                 crate::plugin::plugins_resumed(context);
             }
+
+            self.apply_pending_window_size();
+            self.update_native_window_shape(&window);
+
+            // Render and present the first frame before showing the window so
+            // platforms like Windows, macOS, and X11 do not flash an unrendered
+            // or unresized surface on startup. Rendering synchronously here
+            // also avoids waiting for a WM_PAINT/RedrawRequested that hidden
+            // windows on Windows will not receive.
+            let initial_size = window_drawable_size(&window);
+            if initial_size.width > 0 && initial_size.height > 0 {
+                #[cfg(feature = "profiling")]
+                {
+                    self.pending_redraw_reasons.insert(RedrawReason::Startup);
+                    submit_wake_meta(WakeMeta {
+                        frame_idx: self.frame_index,
+                        source: WakeSource::Lifecycle,
+                        reasons: vec![RedrawReason::Startup],
+                    });
+                }
+                self.handle_redraw_requested(event_loop);
+            } else {
+                #[cfg(feature = "profiling")]
+                self.request_redraw_with_reasons(
+                    WakeSource::Lifecycle,
+                    vec![RedrawReason::Startup],
+                );
+                #[cfg(not(feature = "profiling"))]
+                self.request_redraw_now();
+            }
+
+            window.set_visible(true);
+            self.update_native_window_shape(&window);
         }
     }
 
