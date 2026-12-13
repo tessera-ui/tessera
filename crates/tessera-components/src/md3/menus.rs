@@ -218,6 +218,7 @@ struct MenuConfig {
     close_on_background: bool,
     close_on_escape: bool,
     close_on_focus_loss: bool,
+    focus_on_open: bool,
     on_dismiss: Option<Callback>,
 }
 
@@ -239,6 +240,7 @@ impl Default for MenuConfig {
             close_on_background: true,
             close_on_escape: true,
             close_on_focus_loss: false,
+            focus_on_open: true,
             on_dismiss: None,
         }
     }
@@ -437,6 +439,7 @@ impl PointerInputModifierNode for MenuKeyboardBoundary {
 /// - `close_on_background` — whether presses outside the menu chain dismiss it
 /// - `close_on_escape` — whether Escape dismisses the menu
 /// - `close_on_focus_loss` — whether focus leaving the menu dismisses it
+/// - `focus_on_open` — whether opening the menu moves keyboard focus into it
 /// - `on_dismiss` — optional callback before dismissal
 /// - `controller` — optional external controller for open state and anchor
 /// - `focus_restorer_fallback` — optional fallback focus target on dismiss
@@ -496,6 +499,7 @@ pub fn menu_anchor(
     close_on_background: Option<bool>,
     close_on_escape: Option<bool>,
     close_on_focus_loss: Option<bool>,
+    focus_on_open: Option<bool>,
     on_dismiss: Option<Callback>,
     controller: Option<State<MenuController>>,
     focus_restorer_fallback: Option<FocusRequester>,
@@ -531,6 +535,7 @@ pub fn menu_anchor(
         close_on_background: close_on_background.unwrap_or(true),
         close_on_escape: close_on_escape.unwrap_or(true),
         close_on_focus_loss: close_on_focus_loss.unwrap_or(false),
+        focus_on_open: focus_on_open.unwrap_or(true),
         on_dismiss,
     };
     let controller = if let Some(controller) = controller {
@@ -650,6 +655,7 @@ fn menu_popup_layer(
     dismiss_requested: State<bool>,
     is_submenu: bool,
 ) {
+    let focus_on_open = config.focus_on_open;
     let position = MenuPopupPosition {
         placement: config.placement,
         offset: config.offset,
@@ -666,7 +672,10 @@ fn menu_popup_layer(
         .push_pointer_preview_input(cascade::MenuHierarchyPointer(host));
     if initial_focus.get() {
         modifier = modifier.on_globally_positioned(move |_| {
-            if initial_focus.with_mut(std::mem::take) && controller.with(MenuController::is_open) {
+            if initial_focus.with_mut(std::mem::take)
+                && controller.with(MenuController::is_open)
+                && focus_on_open
+            {
                 focus_scope.request_focus();
             }
         });
