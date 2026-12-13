@@ -177,8 +177,8 @@ impl tessera_ui::LayoutPolicy for BadgeWithContentLayout {
         let width = effective.width.clamp(measured_width);
         let height = effective.height.clamp(measured_height);
 
-        let x = (width - row_data.width).max(Px(0)) / 2;
-        let y = (height - row_data.height).max(Px(0)) / 2;
+        let x = (width - row_data.width) / 2;
+        let y = (height - row_data.height) / 2;
         result.place_child(row, PxPosition::new(x, y));
 
         Ok(result.with_size(ComputedData { width, height }))
