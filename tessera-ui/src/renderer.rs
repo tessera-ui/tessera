@@ -2208,7 +2208,7 @@ where
                 RenderSurfaceOutcome::Presented => {
                     self.reveal_window_if_pending();
                 }
-                RenderSurfaceOutcome::Retry => {
+                RenderSurfaceOutcome::Retry | RenderSurfaceOutcome::Occluded => {
                     self.schedule_initial_reveal_retry();
                 }
                 RenderSurfaceOutcome::Dropped => {}

@@ -90,6 +90,7 @@ struct SubmitBatchParams<'a, 'b> {
 pub(crate) enum RenderSurfaceOutcome {
     Presented,
     Retry,
+    Occluded,
     Dropped,
 }
 
@@ -205,7 +206,7 @@ impl RenderCore {
                 }
                 wgpu::CurrentSurfaceTexture::Occluded => {
                     warn!("Surface occluded. Frame will be dropped.");
-                    return RenderSurfaceOutcome::Retry;
+                    return RenderSurfaceOutcome::Occluded;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     debug!("Surface outdated, reconfiguring...");
