@@ -344,7 +344,7 @@ fn prepare(metadata: &Metadata, releases: &BTreeMap<String, Release>) -> Result<
         {
             for (name, requirement) in scaffold.iter_mut() {
                 if let Some(version) = versions.get(name.get()) {
-                    *requirement = value(version.to_string());
+                    *requirement = value(scaffold_requirement(version));
                 }
             }
         }
@@ -362,6 +362,20 @@ fn prepare(metadata: &Metadata, releases: &BTreeMap<String, Release>) -> Result<
         files.push(root_path.to_string());
     }
     Ok(files)
+}
+
+/// Formats a semver-compatible requirement for generated scaffold manifests.
+fn scaffold_requirement(version: &Version) -> String {
+    if !version.pre.is_empty() {
+        return version.to_string();
+    }
+    if version.major > 0 {
+        version.major.to_string()
+    } else if version.minor > 0 {
+        format!("0.{}", version.minor)
+    } else {
+        format!("0.0.{}", version.patch)
+    }
 }
 
 /// Returns whether a changelog has a section for the release's version.
@@ -934,5 +948,21 @@ mod tests {
             app["target"]["cfg(unix)"]["dependencies"]["middle"]["version"].as_str(),
             Some("1.0.1")
         );
+    }
+
+    #[test]
+    fn scaffold_requirements_track_compatibility_lines() {
+        for (version, expected) in [
+            ("4.1.0", "4"),
+            ("1.0.1", "1"),
+            ("0.1.1", "0.1"),
+            ("0.0.2", "0.0.2"),
+            ("1.3.0-rc.1", "1.3.0-rc.1"),
+        ] {
+            assert_eq!(
+                scaffold_requirement(&Version::parse(version).unwrap()),
+                expected
+            );
+        }
     }
 }

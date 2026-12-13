@@ -16,12 +16,12 @@ name = "cargo-tessera"
 path = "src/main.rs"
 
 # Dependency requirements written into generated projects. The release script
-# updates them with the packages they name.
+# updates them when a compatibility line changes.
 [package.metadata.tessera.scaffold]
-tessera-build = "1.0.1"
-tessera-components = "4.1.0"
-tessera-foundation = "0.1.1"
-tessera-ui = "4.0.0"
+tessera-build = "1"
+tessera-components = "4"
+tessera-foundation = "0.1"
+tessera-ui = "4"
 
 [dependencies]
 ansi-to-tui = { version = "9.0.0", default-features = false }
