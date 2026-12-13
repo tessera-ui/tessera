@@ -72,7 +72,7 @@ use crate::{
     time::Instant,
 };
 
-use self::core::RenderCore;
+use self::core::{RenderCore, RenderSurfaceOutcome};
 
 #[cfg(feature = "debug-dirty-overlay")]
 use crate::PxRect;
@@ -112,6 +112,8 @@ use winit::platform::android::{
 enum RendererUserEvent {
     AccessKit(AccessKitEvent),
     RuntimeRedrawWake,
+    #[cfg(not(target_family = "wasm"))]
+    RetryInitialReveal,
     #[cfg(target_family = "wasm")]
     WebInitReady(u64),
 }
@@ -370,6 +372,8 @@ pub struct Renderer<F> {
     pending_close_requested: bool,
     resize_in_progress: bool,
     pending_window_size: Option<winit::dpi::PhysicalSize<u32>>,
+    #[cfg(not(target_family = "wasm"))]
+    pending_initial_reveal: bool,
     #[cfg(target_family = "wasm")]
     pending_web_inits: Rc<RefCell<Vec<(u64, RenderCore)>>>,
     #[cfg(target_family = "wasm")]
@@ -452,6 +456,8 @@ where
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             #[cfg(target_family = "wasm")]
             pending_web_inits: Rc::new(RefCell::new(Vec::new())),
             #[cfg(target_family = "wasm")]
@@ -518,6 +524,8 @@ where
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             pending_web_inits: Rc::new(RefCell::new(Vec::new())),
             web_init_epoch: 0,
             web_init_in_progress: false,
@@ -594,6 +602,8 @@ where
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             #[cfg(feature = "profiling")]
             pending_redraw_reasons: BTreeSet::new(),
         };
@@ -627,6 +637,7 @@ struct RenderFrameOutcome {
     accessibility_update: Option<TreeUpdate>,
     request_window_drag: Option<WindowDragRequest>,
     runtime_pending_work: RuntimePendingWork,
+    render_outcome: RenderSurfaceOutcome,
     #[cfg(feature = "profiling")]
     frame_meta: FrameMeta,
     #[cfg(feature = "debug-dirty-overlay")]
@@ -1096,7 +1107,7 @@ where
     fn perform_render<'a>(
         args: &mut RenderFrameArgs<'a>,
         graph: RenderGraph,
-    ) -> std::time::Duration {
+    ) -> (std::time::Duration, RenderSurfaceOutcome) {
         #[cfg(feature = "profiling")]
         let _profiler_guard =
             ProfilerScopeGuard::new(ProfilerPhase::RenderFrame, None, None, Some("render_frame"));
@@ -1104,14 +1115,14 @@ where
 
         // skip actual rendering if window is minimized
         if TesseraRuntime::with(|rt| rt.window_minimized) {
-            return render_timer.elapsed();
+            return (render_timer.elapsed(), RenderSurfaceOutcome::Dropped);
         }
 
         debug!("Rendering draw commands...");
-        args.app.render(graph);
+        let outcome = args.app.render(graph);
         let render_cost = render_timer.elapsed();
         debug!("Rendered to surface in {render_cost:?}");
-        render_cost
+        (render_cost, outcome)
     }
 
     #[cfg(feature = "debug-dirty-overlay")]
@@ -1120,7 +1131,7 @@ where
         args: &mut RenderFrameArgs<'a>,
         graph: RenderGraph,
         dirty_overlay_rects: &[PxRect],
-    ) -> std::time::Duration {
+    ) -> (std::time::Duration, RenderSurfaceOutcome) {
         #[cfg(feature = "profiling")]
         let _profiler_guard =
             ProfilerScopeGuard::new(ProfilerPhase::RenderFrame, None, None, Some("render_frame"));
@@ -1128,14 +1139,14 @@ where
 
         // skip actual rendering if window is minimized
         if TesseraRuntime::with(|rt| rt.window_minimized) {
-            return render_timer.elapsed();
+            return (render_timer.elapsed(), RenderSurfaceOutcome::Dropped);
         }
 
         debug!("Rendering draw commands...");
-        args.app.render(graph, dirty_overlay_rects);
+        let outcome = args.app.render(graph, dirty_overlay_rects);
         let render_cost = render_timer.elapsed();
         debug!("Rendered to surface in {render_cost:?}");
-        render_cost
+        (render_cost, outcome)
     }
 
     #[instrument(level = "debug", skip(context))]
@@ -1247,7 +1258,7 @@ where
             Self::collect_dirty_overlay_rects(screen_size, &build_tree_result);
         #[cfg(feature = "debug-dirty-overlay")]
         let overlay_clear_pending = !dirty_overlay_rects.is_empty();
-        let render_cost = Self::perform_render(
+        let (render_cost, render_outcome) = Self::perform_render(
             args,
             new_graph,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -1361,6 +1372,7 @@ where
             accessibility_update,
             request_window_drag,
             runtime_pending_work,
+            render_outcome,
             #[cfg(feature = "profiling")]
             frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -1658,6 +1670,34 @@ where
         self.handle_resized(size);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn reveal_window_if_pending(&mut self) {
+        if !self.pending_initial_reveal {
+            return;
+        }
+        self.pending_initial_reveal = false;
+        if let Some(app) = self.app.as_ref() {
+            let window = app.window();
+            window.set_visible(true);
+            self.update_native_window_shape(window);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn schedule_initial_reveal_retry(&mut self) {
+        if !self.pending_initial_reveal {
+            return;
+        }
+        if let Some(proxy) = self.event_loop_proxy.as_ref()
+            && proxy
+                .send_event(RendererUserEvent::RetryInitialReveal)
+                .is_ok()
+        {
+            return;
+        }
+        self.request_redraw_now();
+    }
+
     fn handle_resized(&mut self, size: winit::dpi::PhysicalSize<u32>) {
         let _session = self.session.enter();
         // Obtain the app inside the method to avoid holding a mutable borrow
@@ -1694,6 +1734,10 @@ where
                 }
             });
             app.resize(size);
+            #[cfg(not(target_family = "wasm"))]
+            if self.pending_initial_reveal {
+                self.schedule_initial_reveal_retry();
+            }
         }
         self.update_native_window_shape(&window);
     }
@@ -2094,6 +2138,7 @@ where
             accessibility_update,
             request_window_drag,
             runtime_pending_work,
+            render_outcome,
             #[cfg(feature = "profiling")]
             mut frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -2155,6 +2200,25 @@ where
         #[cfg(target_os = "android")]
         if let Some(back) = self.android_back.as_mut() {
             back.set_enabled(crate::system_back::enabled());
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if self.pending_initial_reveal {
+            match render_outcome {
+                RenderSurfaceOutcome::Presented => {
+                    self.reveal_window_if_pending();
+                }
+                RenderSurfaceOutcome::Retry | RenderSurfaceOutcome::Occluded => {
+                    self.schedule_initial_reveal_retry();
+                }
+                RenderSurfaceOutcome::Dropped => {}
+            }
+        } else if render_outcome == RenderSurfaceOutcome::Retry {
+            self.request_redraw_now();
+        }
+        #[cfg(target_family = "wasm")]
+        if render_outcome == RenderSurfaceOutcome::Retry {
+            self.request_redraw_now();
         }
 
         if runtime_pending_work.requires_redraw() {
@@ -2368,12 +2432,10 @@ where
             ));
         }
 
-        // Now show the window after AccessKit is initialized
-        window.set_visible(true);
-        self.update_native_window_shape(&window);
-
         #[cfg(target_family = "wasm")]
         {
+            window.set_visible(true);
+            self.update_native_window_shape(&window);
             self.begin_web_initialization(window);
             return;
         }
@@ -2435,16 +2497,34 @@ where
                     .focus_owner_mut()
                     .set_owner_focused(window.has_focus());
             });
-            self.apply_pending_window_size();
             self.install_runtime_redraw_waker();
-            #[cfg(feature = "profiling")]
-            self.request_redraw_with_reasons(WakeSource::Lifecycle, vec![RedrawReason::Startup]);
-            #[cfg(not(feature = "profiling"))]
-            self.request_redraw_now();
 
             if let Some(context) = self.plugin_context(event_loop) {
                 let _session = self.session.enter();
                 crate::plugin::plugins_resumed(context);
+            }
+
+            self.apply_pending_window_size();
+            self.update_native_window_shape(&window);
+
+            // Defer revealing the window until the first frame is actually
+            // presented so platforms like Windows, macOS, and X11 do not flash
+            // an unrendered or unresized surface on startup, and keep it hidden
+            // while retrying transient surface acquisition failures or waiting
+            // for a non-zero initial window size.
+            self.pending_initial_reveal = true;
+            let initial_size = window_drawable_size(&window);
+            if initial_size.width > 0 && initial_size.height > 0 {
+                #[cfg(feature = "profiling")]
+                {
+                    self.pending_redraw_reasons.insert(RedrawReason::Startup);
+                    submit_wake_meta(WakeMeta {
+                        frame_idx: self.frame_index,
+                        source: WakeSource::Lifecycle,
+                        reasons: vec![RedrawReason::Startup],
+                    });
+                }
+                self.handle_redraw_requested(event_loop);
             }
         }
     }
@@ -2477,6 +2557,10 @@ where
         self.ime_state = ImeState::default();
         self.ime_bridge_state.reset();
         self.resize_in_progress = false;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_initial_reveal = false;
+        }
         self.redraw_request_pending.store(false, Ordering::Release);
         #[cfg(target_family = "wasm")]
         {
@@ -2815,10 +2899,20 @@ where
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: RendererUserEvent) {
         let _session = self.session.enter();
         use accesskit_winit::WindowEvent as AccessKitWindowEvent;
-        #[cfg(not(target_family = "wasm"))]
-        let _ = event_loop;
-
         match event {
+            #[cfg(not(target_family = "wasm"))]
+            RendererUserEvent::RetryInitialReveal => {
+                if !self.pending_initial_reveal {
+                    return;
+                }
+                let can_render = self.app.as_ref().is_some_and(|app| {
+                    let size = window_drawable_size(app.window());
+                    size.width > 0 && size.height > 0
+                });
+                if can_render {
+                    self.handle_redraw_requested(event_loop);
+                }
+            }
             RendererUserEvent::RuntimeRedrawWake => {
                 // A frame can consume invalidations before their queued wake arrives.
                 let pending = RuntimePendingWork::capture(false);
