@@ -466,8 +466,17 @@ fn label_resting_text_style(theme: &MaterialTheme) -> TextStyle {
     theme.typography.body_large
 }
 
-fn placeholder_text_style(theme: &MaterialTheme) -> TextStyle {
-    theme.typography.body_large
+fn placeholder_text_style(
+    theme: &MaterialTheme,
+    font_size: Dp,
+    line_height: Option<Dp>,
+) -> TextStyle {
+    let base = theme.typography.body_large;
+    TextStyle {
+        font_size,
+        line_height: line_height.or(base.line_height),
+        ..base
+    }
 }
 
 fn resolve_label_color(
@@ -962,11 +971,15 @@ impl tessera_ui::LayoutPolicy for FieldDecorationLayout {
             input.parent_constraint().without_min()
         };
         let measured = child.measure(input, &constraints)?;
-        let mut result = LayoutResult::new(ComputedData {
-            width: input.parent_constraint().width().clamp(measured.width),
-            height: input.parent_constraint().height().clamp(measured.height),
-        });
-        result.place_child(child, PxPosition::ZERO);
+        let width = input.parent_constraint().width().clamp(measured.width);
+        let height = input.parent_constraint().height().clamp(measured.height);
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        let y = if self.single_line {
+            (height - measured.height) / 2
+        } else {
+            Px::ZERO
+        };
+        result.place_child(child, PxPosition::new(Px::ZERO, y));
         Ok(result)
     }
 }
@@ -1159,7 +1172,11 @@ fn text_field_body(
                                 field_decoration(
                                     placeholder,
                                     resolve_placeholder_color(&theme.color_scheme, args.enabled),
-                                    placeholder_text_style(&theme),
+                                    placeholder_text_style(
+                                        &theme,
+                                        args.font_size,
+                                        args.line_height,
+                                    ),
                                     matches!(args.line_limit, TextFieldLineLimit::SingleLine),
                                 );
                             }
@@ -3095,5 +3112,23 @@ mod presentation_behavior_tests {
                 assert_eq!(probe.changes.get(), 0);
             },
         );
+    }
+    #[test]
+    fn placeholder_style_inherits_field_font_size_and_line_height() {
+        let theme = MaterialTheme::default();
+        let default_props = TextFieldProps::default();
+        assert_eq!(
+            placeholder_text_style(&theme, default_props.font_size, default_props.line_height),
+            theme.typography.body_large
+        );
+
+        let compact = TextFieldProps {
+            font_size: Dp(14.0),
+            line_height: Some(Dp(18.0)),
+            ..Default::default()
+        };
+        let style = placeholder_text_style(&theme, compact.font_size, compact.line_height);
+        assert_eq!(style.font_size, Dp(14.0));
+        assert_eq!(style.line_height, Some(Dp(18.0)));
     }
 }
