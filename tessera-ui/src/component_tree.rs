@@ -1480,12 +1480,30 @@ impl ComponentTree {
             }
         }
         if !removed_instance_keys.is_empty() {
-            for key in removed_instance_keys.iter() {
-                self.last_global_rects.remove(key);
-                self.node_ids_by_instance_key.remove(key);
+            if !self.last_global_rects.is_empty() {
+                if self.last_global_rects.len() <= removed_instance_keys.len() {
+                    self.last_global_rects
+                        .retain(|key, _| !removed_instance_keys.contains(key));
+                } else {
+                    for key in removed_instance_keys.iter() {
+                        self.last_global_rects.remove(key);
+                    }
+                }
             }
-            self.removed_focus_owners
-                .extend(removed_instance_keys.iter().copied());
+            if !self.node_ids_by_instance_key.is_empty() {
+                if self.node_ids_by_instance_key.len() <= removed_instance_keys.len() {
+                    self.node_ids_by_instance_key
+                        .retain(|key, _| !removed_instance_keys.contains(key));
+                } else {
+                    for key in removed_instance_keys.iter() {
+                        self.node_ids_by_instance_key.remove(key);
+                    }
+                }
+            }
+            crate::runtime::collect_removed_focus_owners(
+                removed_instance_keys,
+                &mut self.removed_focus_owners,
+            );
             crate::runtime::remove_layout_structure(removed_instance_keys);
         }
         self.replay_ancestry.clear_detached();
@@ -2987,7 +3005,8 @@ impl ComponentTree {
         self.metadatas.advance_measure_pass();
         self.metadatas.geometry_visits = 0;
         self.metadatas.geometry_changed.clear();
-        self.metadatas.pure_rigid_translation_root = None;
+        self.metadatas.pure_rigid_translation_roots.clear();
+        self.metadatas.pure_rigid_translation_complete = false;
         self.metadatas.size_changed.clear();
         self.metadatas.placement_order_changed.clear();
         self.metadatas.paint_changed.clear();
@@ -3064,7 +3083,12 @@ impl ComponentTree {
         let dirty_prepare_start = Instant::now();
         // Remeasure structural changes so placements use the current child set.
         let mut structural_dirty_nodes = structural_dirty_nodes;
-        measure_self_nodes.extend(structural_dirty_nodes.drain());
+        if measure_self_nodes.is_empty() {
+            std::mem::swap(&mut measure_self_nodes, &mut structural_dirty_nodes);
+        } else if !structural_dirty_nodes.is_empty() {
+            measure_self_nodes.reserve(structural_dirty_nodes.len());
+            measure_self_nodes.extend(structural_dirty_nodes.drain());
+        }
         crate::runtime::recycle_layout_structure_changes(structural_dirty_nodes, removed_nodes);
         let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
         for (_, mut path) in dirty_paths.drain() {
@@ -3372,6 +3396,8 @@ impl ComponentTree {
         tracing::debug!(
             target: "tessera_ui::frame_cost",
             geometry_journal_nodes = self.metadatas.geometry_changed.len(),
+            rigid_roots = self.metadatas.pure_rigid_translation_roots.len(),
+            rigid_complete = self.metadatas.pure_rigid_translation_complete,
             "geometry_journal"
         );
         self.collect_globally_positioned_invocations(screen_size);
@@ -4793,9 +4819,11 @@ fn collect_dirty_layout_paths(
     boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
     relayout_roots: &mut Vec<NodeId>,
 ) {
-    for dirty_key in measure_self
+    let has_placement = !placement_self.is_empty();
+    for (is_seed_measure, dirty_key) in measure_self
         .iter()
-        .chain(placement_self.difference(measure_self))
+        .map(|k| (true, k))
+        .chain(placement_self.difference(measure_self).map(|k| (false, k)))
     {
         let mut current = node_ids.get(dirty_key).copied();
         let mut layout_child = None;
@@ -4806,9 +4834,20 @@ fn collect_dirty_layout_paths(
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
+            let is_seed = layout_child.is_none();
             let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
-                measure: measure_self.contains(&data.instance_key),
-                placement: placement_self.contains(&data.instance_key),
+                measure: if is_seed {
+                    is_seed_measure
+                } else {
+                    measure_self.contains(&data.instance_key)
+                },
+                placement: if !has_placement {
+                    false
+                } else if is_seed && !is_seed_measure {
+                    true
+                } else {
+                    placement_self.contains(&data.instance_key)
+                },
                 children: SmallVec::new(),
             });
             if let Some(child) = layout_child
@@ -5565,7 +5604,9 @@ fn populate_layers(
             }
         }
     }
-    let had_prior_rigid = metadatas.pure_rigid_translation_root.take().is_some();
+    let had_prior_rigid = !metadatas.pure_rigid_translation_roots.is_empty();
+    metadatas.pure_rigid_translation_roots.clear();
+    metadatas.pure_rigid_translation_complete = false;
     let mut dirty = std::mem::take(&mut metadatas.geometry_dirty);
     dirty.retain(|&id| {
         tree.get(id)
@@ -5611,7 +5652,9 @@ fn populate_layers(
         root: NodeId,
         updates: u64,
         allow_rigid_translation: bool,
-        rigid_translation_root: Option<(NodeId, PxPosition, bool)>,
+        single_dirty: bool,
+        rigid_translation_roots: SmallVec<[(NodeId, PxPosition, usize, usize); 4]>,
+        rigid_translation_complete: bool,
     }
 
     impl LayoutVisit<'_> {
@@ -5635,6 +5678,156 @@ fn populate_layers(
                     stack.push((child_id, self_position));
                 } else if child_ref.last_child().is_some() {
                     Self::push_direct_layout_children_rev(tree, child_ref, self_position, stack);
+                }
+            }
+        }
+
+        fn visit_pure_translation_subtree(
+            &mut self,
+            node_id: NodeId,
+            parent_tx: PxPosition,
+            delta: PxPosition,
+            ctx: &PureTranslationCtx,
+            visits: &mut u64,
+            depth: usize,
+        ) -> bool {
+            let tree = self.tree;
+            let Some(node_ref) = tree.get(node_id) else {
+                return true;
+            };
+            let node = node_ref.get();
+            if node.children_scale == 1.0
+                && let Some(metadata) = self.metadatas.get_mut(&node_id)
+                && metadata.geometry_initialized
+                && !metadata.clips_children
+                && metadata.opacity == 1.0
+                && !metadata.observes_size
+                && !metadata.paint_dirty
+                && !metadata.has_clip_regions()
+                && let Some(rel_pos) = metadata.rel_position
+                && let Some(previous) = metadata.prepared_layout.as_mut()
+            {
+                if let Some(transforms) = &mut metadata.input_transforms {
+                    transforms.parent = crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx);
+                }
+                let local_position = previous.local_position;
+                let base_self_position = parent_tx + rel_pos;
+                let self_position = parent_tx + local_position;
+                let local_to_window =
+                    crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
+                metadata.base_abs_position = Some(base_self_position);
+                metadata.abs_position = Some(self_position);
+                previous.local_to_window = local_to_window;
+                previous.child_local_to_window = local_to_window;
+                debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
+                debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
+                debug_assert_eq!(metadata.child_clip_bounds(), ctx.parent_clip);
+                let publishes = !metadata.fragment.ops().is_empty()
+                    || metadata.observes_geometry
+                    || metadata.accessibility_data.is_some();
+                *visits += 1;
+                if publishes {
+                    self.metadatas.geometry_changed.insert(node_id);
+                }
+                if depth >= 48 {
+                    let mut stack = SmallVec::<[(NodeId, PxPosition); 64]>::new();
+                    if let Some(children) = node.layout_children.as_ref() {
+                        for &child in children.iter().rev() {
+                            stack.push((child, self_position));
+                        }
+                    } else if node_ref.last_child().is_some() {
+                        Self::push_direct_layout_children_rev(
+                            tree,
+                            node_ref,
+                            self_position,
+                            &mut stack,
+                        );
+                    }
+                    let mut all_rigid = true;
+                    if !stack.is_empty() {
+                        self.visit_pure_translation_stack(stack, ctx, &mut all_rigid, visits);
+                    }
+                    return all_rigid;
+                }
+                if let Some(children) = node.layout_children.as_ref() {
+                    return self.visit_pure_translation_children(
+                        &children[..],
+                        self_position,
+                        delta,
+                        ctx,
+                        visits,
+                        depth + 1,
+                    );
+                }
+                if node_ref.last_child().is_some() {
+                    let children = direct_layout_children(node_id, tree);
+                    return self.visit_pure_translation_children(
+                        &children[..],
+                        self_position,
+                        delta,
+                        ctx,
+                        visits,
+                        depth + 1,
+                    );
+                }
+                return true;
+            }
+            self.visit(
+                node_id,
+                InheritedGeometry {
+                    transform: crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx),
+                    clip_bounds: ctx.parent_clip,
+                    opacity: ctx.parent_opacity,
+                    has_shape_clipping: ctx.parent_shape_clip,
+                },
+                false,
+                false,
+                true,
+            );
+            false
+        }
+
+        fn visit_pure_translation_children(
+            &mut self,
+            children: &[NodeId],
+            parent_tx: PxPosition,
+            delta: PxPosition,
+            ctx: &PureTranslationCtx,
+            visits: &mut u64,
+            depth: usize,
+        ) -> bool {
+            match children {
+                [] => true,
+                [only] => {
+                    self.visit_pure_translation_subtree(*only, parent_tx, delta, ctx, visits, depth)
+                }
+                _ => {
+                    let track_prior = children.len() <= 16;
+                    let mut prior = SmallVec::<[(NodeId, usize, usize); 16]>::new();
+                    let mut all_rigid = true;
+                    for &child in children {
+                        let g_start = self.metadatas.geometry_changed.len();
+                        let child_rigid = self.visit_pure_translation_subtree(
+                            child, parent_tx, delta, ctx, visits, depth,
+                        );
+                        let g_end = self.metadatas.geometry_changed.len();
+                        if child_rigid {
+                            if all_rigid {
+                                if track_prior {
+                                    prior.push((child, g_start, g_end));
+                                }
+                            } else {
+                                self.rigid_translation_roots
+                                    .push((child, delta, g_start, g_end));
+                            }
+                        } else if all_rigid {
+                            all_rigid = false;
+                            for (cid, s, e) in prior.drain(..) {
+                                self.rigid_translation_roots.push((cid, delta, s, e));
+                            }
+                        }
+                    }
+                    all_rigid
                 }
             }
         }
@@ -5903,27 +6096,57 @@ fn populate_layers(
                             parent_opacity: curr.cumulative_opacity,
                             parent_shape_clip: curr.has_shape_clipping,
                         };
-                        let mut all_rigid = true;
                         let mut visits = 0u64;
-                        let mut stack = SmallVec::<[(NodeId, PxPosition); 64]>::new();
-                        if let Some(children) = node.layout_children.as_ref() {
-                            for &child in children.iter().rev() {
-                                stack.push((child, parent_tx));
+                        let g_before = self.metadatas.geometry_changed.len();
+                        let children_owned;
+                        let children_slice: &[NodeId] =
+                            if let Some(children) = node.layout_children.as_ref() {
+                                &children[..]
+                            } else {
+                                children_owned = direct_layout_children(node_id, tree);
+                                &children_owned[..]
+                            };
+                        let all_rigid = if curr.clips_children {
+                            let mut all = true;
+                            for &child in children_slice {
+                                let g_start = self.metadatas.geometry_changed.len();
+                                let child_rigid = self.visit_pure_translation_subtree(
+                                    child,
+                                    parent_tx,
+                                    delta,
+                                    &ctx,
+                                    &mut visits,
+                                    0,
+                                );
+                                let g_end = self.metadatas.geometry_changed.len();
+                                if child_rigid {
+                                    self.rigid_translation_roots
+                                        .push((child, delta, g_start, g_end));
+                                } else {
+                                    all = false;
+                                }
                             }
-                        } else if let Some(node_ref) = tree.get(node_id)
-                            && node_ref.last_child().is_some()
-                        {
-                            Self::push_direct_layout_children_rev(
-                                tree, node_ref, parent_tx, &mut stack,
+                            all
+                        } else {
+                            let all = self.visit_pure_translation_children(
+                                children_slice,
+                                parent_tx,
+                                delta,
+                                &ctx,
+                                &mut visits,
+                                0,
                             );
-                        }
-                        self.visit_pure_translation_stack(stack, &ctx, &mut all_rigid, &mut visits);
+                            if all {
+                                let g_start = g_before.saturating_sub(1);
+                                let g_end = self.metadatas.geometry_changed.len();
+                                self.rigid_translation_roots
+                                    .push((node_id, delta, g_start, g_end));
+                            }
+                            all
+                        };
                         self.metadatas.geometry_visits += visits;
                         self.updates += visits;
-                        if all_rigid {
-                            self.rigid_translation_root =
-                                Some((node_id, delta, curr.clips_children));
-                        }
+                        self.rigid_translation_complete = self.single_dirty && all_rigid;
                         return;
                     }
                 }
@@ -5961,9 +6184,11 @@ fn populate_layers(
             }
         }
     }
+    let single_dirty = dirty.len() == 1;
     let allow_rigid_translation = !had_prior_rigid
         && popups.is_empty()
-        && dirty.len() == 1
+        && !dirty.is_empty()
+        && dirty.len() <= 16
         && metadatas.placement_order_dirty.is_empty()
         && metadatas.placement_order_changed.is_empty()
         && metadatas.size_changed.is_empty();
@@ -5975,7 +6200,9 @@ fn populate_layers(
         root: root_node,
         updates: 0,
         allow_rigid_translation,
-        rigid_translation_root: None,
+        single_dirty,
+        rigid_translation_roots: SmallVec::new(),
+        rigid_translation_complete: false,
     };
     visit.visit(
         root_node,
@@ -6013,8 +6240,10 @@ fn populate_layers(
         );
     }
     let updates = visit.updates;
-    let rigid_translation_root = visit.rigid_translation_root;
-    metadatas.pure_rigid_translation_root = rigid_translation_root;
+    let rigid_translation_roots = visit.rigid_translation_roots;
+    let rigid_translation_complete = visit.rigid_translation_complete;
+    metadatas.pure_rigid_translation_roots = rigid_translation_roots;
+    metadatas.pure_rigid_translation_complete = rigid_translation_complete;
     if metadatas.geometry_dirty.is_empty() && dirty.capacity() <= 16_384 {
         dirty.clear();
         metadatas.geometry_dirty = dirty;

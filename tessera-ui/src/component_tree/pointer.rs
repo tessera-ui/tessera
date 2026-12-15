@@ -81,7 +81,7 @@ type HitCache = HashMap<(u32, u32), Rc<[NodeId]>>;
 #[derive(Default)]
 pub(super) struct PointerIndex {
     eligible: HashSet<NodeId>,
-    entries: HashMap<NodeId, Entry>,
+    entries: super::node_map::DenseNodeMap<Entry>,
     cells: HashMap<(i32, i32), HashSet<NodeId>>,
     oversized: HashSet<NodeId>,
     pending: HashSet<NodeId>,
@@ -203,7 +203,7 @@ impl PointerIndex {
                         self.removed.insert(id);
                     }
                 }
-                for &id in self.entries.keys() {
+                for id in self.entries.keys() {
                     if removed.contains(&id) {
                         self.removed.insert(id);
                     }
@@ -221,7 +221,7 @@ impl PointerIndex {
             } else {
                 for &id in removed {
                     if self.eligible.contains(&id)
-                        || self.entries.contains_key(&id)
+                        || self.entries.contains_key(id)
                         || self.pending.contains(&id)
                     {
                         self.removed.insert(id);
@@ -324,7 +324,7 @@ impl PointerIndex {
             };
             let node = node.get();
             if node.role != NodeRole::Layout {
-                if self.entries.contains_key(&id) {
+                if self.entries.contains_key(id) {
                     self.remove(id);
                 }
                 continue;
@@ -335,7 +335,7 @@ impl PointerIndex {
                 continue;
             };
             if !raw_input && metadata.input_transforms.is_none() {
-                if self.entries.contains_key(&id) {
+                if self.entries.contains_key(id) {
                     self.remove(id);
                 }
                 continue;
@@ -345,7 +345,7 @@ impl PointerIndex {
                 continue;
             }
             if (!has_structural || !structural.contains(&id))
-                && let Some(entry) = self.entries.get_mut(&id)
+                && let Some(entry) = self.entries.get_mut(id)
                 && entry.coverage == Coverage::Hidden
                 && let Some(clip) = metadata.event_clip_bounds().map(crate::FloatRect::outward)
                 && let Some(prepared) = metadata.prepared_layout
@@ -355,18 +355,31 @@ impl PointerIndex {
                     true
                 } else {
                     let scale = prepared.local_to_window.scale();
+                    let clip_min_x = clip.x.0 as f32;
+                    let clip_min_y = clip.y.0 as f32;
+                    let clip_max_x = (clip.x.0 + clip.width.0) as f32;
+                    let clip_max_y = (clip.y.0 + clip.height.0) as f32;
+                    let w = size.width.0 as f32;
+                    let h = size.height.0 as f32;
                     let rect_intersects = |tx: PxPosition| {
-                        crate::LocalToWindow::new(scale, tx)
-                            .map(|l2w| {
-                                l2w.map_rect(crate::FloatRect::from_position_size(
-                                    PxPosition::ZERO,
-                                    size,
-                                ))
-                                .outward()
-                                .intersection(&clip)
-                                .is_some()
-                            })
-                            .unwrap_or(true)
+                        if scale == 1.0 {
+                            tx.x.floor() < clip_max_x
+                                && (tx.x + w).ceil() > clip_min_x
+                                && tx.y.floor() < clip_max_y
+                                && (tx.y + h).ceil() > clip_min_y
+                        } else {
+                            crate::LocalToWindow::new(scale, tx)
+                                .map(|l2w| {
+                                    l2w.map_rect(crate::FloatRect::from_position_size(
+                                        PxPosition::ZERO,
+                                        size,
+                                    ))
+                                    .outward()
+                                    .intersection(&clip)
+                                    .is_some()
+                                })
+                                .unwrap_or(true)
+                        }
                     };
                     let raw_hits =
                         raw_input && rect_intersects(prepared.local_to_window.translation());
@@ -397,7 +410,7 @@ impl PointerIndex {
                 target_os = "linux"
             ))]
             let blocks_native_input = raw_input || node.modifier.has_pointer_input();
-            let previous = self.entries.remove(&id);
+            let previous = self.entries.remove(id);
             let previous_coverage = previous
                 .as_ref()
                 .map_or(Coverage::Hidden, |entry| entry.coverage);
@@ -542,7 +555,7 @@ impl PointerIndex {
     }
 
     fn remove(&mut self, id: NodeId) -> Option<Entry> {
-        let entry = self.entries.remove(&id);
+        let entry = self.entries.remove(id);
         if let Some(entry) = &entry {
             self.update_coverage(id, entry.coverage, Coverage::Hidden);
         }
@@ -631,10 +644,13 @@ impl PointerIndex {
         position: Option<PxPosition>,
     ) -> Vec<NodeId> {
         let hits = self.hits(tree, metadatas, position);
-        let Some(&leaf) = hits
-            .iter()
-            .max_by(|a, b| self.entries[a].order.cmp(&self.entries[b].order))
-        else {
+        let Some(&leaf) = hits.iter().max_by(|a, b| {
+            self.entries
+                .get(**a)
+                .unwrap()
+                .order
+                .cmp(&self.entries.get(**b).unwrap().order)
+        }) else {
             return Vec::new();
         };
         let mut path: Vec<_> = super::layer_ancestors(tree, leaf)
@@ -694,11 +710,17 @@ impl PointerIndex {
         selected.extend(paths);
         let mut preorder: Vec<_> = selected
             .into_iter()
-            .filter(|id| self.entries.contains_key(id))
+            .filter(|&id| self.entries.contains_key(id))
             .collect();
-        preorder.sort_unstable_by(|a, b| self.entries[a].order.cmp(&self.entries[b].order));
+        preorder.sort_unstable_by(|a, b| {
+            self.entries
+                .get(*a)
+                .unwrap()
+                .order
+                .cmp(&self.entries.get(*b).unwrap().order)
+        });
         for &id in &preorder {
-            if let Some(entry) = self.entries.get_mut(&id)
+            if let Some(entry) = self.entries.get_mut(id)
                 && entry.context_stale
             {
                 if let Some(context) = resolve_node_input_context(tree, metadatas, id) {
@@ -711,7 +733,7 @@ impl PointerIndex {
             postorder: preorder.iter().rev().copied().collect(),
             nodes: preorder
                 .iter()
-                .map(|id| (*id, self.entries[id].plan.clone()))
+                .map(|&id| (id, self.entries.get(id).unwrap().plan.clone()))
                 .collect(),
             preorder,
         }
@@ -1096,7 +1118,7 @@ mod tests {
                     .component_tree
                     .pointer_index
                     .entries
-                    .contains_key(&target)
+                    .contains_key(target)
             );
         });
         position.set(PxPosition::new(Px(270), Px(10)));

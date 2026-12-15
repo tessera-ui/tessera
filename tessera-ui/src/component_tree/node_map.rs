@@ -40,6 +40,11 @@ impl<T> DenseNodeMap<T> {
     }
 
     #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -151,13 +156,16 @@ impl<T> DenseNodeMap<T> {
         self.entries.iter().map(|(id, value)| (*id, value))
     }
 
-    #[cfg(feature = "profiling")]
     #[inline]
     pub(super) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.entries.iter().map(|(id, _)| *id)
     }
 
     #[inline]
+    pub(super) fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.entries.iter_mut().map(|(_, value)| value)
     }

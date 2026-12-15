@@ -582,7 +582,7 @@ impl DenseBranchChanges {
 #[derive(Default)]
 pub(super) struct FrameScene {
     scene: Arc<RetainedScene>,
-    geometry_consumers: HashSet<NodeId>,
+    geometry_consumers: super::node_map::DenseNodeSet,
     structure_changed: HashSet<NodeId>,
     scratch_changes: DenseBranchChanges,
     scratch_candidates: Vec<NodeId>,
@@ -800,75 +800,63 @@ impl FrameScene {
             changes.set(id, CHANGE_OWN);
         }
 
-        let pure_geometry_frame = metadata.paint_changed.is_empty()
-            && metadata.size_changed.is_empty()
-            && changed.is_empty()
+        let can_use_rigid_roots = metadata.size_changed.is_empty()
             && removed.is_empty()
             && self.structure_changed.is_empty()
-            && self.viewport == Some(viewport);
+            && self.viewport == Some(viewport)
+            && changed.len() <= 16;
+        let pure_geometry_frame =
+            can_use_rigid_roots && changed.is_empty() && metadata.paint_changed.is_empty();
 
         // Pure-geometry subtree translation fast path: for any topmost moved
         // container branch (e.g. LazyColumn scroll container, even when a
         // sibling scrollbar thumb also moves), verify its subtree rigidly
         // translated and update only 1 `subtree_offset`.
-        let mut translated_roots = SmallVec::<[(NodeId, PxPosition); 2]>::new();
+        let mut translated_roots = SmallVec::<[(NodeId, PxPosition); 4]>::new();
         let mut skipped_geom_changed: usize = 0;
-        if pure_geometry_frame && !metadata.geometry_changed.is_empty() {
-            // Ultra-fast pruned path when populate_layers already proved the entire
-            // frame's geometry change is a single rigidly translated subtree.
+        let mut skipped_geom_ranges = SmallVec::<[(usize, usize); 8]>::new();
+        if can_use_rigid_roots && !metadata.geometry_changed.is_empty() {
+            // Ultra-fast pruned path for rigidly translated subtrees identified by
+            // populate_layers (handles both whole-tree and partial-sibling rigid scroll).
             let mut handled_by_pruned = false;
-            if let Some((root_id, delta, children_only)) = metadata.pure_rigid_translation_root {
-                let candidate_roots: SmallVec<[NodeId; 8]> = if children_only {
-                    scene
-                        .branches
-                        .get(root_id)
-                        .filter(|b| !b.culled() && !b.children.is_empty())
-                        .map(|b| b.children.iter().copied().collect())
-                        .unwrap_or_default()
-                } else {
-                    SmallVec::from_elem(root_id, 1)
-                };
-                let mut all_roots_ok = !candidate_roots.is_empty();
-                let mut local_translated = SmallVec::<[(NodeId, PxPosition); 8]>::new();
-                for &cand_id in &candidate_roots {
+            if !metadata.pure_rigid_translation_roots.is_empty() {
+                let mut changed_ancestors = SmallVec::<[NodeId; 32]>::new();
+                for &cid in changed {
+                    let mut cur = Some(cid);
+                    while let Some(nid) = cur {
+                        if !changed_ancestors.contains(&nid) {
+                            changed_ancestors.push(nid);
+                        }
+                        cur = scene.branches.get(nid).and_then(|b| b.parent);
+                    }
+                }
+                let mut all_roots_ok = true;
+                for &(cand_id, delta, g_start, g_end) in &metadata.pure_rigid_translation_roots {
+                    if changed_ancestors.contains(&cand_id)
+                        || (changes.get(cand_id) & CHANGE_OWN) != 0
+                    {
+                        all_roots_ok = false;
+                        continue;
+                    }
                     let Some(cand_branch) = scene.branches.get(cand_id) else {
                         all_roots_ok = false;
-                        break;
+                        continue;
                     };
                     if cand_branch.culled()
                         || cand_branch.clip.is_some()
                         || !cand_branch.subtree_rigid_translatable()
                     {
                         all_roots_ok = false;
-                        break;
+                        continue;
                     }
                     let Some(cand_prep) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
                     else {
                         all_roots_ok = false;
-                        break;
+                        continue;
                     };
                     if cand_prep.clips_children || cand_prep.local_to_window.scale() != 1.0 {
                         all_roots_ok = false;
-                        break;
-                    }
-                    if cand_branch.children.is_empty() && !cand_branch.has_output() {
-                        if cand_branch.offscreen_bounds().is_some_and(|ob| {
-                            let new_origin = cand_prep.local_to_window.translation();
-                            let total_offset = scene.base_origin(cand_id, cand_branch).map_or(
-                                scene.subtree_offset(cand_id, cand_branch) + delta,
-                                |base| new_origin - base,
-                            );
-                            ShiftDelta::from_offset(total_offset)
-                                .shifted_intersects(ob, viewport_rect)
-                        }) {
-                            all_roots_ok = false;
-                            break;
-                        }
                         continue;
-                    }
-                    if !cand_branch.has_output() && !children_only {
-                        all_roots_ok = false;
-                        break;
                     }
                     let new_origin = cand_prep.local_to_window.translation();
                     let total_offset = scene
@@ -877,9 +865,26 @@ impl FrameScene {
                             new_origin - base
                         });
                     let shift = ShiftDelta::from_offset(total_offset);
+                    if !cand_branch.has_output() {
+                        if cand_branch
+                            .offscreen_bounds()
+                            .is_none_or(|ob| !shift.shifted_intersects(ob, viewport_rect))
+                        {
+                            // Entire subtree stays offscreen; skip its geometry_changed slice.
+                            if g_start < g_end {
+                                skipped_geom_ranges.push((g_start, g_end));
+                            }
+                            continue;
+                        }
+                        if cand_branch.children.is_empty() {
+                            all_roots_ok = false;
+                            continue;
+                        }
+                    }
                     let mut all_ok = true;
                     let mut flipped = SmallVec::<[(NodeId, bool); 8]>::new();
-                    let pruned_whole = cand_branch.subtree_all_visible()
+                    let pruned_whole = cand_branch.has_output()
+                        && cand_branch.subtree_all_visible()
                         && scene
                             .base_bounds(cand_id, cand_branch)
                             .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect));
@@ -1062,36 +1067,46 @@ impl FrameScene {
                                 cur = next_parent;
                             }
                         }
-                        if !children_only
-                            && !scene.branches.get(cand_id).is_some_and(|b| {
-                                b.has_output() && scene.base_bounds(cand_id, b).is_some()
-                            })
-                        {
-                            all_ok = false;
-                        }
                     }
                     if !all_ok {
                         all_roots_ok = false;
-                        break;
+                        continue;
                     }
                     if scene
                         .branches
                         .get(cand_id)
                         .is_some_and(|b| b.has_output() && scene.base_bounds(cand_id, b).is_some())
                     {
-                        local_translated.push((cand_id, delta));
+                        translated_roots.push((cand_id, delta));
+                        changes.set(cand_id, CHANGE_TRANSLATED);
+                        if g_start < g_end {
+                            skipped_geom_ranges.push((g_start, g_end));
+                        }
+                    } else if scene.branches.get(cand_id).is_some_and(|b| !b.has_output()) {
+                        // All draws became offscreen after visibility flip; mark translated
+                        // if it had rigid state or let its parent rebuild its bounds.
+                        changes.set(cand_id, CHANGE_OWN);
+                        if g_start < g_end {
+                            skipped_geom_ranges.push((g_start, g_end));
+                        }
+                    } else {
+                        all_roots_ok = false;
                     }
                 }
-                if all_roots_ok && !local_translated.is_empty() {
-                    for (cand_id, d) in local_translated {
-                        translated_roots.push((cand_id, d));
-                        changes.set(cand_id, CHANGE_TRANSLATED);
-                    }
+                if metadata.pure_rigid_translation_complete
+                    && all_roots_ok
+                    && !translated_roots.is_empty()
+                {
                     skipped_geom_changed = metadata.geometry_changed.len();
+                    handled_by_pruned = true;
+                } else if !skipped_geom_ranges.is_empty() {
+                    if skipped_geom_ranges.len() > 1 {
+                        skipped_geom_ranges.sort_unstable_by_key(|r| r.0);
+                    }
                     handled_by_pruned = true;
                 }
             }
-            if !handled_by_pruned {
+            if !handled_by_pruned && pure_geometry_frame {
                 let mut tested = SmallVec::<[NodeId; 8]>::new();
                 let mut stack = SmallVec::<[NodeId; 64]>::new();
                 let mut descendants = SmallVec::<[NodeId; 128]>::new();
@@ -1239,8 +1254,36 @@ impl FrameScene {
             }
         }
 
+        if !metadata.pure_rigid_translation_roots.is_empty() {
+            tracing::debug!(
+                target: "tessera_ui::frame_cost",
+                pure_geometry_frame,
+                paint_changed = metadata.paint_changed.len(),
+                rigid_roots = metadata.pure_rigid_translation_roots.len(),
+                translated = translated_roots.len(),
+                skipped_ranges = skipped_geom_ranges.len(),
+                skipped_geom_changed,
+                total_geom = metadata.geometry_changed.len(),
+                "scene_rigid_summary"
+            );
+        }
         if skipped_geom_changed < metadata.geometry_changed.len() {
-            for &node_id in metadata.geometry_changed.as_slice() {
+            let geom_slice = metadata.geometry_changed.as_slice();
+            let mut range_idx = 0usize;
+            let mut idx = 0usize;
+            while idx < geom_slice.len() {
+                while range_idx < skipped_geom_ranges.len()
+                    && skipped_geom_ranges[range_idx].1 <= idx
+                {
+                    range_idx += 1;
+                }
+                if range_idx < skipped_geom_ranges.len() && idx >= skipped_geom_ranges[range_idx].0
+                {
+                    idx = skipped_geom_ranges[range_idx].1;
+                    continue;
+                }
+                let node_id = geom_slice[idx];
+                idx += 1;
                 if !self.geometry_consumers.contains(&node_id) {
                     continue;
                 }

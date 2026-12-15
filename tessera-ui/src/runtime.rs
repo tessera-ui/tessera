@@ -366,17 +366,10 @@ impl SlotTable {
         if !self.slots_by_owner.is_empty() {
             let mut matched_owners = Vec::new();
             if self.slots_by_owner.len() <= instance_logic_ids.len() {
-                let mut to_remove = Vec::new();
-                for &owner_id in self.slots_by_owner.keys() {
-                    if instance_logic_ids.contains(&owner_id) {
-                        to_remove.push(owner_id);
-                    }
-                }
-                for owner_id in to_remove {
-                    if let Some(slots) = self.slots_by_owner.remove(&owner_id) {
-                        matched_owners.push((owner_id, slots));
-                    }
-                }
+                matched_owners.extend(
+                    self.slots_by_owner
+                        .extract_if(|owner_id, _| instance_logic_ids.contains(owner_id)),
+                );
             } else {
                 for &owner_id in instance_logic_ids {
                     if let Some(slots) = self.slots_by_owner.remove(&owner_id) {
@@ -386,6 +379,7 @@ impl SlotTable {
             }
 
             let mut deferred_key_removals: Vec<(SlotHandle, SlotKey)> = Vec::new();
+            let mut rebuild_keys = false;
             let mut retained_scratch: Vec<SlotHandle> = Vec::new();
             for (owner_id, slots) in matched_owners {
                 retained_scratch.clear();
@@ -403,7 +397,14 @@ impl SlotTable {
                     entry.alive = false;
                     let key = entry.key;
                     let remove_entry = entry.active_reads == 0 && !entry.active_write;
-                    deferred_key_removals.push((slot, key));
+                    if !rebuild_keys {
+                        if deferred_key_removals.len() >= self.entries.len() {
+                            rebuild_keys = true;
+                            deferred_key_removals.clear();
+                        } else {
+                            deferred_key_removals.push((slot, key));
+                        }
+                    }
                     if let Some(owner) = key.owned_owner
                         && let Some(owned) = self.owned_slots.get_mut(&owner)
                     {
@@ -423,25 +424,26 @@ impl SlotTable {
                 }
             }
 
-            if !deferred_key_removals.is_empty() {
-                if self.entries.len() < deferred_key_removals.len() {
-                    self.slots_by_key.clear();
-                    for (slot, entry) in &self.entries {
-                        if entry.alive {
-                            let hash = FxBuildHasher.hash_one(entry.key);
-                            self.slots_by_key.insert_unique(hash, slot, |&existing| {
-                                FxBuildHasher.hash_one(self.entries[existing].key)
-                            });
-                        }
+            if rebuild_keys
+                || (!deferred_key_removals.is_empty()
+                    && self.entries.len() < deferred_key_removals.len())
+            {
+                self.slots_by_key.clear();
+                for (slot, entry) in &self.entries {
+                    if entry.alive {
+                        let hash = FxBuildHasher.hash_one(entry.key);
+                        self.slots_by_key.insert_unique(hash, slot, |&existing| {
+                            FxBuildHasher.hash_one(self.entries[existing].key)
+                        });
                     }
-                } else {
-                    for (slot, key) in deferred_key_removals {
-                        if let Ok(indexed) = self
-                            .slots_by_key
-                            .find_entry(FxBuildHasher.hash_one(key), |&candidate| candidate == slot)
-                        {
-                            indexed.remove();
-                        }
+                }
+            } else if !deferred_key_removals.is_empty() {
+                for (slot, key) in deferred_key_removals {
+                    if let Ok(indexed) = self
+                        .slots_by_key
+                        .find_entry(FxBuildHasher.hash_one(key), |&candidate| candidate == slot)
+                    {
+                        indexed.remove();
                     }
                 }
             }
@@ -604,6 +606,9 @@ impl PersistentFocusHandleStore {
         self.prune_candidates.extend(removed_owners);
         let mut removed = RemovedPersistentFocusHandles::default();
         for owner in std::mem::take(&mut self.prune_candidates) {
+            if !self.keys_by_owner.contains_key(&owner) {
+                continue;
+            }
             let live = is_live(owner);
             let Some(keys) = self.keys_by_owner.get(&owner) else {
                 continue;
@@ -1268,6 +1273,30 @@ pub(crate) fn has_persistent_focus_handle(handle_id: FocusHandleId) -> bool {
 
 pub(crate) fn has_pending_persistent_focus_prune() -> bool {
     with_persistent_focus_handle_store(|store| !store.prune_candidates.is_empty())
+}
+
+pub(crate) fn collect_removed_focus_owners(removed_keys: &HashSet<u64>, out: &mut HashSet<u64>) {
+    if removed_keys.is_empty() {
+        return;
+    }
+    with_persistent_focus_handle_store(|store| {
+        if store.keys_by_owner.is_empty() {
+            return;
+        }
+        if store.keys_by_owner.len() <= removed_keys.len() {
+            for &owner in store.keys_by_owner.keys() {
+                if removed_keys.contains(&owner) {
+                    out.insert(owner);
+                }
+            }
+        } else {
+            for &key in removed_keys {
+                if store.keys_by_owner.contains_key(&key) {
+                    out.insert(key);
+                }
+            }
+        }
+    });
 }
 
 pub(crate) fn prune_persistent_focus_handles() {
@@ -2262,11 +2291,37 @@ pub(crate) fn remove_layout_structure(instance_keys: &HashSet<u64>) {
         return;
     }
     with_layout_dirty_tracker_mut(|tracker| {
-        for key in instance_keys {
-            tracker.previous_children_by_node.remove(key);
-            tracker.structural_changes.removed_nodes.insert(*key);
-            tracker.structural_changes.changed_nodes.remove(key);
+        if !tracker.previous_children_by_node.is_empty() {
+            if tracker.previous_children_by_node.len() <= instance_keys.len() {
+                tracker
+                    .previous_children_by_node
+                    .retain(|key, _| !instance_keys.contains(key));
+            } else {
+                for key in instance_keys {
+                    tracker.previous_children_by_node.remove(key);
+                }
+            }
         }
+        if !tracker.structural_changes.changed_nodes.is_empty() {
+            if tracker.structural_changes.changed_nodes.len() <= instance_keys.len() {
+                tracker
+                    .structural_changes
+                    .changed_nodes
+                    .retain(|key| !instance_keys.contains(key));
+            } else {
+                for key in instance_keys {
+                    tracker.structural_changes.changed_nodes.remove(key);
+                }
+            }
+        }
+        tracker
+            .structural_changes
+            .removed_nodes
+            .reserve(instance_keys.len());
+        tracker
+            .structural_changes
+            .removed_nodes
+            .extend(instance_keys.iter().copied());
     });
 }
 
