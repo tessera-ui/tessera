@@ -638,6 +638,10 @@ struct PointerInputTask {
 }
 
 impl PointerInputModifierNode for PointerInputTask {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn receives_consumed(&self) -> bool {
         true
     }

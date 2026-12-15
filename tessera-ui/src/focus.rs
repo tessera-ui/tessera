@@ -1328,8 +1328,8 @@ impl FocusOwner {
     pub(crate) fn sync_changes(
         &mut self,
         tree: &ComponentNodeTree,
-        changed: &HashSet<NodeId>,
-        removed: &HashSet<NodeId>,
+        changed: &crate::component_tree::node_map::DenseNodeSet,
+        removed: &crate::component_tree::node_map::DenseNodeSet,
     ) {
         if changed.is_empty() && removed.is_empty() {
             return;
@@ -1466,7 +1466,7 @@ impl FocusOwner {
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
         geometry_changed: &crate::component_tree::node_map::DenseNodeSet,
-        structure_changed: &HashSet<NodeId>,
+        structure_changed: &crate::component_tree::node_map::DenseNodeSet,
     ) {
         if (geometry_changed.is_empty() && structure_changed.is_empty())
             || (self.handles_by_component.is_empty() && self.active.is_none())
@@ -1589,7 +1589,9 @@ impl FocusOwner {
 
     #[cfg(test)]
     pub(crate) fn sync_from_component_tree(&mut self, root_node: NodeId, tree: &ComponentNodeTree) {
-        let changed = root_node.descendants(tree).collect::<HashSet<_>>();
+        let changed = root_node
+            .descendants(tree)
+            .collect::<crate::component_tree::node_map::DenseNodeSet>();
         let removed = self
             .handles_by_component
             .keys()
@@ -1606,7 +1608,12 @@ impl FocusOwner {
         metadatas: &ComponentNodeMetaDatas,
     ) {
         let changed = self.handles_by_component.keys().copied().collect();
-        self.sync_geometry_changes(tree, metadatas, &changed, &HashSet::default());
+        self.sync_geometry_changes(
+            tree,
+            metadatas,
+            &changed,
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+        );
     }
 
     pub(crate) fn commit_pending(&mut self) {

@@ -361,14 +361,103 @@ impl SlotTable {
         remove_entry.then(|| self.entries.remove(slot).expect("live slot entry"))
     }
 
-    fn slots_for_instances<'a>(
-        &'a self,
-        instance_logic_ids: &'a HashSet<u64>,
-    ) -> impl Iterator<Item = SlotHandle> + 'a {
-        instance_logic_ids
-            .iter()
-            .filter_map(|id| self.slots_by_owner.get(id))
-            .flat_map(InlineSet::iter)
+    fn remove_slots_for_instances(&mut self, instance_logic_ids: &HashSet<u64>) -> Vec<SlotEntry> {
+        let mut removed = Vec::new();
+        if !self.slots_by_owner.is_empty() {
+            let mut matched_owners = Vec::new();
+            if self.slots_by_owner.len() <= instance_logic_ids.len() {
+                let mut to_remove = Vec::new();
+                for &owner_id in self.slots_by_owner.keys() {
+                    if instance_logic_ids.contains(&owner_id) {
+                        to_remove.push(owner_id);
+                    }
+                }
+                for owner_id in to_remove {
+                    if let Some(slots) = self.slots_by_owner.remove(&owner_id) {
+                        matched_owners.push((owner_id, slots));
+                    }
+                }
+            } else {
+                for &owner_id in instance_logic_ids {
+                    if let Some(slots) = self.slots_by_owner.remove(&owner_id) {
+                        matched_owners.push((owner_id, slots));
+                    }
+                }
+            }
+
+            let mut deferred_key_removals: Vec<(SlotHandle, SlotKey)> = Vec::new();
+            let mut retained_scratch: Vec<SlotHandle> = Vec::new();
+            for (owner_id, slots) in matched_owners {
+                retained_scratch.clear();
+                slots.for_each(|slot| {
+                    let Some(entry) = self.entries.get_mut(slot) else {
+                        return;
+                    };
+                    if entry.retained {
+                        retained_scratch.push(slot);
+                        return;
+                    }
+                    if !entry.alive {
+                        return;
+                    }
+                    entry.alive = false;
+                    let key = entry.key;
+                    let remove_entry = entry.active_reads == 0 && !entry.active_write;
+                    deferred_key_removals.push((slot, key));
+                    if let Some(owner) = key.owned_owner
+                        && let Some(owned) = self.owned_slots.get_mut(&owner)
+                    {
+                        owned.remove(&slot);
+                        if owned.is_empty() {
+                            self.owned_slots.remove(&owner);
+                        }
+                    }
+                    if remove_entry {
+                        removed.push(self.entries.remove(slot).expect("live slot entry"));
+                    }
+                });
+                if !retained_scratch.is_empty() {
+                    for &slot in &retained_scratch {
+                        InlineSet::insert_at(self.slots_by_owner.entry(owner_id), slot);
+                    }
+                }
+            }
+
+            if !deferred_key_removals.is_empty() {
+                if self.entries.len() < deferred_key_removals.len() {
+                    self.slots_by_key.clear();
+                    for (slot, entry) in &self.entries {
+                        if entry.alive {
+                            let hash = FxBuildHasher.hash_one(entry.key);
+                            self.slots_by_key.insert_unique(hash, slot, |&existing| {
+                                FxBuildHasher.hash_one(self.entries[existing].key)
+                            });
+                        }
+                    }
+                } else {
+                    for (slot, key) in deferred_key_removals {
+                        if let Ok(indexed) = self
+                            .slots_by_key
+                            .find_entry(FxBuildHasher.hash_one(key), |&candidate| candidate == slot)
+                        {
+                            indexed.remove();
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.cursors_by_instance_logic_id.is_empty() {
+            if self.cursors_by_instance_logic_id.len() <= instance_logic_ids.len() {
+                self.cursors_by_instance_logic_id
+                    .retain(|id, _| !instance_logic_ids.contains(id));
+            } else {
+                for instance_logic_id in instance_logic_ids {
+                    self.cursors_by_instance_logic_id.remove(instance_logic_id);
+                }
+            }
+        }
+        removed
     }
 
     fn begin_epoch(&mut self) {
@@ -1576,17 +1665,42 @@ pub(crate) fn clear_measure_and_place_state_reads(instance_key: u64) {
 }
 
 pub(crate) fn remove_layout_state_read_dependencies(instance_keys: &HashSet<u64>) {
-    for &instance_key in instance_keys {
-        for phase in [
-            ReadPhase::Pointer,
-            ReadPhase::Measure,
-            ReadPhase::Place,
-            ReadPhase::Transform,
-            ReadPhase::Paint,
-        ] {
-            clear_phase_state_reads(instance_key, phase);
-        }
+    if instance_keys.is_empty() {
+        return;
     }
+    with_runtime_globals(|globals| {
+        if !globals.has_layout_state_reads.get() {
+            return;
+        }
+        let mut tracker = globals.layout_dirty_tracker.borrow_mut();
+        if tracker.state_reads.is_empty() {
+            globals.has_layout_state_reads.set(false);
+            return;
+        }
+        if instance_keys.len() <= 8 {
+            for &instance_key in instance_keys {
+                for phase in [
+                    ReadPhase::Pointer,
+                    ReadPhase::Measure,
+                    ReadPhase::Place,
+                    ReadPhase::Transform,
+                    ReadPhase::Paint,
+                ] {
+                    tracker.state_reads.remove_reader(&PhaseReader {
+                        instance_key,
+                        phase,
+                    });
+                }
+            }
+        } else {
+            tracker
+                .state_reads
+                .remove_readers_matching(|reader| instance_keys.contains(&reader.instance_key));
+        }
+        if tracker.state_reads.is_empty() {
+            globals.has_layout_state_reads.set(false);
+        }
+    });
 }
 
 fn track_focus_dependency(kind: FocusReadDependencyKind) {
@@ -1909,26 +2023,7 @@ pub(crate) fn drop_slots_for_instance_logic_ids(instance_logic_ids: &HashSet<u64
         return;
     }
 
-    let removed = with_slot_table_mut(|table| {
-        let mut freed = Vec::new();
-        for slot in table.slots_for_instances(instance_logic_ids) {
-            let Some(entry) = table.entries.get(slot) else {
-                continue;
-            };
-            if entry.retained {
-                continue;
-            }
-            freed.push(slot);
-        }
-        let mut removed = Vec::with_capacity(freed.len());
-        for slot in freed {
-            removed.extend(table.remove_slot(slot));
-        }
-        for instance_logic_id in instance_logic_ids {
-            table.cursors_by_instance_logic_id.remove(instance_logic_id);
-        }
-        removed
-    });
+    let removed = with_slot_table_mut(|table| table.remove_slots_for_instances(instance_logic_ids));
     drop(removed);
 }
 
@@ -1972,7 +2067,10 @@ fn record_layout_node_dirty_in(
                 changes.parent_data,
             )
         } else {
-            (true, true, true, true)
+            // Newly attached nodes are already marked geometry-dirty on attach
+            // and their parent is marked structurally dirty, so only measure
+            // dirtiness needs to be recorded here.
+            (true, false, false, false)
         };
     if !measure_changed && !placement_changed && !transform_changed && !parent_data_changed {
         return;

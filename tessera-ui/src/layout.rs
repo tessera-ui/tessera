@@ -1370,6 +1370,12 @@ impl DrawModifierHandle {
         self.node.is_some()
     }
 
+    pub(crate) fn has_lifecycle_hooks(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_some_and(|node| node.node().has_lifecycle_hooks())
+    }
+
     #[inline]
     pub(crate) fn as_optional_ref(&self) -> Option<&dyn DrawModifierNode> {
         self.node.as_ref().map(|node| node.node())
@@ -1562,6 +1568,10 @@ impl LayoutPolicy for Stack {
 pub struct NoopDrawModifier;
 
 impl DrawModifierNode for NoopDrawModifier {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         content.draw(ctx.render_input);
     }

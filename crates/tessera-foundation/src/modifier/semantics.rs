@@ -96,6 +96,10 @@ struct SemanticsModifierNodeImpl {
 }
 
 impl SemanticsModifierNode for SemanticsModifierNodeImpl {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,

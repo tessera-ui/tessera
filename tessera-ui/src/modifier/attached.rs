@@ -262,7 +262,7 @@ impl AttachedModifierChain {
             .element
             .kinds()
             .intersects(super::ActionKinds::NODE_LIFECYCLE)
-            || draw.has_node()
+            || draw.has_lifecycle_hooks()
     }
 
     #[inline]
@@ -270,7 +270,7 @@ impl AttachedModifierChain {
         modifier: &Modifier,
         draw: Option<&crate::layout::DrawModifierHandle>,
     ) -> bool {
-        draw.is_some_and(crate::layout::DrawModifierHandle::has_node)
+        draw.is_some_and(crate::layout::DrawModifierHandle::has_lifecycle_hooks)
             || modifier
                 .element
                 .kinds()

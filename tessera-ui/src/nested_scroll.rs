@@ -562,6 +562,10 @@ pub(crate) fn remove_owners(keys: &rustc_hash::FxHashSet<u64>) {
 }
 
 impl crate::modifier::BuildModifierNode for NestedScrollConnection {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(&self, _runtime: &mut crate::runtime::TesseraRuntime) {}
 
     fn nested_scroll_connection(&self) -> Option<Self> {

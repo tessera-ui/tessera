@@ -224,6 +224,10 @@ impl tessera_ui::LayoutPolicy for CircularProgressLayout {
 }
 
 impl tessera_ui::DrawModifierNode for CircularProgressLayout {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,

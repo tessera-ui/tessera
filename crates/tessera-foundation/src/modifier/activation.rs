@@ -64,6 +64,10 @@ struct HoverState {
 }
 
 impl PointerInputModifierNode for HoverState {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_pointer_input(&self, input: PointerInput<'_>) {
         let hovered = self.enabled
             && input.cursor_position_rel.is_some_and(|position| {
@@ -201,6 +205,10 @@ struct ClickableKeyboardModifierNode {
 }
 
 impl KeyboardInputModifierNode for ClickableKeyboardModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_keyboard_input(&self, mut input: KeyboardInput<'_>) {
         if !self.enabled {
             return;
@@ -242,6 +250,10 @@ struct ClickableSemanticsModifierNode {
 }
 
 impl SemanticsModifierNode for ClickableSemanticsModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,
@@ -309,6 +321,10 @@ struct ActivationKeyboardModifierNode {
 }
 
 impl KeyboardInputModifierNode for ActivationKeyboardModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_keyboard_input(&self, mut input: KeyboardInput<'_>) {
         if !self.enabled
             || !has_keyboard_activation_event(input.keyboard_events, input.key_modifiers)
@@ -333,6 +349,10 @@ struct ToggleableSemanticsModifierNode {
 }
 
 impl SemanticsModifierNode for ToggleableSemanticsModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,
@@ -377,6 +397,10 @@ struct SelectableSemanticsModifierNode {
 }
 
 impl SemanticsModifierNode for SelectableSemanticsModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,
@@ -655,6 +679,10 @@ pub(super) struct ClickableBuild {
 }
 
 impl BuildModifierNode for ClickableBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, context: &mut ModifierBuildContext) -> Option<Modifier> {
         let mut args = self.args.clone();
         args.focus_requester = Some(
@@ -674,6 +702,10 @@ impl BuildModifierNode for ClickableBuild {
 pub(super) struct ToggleableBuild(pub ToggleableArgs);
 
 impl BuildModifierNode for ToggleableBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, context: &mut ModifierBuildContext) -> Option<Modifier> {
         let mut args = self.0.clone();
         args.focus_requester = Some(
@@ -691,6 +723,10 @@ impl BuildModifierNode for ToggleableBuild {
 pub(super) struct SelectableBuild(pub SelectableArgs);
 
 impl BuildModifierNode for SelectableBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, context: &mut ModifierBuildContext) -> Option<Modifier> {
         let mut args = self.0.clone();
         args.focus_requester = Some(

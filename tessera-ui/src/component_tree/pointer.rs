@@ -179,8 +179,8 @@ impl PointerIndex {
     pub(super) fn invalidate(
         &mut self,
         tree: &ComponentNodeTree,
-        changed: &HashSet<NodeId>,
-        removed: &HashSet<NodeId>,
+        changed: &super::node_map::DenseNodeSet,
+        removed: &super::node_map::DenseNodeSet,
     ) {
         if !changed.is_empty() {
             let has_eligible = !self.eligible.is_empty();
@@ -190,8 +190,48 @@ impl PointerIndex {
                 }
             }
         }
-        if !removed.is_empty() {
-            self.removed.extend(removed);
+        if !removed.is_empty()
+            && (!self.eligible.is_empty()
+                || !self.entries.is_empty()
+                || !self.pending.is_empty()
+                || !self.hovered.is_empty())
+        {
+            if self.eligible.len() + self.entries.len() + self.pending.len() < removed.len() {
+                for &id in &self.eligible {
+                    if removed.contains(&id) {
+                        self.removed.insert(id);
+                    }
+                }
+                for &id in self.entries.keys() {
+                    if removed.contains(&id) {
+                        self.removed.insert(id);
+                    }
+                }
+                for &id in &self.pending {
+                    if removed.contains(&id) {
+                        self.removed.insert(id);
+                    }
+                }
+                for &id in self.hovered.iter() {
+                    if removed.contains(&id) {
+                        self.removed.insert(id);
+                    }
+                }
+            } else {
+                for &id in removed {
+                    if self.eligible.contains(&id)
+                        || self.entries.contains_key(&id)
+                        || self.pending.contains(&id)
+                    {
+                        self.removed.insert(id);
+                    }
+                }
+                for &id in self.hovered.iter() {
+                    if removed.contains(&id) {
+                        self.removed.insert(id);
+                    }
+                }
+            }
         }
     }
 

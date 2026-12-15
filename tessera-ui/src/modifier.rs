@@ -715,7 +715,13 @@ impl ModifierAction {
                     ActionKinds::LAYOUT
                 }
             }
-            Self::Placement(_) => ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Placement(entry) => {
+                if entry.node.node().has_lifecycle_hooks() {
+                    ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::PLACEMENT
+                }
+            }
             Self::Draw(entry) => {
                 if entry.node.node().has_lifecycle_hooks() {
                     ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
@@ -730,21 +736,77 @@ impl ModifierAction {
                     ActionKinds::PARENT_DATA
                 }
             }
-            Self::Build(_) => ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
-            Self::Semantics(_) => ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
-            Self::Cursor(_)
-            | Self::PointerPreviewInput(_)
-            | Self::PointerInput(_)
-            | Self::PointerFinalInput(_) => ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
-            Self::KeyboardPreviewInput(_)
-            | Self::KeyboardInput(_)
-            | Self::ImePreviewInput(_)
-            | Self::ImeInput(_) => ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
-            Self::ClipboardInput(_) => ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Build(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::BUILD
+                }
+            }
+            Self::Semantics(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::SEMANTICS
+                }
+            }
+            Self::Cursor(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::POINTER
+                }
+            }
+            Self::PointerPreviewInput(node)
+            | Self::PointerInput(node)
+            | Self::PointerFinalInput(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::POINTER
+                }
+            }
+            Self::KeyboardPreviewInput(node) | Self::KeyboardInput(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::KEY_INPUT
+                }
+            }
+            Self::ImePreviewInput(node) | Self::ImeInput(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::KEY_INPUT
+                }
+            }
+            Self::ClipboardInput(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::CLIPBOARD
+                }
+            }
             Self::Focus(_) => ActionKinds::FOCUS,
             Self::GloballyPositioned(_) => ActionKinds::POSITIONED,
-            Self::BuildOwner(_) => ActionKinds::LIFECYCLE.union(ActionKinds::NODE_LIFECYCLE),
-            Self::TerminalDraw(_) => ActionKinds::NODE_LIFECYCLE,
+            Self::BuildOwner(owner) => {
+                if owner
+                    .element
+                    .kinds()
+                    .intersects(ActionKinds::NODE_LIFECYCLE)
+                {
+                    ActionKinds::LIFECYCLE.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::LIFECYCLE
+                }
+            }
+            Self::TerminalDraw(draw) => {
+                if draw.has_lifecycle_hooks() {
+                    ActionKinds::NODE_LIFECYCLE
+                } else {
+                    ActionKinds::default()
+                }
+            }
         }
     }
 }
@@ -1033,11 +1095,16 @@ impl Modifier {
     where
         N: PlacementModifierNode + PartialEq,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::PLACEMENT
+        };
         self.push_node(
             ComparablePlacementModifierNode { node },
             |node| node as &dyn ErasedPlacementModifierNode,
             |node| ModifierAction::Placement(TypedNodeRef { node }),
-            ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1079,11 +1146,16 @@ impl Modifier {
     where
         N: BuildModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::BUILD
+        };
         self.push_node(
             node,
             |node| node as &dyn BuildModifierNode,
             ModifierAction::Build,
-            ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1091,11 +1163,16 @@ impl Modifier {
     where
         N: SemanticsModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::SEMANTICS
+        };
         self.push_node(
             node,
             |node| node as &dyn SemanticsModifierNode,
             ModifierAction::Semantics,
-            ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1103,11 +1180,16 @@ impl Modifier {
     where
         N: CursorModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::POINTER
+        };
         self.push_node(
             node,
             |node| node as &dyn CursorModifierNode,
             ModifierAction::Cursor,
-            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1115,11 +1197,16 @@ impl Modifier {
     where
         N: PointerInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::POINTER
+        };
         self.push_node(
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerPreviewInput,
-            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1127,11 +1214,16 @@ impl Modifier {
     where
         N: PointerInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::POINTER
+        };
         self.push_node(
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerInput,
-            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1139,11 +1231,16 @@ impl Modifier {
     where
         N: PointerInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::POINTER
+        };
         self.push_node(
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerFinalInput,
-            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1151,11 +1248,16 @@ impl Modifier {
     where
         N: KeyboardInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::KEY_INPUT
+        };
         self.push_node(
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardPreviewInput,
-            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1163,11 +1265,16 @@ impl Modifier {
     where
         N: KeyboardInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::KEY_INPUT
+        };
         self.push_node(
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardInput,
-            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1175,11 +1282,16 @@ impl Modifier {
     where
         N: ClipboardInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::CLIPBOARD
+        };
         self.push_node(
             node,
             |node| node as &dyn ClipboardInputModifierNode,
             ModifierAction::ClipboardInput,
-            ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1187,11 +1299,16 @@ impl Modifier {
     where
         N: ImeInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::KEY_INPUT
+        };
         self.push_node(
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImePreviewInput,
-            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1199,11 +1316,16 @@ impl Modifier {
     where
         N: ImeInputModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::KEY_INPUT
+        };
         self.push_node(
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImeInput,
-            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            action_kind,
         )
     }
 
@@ -1944,6 +2066,10 @@ struct StaticCursorModifierNode {
 }
 
 impl CursorModifierNode for StaticCursorModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn cursor_icon(&self) -> CursorIcon {
         self.icon
     }
@@ -2119,6 +2245,10 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
 struct LayoutCoordinateSpace;
 
 impl BuildModifierNode for LayoutCoordinateSpace {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(&self, runtime: &mut TesseraRuntime) {
         if let Some(node) = runtime.component_tree.current_node_mut() {
             node.layout_coordinate_space = true;

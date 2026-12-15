@@ -116,7 +116,10 @@ impl AccessibilityIndex {
         }
     }
 
-    pub(crate) fn invalidate_placement_order(&mut self, changed: &HashSet<ComponentNodeId>) {
+    pub(crate) fn invalidate_placement_order(
+        &mut self,
+        changed: &crate::component_tree::node_map::DenseNodeSet,
+    ) {
         for id in changed {
             if self
                 .components
@@ -130,8 +133,8 @@ impl AccessibilityIndex {
 
     pub(crate) fn invalidate(
         &mut self,
-        changed: &HashSet<ComponentNodeId>,
-        removed: &HashSet<ComponentNodeId>,
+        changed: &crate::component_tree::node_map::DenseNodeSet,
+        removed: &crate::component_tree::node_map::DenseNodeSet,
     ) {
         if self.root.is_none() {
             return;
@@ -1098,7 +1101,10 @@ mod tests {
         assert_eq!(index.update(&tree, &metadatas, root), 0);
         assert!(index.tree_update(&tree, Some(child), false).is_none());
 
-        index.invalidate(&wrappers.iter().copied().collect(), &HashSet::default());
+        index.invalidate(
+            &wrappers.iter().copied().collect(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+        );
         assert_eq!(index.update(&tree, &metadatas, root), wrappers.len());
         assert_eq!(index.ancestor_visits, 0);
         assert!(index.tree_update(&tree, Some(child), false).is_none());
@@ -1106,7 +1112,10 @@ mod tests {
         edit_semantics(&mut metadatas, parent, |node| {
             node.tooltip = Some("Updated hint".into())
         });
-        index.invalidate(&[parent].into_iter().collect(), &HashSet::default());
+        index.invalidate(
+            &[parent].into_iter().collect(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+        );
         assert_eq!(index.update(&tree, &metadatas, root), wrappers.len() + 2);
         let delta = index
             .tree_update(&tree, Some(child), false)
@@ -1134,7 +1143,10 @@ mod tests {
             .get_mut(&parent)
             .expect("test fixture entry exists")
             .set_accessibility_semantics(None);
-        index.invalidate(&[parent].into_iter().collect(), &HashSet::default());
+        index.invalidate(
+            &[parent].into_iter().collect(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+        );
         index.update(&tree, &metadatas, root);
         let delta = index
             .tree_update(&tree, Some(child), false)
@@ -1154,7 +1166,7 @@ mod tests {
             .abs_position = Some(PxPosition::from_f32_xy(10.25, -20.75));
         index.invalidate(
             &wrappers.iter().copied().chain([child]).collect(),
-            &HashSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
         );
         index.update(&tree, &metadatas, root);
         assert!(index.ancestor_visits > 0);
@@ -1186,7 +1198,10 @@ mod tests {
                 }),
                 None,
             );
-        index.invalidate(&[wrapper].into_iter().collect(), &HashSet::default());
+        index.invalidate(
+            &[wrapper].into_iter().collect(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+        );
         index.update(&tree, &metadatas, root);
         let delta = index
             .tree_update(&tree, Some(child), false)
@@ -1440,7 +1455,7 @@ mod tests {
             .placement_order = Some(1);
         let changed = [content, navigation].into_iter().collect();
         metadatas.placement_order_changed = changed;
-        index.invalidate_geometry(&metadatas.placement_order_changed);
+        index.invalidate_placement_order(&metadatas.placement_order_changed);
         index.invalidate_placement_order(&metadatas.placement_order_changed);
         metadatas.placement_order_changed.clear();
         index.update(&tree, &metadatas, root);

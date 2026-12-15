@@ -1,5 +1,5 @@
 use std::{
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     mem::{self, MaybeUninit},
     ops::Deref,
     ptr::NonNull,
@@ -15,9 +15,11 @@ const MAX_POOLED_FRAGMENTS: usize = 2048;
 
 thread_local! {
     static FRAGMENT_POOL: RefCell<Vec<Rc<Fragment>>> = const { RefCell::new(Vec::new()) };
+    static FRAGMENT_POOL_FULL: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn clear_fragment_pool() {
+    let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(false));
     let _ = FRAGMENT_POOL.try_with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.clear();
@@ -26,36 +28,49 @@ pub(crate) fn clear_fragment_pool() {
 }
 
 fn acquire_fragment() -> Rc<Fragment> {
-    FRAGMENT_POOL
+    let popped = FRAGMENT_POOL
         .try_with(|pool| pool.borrow_mut().pop())
         .ok()
-        .flatten()
-        .unwrap_or_else(|| Rc::new(Fragment::default()))
+        .flatten();
+    if let Some(fragment) = popped {
+        let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(false));
+        fragment
+    } else {
+        Rc::new(Fragment::default())
+    }
 }
 
 fn recycle_fragment(mut root: Rc<Fragment>) {
+    let pool_full = FRAGMENT_POOL_FULL.try_with(Cell::get).unwrap_or(true);
     if let Some(fragment) = Rc::get_mut(&mut root) {
         if !fragment.has_nested_chain {
+            if pool_full
+                || fragment.arena.is_some()
+                || fragment.entries.capacity() > 8
+                || fragment
+                    .destructors
+                    .as_ref()
+                    .is_some_and(|destructors| destructors.capacity() > 8)
+            {
+                return;
+            }
             fragment.entries.clear();
             if let Some(destructors) = &mut fragment.destructors {
                 destructors.clear();
             }
-            if fragment.arena.is_none()
-                && fragment.entries.capacity() <= 8
-                && fragment
-                    .destructors
-                    .as_ref()
-                    .is_none_or(|destructors| destructors.capacity() <= 8)
-            {
-                fragment.inline_len = 0;
-                fragment.action_len = 0;
-                let _ = FRAGMENT_POOL.try_with(|pool| {
-                    let mut pool = pool.borrow_mut();
-                    if pool.len() < MAX_POOLED_FRAGMENTS {
-                        pool.push(root);
+            fragment.inline_len = 0;
+            fragment.action_len = 0;
+            let _ = FRAGMENT_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_FRAGMENTS {
+                    pool.push(root);
+                    if pool.len() >= MAX_POOLED_FRAGMENTS {
+                        let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(true));
                     }
-                });
-            }
+                } else {
+                    let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(true));
+                }
+            });
             return;
         }
     } else {
@@ -63,6 +78,7 @@ fn recycle_fragment(mut root: Rc<Fragment>) {
     }
     let mut pending = SmallVec::<[Rc<Fragment>; 4]>::new();
     pending.push(root);
+    let mut is_full = pool_full;
     while let Some(mut current) = pending.pop() {
         let Some(fragment) = Rc::get_mut(&mut current) else {
             continue;
@@ -76,28 +92,39 @@ fn recycle_fragment(mut root: Rc<Fragment>) {
                 }
             }
             fragment.has_nested_chain = false;
+        } else if is_full {
+            continue;
         } else {
             fragment.entries.clear();
+        }
+        if is_full
+            || fragment.arena.is_some()
+            || fragment.entries.capacity() > 8
+            || fragment
+                .destructors
+                .as_ref()
+                .is_some_and(|destructors| destructors.capacity() > 8)
+        {
+            continue;
         }
         if let Some(destructors) = &mut fragment.destructors {
             destructors.clear();
         }
-        if fragment.arena.is_none()
-            && fragment.entries.capacity() <= 8
-            && fragment
-                .destructors
-                .as_ref()
-                .is_none_or(|destructors| destructors.capacity() <= 8)
-        {
-            fragment.inline_len = 0;
-            fragment.action_len = 0;
-            let _ = FRAGMENT_POOL.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < MAX_POOLED_FRAGMENTS {
-                    pool.push(current);
+        fragment.inline_len = 0;
+        fragment.action_len = 0;
+        let _ = FRAGMENT_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_FRAGMENTS {
+                pool.push(current);
+                if pool.len() >= MAX_POOLED_FRAGMENTS {
+                    is_full = true;
+                    let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(true));
                 }
-            });
-        }
+            } else {
+                is_full = true;
+                let _ = FRAGMENT_POOL_FULL.try_with(|full| full.set(true));
+            }
+        });
     }
 }
 

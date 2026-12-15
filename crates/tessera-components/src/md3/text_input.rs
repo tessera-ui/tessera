@@ -51,6 +51,10 @@ struct TextInputKeyboardModifierNode {
 }
 
 impl KeyboardInputModifierNode for TextInputKeyboardModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_keyboard_input(&self, mut input: KeyboardInput<'_>) {
         handle_text_input_keyboard(
             &mut input,
@@ -73,6 +77,10 @@ struct TextInputClipboardModifierNode {
 }
 
 impl ClipboardInputModifierNode for TextInputClipboardModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_clipboard_input(&self, mut input: ClipboardInput<'_>) {
         let controller = self.controller;
         if !self.args.enabled || !controller.with(|c| c.focus_handler().is_focused()) {
@@ -127,6 +135,10 @@ impl ClipboardInputModifierNode for TextInputClipboardModifierNode {
 }
 
 impl ImeInputModifierNode for TextInputImeModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn on_ime_input(&self, mut input: ImeInput<'_>) {
         handle_text_input_ime(
             &mut input,
@@ -1460,6 +1472,10 @@ struct TextInputSemanticsModifierNode {
 }
 
 impl SemanticsModifierNode for TextInputSemanticsModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,

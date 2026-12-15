@@ -100,6 +100,10 @@ pub(crate) struct OffsetModifierNode {
 }
 
 impl PlacementModifierNode for OffsetModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn transform_position(&self, position: PxPosition) -> PxPosition {
         position.offset(self.x.into(), self.y.into())
     }

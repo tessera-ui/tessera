@@ -566,8 +566,8 @@ impl FrameScene {
         root: NodeId,
         tree: &ComponentNodeTree,
         metadata: &ComponentNodeMetaDatas,
-        changed: &HashSet<NodeId>,
-        removed: &HashSet<NodeId>,
+        changed: &super::node_map::DenseNodeSet,
+        removed: &super::node_map::DenseNodeSet,
         viewport: PxSize,
     ) -> (RenderGraph, u64) {
         let mut stage_timer =
@@ -641,8 +641,11 @@ impl FrameScene {
                 damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
             }
             let mut parent = branch.parent;
-            if let Some(parent) = parent {
-                changes.set(parent, CHANGE_STRUCTURE);
+            if let Some(parent_id) = parent {
+                if removed.contains(&parent_id) {
+                    continue;
+                }
+                changes.set(parent_id, CHANGE_STRUCTURE);
             }
             while let Some(id) = parent {
                 if (changes.set(id, CHANGE_DIRTY) & CHANGE_DIRTY) != 0 {
@@ -651,6 +654,7 @@ impl FrameScene {
                 parent = scene.branches.get(id).and_then(|branch| branch.parent);
             }
         }
+        let has_geometry_consumers = !self.geometry_consumers.is_empty();
         for node_id in removed {
             if let Some(old_branch) = scene.branches.remove(*node_id) {
                 if old_branch.has_draw() {
@@ -659,7 +663,9 @@ impl FrameScene {
                 if old_branch.has_rigid_state() {
                     scene.rigid_subtrees.remove(node_id);
                 }
-                self.geometry_consumers.remove(node_id);
+                if has_geometry_consumers {
+                    self.geometry_consumers.remove(node_id);
+                }
                 any_changed = true;
             }
         }
@@ -2027,7 +2033,7 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &root.descendants(&tree.tree).collect(),
-            &HashSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
             viewport,
         );
         tree.metadatas.geometry_changed.clear();
@@ -2039,8 +2045,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
             viewport,
         );
 
@@ -2077,8 +2083,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
+            &crate::component_tree::node_map::DenseNodeSet::default(),
             viewport,
         );
 
@@ -2164,7 +2170,7 @@ mod tests {
                 &tree.tree,
                 &tree.metadatas,
                 &changed,
-                &HashSet::default(),
+                &crate::component_tree::node_map::DenseNodeSet::default(),
                 viewport,
             );
             tree.metadatas.geometry_changed.clear();

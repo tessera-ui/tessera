@@ -102,8 +102,8 @@ pub(super) struct CallTable {
     executed_epoch: u32,
     mark: u64,
     pub(super) executed: Vec<(u64, u64)>,
-    pub(super) removed_keys: rustc_hash::FxHashSet<u64>,
-    pub(super) removed_logic_ids: rustc_hash::FxHashSet<u64>,
+    pub(super) removed_keys: Vec<u64>,
+    pub(super) removed_logic_ids: Vec<u64>,
     retired: Vec<ReplayNodeSnapshot>,
     recycled_children: Vec<CallIds>,
     scratch_output: CallOutput,
@@ -316,16 +316,29 @@ impl CallTable {
     }
 
     fn remove(&mut self, id: CallId) {
-        let Some(record) = self.records.remove(id) else {
-            return;
-        };
-        self.ancestry.remove(id);
-        self.index.remove(&record.key);
-        self.removed_keys.insert(record.key);
-        self.removed_logic_ids.insert(record.logic_id);
-        self.retired.extend(record.snapshot);
-        for child in record.children {
-            self.remove(child);
+        let start = self.removed_keys.len();
+        let mut stack = SmallVec::<[CallId; 16]>::new();
+        stack.push(id);
+        while let Some(current) = stack.pop() {
+            let Some(record) = self.records.remove(current) else {
+                continue;
+            };
+            self.ancestry.remove(current);
+            self.removed_keys.push(record.key);
+            self.removed_logic_ids.push(record.logic_id);
+            self.retired.extend(record.snapshot);
+            stack.extend(record.children);
+        }
+        let removed_slice = &self.removed_keys[start..];
+        if self.records.len() < removed_slice.len() {
+            self.index.clear();
+            for (cid, record) in &self.records {
+                self.index.insert(record.key, cid);
+            }
+        } else {
+            for &key in removed_slice {
+                self.index.remove(&key);
+            }
         }
     }
 }

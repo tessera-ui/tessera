@@ -815,6 +815,10 @@ impl tessera_ui::LayoutPolicy for SurfaceLayout {
 }
 
 impl tessera_ui::DrawModifierNode for SurfaceLayout {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
@@ -861,6 +865,10 @@ fn record_surface_style(
 struct SurfaceForeground(SurfaceLayout);
 
 impl tessera_ui::DrawModifierNode for SurfaceForeground {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
@@ -987,6 +995,10 @@ fn surface_foreground(paint: Option<State<SurfaceLayout>>) {
 struct SurfaceBlockInputPointerModifierNode;
 
 impl PointerInputModifierNode for SurfaceBlockInputPointerModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn receives_consumed(&self) -> bool {
         true
     }
@@ -1529,6 +1541,10 @@ struct SurfaceSemantics {
 }
 
 impl SemanticsModifierNode for SurfaceSemantics {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         node: &mut AccessibilityNode,
@@ -1558,6 +1574,10 @@ impl SemanticsModifierNode for SurfaceSemantics {
 }
 
 impl SemanticsModifierNode for SurfaceToggleSemantics {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,

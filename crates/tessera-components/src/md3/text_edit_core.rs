@@ -3695,6 +3695,10 @@ struct TextEditDraw {
 }
 
 impl tessera_ui::DrawModifierNode for TextEditDraw {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,

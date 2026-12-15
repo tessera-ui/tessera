@@ -49,6 +49,10 @@ pub(crate) struct ShadowModifierNode {
 }
 
 impl DrawModifierNode for ShadowModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         {
             let mut metadata = ctx.render_input.metadata_mut();

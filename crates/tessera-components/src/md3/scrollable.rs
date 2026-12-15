@@ -717,6 +717,10 @@ impl PartialEq for ScrollLayoutModifierNode {
 }
 
 impl LayoutModifier for ScrollLayoutModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -810,6 +814,10 @@ struct ScrollBuild {
 }
 
 impl BuildModifierNode for ScrollBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, context: &mut ModifierBuildContext) -> Option<Modifier> {
         let Self {
             controller,

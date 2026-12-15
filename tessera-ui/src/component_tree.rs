@@ -908,8 +908,8 @@ pub struct ComponentTree {
     replay_changed_parents: HashSet<NodeId>,
     calls: calls::CallTable,
     node_ids_by_instance_key: HashMap<u64, indextree::NodeId>,
-    changed_frame_nodes: HashSet<NodeId>,
-    removed_frame_nodes: HashSet<NodeId>,
+    changed_frame_nodes: node_map::DenseNodeSet,
+    removed_frame_nodes: node_map::DenseNodeSet,
     previous_structure_change_counts: [usize; 2],
     removed_focus_owners: HashSet<u64>,
     active_pointer_paths: HashMap<u64, Vec<u64>>,
@@ -1142,8 +1142,8 @@ impl ComponentTree {
             replay_changed_parents: HashSet::default(),
             calls: calls::CallTable::default(),
             node_ids_by_instance_key: HashMap::default(),
-            changed_frame_nodes: HashSet::default(),
-            removed_frame_nodes: HashSet::default(),
+            changed_frame_nodes: node_map::DenseNodeSet::default(),
+            removed_frame_nodes: node_map::DenseNodeSet::default(),
             previous_structure_change_counts: [0; 2],
             removed_focus_owners: HashSet::default(),
             active_pointer_paths: HashMap::default(),
@@ -1376,10 +1376,12 @@ impl ComponentTree {
             insertions,
         } = result;
         if !self.calls.removed_keys.is_empty() {
-            removed_instance_keys.extend(self.calls.removed_keys.drain());
+            removed_instance_keys.reserve(self.calls.removed_keys.len());
+            removed_instance_keys.extend(self.calls.removed_keys.drain(..));
         }
         if !self.calls.removed_logic_ids.is_empty() {
-            removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain());
+            removed_instance_logic_ids.reserve(self.calls.removed_logic_ids.len());
+            removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain(..));
         }
         executed_calls.append(&mut self.calls.executed);
         if !self.replay_ancestry.detached_roots.is_empty() {
@@ -1908,11 +1910,22 @@ impl ComponentTree {
     }
 
     fn remove_layout_snapshots(&mut self, keys: &HashSet<u64>) {
-        if keys.is_empty() {
+        if keys.is_empty() || self.layout_snapshots.entries.is_empty() {
             return;
         }
-        for key in keys {
-            self.layout_snapshots.remove(key);
+        if self.layout_snapshots.entries.len() <= keys.len() {
+            self.layout_snapshots
+                .entries
+                .retain(|key, _| !keys.contains(key));
+            if !self.layout_snapshots.deferred.is_empty() {
+                self.layout_snapshots
+                    .deferred
+                    .retain(|key, _| !keys.contains(key));
+            }
+        } else {
+            for key in keys {
+                self.layout_snapshots.remove(key);
+            }
         }
     }
 
@@ -2947,7 +2960,7 @@ impl ComponentTree {
                 .min(std::mem::replace(previous_count, nodes.len()));
             let capacity_limit = recent_count.min(live_nodes).max(64).saturating_mul(2);
             if nodes.capacity() > capacity_limit {
-                *nodes = HashSet::default();
+                *nodes = node_map::DenseNodeSet::default();
             } else {
                 nodes.clear();
             }
@@ -5536,7 +5549,7 @@ fn populate_layers(
     }
     if !metadatas.placement_order_dirty.is_empty() {
         let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
-        for id in order_dirty {
+        for &id in &order_dirty {
             if let Some(node) = tree.get(id).filter(|node| !node.is_removed()) {
                 let id = if node.get().role == NodeRole::Layout || id == root_node {
                     Some(id)
@@ -6026,7 +6039,7 @@ fn build_render_graph(
             tree,
             metadata,
             &changed,
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         )
         .0
@@ -6561,7 +6574,7 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &root.descendants(&tree.tree).collect(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         tree.metadatas.geometry_changed.clear();
@@ -6571,8 +6584,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         assert_eq!(revealed.ops().len(), 2);
@@ -6588,8 +6601,8 @@ mod tests {
                 root,
                 &tree.tree,
                 &tree.metadatas,
-                &HashSet::default(),
-                &HashSet::default(),
+                &node_map::DenseNodeSet::default(),
+                &node_map::DenseNodeSet::default(),
                 viewport,
             );
             let values = graph
@@ -6682,7 +6695,7 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &root.descendants(&tree.tree).collect(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         clones.set(0);
@@ -6699,8 +6712,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         assert_eq!(
@@ -6723,8 +6736,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         assert_eq!(
@@ -6757,8 +6770,8 @@ mod tests {
                 root,
                 &tree.tree,
                 &tree.metadatas,
-                &HashSet::default(),
-                &HashSet::default(),
+                &node_map::DenseNodeSet::default(),
+                &node_map::DenseNodeSet::default(),
                 viewport,
             );
             let expected_clones = if opacity == 1.0 { 0 } else { 1 };
@@ -6795,8 +6808,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         let marker = graph
@@ -6823,8 +6836,8 @@ mod tests {
                 root,
                 &tree.tree,
                 &tree.metadatas,
-                &HashSet::default(),
-                &HashSet::default(),
+                &node_map::DenseNodeSet::default(),
+                &node_map::DenseNodeSet::default(),
                 PxSize::new(Px(width), Px(100)),
             );
             assert_eq!(
@@ -6845,8 +6858,8 @@ mod tests {
             root,
             &tree.tree,
             &tree.metadatas,
-            &HashSet::default(),
-            &HashSet::default(),
+            &node_map::DenseNodeSet::default(),
+            &node_map::DenseNodeSet::default(),
             viewport,
         );
         assert_eq!(

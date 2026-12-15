@@ -459,6 +459,10 @@ fn cursor_within_inclusive_bounds(position: Option<PxPosition>, size: PxSize) ->
 struct BlockTouchPropagationPointerModifierNode;
 
 impl PointerInputModifierNode for BlockTouchPropagationPointerModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn receives_consumed(&self) -> bool {
         true
     }
@@ -523,6 +527,10 @@ struct WindowDragBuild;
 
 #[cfg(not(any(target_family = "wasm", target_os = "android", target_os = "ios")))]
 impl BuildModifierNode for WindowDragBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, _context: &mut ModifierBuildContext) -> Option<Modifier> {
         Some(Modifier::new().pointer_input_once(async_window_drag_detector))
     }
@@ -548,6 +556,10 @@ struct DraggableBuild {
 }
 
 impl BuildModifierNode for DraggableBuild {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn materialize(&self, _context: &mut ModifierBuildContext) -> Option<Modifier> {
         if !self.enabled {
             if let Some(state) = self.interaction_state {

@@ -52,6 +52,10 @@ struct CheckboxValueSemantics {
 }
 
 impl SemanticsModifierNode for CheckboxValueSemantics {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
         node.toggled = Some(self.toggled);
         if self.is_error {

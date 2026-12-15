@@ -61,4 +61,30 @@ impl<T: Copy + Eq + Hash> InlineSet<T> {
             }
         }
     }
+
+    pub(crate) fn remove_set_and_is_empty(&mut self, removed: &HashSet<T>) -> bool {
+        match self {
+            Self::One(existing) => removed.contains(existing),
+            Self::Many(values) => {
+                if values.len() <= removed.len() {
+                    values.retain(|value| !removed.contains(value));
+                } else {
+                    for value in removed {
+                        values.remove(value);
+                    }
+                }
+                values.is_empty()
+            }
+        }
+    }
+
+    pub(crate) fn retain_and_is_empty(&mut self, mut keep: impl FnMut(&T) -> bool) -> bool {
+        match self {
+            Self::One(existing) => !keep(existing),
+            Self::Many(values) => {
+                values.retain(|value| keep(value));
+                values.is_empty()
+            }
+        }
+    }
 }

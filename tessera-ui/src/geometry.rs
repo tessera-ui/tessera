@@ -254,6 +254,10 @@ impl LayoutCoordinates {
 struct ScaleChildren(f32);
 
 impl crate::BuildModifierNode for ScaleChildren {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(&self, runtime: &mut crate::runtime::TesseraRuntime) {
         runtime.set_current_children_scale(self.0);
     }

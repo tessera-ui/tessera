@@ -113,10 +113,14 @@ pub fn text(
     };
     let size = size.unwrap_or(resolved_style.font_size);
     let TextContent(content) = content;
-    let semantics = TextSemantics {
-        content: content.clone(),
-        label: accessibility_label,
-        description: accessibility_description,
+    let modifier = if accessibility_label.is_none() && accessibility_description.is_none() {
+        modifier.push_semantics(DefaultTextSemantics(content.clone()))
+    } else {
+        modifier.push_semantics(TextSemantics {
+            content: content.clone(),
+            label: accessibility_label,
+            description: accessibility_description,
+        })
     };
     let line_height = line_height
         .or(resolved_style.line_height)
@@ -135,7 +139,29 @@ pub fn text(
         shaped: shaped.clone(),
     })
     .draw(TextDraw { color, shaped })
-    .modifier(modifier.push_semantics(semantics));
+    .modifier(modifier);
+}
+
+#[derive(Clone)]
+struct DefaultTextSemantics(Arc<str>);
+
+impl SemanticsModifierNode for DefaultTextSemantics {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
+    fn apply(
+        &self,
+        accessibility: &mut AccessibilityNode,
+        _: &mut Option<AccessibilityActionHandler>,
+    ) {
+        if accessibility.role.is_none() {
+            accessibility.role = Some(Role::Label);
+        }
+        if accessibility.label.is_none() && !self.0.is_empty() {
+            accessibility.label = Some(self.0.to_string());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +172,10 @@ struct TextSemantics {
 }
 
 impl SemanticsModifierNode for TextSemantics {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn apply(
         &self,
         accessibility: &mut AccessibilityNode,
@@ -266,6 +296,10 @@ impl PartialEq for TextDraw {
 }
 
 impl tessera_ui::DrawModifierNode for TextDraw {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,

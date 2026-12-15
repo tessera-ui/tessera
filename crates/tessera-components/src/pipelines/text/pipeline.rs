@@ -25,7 +25,7 @@ struct TextResources {
     short_layouts: Mutex<LruCache<TextLayoutKey, Weak<ShapedText>>>,
 }
 
-const SHORT_LAYOUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+const SHORT_LAYOUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
 const SHORT_TEXT_BYTES: usize = 64;
 
 #[derive(PartialEq, Eq, Hash)]

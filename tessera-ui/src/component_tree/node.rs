@@ -635,13 +635,13 @@ pub(crate) struct ComponentNodeMetaDatas {
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,
     pub(super) geometry_routed: DenseNodeSet,
     pub(super) geometry_changed: DenseNodeSet,
-    pub(super) size_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) size_changed: DenseNodeSet,
     pub(super) paint_changed: DenseNodeSet,
-    pub(super) placement_order_dirty: rustc_hash::FxHashSet<NodeId>,
-    pub(crate) placement_order_changed: rustc_hash::FxHashSet<NodeId>,
+    pub(super) placement_order_dirty: DenseNodeSet,
+    pub(crate) placement_order_changed: DenseNodeSet,
     pub(super) paint_dirty_nodes: DenseNodeSet,
     pub(super) platform_view_nodes: rustc_hash::FxHashSet<NodeId>,
-    pub(super) unplaced_layout_roots: rustc_hash::FxHashSet<NodeId>,
+    pub(super) unplaced_layout_roots: DenseNodeSet,
 }
 
 impl ComponentNodeMetaDatas {
