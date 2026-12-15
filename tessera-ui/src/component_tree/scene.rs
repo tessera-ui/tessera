@@ -55,6 +55,7 @@ const BRANCH_HAS_BOUNDS: u16 = 1 << 5;
 const BRANCH_HAS_LAST_ORIGIN: u16 = 1 << 6;
 const BRANCH_HAS_DRAW: u16 = 1 << 7;
 const BRANCH_HAS_RIGID_STATE: u16 = 1 << 8;
+const BRANCH_HAS_OFFSCREEN_BOUNDS: u16 = 1 << 9;
 
 #[derive(Clone, Copy)]
 struct RigidSubtreeState {
@@ -178,6 +179,7 @@ impl RetainedBranch {
 
     #[inline]
     fn set_bounds(&mut self, value: Option<PxRect>) {
+        self.flags &= !BRANCH_HAS_OFFSCREEN_BOUNDS;
         match value {
             Some(rect) => {
                 self.bounds = rect;
@@ -185,6 +187,26 @@ impl RetainedBranch {
             }
             None => {
                 self.flags &= !BRANCH_HAS_BOUNDS;
+            }
+        }
+    }
+
+    #[inline]
+    fn offscreen_bounds(&self) -> Option<PxRect> {
+        self.flag(BRANCH_HAS_OFFSCREEN_BOUNDS)
+            .then_some(self.bounds)
+    }
+
+    #[inline]
+    fn set_offscreen_bounds(&mut self, value: Option<PxRect>) {
+        self.flags &= !BRANCH_HAS_BOUNDS;
+        match value {
+            Some(rect) => {
+                self.bounds = rect;
+                self.flags |= BRANCH_HAS_OFFSCREEN_BOUNDS;
+            }
+            None => {
+                self.flags &= !BRANCH_HAS_OFFSCREEN_BOUNDS;
             }
         }
     }
@@ -207,6 +229,21 @@ impl RetainedBranch {
             }
         }
     }
+}
+
+#[inline]
+fn draw_unclipped_rect(draw: &SceneDraw) -> PxRect {
+    let origin = draw.geometry.local_to_window.translation();
+    let min_x = origin.x.floor() as i32;
+    let min_y = origin.y.floor() as i32;
+    let max_x = (origin.x + draw.geometry.local_size.width.0 as f32).ceil() as i32;
+    let max_y = (origin.y + draw.geometry.local_size.height.0 as f32).ceil() as i32;
+    PxRect::new(
+        Px(min_x),
+        Px(min_y),
+        Px(max_x.saturating_sub(min_x).max(0)),
+        Px(max_y.saturating_sub(min_y).max(0)),
+    )
 }
 
 #[inline]
@@ -432,6 +469,26 @@ impl ShiftDelta {
             Px(max_x.saturating_sub(min_x).max(0)),
             Px(max_y.saturating_sub(min_y).max(0)),
         )
+    }
+
+    #[inline]
+    fn shifted_intersects(self, rect: PxRect, outer: PxRect) -> bool {
+        let min_x = rect.x.0.saturating_add(self.floor_x);
+        let min_y = rect.y.0.saturating_add(self.floor_y);
+        let max_x = rect
+            .x
+            .0
+            .saturating_add(rect.width.0)
+            .saturating_add(self.ceil_x);
+        let max_y = rect
+            .y
+            .0
+            .saturating_add(rect.height.0)
+            .saturating_add(self.ceil_y);
+        min_x < outer.x.0.saturating_add(outer.width.0)
+            && max_x > outer.x.0
+            && min_y < outer.y.0.saturating_add(outer.height.0)
+            && max_y > outer.y.0
     }
 
     #[inline]
@@ -760,184 +817,276 @@ impl FrameScene {
             // Ultra-fast pruned path when populate_layers already proved the entire
             // frame's geometry change is a single rigidly translated subtree.
             let mut handled_by_pruned = false;
-            if let Some((cand_id, delta)) = metadata.pure_rigid_translation_root
-                && let Some(cand_branch) = scene.branches.get(cand_id)
-                && !cand_branch.children.is_empty()
-                && !cand_branch.culled()
-                && cand_branch.clip.is_none()
-                && cand_branch.has_output()
-                && cand_branch.subtree_rigid_translatable()
-                && let Some(cand_prep) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
-                && !cand_prep.clips_children
-                && cand_prep.local_to_window.scale() == 1.0
-            {
-                let new_origin = cand_prep.local_to_window.translation();
-                let total_offset = scene
-                    .base_origin(cand_id, cand_branch)
-                    .map_or(scene.subtree_offset(cand_id, cand_branch) + delta, |base| {
-                        new_origin - base
-                    });
-                let shift = ShiftDelta::from_offset(total_offset);
-                let mut all_ok = true;
-                let mut flipped = SmallVec::<[(NodeId, bool); 8]>::new();
-                let pruned_whole = cand_branch.subtree_all_visible()
-                    && scene
-                        .base_bounds(cand_id, cand_branch)
-                        .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect));
-                if !pruned_whole {
-                    if let Some(d) = scene.draw(cand_id, cand_branch) {
-                        let vis = intersects_viewport_unscaled(
-                            d.geometry.local_to_window.translation() + total_offset,
-                            d.geometry.local_size,
-                            viewport_rect,
-                        );
-                        if vis != d.visible {
-                            flipped.push((cand_id, vis));
-                        }
+            if let Some((root_id, delta, children_only)) = metadata.pure_rigid_translation_root {
+                let candidate_roots: SmallVec<[NodeId; 8]> = if children_only {
+                    scene
+                        .branches
+                        .get(root_id)
+                        .filter(|b| !b.culled() && !b.children.is_empty())
+                        .map(|b| b.children.iter().copied().collect())
+                        .unwrap_or_default()
+                } else {
+                    SmallVec::from_elem(root_id, 1)
+                };
+                let mut all_roots_ok = !candidate_roots.is_empty();
+                let mut local_translated = SmallVec::<[(NodeId, PxPosition); 8]>::new();
+                for &cand_id in &candidate_roots {
+                    let Some(cand_branch) = scene.branches.get(cand_id) else {
+                        all_roots_ok = false;
+                        break;
+                    };
+                    if cand_branch.culled()
+                        || cand_branch.clip.is_some()
+                        || !cand_branch.subtree_rigid_translatable()
+                    {
+                        all_roots_ok = false;
+                        break;
                     }
-                    let mut stack = SmallVec::<[NodeId; 16]>::new();
-                    for &top_cid in &cand_branch.children {
-                        let Some(cb) = scene.branches.get(top_cid) else {
-                            all_ok = false;
+                    let Some(cand_prep) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
+                    else {
+                        all_roots_ok = false;
+                        break;
+                    };
+                    if cand_prep.clips_children || cand_prep.local_to_window.scale() != 1.0 {
+                        all_roots_ok = false;
+                        break;
+                    }
+                    if cand_branch.children.is_empty() && !cand_branch.has_output() {
+                        if cand_branch.offscreen_bounds().is_some_and(|ob| {
+                            let new_origin = cand_prep.local_to_window.translation();
+                            let total_offset = scene.base_origin(cand_id, cand_branch).map_or(
+                                scene.subtree_offset(cand_id, cand_branch) + delta,
+                                |base| new_origin - base,
+                            );
+                            ShiftDelta::from_offset(total_offset)
+                                .shifted_intersects(ob, viewport_rect)
+                        }) {
+                            all_roots_ok = false;
                             break;
-                        };
-                        if cb.subtree_all_visible()
-                            && scene
-                                .base_bounds(top_cid, cb)
-                                .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect))
-                        {
-                            continue;
                         }
-                        if let Some(d) = scene.draw(top_cid, cb) {
+                        continue;
+                    }
+                    if !cand_branch.has_output() && !children_only {
+                        all_roots_ok = false;
+                        break;
+                    }
+                    let new_origin = cand_prep.local_to_window.translation();
+                    let total_offset = scene
+                        .base_origin(cand_id, cand_branch)
+                        .map_or(scene.subtree_offset(cand_id, cand_branch) + delta, |base| {
+                            new_origin - base
+                        });
+                    let shift = ShiftDelta::from_offset(total_offset);
+                    let mut all_ok = true;
+                    let mut flipped = SmallVec::<[(NodeId, bool); 8]>::new();
+                    let pruned_whole = cand_branch.subtree_all_visible()
+                        && scene
+                            .base_bounds(cand_id, cand_branch)
+                            .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect));
+                    if !pruned_whole {
+                        if let Some(d) = scene.draw(cand_id, cand_branch) {
                             let vis = intersects_viewport_unscaled(
                                 d.geometry.local_to_window.translation() + total_offset,
                                 d.geometry.local_size,
                                 viewport_rect,
                             );
                             if vis != d.visible {
-                                flipped.push((top_cid, vis));
+                                flipped.push((cand_id, vis));
                             }
                         }
-                        if !cb.children.is_empty() {
-                            stack.extend(cb.children.iter().copied());
-                            while let Some(cid) = stack.pop() {
-                                let Some(cb) = scene.branches.get(cid) else {
-                                    all_ok = false;
-                                    break;
-                                };
-                                if cb.subtree_all_visible()
-                                    && scene.base_bounds(cid, cb).is_some_and(|bb| {
-                                        shift.shifted_contained_in(bb, viewport_rect)
-                                    })
+                        let mut stack = SmallVec::<[NodeId; 16]>::new();
+                        for &top_cid in &cand_branch.children {
+                            let Some(cb) = scene.branches.get(top_cid) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if !cb.has_output() {
+                                if cb
+                                    .offscreen_bounds()
+                                    .is_none_or(|ob| !shift.shifted_intersects(ob, viewport_rect))
                                 {
                                     continue;
                                 }
-                                if let Some(d) = scene.draw(cid, cb) {
-                                    let vis = intersects_viewport_unscaled(
-                                        d.geometry.local_to_window.translation() + total_offset,
-                                        d.geometry.local_size,
-                                        viewport_rect,
-                                    );
-                                    if vis != d.visible {
-                                        flipped.push((cid, vis));
+                            } else if cb.subtree_all_visible()
+                                && scene
+                                    .base_bounds(top_cid, cb)
+                                    .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect))
+                            {
+                                continue;
+                            }
+                            if let Some(d) = scene.draw(top_cid, cb) {
+                                let vis = intersects_viewport_unscaled(
+                                    d.geometry.local_to_window.translation() + total_offset,
+                                    d.geometry.local_size,
+                                    viewport_rect,
+                                );
+                                if vis != d.visible {
+                                    flipped.push((top_cid, vis));
+                                }
+                            }
+                            if !cb.children.is_empty() {
+                                stack.extend(cb.children.iter().copied());
+                                while let Some(cid) = stack.pop() {
+                                    let Some(cb) = scene.branches.get(cid) else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    if !cb.has_output() {
+                                        if cb.offscreen_bounds().is_none_or(|ob| {
+                                            !shift.shifted_intersects(ob, viewport_rect)
+                                        }) {
+                                            continue;
+                                        }
+                                    } else if cb.subtree_all_visible()
+                                        && scene.base_bounds(cid, cb).is_some_and(|bb| {
+                                            shift.shifted_contained_in(bb, viewport_rect)
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(d) = scene.draw(cid, cb) {
+                                        let vis = intersects_viewport_unscaled(
+                                            d.geometry.local_to_window.translation() + total_offset,
+                                            d.geometry.local_size,
+                                            viewport_rect,
+                                        );
+                                        if vis != d.visible {
+                                            flipped.push((cid, vis));
+                                        }
+                                    }
+                                    if !cb.children.is_empty() {
+                                        stack.extend(cb.children.iter().copied());
                                     }
                                 }
-                                if !cb.children.is_empty() {
-                                    stack.extend(cb.children.iter().copied());
+                                if !all_ok {
+                                    break;
                                 }
                             }
-                            if !all_ok {
-                                break;
+                        }
+                    }
+                    if all_ok && !flipped.is_empty() {
+                        for &(fid, new_vis) in &flipped {
+                            if let Some(d) = scene.draws.get_mut(fid) {
+                                d.visible = new_vis;
+                                d.bounds = if new_vis {
+                                    fragment_bounds_in_base_coords(
+                                        &d.fragment,
+                                        d.geometry,
+                                        shift,
+                                        viewport_rect,
+                                    )
+                                } else {
+                                    None
+                                };
                             }
                         }
-                    }
-                }
-                if all_ok && !flipped.is_empty() {
-                    for &(fid, new_vis) in &flipped {
-                        if let Some(d) = scene.draws.get_mut(fid) {
-                            d.visible = new_vis;
-                            d.bounds = if new_vis {
-                                fragment_bounds_in_base_coords(
-                                    &d.fragment,
-                                    d.geometry,
-                                    shift,
-                                    viewport_rect,
-                                )
-                            } else {
-                                None
-                            };
-                        }
-                    }
-                    for &(fid, _) in &flipped {
-                        let mut cur = Some(fid);
-                        while let Some(nid) = cur {
-                            let (
-                                next_parent,
-                                agg_bounds,
-                                agg_partial,
-                                agg_has_output,
-                                agg_all_visible,
-                            ) = {
-                                let Some(b) = scene.branches.get(nid) else {
-                                    break;
-                                };
-                                let draw = scene.draw(nid, b);
-                                let visible_draw = draw.filter(|d| d.visible);
-                                let mut bounds = visible_draw.and_then(|d| d.bounds);
-                                let mut partial_redraw =
-                                    visible_draw.is_none_or(|d| d.partial_redraw);
-                                let mut has_output = visible_draw.is_some();
-                                let mut all_visible =
-                                    b.clip.is_none() && draw.is_none_or(|d| d.visible);
-                                for &cid in &b.children {
-                                    if let Some(cb) = scene.branches.get(cid) {
-                                        all_visible &= cb.subtree_all_visible();
-                                        if !cb.culled() && cb.has_output() {
-                                            has_output = true;
-                                            partial_redraw &= cb.partial_redraw();
-                                            if let Some(cb_bounds) = scene.base_bounds(cid, cb) {
-                                                bounds = Some(
-                                                    bounds.map_or(cb_bounds, |acc: PxRect| {
-                                                        acc.union(&cb_bounds)
-                                                    }),
-                                                );
+                        for &(fid, _) in &flipped {
+                            let mut cur = Some(fid);
+                            while let Some(nid) = cur {
+                                let (
+                                    next_parent,
+                                    agg_bounds,
+                                    agg_offscreen,
+                                    agg_partial,
+                                    agg_has_output,
+                                    agg_all_visible,
+                                ) = {
+                                    let Some(b) = scene.branches.get(nid) else {
+                                        break;
+                                    };
+                                    let draw = scene.draw(nid, b);
+                                    let visible_draw = draw.filter(|d| d.visible);
+                                    let mut bounds = visible_draw.and_then(|d| d.bounds);
+                                    let mut offscreen = if visible_draw.is_none() {
+                                        draw.map(draw_unclipped_rect)
+                                    } else {
+                                        None
+                                    };
+                                    let mut partial_redraw =
+                                        visible_draw.is_none_or(|d| d.partial_redraw);
+                                    let mut has_output = visible_draw.is_some();
+                                    let mut all_visible =
+                                        b.clip.is_none() && draw.is_none_or(|d| d.visible);
+                                    for &cid in &b.children {
+                                        if let Some(cb) = scene.branches.get(cid) {
+                                            all_visible &= cb.subtree_all_visible();
+                                            if !cb.culled() {
+                                                if cb.has_output() {
+                                                    has_output = true;
+                                                    partial_redraw &= cb.partial_redraw();
+                                                    if let Some(cb_bounds) =
+                                                        scene.base_bounds(cid, cb)
+                                                    {
+                                                        bounds =
+                                                            Some(bounds.map_or(
+                                                                cb_bounds,
+                                                                |acc: PxRect| acc.union(&cb_bounds),
+                                                            ));
+                                                    }
+                                                } else if !has_output
+                                                    && let Some(cb_off) = cb.offscreen_bounds()
+                                                {
+                                                    offscreen = Some(
+                                                        offscreen.map_or(cb_off, |acc: PxRect| {
+                                                            acc.union(&cb_off)
+                                                        }),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
+                                    (
+                                        if nid == cand_id { None } else { b.parent },
+                                        if has_output { bounds } else { None },
+                                        if has_output { None } else { offscreen },
+                                        if has_output { partial_redraw } else { true },
+                                        has_output,
+                                        all_visible,
+                                    )
+                                };
+                                if let Some(rigid) = scene.rigid_subtrees.get_mut(&nid) {
+                                    rigid.base_bounds = agg_bounds;
                                 }
-                                (
-                                    if nid == cand_id { None } else { b.parent },
-                                    if has_output { bounds } else { None },
-                                    if has_output { partial_redraw } else { true },
-                                    has_output,
-                                    all_visible,
-                                )
-                            };
-                            if let Some(rigid) = scene.rigid_subtrees.get_mut(&nid) {
-                                rigid.base_bounds = agg_bounds;
-                            }
-                            if let Some(b) = scene.branches.get_mut(nid) {
-                                if nid != cand_id || !b.has_rigid_state() {
-                                    b.set_bounds(agg_bounds);
+                                if let Some(b) = scene.branches.get_mut(nid) {
+                                    if nid != cand_id || !b.has_rigid_state() {
+                                        if agg_has_output {
+                                            b.set_bounds(agg_bounds);
+                                        } else {
+                                            b.set_offscreen_bounds(agg_offscreen);
+                                        }
+                                    }
+                                    b.set_has_output(agg_has_output);
+                                    b.set_partial_redraw(agg_partial);
+                                    b.set_subtree_all_visible(agg_all_visible);
                                 }
-                                b.set_has_output(agg_has_output);
-                                b.set_partial_redraw(agg_partial);
-                                b.set_subtree_all_visible(agg_all_visible);
+                                cur = next_parent;
                             }
-                            cur = next_parent;
+                        }
+                        if !children_only
+                            && !scene.branches.get(cand_id).is_some_and(|b| {
+                                b.has_output() && scene.base_bounds(cand_id, b).is_some()
+                            })
+                        {
+                            all_ok = false;
                         }
                     }
-                    if !scene
+                    if !all_ok {
+                        all_roots_ok = false;
+                        break;
+                    }
+                    if scene
                         .branches
                         .get(cand_id)
                         .is_some_and(|b| b.has_output() && scene.base_bounds(cand_id, b).is_some())
                     {
-                        all_ok = false;
+                        local_translated.push((cand_id, delta));
                     }
                 }
-                if all_ok {
-                    translated_roots.push((cand_id, delta));
-                    changes.set(cand_id, CHANGE_TRANSLATED);
+                if all_roots_ok && !local_translated.is_empty() {
+                    for (cand_id, d) in local_translated {
+                        translated_roots.push((cand_id, d));
+                        changes.set(cand_id, CHANGE_TRANSLATED);
+                    }
                     skipped_geom_changed = metadata.geometry_changed.len();
                     handled_by_pruned = true;
                 }
@@ -1468,8 +1617,8 @@ impl FrameScene {
                             branch.subtree_all_visible(),
                             branch.subtree_rigid_translatable(),
                         );
-                        let new_summary = if branch.culled() {
-                            (None, true, false, false, false)
+                        let (new_summary, new_offscreen) = if branch.culled() {
+                            ((None, true, false, false, false), None)
                         } else {
                             let draw = if branch.has_draw() {
                                 scene.draws.get(node_id)
@@ -1479,19 +1628,31 @@ impl FrameScene {
                             let visible_draw = draw.filter(|d| d.visible);
                             let bounds = visible_draw.and_then(|d| d.bounds);
                             let has_output = visible_draw.is_some();
+                            let offscreen = if has_output {
+                                None
+                            } else {
+                                draw.map(draw_unclipped_rect)
+                            };
                             (
-                                if has_output { bounds } else { None },
-                                visible_draw.is_none_or(|d| d.partial_redraw),
-                                has_output,
-                                branch.clip.is_none() && draw.is_none_or(|d| d.visible),
-                                branch.clip.is_none()
-                                    && draw.is_none_or(|d| {
-                                        d.relative_region_only
-                                            && d.geometry.local_to_window.scale() == 1.0
-                                    }),
+                                (
+                                    if has_output { bounds } else { None },
+                                    visible_draw.is_none_or(|d| d.partial_redraw),
+                                    has_output,
+                                    branch.clip.is_none() && draw.is_none_or(|d| d.visible),
+                                    branch.clip.is_none()
+                                        && draw.is_none_or(|d| {
+                                            d.relative_region_only
+                                                && d.geometry.local_to_window.scale() == 1.0
+                                        }),
+                                ),
+                                offscreen,
                             )
                         };
-                        branch.set_bounds(new_summary.0);
+                        if new_summary.2 {
+                            branch.set_bounds(new_summary.0);
+                        } else {
+                            branch.set_offscreen_bounds(new_offscreen);
+                        }
                         branch.set_partial_redraw(new_summary.1);
                         branch.set_has_output(new_summary.2);
                         branch.set_subtree_all_visible(new_summary.3);
@@ -1519,6 +1680,7 @@ impl FrameScene {
                 {
                     let (
                         new_bounds,
+                        new_offscreen,
                         new_partial_redraw,
                         new_has_output,
                         new_all_visible,
@@ -1526,11 +1688,16 @@ impl FrameScene {
                     ) = {
                         let branch = scene.branches.get(node_id).expect("branch present");
                         if branch.culled() {
-                            (None, true, false, false, false)
+                            (None, None, true, false, false, false)
                         } else {
                             let draw = scene.draw(node_id, branch);
                             let visible_draw = draw.filter(|d| d.visible);
                             let mut bounds = visible_draw.and_then(|d| d.bounds);
+                            let mut offscreen = if visible_draw.is_none() {
+                                draw.map(draw_unclipped_rect)
+                            } else {
+                                None
+                            };
                             let mut partial_redraw = visible_draw.is_none_or(|d| d.partial_redraw);
                             let mut has_output = visible_draw.is_some();
                             let mut all_visible =
@@ -1545,22 +1712,40 @@ impl FrameScene {
                                     all_visible &= cb.subtree_all_visible();
                                     rigid_translatable &=
                                         cb.subtree_rigid_translatable() && !cb.has_rigid_state();
-                                    if !cb.culled() && cb.has_output() {
-                                        has_output = true;
-                                        partial_redraw &= cb.partial_redraw();
-                                        if let Some(cb_bounds) = cb.bounds() {
-                                            bounds = Some(bounds.map_or(cb_bounds, |b: PxRect| {
-                                                b.union(&cb_bounds)
-                                            }));
+                                    if !cb.culled() {
+                                        if cb.has_output() {
+                                            has_output = true;
+                                            partial_redraw &= cb.partial_redraw();
+                                            if let Some(cb_bounds) = cb.bounds() {
+                                                bounds =
+                                                    Some(bounds.map_or(cb_bounds, |b: PxRect| {
+                                                        b.union(&cb_bounds)
+                                                    }));
+                                            }
+                                        } else if !has_output
+                                            && let Some(cb_off) = cb.offscreen_bounds()
+                                        {
+                                            offscreen = Some(
+                                                offscreen
+                                                    .map_or(cb_off, |b: PxRect| b.union(&cb_off)),
+                                            );
                                         }
                                     }
                                 }
                             }
                             if !has_output {
-                                (None, true, false, all_visible, rigid_translatable)
+                                (
+                                    None,
+                                    offscreen,
+                                    true,
+                                    false,
+                                    all_visible,
+                                    rigid_translatable,
+                                )
                             } else {
                                 (
                                     bounds,
+                                    None,
                                     partial_redraw,
                                     true,
                                     all_visible,
@@ -1573,6 +1758,7 @@ impl FrameScene {
                     let branch = scene.branches.get_mut(node_id).expect("branch present");
                     let old_summary = (
                         branch.bounds(),
+                        branch.offscreen_bounds(),
                         branch.partial_redraw(),
                         branch.has_output(),
                         branch.subtree_all_visible(),
@@ -1580,12 +1766,17 @@ impl FrameScene {
                     );
                     let new_summary = (
                         new_bounds,
+                        new_offscreen,
                         new_partial_redraw,
                         new_has_output,
                         new_all_visible,
                         new_rigid_translatable,
                     );
-                    branch.set_bounds(new_bounds);
+                    if new_has_output {
+                        branch.set_bounds(new_bounds);
+                    } else {
+                        branch.set_offscreen_bounds(new_offscreen);
+                    }
                     branch.set_partial_redraw(new_partial_redraw);
                     branch.set_has_output(new_has_output);
                     branch.set_subtree_all_visible(new_all_visible);

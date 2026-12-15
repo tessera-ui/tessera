@@ -238,6 +238,17 @@ impl InputTransforms {
             .get(index)
             .map(|position| self.parent.with_local_origin(*position))
     }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = crate::LocalToWindow> + '_ {
+        let parent = self.parent;
+        self.positions
+            .iter()
+            .map(move |position| parent.with_local_origin(*position))
+    }
 }
 
 pub(crate) struct ComponentNodeMetaData {
@@ -629,7 +640,7 @@ pub(crate) struct ComponentNodeMetaDatas {
     pub(super) profiling_dirty: rustc_hash::FxHashSet<NodeId>,
     pub(super) measure_pass_epoch: u32,
     pub(super) geometry_visits: u64,
-    pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition)>,
+    pub(super) pure_rigid_translation_root: Option<(NodeId, PxPosition, bool)>,
     pub(super) geometry_dirty: DenseNodeSet,
     pub(super) geometry_dirty_children: super::node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
     recycled_dirty_children_vecs: Vec<SmallVec<[NodeId; 8]>>,

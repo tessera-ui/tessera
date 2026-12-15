@@ -5329,11 +5329,13 @@ fn prepare_layout_metadata_for_node(
         && node.children_scale == 1.0
         && !metadata.clips_children
         && !metadata.has_clip_regions()
-        && metadata.input_transforms.is_none()
         && metadata.opacity == 1.0
         && let Some(rel_pos) = metadata.rel_position
         && let Some(previous) = metadata.prepared_layout
     {
+        if let Some(transforms) = &mut metadata.input_transforms {
+            transforms.parent = parent.transform;
+        }
         let local_position = previous.local_position;
         let base_self_position = parent.transform.translation() + rel_pos;
         let local_to_window = parent.transform.with_local_origin(local_position);
@@ -5609,7 +5611,7 @@ fn populate_layers(
         root: NodeId,
         updates: u64,
         allow_rigid_translation: bool,
-        rigid_translation_root: Option<(NodeId, PxPosition)>,
+        rigid_translation_root: Option<(NodeId, PxPosition, bool)>,
     }
 
     impl LayoutVisit<'_> {
@@ -5658,10 +5660,13 @@ fn populate_layers(
                     && !metadata.observes_size
                     && !metadata.paint_dirty
                     && !metadata.has_clip_regions()
-                    && metadata.input_transforms.is_none()
                     && let Some(rel_pos) = metadata.rel_position
                     && let Some(previous) = metadata.prepared_layout.as_mut()
                 {
+                    if let Some(transforms) = &mut metadata.input_transforms {
+                        transforms.parent =
+                            crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx);
+                    }
                     let local_position = previous.local_position;
                     let base_self_position = parent_tx + rel_pos;
                     let self_position = parent_tx + local_position;
@@ -5879,8 +5884,8 @@ fn populate_layers(
                     && !size_changed
                     && let (Some(prev), Some(curr)) = (previous, prepared)
                     && prev.size == curr.size
-                    && !prev.clips_children
-                    && !curr.clips_children
+                    && prev.clips_children == curr.clips_children
+                    && (!curr.clips_children || prev.local_to_window == curr.local_to_window)
                     && prev.cumulative_opacity == curr.cumulative_opacity
                     && prev.has_shape_clipping == curr.has_shape_clipping
                     && previous_child_clip_bounds == child_clip_bounds
@@ -5916,7 +5921,8 @@ fn populate_layers(
                         self.metadatas.geometry_visits += visits;
                         self.updates += visits;
                         if all_rigid {
-                            self.rigid_translation_root = Some((node_id, delta));
+                            self.rigid_translation_root =
+                                Some((node_id, delta, curr.clips_children));
                         }
                         return;
                     }

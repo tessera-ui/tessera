@@ -44,6 +44,7 @@ struct Entry {
     ))]
     blocks_native_input: bool,
     coverage: Coverage,
+    context_stale: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -329,14 +330,6 @@ impl PointerIndex {
                 continue;
             }
             let raw_input = node.interaction().has_pointer_handlers();
-            #[cfg(any(
-                target_os = "android",
-                target_os = "ios",
-                target_os = "macos",
-                target_os = "windows",
-                target_os = "linux"
-            ))]
-            let blocks_native_input = raw_input || node.modifier.has_pointer_input();
             let Some(metadata) = metadatas.get(&id) else {
                 self.remove(id);
                 continue;
@@ -351,6 +344,59 @@ impl PointerIndex {
                 self.remove(id);
                 continue;
             }
+            if (!has_structural || !structural.contains(&id))
+                && let Some(entry) = self.entries.get_mut(&id)
+                && entry.coverage == Coverage::Hidden
+                && let Some(clip) = metadata.event_clip_bounds().map(crate::FloatRect::outward)
+                && let Some(prepared) = metadata.prepared_layout
+            {
+                let size = prepared.size;
+                let still_hidden = if size.width.0 <= 0 || size.height.0 <= 0 {
+                    true
+                } else {
+                    let scale = prepared.local_to_window.scale();
+                    let rect_intersects = |tx: PxPosition| {
+                        crate::LocalToWindow::new(scale, tx)
+                            .map(|l2w| {
+                                l2w.map_rect(crate::FloatRect::from_position_size(
+                                    PxPosition::ZERO,
+                                    size,
+                                ))
+                                .outward()
+                                .intersection(&clip)
+                                .is_some()
+                            })
+                            .unwrap_or(true)
+                    };
+                    let raw_hits =
+                        raw_input && rect_intersects(prepared.local_to_window.translation());
+                    if raw_hits {
+                        false
+                    } else if let Some(transforms) = metadata.input_transforms.as_ref() {
+                        if transforms.is_empty() {
+                            metadata
+                                .base_abs_position
+                                .is_none_or(|pos| !rect_intersects(pos))
+                        } else {
+                            transforms.iter().all(|t| !rect_intersects(t.translation()))
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if still_hidden {
+                    entry.context_stale = true;
+                    continue;
+                }
+            }
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))]
+            let blocks_native_input = raw_input || node.modifier.has_pointer_input();
             let previous = self.entries.remove(&id);
             let previous_coverage = previous
                 .as_ref()
@@ -472,6 +518,7 @@ impl PointerIndex {
                     ))]
                     blocks_native_input,
                     coverage,
+                    context_stale: false,
                 },
             );
             if exposed || was_exposed || structural.contains(&id) {
@@ -650,6 +697,16 @@ impl PointerIndex {
             .filter(|id| self.entries.contains_key(id))
             .collect();
         preorder.sort_unstable_by(|a, b| self.entries[a].order.cmp(&self.entries[b].order));
+        for &id in &preorder {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.context_stale
+            {
+                if let Some(context) = resolve_node_input_context(tree, metadatas, id) {
+                    Rc::make_mut(&mut entry.plan).context = context;
+                }
+                entry.context_stale = false;
+            }
+        }
         PointerDispatchPlan {
             postorder: preorder.iter().rev().copied().collect(),
             nodes: preorder
