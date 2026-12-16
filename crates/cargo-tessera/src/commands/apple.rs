@@ -186,6 +186,7 @@ pub fn rust_build() -> Result<()> {
             Some(&binary),
             profiling_output.as_deref(),
             false,
+            false,
             Some(AssetBackend::Platform),
         )?
         .into_iter()

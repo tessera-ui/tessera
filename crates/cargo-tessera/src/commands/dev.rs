@@ -36,7 +36,7 @@ pub fn execute(
 
     if !top {
         let feature_overrides =
-            build_tessera_ui_features(profiling_output, None, debug_dirty_overlay);
+            build_tessera_ui_features(profiling_output, None, debug_dirty_overlay, false);
         return supervise(SuperviseConfig {
             verbose,
             package: package.map(str::to_string),
@@ -55,8 +55,12 @@ pub fn execute(
     // tool and is never user-specified.
     let ipc_name = unique_profiler_endpoint();
     let listener = crate::commands::profiling::bind_ipc_listener(&ipc_name)?;
-    let feature_overrides =
-        build_tessera_ui_features(profiling_output, Some(&ipc_name), debug_dirty_overlay);
+    let feature_overrides = build_tessera_ui_features(
+        profiling_output,
+        Some(&ipc_name),
+        debug_dirty_overlay,
+        false,
+    );
     let (logs_tx, logs_rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
 
