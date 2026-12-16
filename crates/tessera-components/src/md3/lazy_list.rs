@@ -704,9 +704,10 @@ fn lazy_list_view(
         padding: padding_main,
     };
     let scale = tessera_ui::dp::scale_factor();
-    let (cache_config_changed, meta_changed, clear_composed, request) =
-        controller.with_untracked(|c| {
+    let (count_changed, cache_config_changed, meta_changed, clear_composed, request) = controller
+        .with_untracked(|c| {
             (
+                c.cache.total_items != total_count,
                 c.cache.total_items != total_count
                     || c.cache.estimated_main != estimated_item_main
                     || c.cache.density != scale,
@@ -718,10 +719,34 @@ fn lazy_list_view(
                 c.pending_item,
             )
         });
+    let retained_keys = if count_changed {
+        let plan = LazySlotPlan::new(slots.0.to_vec());
+        controller
+            .with_untracked(|c| c.cache.measured_key_entries())
+            .into_iter()
+            .filter_map(|(index, key_hash)| {
+                if index >= total_count {
+                    return None;
+                }
+                let next_key = plan.key_hash(index)?;
+                (next_key == key_hash).then_some((index, key_hash))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if cache_config_changed || meta_changed || clear_composed {
         controller.with_mut(|c| {
             if cache_config_changed {
-                c.cache.configure(total_count, estimated_item_main);
+                if count_changed {
+                    c.cache.configure_with_retained(
+                        total_count,
+                        estimated_item_main,
+                        Some(&retained_keys),
+                    );
+                } else {
+                    c.cache.configure(total_count, estimated_item_main);
+                }
             }
             if meta_changed {
                 c.viewport = Some(scroll_controller);
@@ -1001,6 +1026,13 @@ fn lazy_list_view(
                 sticky_indices,
             )
         };
+    let composed_item_keys = SharedKeys(Rc::from(
+        children
+            .0
+            .iter()
+            .map(|child| child.key_hash)
+            .collect::<Vec<_>>(),
+    ));
 
     let next_focus = LazyListFocusArgs {
         axis,
@@ -1056,6 +1088,7 @@ fn lazy_list_view(
             cache_version: controller.with_untracked(|c| c.cache.version),
             visible_item_indices,
             composed_item_indices,
+            composed_item_keys,
             sticky_indices,
             controller,
             scroll_controller,
@@ -1180,6 +1213,23 @@ impl Deref for SharedIndices {
 }
 
 #[derive(Clone)]
+struct SharedKeys(Rc<[u64]>);
+
+impl PartialEq for SharedKeys {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Deref for SharedKeys {
+    type Target = [u64];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
 struct VisibleChildren(Rc<[VisibleChild]>);
 
 impl PartialEq for VisibleChildren {
@@ -1271,6 +1321,7 @@ struct LazyListLayout {
     cache_version: u64,
     visible_item_indices: SharedIndices,
     composed_item_indices: SharedIndices,
+    composed_item_keys: SharedKeys,
     sticky_indices: SharedIndices,
     controller: State<LazyListController>,
     scroll_controller: State<ScrollableController>,
@@ -1290,10 +1341,12 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             .composed_item_indices
             .iter()
             .copied()
+            .zip(self.composed_item_keys.iter().copied())
             .zip(children.iter().copied())
-            .filter(|(index, _)| self.visible_item_indices.binary_search(index).is_ok())
+            .filter(|((index, _), _)| self.visible_item_indices.binary_search(index).is_ok())
+            .map(|((index, key_hash), child)| (index, key_hash, child))
             .collect();
-        measured_children.sort_unstable_by_key(|(item_index, _)| *item_index);
+        measured_children.sort_unstable_by_key(|(item_index, _, _)| *item_index);
 
         let mut child_constraint = self.axis.child_constraint(
             self.axis.cross_constraint(input.parent_constraint()),
@@ -1302,12 +1355,12 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
         apply_cross_padding(&mut child_constraint, self.axis, self.padding_cross);
         let mut measured_entries = Vec::with_capacity(self.visible_item_indices.len());
         let mut inner_cross = Px::ZERO;
-        for (item_index, child) in &measured_children {
+        for (item_index, key_hash, child) in &measured_children {
             let child_size = child.measure(input, &child_constraint)?;
             let child_size = child_size.size();
             let measured_main = self.axis.main(&child_size);
             inner_cross = inner_cross.max(self.axis.cross(&child_size));
-            measured_entries.push((*item_index, *child, child_size, measured_main));
+            measured_entries.push((*item_index, *key_hash, *child, child_size, measured_main));
         }
 
         let cross_limit = match self.axis {
@@ -1319,8 +1372,9 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             && self.controller.with_untracked(|c| {
                 measured_entries
                     .iter()
-                    .any(|(item_index, _, _, measured_main)| {
+                    .any(|(item_index, key_hash, _, _, measured_main)| {
                         c.cache.measurement(*item_index) != Some(*measured_main)
+                            || c.cache.measured_key(*item_index) != Some(*key_hash)
                     })
             });
         if has_cache_updates {
@@ -1364,9 +1418,10 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
                         .offset_for(anchor_index, self.estimated_item_main, self.item_spacing)
                 });
                 let prev_version = c.cache.version;
-                for (item_index, _, _, measured_main) in &measured_entries {
+                for (item_index, key_hash, _, _, measured_main) in &measured_entries {
                     c.cache.record_measurement(
                         *item_index,
+                        *key_hash,
                         *measured_main,
                         self.estimated_item_main,
                     );
@@ -1391,7 +1446,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             controller.pending_item.is_some_and(|request| {
                 measured_entries
                     .iter()
-                    .any(|(index, _, _, _)| *index == request.index)
+                    .any(|(index, _, _, _, _)| *index == request.index)
             })
         }) {
             self.controller.with_mut(|controller| {
@@ -1413,7 +1468,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
         let (item_offsets, total_main) = self.controller.with_untracked(|c| {
             let item_offsets = measured_entries
                 .iter()
-                .map(|(item_index, _, _, _)| {
+                .map(|(item_index, _, _, _, _)| {
                     c.cache
                         .offset_for(*item_index, self.estimated_item_main, self.item_spacing)
                 })
@@ -1424,7 +1479,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             (item_offsets, total_main)
         });
         let mut placements = Vec::with_capacity(measured_entries.len());
-        for ((item_index, child_id, child_size, _), offset_main) in
+        for ((item_index, _, child_id, child_size, _), offset_main) in
             measured_entries.into_iter().zip(item_offsets)
         {
             placements.push((item_index, child_id, offset_main, child_size));
@@ -1495,6 +1550,7 @@ impl tessera_ui::LayoutPolicy for LazyListLayout {
             && self.cache_version == other.cache_version
             && self.visible_item_indices == other.visible_item_indices
             && self.composed_item_indices == other.composed_item_indices
+            && self.composed_item_keys == other.composed_item_keys
             && self.sticky_indices == other.sticky_indices
     }
 
@@ -1974,6 +2030,16 @@ impl LazySlotPlan {
         &self.sticky_indices
     }
 
+    fn key_hash(&self, index: usize) -> Option<u64> {
+        match self.resolve(index)? {
+            ResolvedSlot::Items(slot, local_index) => Some(match &slot.key_provider {
+                Some(provider) => provider.call(local_index),
+                None => hash_key(index),
+            }),
+            ResolvedSlot::Sticky(slot) => Some(slot.key_hash.unwrap_or_else(|| hash_key(index))),
+        }
+    }
+
     fn last_sticky_before(&self, index: usize) -> Option<usize> {
         if self.sticky_indices.is_empty() {
             return None;
@@ -2081,20 +2147,51 @@ struct LazyListCache {
     estimated_main: Px,
     density: f64,
     measured_main: Vec<Option<MeasuredMain>>,
+    measured_keys: Vec<Option<u64>>,
     fenwick: FenwickTree,
     version: u64,
 }
 
 impl LazyListCache {
     fn configure(&mut self, count: usize, estimated: Px) {
+        self.configure_with_retained(count, estimated, None);
+    }
+
+    /// Reconfigures the cache for a new item count. When `retained` is given,
+    /// measurements whose stable key still occupies the same index are kept;
+    /// everything else falls back to the estimate. This avoids discarding the
+    /// whole layout cache when callers append or remove rows.
+    fn configure_with_retained(
+        &mut self,
+        count: usize,
+        estimated: Px,
+        retained: Option<&[(usize, u64)]>,
+    ) {
         let density = tessera_ui::dp::scale_factor();
         let density_changed = self.density != density;
-        if self.total_items != count {
+        let count_changed = self.total_items != count;
+        if count_changed {
+            let old_main = std::mem::take(&mut self.measured_main);
+            let old_keys = std::mem::take(&mut self.measured_keys);
+            let mut measured_main = vec![None; count];
+            let mut measured_keys = vec![None; count];
+            if let Some(retained) = retained {
+                for &(index, key_hash) in retained {
+                    if index < count
+                        && old_keys.get(index).copied().flatten() == Some(key_hash)
+                        && let Some(actual) = old_main.get(index).copied().flatten()
+                    {
+                        measured_main[index] = Some(actual);
+                        measured_keys[index] = Some(key_hash);
+                    }
+                }
+            }
             self.total_items = count;
-            self.measured_main = vec![None; count];
-            self.fenwick.resize(count);
+            self.measured_main = measured_main;
+            self.measured_keys = measured_keys;
         }
-        if self.estimated_main != estimated || density_changed {
+        let metric_changed = self.estimated_main != estimated || density_changed;
+        if metric_changed || count_changed {
             self.estimated_main = estimated;
             self.density = density;
             self.fenwick.resize(count);
@@ -2118,12 +2215,24 @@ impl LazyListCache {
             .map(MeasuredMain::pixels)
     }
 
-    fn record_measurement(&mut self, index: usize, actual: Px, estimated: Px) {
+    fn measured_key(&self, index: usize) -> Option<u64> {
+        self.measured_keys.get(index).copied().flatten()
+    }
+
+    fn measured_key_entries(&self) -> Vec<(usize, u64)> {
+        self.measured_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(index, key)| key.map(|key| (index, key)))
+            .collect()
+    }
+
+    fn record_measurement(&mut self, index: usize, key_hash: u64, actual: Px, estimated: Px) {
         if index >= self.total_items {
             return;
         }
         let previous = self.measurement(index);
-        if previous == Some(actual) {
+        if previous == Some(actual) && self.measured_key(index) == Some(key_hash) {
             return;
         }
 
@@ -2131,6 +2240,7 @@ impl LazyListCache {
         let new_delta = actual - estimated;
         let delta_change = new_delta - prev_delta;
         self.measured_main[index] = Some(MeasuredMain::new(actual, self.density));
+        self.measured_keys[index] = Some(key_hash);
         self.fenwick.update(index, delta_change);
         self.version = self.version.wrapping_add(1);
     }
@@ -2287,6 +2397,8 @@ mod tests {
         responsive_main: Option<State<Dp>>,
         list_generation: Option<State<u64>>,
         replaced_list: Option<State<LazyListController>>,
+        growing_count: Option<State<usize>>,
+        growing_list: Option<State<LazyListController>>,
     }
 
     #[tessera]
@@ -2705,7 +2817,7 @@ mod tests {
         let mut cache = LazyListCache::default();
         cache.configure(5, Px(100));
         for (index, size) in [(0, 40), (1, 60), (3, 80)] {
-            cache.record_measurement(index, Px(size), Px(100));
+            cache.record_measurement(index, index as u64, Px(size), Px(100));
         }
         assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(412));
         cache.configure(5, Px(20));
@@ -2714,13 +2826,101 @@ mod tests {
         assert_eq!(cache.offset_for(4, Px(20), Px(8)), Px(232));
         assert_eq!(cache.index_for_offset(Px(115), Px(20), Px(8)), 1);
         assert_eq!(cache.index_for_offset(Px(116), Px(20), Px(8)), 2);
-        cache.record_measurement(1, Px(75), Px(20));
+        cache.record_measurement(1, 1, Px(75), Px(20));
         cache.configure(5, Px(100));
         assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(427));
         cache.configure(0, Px(20));
         assert_eq!(cache.total_main_size(Px(20), Px(8)), Px::ZERO);
         cache.configure(3, Px(100));
         assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(316));
+    }
+
+    #[tessera]
+    fn growing_list_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
+        let count = remember(|| 20_usize);
+        let controller = remember(LazyListController::new);
+        observed.with_mut(|handles| handles.growing_count = Some(count));
+        observed.with_mut(|handles| handles.growing_list = Some(controller));
+        let items = RenderSlotWith::new(|index| {
+            fixed_test_box()
+                .tag(format!("growing_{index}"))
+                .width(40)
+                .height(if index % 2 == 0 { 60 } else { 20 });
+        });
+        material_theme().child(move || {
+            lazy_column()
+                .modifier(Modifier::new().size(Dp(100.0), Dp(160.0)))
+                .controller(controller)
+                .estimated_item_size(Dp(20.0))
+                .scrollbar_behavior(crate::md3::scrollable::ScrollBarBehavior::Hidden)
+                .items_with_key_shared(count.get(), |index| index, items);
+        });
+    }
+
+    #[test]
+    fn growing_count_preserves_measured_prefix_and_scroll_position() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        crate::test_utils::run_isolated_test(
+            "md3::lazy_list::tests::growing_count_preserves_measured_prefix_and_scroll_position",
+            || {
+                tessera_ui::dp::set_scale_factor(1.0);
+                let observed = tessera_ui::testing::TestProbe::default();
+                let mut session = tessera_ui::testing::UiTest::new()
+                    .content(|| growing_list_fixture(observed.clone()))
+                    .viewport(200, 200);
+                session.frame();
+                session.frames(4);
+                let controller = observed.get().growing_list.expect("list controller");
+                controller.with_mut(|controller| controller.scroll_to(Dp::ZERO, Dp(120.0)));
+                session.frames(4);
+                let before = controller.with(|state| state.cache.measured_main.clone());
+                assert!(before.iter().flatten().count() > 0);
+                let position =
+                    controller.with(|state| state.scroll_controller().child_position().y);
+                let count = observed.get().growing_count.expect("count state");
+                count.set(24);
+                session.frames(2);
+                let after = controller.with(|state| state.cache.measured_main.clone());
+                assert_eq!(after.len(), 24);
+                assert_eq!(&after[..before.len()], &before[..]);
+                assert_eq!(
+                    controller.with(|state| state.scroll_controller().child_position().y),
+                    position
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn count_changes_preserve_measurements_for_matching_keys() {
+        let mut cache = LazyListCache::default();
+        cache.configure(4, Px(100));
+        for (index, key, size) in [(0, 10, 40), (2, 12, 80)] {
+            cache.record_measurement(index, key, Px(size), Px(100));
+        }
+        cache.configure_with_retained(6, Px(100), Some(&[(0, 10), (2, 12)]));
+        assert_eq!(cache.measurement(0), Some(Px(40)));
+        assert_eq!(cache.measurement(2), Some(Px(80)));
+        assert_eq!(cache.measurement(1), None);
+        assert_eq!(cache.measurement(5), None);
+        assert_eq!(cache.measured_key(2), Some(12));
+        assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(560));
+        cache.configure_with_retained(2, Px(100), Some(&[(0, 10)]));
+        assert_eq!(cache.measurement(0), Some(Px(40)));
+        assert_eq!(cache.measurement(2), None);
+        assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(148));
+        cache.configure_with_retained(3, Px(100), Some(&[(0, 10)]));
+        assert_eq!(cache.measurement(0), Some(Px(40)));
+        assert_eq!(cache.measurement(1), None);
+        assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(256));
+        cache.configure_with_retained(4, Px(100), Some(&[(0, 99)]));
+        assert_eq!(
+            cache.measurement(0),
+            None,
+            "a different key drops the height"
+        );
+        assert_eq!(cache.total_main_size(Px(100), Px(8)), Px(424));
     }
 
     #[test]
@@ -2733,8 +2933,8 @@ mod tests {
                 tessera_ui::dp::set_scale_factor(1.0);
                 let mut cache = LazyListCache::default();
                 cache.configure(3, Px(20));
-                cache.record_measurement(0, Px(33), Px(20));
-                cache.record_measurement(2, Px(55), Px(20));
+                cache.record_measurement(0, 0, Px(33), Px(20));
+                cache.record_measurement(2, 2, Px(55), Px(20));
                 for (density, estimated, spacing, offset, total) in [
                     (1.25, 25, 5, 46, 144),
                     (1.5, 30, 6, 55, 173),
