@@ -90,6 +90,7 @@ fn apply_platform(appearance: SystemBarsAppearance) {
 #[cfg(not(target_os = "android"))]
 fn apply_platform(_appearance: SystemBarsAppearance) {}
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn reapply_current() {
     let appearance = crate::local_runtime_resource::<SystemBarsState>()
         .controller
