@@ -2298,6 +2298,10 @@ fn window_drawable_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
     }
 }
 
+fn sync_system_theme(window: &Window) {
+    crate::SystemThemeController::current().set(window.theme().map(crate::SystemTheme::from));
+}
+
 // Resize events may arrive before the asynchronous web render core is ready.
 fn resolve_startup_window_size(
     pending: Option<winit::dpi::PhysicalSize<u32>>,
@@ -2332,6 +2336,9 @@ where
         self.finish_web_initialization(event_loop, self.web_init_epoch);
         // Just return if the app is already created
         if self.app.is_some() {
+            if let Some(app) = self.app.as_ref() {
+                sync_system_theme(app.window());
+            }
             self.install_runtime_redraw_waker();
             #[cfg(feature = "profiling")]
             self.request_redraw_with_reasons(WakeSource::Lifecycle, vec![RedrawReason::Startup]);
@@ -2424,6 +2431,8 @@ where
             windows_icon::install_class_icon(&window, icon);
         }
 
+        sync_system_theme(&window);
+
         // Initialize AccessKit adapter BEFORE showing the window
         if let Some(proxy) = self.event_loop_proxy.clone() {
             self.accessibility_active = false;
@@ -2503,6 +2512,7 @@ where
                 let _session = self.session.enter();
                 crate::plugin::plugins_resumed(context);
             }
+            crate::system_bars::reapply_current();
 
             self.apply_pending_window_size();
             self.update_native_window_shape(&window);
@@ -2881,6 +2891,12 @@ where
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::FocusChanged);
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                crate::SystemThemeController::current().set(Some(crate::SystemTheme::from(theme)));
+                request_redraw = true;
+                #[cfg(feature = "profiling")]
+                redraw_reasons.push(RedrawReason::ThemeChanged);
             }
             WindowEvent::RedrawRequested => {
                 self.handle_redraw_requested(event_loop);

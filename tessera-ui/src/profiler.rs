@@ -77,6 +77,8 @@ pub enum RedrawReason {
     ImeEvent,
     /// Focus change event.
     FocusChanged,
+    /// System light/dark theme change event.
+    ThemeChanged,
     /// Runtime state invalidation requires next frame.
     RuntimeInvalidation,
     /// Frame awaiter callback requires next frame.
