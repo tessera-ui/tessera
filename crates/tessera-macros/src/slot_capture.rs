@@ -315,19 +315,7 @@ fn collect_pat_bindings(pat: &Pat, out: &mut HashSet<String>) {
         }
         Pat::Type(pat_type) => collect_pat_bindings(&pat_type.pat, out),
         Pat::Paren(pat_paren) => collect_pat_bindings(&pat_paren.pat, out),
-        _ => {}
-    }
-}
-
-fn collect_cond_let_bindings(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Let(expr_let) => collect_pat_bindings(&expr_let.pat, out),
-        Expr::Binary(expr_bin) => {
-            collect_cond_let_bindings(&expr_bin.left, out);
-            collect_cond_let_bindings(&expr_bin.right, out);
-        }
-        Expr::Paren(expr_paren) => collect_cond_let_bindings(&expr_paren.expr, out),
-        Expr::Group(expr_group) => collect_cond_let_bindings(&expr_group.expr, out),
+        Pat::Guard(pat_guard) => collect_pat_bindings(&pat_guard.pat, out),
         _ => {}
     }
 }
@@ -388,6 +376,7 @@ fn field_chain_tokens(root: &Ident, members: &[Member]) -> TokenStream {
 struct FreeVarCollector<'a> {
     outer_scope: &'a ScopeStack,
     inner_scope: ScopeStack,
+    inner_bindings: HashSet<String>,
     seen: HashSet<CaptureKey>,
     raw_captures: Vec<(CaptureKey, Ident, Vec<Member>)>,
 }
@@ -396,14 +385,38 @@ impl<'a> FreeVarCollector<'a> {
     fn new(outer_scope: &'a ScopeStack, initial_inner: &[&Pat]) -> Self {
         let mut inner_scope = ScopeStack::default();
         inner_scope.push_frame();
+        let mut inner_bindings = HashSet::new();
         for pat in initial_inner {
             inner_scope.bind_pat(pat);
+            collect_pat_bindings(pat, &mut inner_bindings);
         }
         Self {
             outer_scope,
             inner_scope,
+            inner_bindings,
             seen: HashSet::new(),
             raw_captures: Vec::new(),
+        }
+    }
+
+    fn bind_inner_pat(&mut self, pat: &Pat) {
+        self.inner_scope.bind_pat(pat);
+        collect_pat_bindings(pat, &mut self.inner_bindings);
+    }
+
+    fn visit_condition(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                self.visit_condition(&binary.left);
+                self.visit_condition(&binary.right);
+            }
+            Expr::Let(expr_let) => {
+                self.visit_expr(&expr_let.expr);
+                self.bind_inner_pat(&expr_let.pat);
+            }
+            Expr::Paren(paren) => self.visit_condition(&paren.expr),
+            Expr::Group(group) => self.visit_condition(&group.expr),
+            _ => self.visit_expr(expr),
         }
     }
 
@@ -421,6 +434,10 @@ impl<'a> FreeVarCollector<'a> {
     fn finalize(self) -> Vec<CaptureSpec> {
         // Drop any field path covered by a shorter prefix (including bare root).
         let keys: Vec<&CaptureKey> = self.raw_captures.iter().map(|(k, _, _)| k).collect();
+        let mut reserved = self.inner_bindings;
+        for frame in &self.outer_scope.frames {
+            reserved.extend(frame.iter().cloned());
+        }
         let mut specs = Vec::new();
         let mut synthetic_index = 0usize;
         for (key, root_ident, members) in &self.raw_captures {
@@ -431,9 +448,13 @@ impl<'a> FreeVarCollector<'a> {
                 (quote!(#root_ident), root_ident.clone())
             } else {
                 let expr = field_chain_tokens(root_ident, members);
-                let binding =
-                    format_ident!("__tessera_cap_{synthetic_index}", span = root_ident.span());
-                synthetic_index += 1;
+                let binding = loop {
+                    let candidate = format!("__tessera_cap_{synthetic_index}");
+                    synthetic_index += 1;
+                    if reserved.insert(candidate.clone()) {
+                        break Ident::new(&candidate, root_ident.span());
+                    }
+                };
                 (expr, binding)
             };
             specs.push(CaptureSpec {
@@ -549,7 +570,7 @@ impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
                             self.visit_expr(diverge);
                         }
                     }
-                    self.inner_scope.bind_pat(&local.pat);
+                    self.bind_inner_pat(&local.pat);
                 }
                 Stmt::Item(_) => {}
                 Stmt::Expr(expr, _) => self.visit_expr(expr),
@@ -589,17 +610,14 @@ impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
     fn visit_expr_for_loop(&mut self, for_loop: &'ast syn::ExprForLoop) {
         self.visit_expr(&for_loop.expr);
         self.inner_scope.push_frame();
-        self.inner_scope.bind_pat(&for_loop.pat);
+        self.bind_inner_pat(&for_loop.pat);
         self.visit_block(&for_loop.body);
         self.inner_scope.pop_frame();
     }
 
     fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
-        self.visit_expr(&expr_if.cond);
         self.inner_scope.push_frame();
-        if let Some(frame) = self.inner_scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_if.cond, frame);
-        }
+        self.visit_condition(&expr_if.cond);
         self.visit_block(&expr_if.then_branch);
         self.inner_scope.pop_frame();
         if let Some((_, else_branch)) = &expr_if.else_branch {
@@ -608,11 +626,8 @@ impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
     }
 
     fn visit_expr_while(&mut self, expr_while: &'ast syn::ExprWhile) {
-        self.visit_expr(&expr_while.cond);
         self.inner_scope.push_frame();
-        if let Some(frame) = self.inner_scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_while.cond, frame);
-        }
+        self.visit_condition(&expr_while.cond);
         self.visit_block(&expr_while.body);
         self.inner_scope.pop_frame();
     }
@@ -621,7 +636,12 @@ impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
         self.visit_expr(&expr_match.expr);
         for arm in &expr_match.arms {
             self.inner_scope.push_frame();
-            self.inner_scope.bind_pat(&arm.pat);
+            if let Pat::Guard(pat_guard) = &arm.pat {
+                self.bind_inner_pat(&pat_guard.pat);
+                self.visit_expr(&pat_guard.guard);
+            } else {
+                self.bind_inner_pat(&arm.pat);
+            }
             self.visit_expr(&arm.body);
             self.inner_scope.pop_frame();
         }
@@ -630,7 +650,7 @@ impl<'ast> Visit<'ast> for FreeVarCollector<'_> {
     fn visit_expr_closure(&mut self, closure: &'ast ExprClosure) {
         self.inner_scope.push_frame();
         for input in &closure.inputs {
-            self.inner_scope.bind_pat(input);
+            self.bind_inner_pat(input);
         }
         self.visit_expr(&closure.body);
         self.inner_scope.pop_frame();
@@ -657,6 +677,22 @@ impl<'a> FieldCaptureReplacer<'a> {
         Self {
             replacements,
             inner_scope,
+        }
+    }
+
+    fn visit_condition(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                self.visit_condition(&mut binary.left);
+                self.visit_condition(&mut binary.right);
+            }
+            Expr::Let(expr_let) => {
+                self.visit_expr_mut(&mut expr_let.expr);
+                self.inner_scope.bind_pat(&expr_let.pat);
+            }
+            Expr::Paren(paren) => self.visit_condition(&mut paren.expr),
+            Expr::Group(group) => self.visit_condition(&mut group.expr),
+            _ => self.visit_expr_mut(expr),
         }
     }
 }
@@ -712,11 +748,8 @@ impl VisitMut for FieldCaptureReplacer<'_> {
     }
 
     fn visit_expr_if_mut(&mut self, expr_if: &mut syn::ExprIf) {
-        self.visit_expr_mut(&mut expr_if.cond);
         self.inner_scope.push_frame();
-        if let Some(frame) = self.inner_scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_if.cond, frame);
-        }
+        self.visit_condition(&mut expr_if.cond);
         self.visit_block_mut(&mut expr_if.then_branch);
         self.inner_scope.pop_frame();
         if let Some((_, else_branch)) = &mut expr_if.else_branch {
@@ -725,11 +758,8 @@ impl VisitMut for FieldCaptureReplacer<'_> {
     }
 
     fn visit_expr_while_mut(&mut self, expr_while: &mut syn::ExprWhile) {
-        self.visit_expr_mut(&mut expr_while.cond);
         self.inner_scope.push_frame();
-        if let Some(frame) = self.inner_scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_while.cond, frame);
-        }
+        self.visit_condition(&mut expr_while.cond);
         self.visit_block_mut(&mut expr_while.body);
         self.inner_scope.pop_frame();
     }
@@ -738,7 +768,12 @@ impl VisitMut for FieldCaptureReplacer<'_> {
         self.visit_expr_mut(&mut expr_match.expr);
         for arm in &mut expr_match.arms {
             self.inner_scope.push_frame();
-            self.inner_scope.bind_pat(&arm.pat);
+            if let Pat::Guard(pat_guard) = &mut arm.pat {
+                self.inner_scope.bind_pat(&pat_guard.pat);
+                self.visit_expr_mut(&mut pat_guard.guard);
+            } else {
+                self.inner_scope.bind_pat(&arm.pat);
+            }
             self.visit_expr_mut(&mut arm.body);
             self.inner_scope.pop_frame();
         }
@@ -862,6 +897,22 @@ impl SlotCaptureRewriter<'_> {
         Some(parse_quote! {
             #ctor_path::#from_captured(#captures_expr, #closure_expr)
         })
+    }
+
+    fn visit_condition_mut(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
+                self.visit_condition_mut(&mut binary.left);
+                self.visit_condition_mut(&mut binary.right);
+            }
+            Expr::Let(expr_let) => {
+                self.visit_expr_mut(&mut expr_let.expr);
+                self.scope.bind_pat(&expr_let.pat);
+            }
+            Expr::Paren(paren) => self.visit_condition_mut(&mut paren.expr),
+            Expr::Group(group) => self.visit_condition_mut(&mut group.expr),
+            _ => self.visit_expr_mut(expr),
+        }
     }
 
     fn try_rewrite_explicit_ctor_call(&mut self, call: &mut ExprCall) -> Option<Expr> {
@@ -1106,11 +1157,8 @@ impl VisitMut for SlotCaptureRewriter<'_> {
     }
 
     fn visit_expr_if_mut(&mut self, expr_if: &mut syn::ExprIf) {
-        self.visit_expr_mut(&mut expr_if.cond);
         self.scope.push_frame();
-        if let Some(frame) = self.scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_if.cond, frame);
-        }
+        self.visit_condition_mut(&mut expr_if.cond);
         self.visit_block_mut(&mut expr_if.then_branch);
         self.scope.pop_frame();
         if let Some((_, else_branch)) = &mut expr_if.else_branch {
@@ -1119,11 +1167,8 @@ impl VisitMut for SlotCaptureRewriter<'_> {
     }
 
     fn visit_expr_while_mut(&mut self, expr_while: &mut syn::ExprWhile) {
-        self.visit_expr_mut(&mut expr_while.cond);
         self.scope.push_frame();
-        if let Some(frame) = self.scope.frames.last_mut() {
-            collect_cond_let_bindings(&expr_while.cond, frame);
-        }
+        self.visit_condition_mut(&mut expr_while.cond);
         self.visit_block_mut(&mut expr_while.body);
         self.scope.pop_frame();
     }
@@ -1132,7 +1177,12 @@ impl VisitMut for SlotCaptureRewriter<'_> {
         self.visit_expr_mut(&mut expr_match.expr);
         for arm in &mut expr_match.arms {
             self.scope.push_frame();
-            self.scope.bind_pat(&arm.pat);
+            if let Pat::Guard(pat_guard) = &mut arm.pat {
+                self.scope.bind_pat(&pat_guard.pat);
+                self.visit_expr_mut(&mut pat_guard.guard);
+            } else {
+                self.scope.bind_pat(&arm.pat);
+            }
             self.visit_expr_mut(&mut arm.body);
             self.scope.pop_frame();
         }
@@ -1183,6 +1233,142 @@ mod tests {
             .collect();
 
         assert_eq!(captured_names, vec!["index", "shown", "width", "val"]);
+    }
+
+    fn captured_keys(scope_names: &[&str], body: Expr) -> Vec<(String, Vec<String>)> {
+        let mut scope = ScopeStack::default();
+        scope
+            .frames
+            .push(scope_names.iter().map(|name| (*name).to_owned()).collect());
+        let mut collector = FreeVarCollector::new(&scope, &[]);
+        collector.visit_expr(&body);
+        collector
+            .finalize()
+            .into_iter()
+            .map(|spec| (spec.key.root, spec.key.fields))
+            .collect()
+    }
+
+    #[test]
+    fn let_chain_bindings_shadow_outer_names_in_condition_and_branch() {
+        let body: Expr = parse_quote! {
+            {
+                if let Some(theme) = lookup() && theme.flag {
+                    consume(theme.value);
+                } else {
+                    consume(outer.value);
+                }
+            }
+        };
+        let keys = captured_keys(&["theme", "outer"], body);
+        assert_eq!(
+            keys,
+            vec![("outer".to_owned(), vec!["value".to_owned()])],
+            "let-chain bindings must hide outer fields in the condition and branch"
+        );
+    }
+
+    #[test]
+    fn match_guards_contribute_free_variables() {
+        let body: Expr = parse_quote! {
+            {
+                match item {
+                    Some(found) if found == expected => consume(found),
+                    _ => {}
+                }
+            }
+        };
+        let keys = captured_keys(&["item", "expected"], body);
+        let roots: Vec<_> = keys.into_iter().map(|(root, _)| root).collect();
+        assert_eq!(roots, vec!["item", "expected"]);
+    }
+
+    #[test]
+    fn field_replacer_respects_let_chain_and_match_guard_scopes() {
+        let mut replacements = HashMap::new();
+        replacements.insert(
+            CaptureKey {
+                root: "theme".to_owned(),
+                fields: vec!["flag".to_owned()],
+            },
+            Ident::new("__tessera_cap_0", Span::call_site()),
+        );
+
+        let mut shadowed: Expr = parse_quote! {
+            {
+                if let Some(theme) = lookup() && theme.flag {
+                    consume(theme.value);
+                }
+            }
+        };
+        FieldCaptureReplacer::new(&replacements, &[]).visit_expr_mut(&mut shadowed);
+        let rendered = quote!(#shadowed).to_string();
+        assert!(
+            !rendered.contains("__tessera_cap_0"),
+            "a let-chain binding must shadow the outer field capture: {rendered}"
+        );
+
+        let mut guarded: Expr = parse_quote! {
+            {
+                match item {
+                    Some(value) if value == theme.flag => consume(value),
+                    _ => {}
+                }
+            }
+        };
+        FieldCaptureReplacer::new(&replacements, &[]).visit_expr_mut(&mut guarded);
+        let rendered = quote!(#guarded).to_string();
+        assert!(
+            rendered.contains("value == __tessera_cap_0"),
+            "a match guard must replace captured field chains: {rendered}"
+        );
+    }
+
+    struct UniqueClosureInputs;
+
+    impl<'ast> syn::visit::Visit<'ast> for UniqueClosureInputs {
+        fn visit_expr_closure(&mut self, closure: &'ast ExprClosure) {
+            let mut seen = HashSet::new();
+            for input in &closure.inputs {
+                let mut bindings = HashSet::new();
+                collect_pat_bindings(input, &mut bindings);
+                for binding in bindings {
+                    assert!(
+                        seen.insert(binding.clone()),
+                        "closure input binds `{binding}` more than once"
+                    );
+                }
+            }
+            syn::visit::visit_expr_closure(self, closure);
+        }
+    }
+
+    #[test]
+    fn nested_slot_captures_avoid_outer_and_user_bindings() {
+        let mut block: Block = parse_quote! {
+            {
+                let __tessera_cap_0 = make_token();
+                let theme = make_theme();
+                surface().child(move || {
+                    let entry = make_entry();
+                    row().children(move || {
+                        render(theme.typography.body, entry.flag, __tessera_cap_0);
+                    });
+                });
+            }
+        };
+        let crate_path: SynPath = parse_quote!(::tessera_ui);
+        rewrite_render_slot_captures(&mut block, &[], &crate_path);
+
+        let tokens = quote!(#block);
+        let rendered = tokens.to_string();
+        assert!(
+            rendered.contains("__tessera_captured_children"),
+            "{rendered}"
+        );
+        let parsed: Block = syn::parse2(tokens).expect("rewritten block parses");
+        let mut visitor = UniqueClosureInputs;
+        syn::visit::Visit::visit_block(&mut visitor, &parsed);
     }
 
     #[test]
