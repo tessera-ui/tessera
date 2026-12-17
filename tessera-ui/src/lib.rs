@@ -187,3 +187,9 @@ pub use {jni, ndk_context, ndk_sys};
 /// Window safe areas and keyboard occlusion.
 pub mod window_insets;
 pub use window_insets::{Insets, WindowInsets, WindowInsetsController};
+/// System status and navigation bar appearance control.
+pub mod system_bars;
+pub use system_bars::{SystemBarsAppearance, SystemBarsController};
+/// System light/dark theme state for the active window.
+pub mod window_theme;
+pub use window_theme::{SystemTheme, SystemThemeController};

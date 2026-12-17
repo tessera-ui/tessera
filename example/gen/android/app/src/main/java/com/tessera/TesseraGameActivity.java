@@ -25,6 +25,8 @@ import android.view.SurfaceControlViewHost;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.TextureView;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.view.ViewGroup;
 import android.view.ViewStructure;
 import android.view.ViewTreeObserver;
@@ -126,6 +128,30 @@ public class TesseraGameActivity extends GameActivity {
         mSurfaceView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         mSurfaceView.setZOrderOnTop(Build.VERSION.SDK_INT >= 35);
         getOnBackPressedDispatcher().addCallback(this, backCallback);
+    }
+
+    @Keep
+    public void setTesseraSystemBarsAppearance(boolean dark) {
+        runOnUiThread(() -> {
+            Window window = getWindow();
+            if (window == null) return;
+            View decor = window.getDecorView();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller == null) controller = decor.getWindowInsetsController();
+                if (controller != null) {
+                    int appearance = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    controller.setSystemBarsAppearance(dark ? 0 : appearance, appearance);
+                }
+            }
+            int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                light |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            int flags = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(dark ? flags & ~light : flags | light);
+        });
     }
 
     @Keep
