@@ -34,10 +34,18 @@ struct VertexInput {
     @builtin(instance_index) instance_index: u32,
 };
 
+// Per-instance shape data is forwarded as flat interpolants because mobile
+// GPUs may service fragment storage-buffer reads per pixel, making large shape
+// fills bandwidth-bound. The fragment shader only reads the storage buffer for
+// rare scaled/ripple fields that do not fit in the hot interpolant set.
 struct VertexOutput {
     @builtin(position) clip_position: vec4f,
-    @location(0) local_pos: vec2f, // Normalized object space (scaled in fragment)
-    @location(1) @interpolate(flat) instance_index: u32,
+    @location(0) @interpolate(flat) rect: vec4f, // x, y, width, height in pixels
+    @location(1) @interpolate(flat) corner_radii: vec4f,
+    @location(2) @interpolate(flat) corner_g2: vec4f,
+    @location(3) @interpolate(flat) primary_color: vec4f,
+    @location(4) @interpolate(flat) mode_params: vec2f, // render_mode, border_width
+    @location(5) @interpolate(flat) instance_index: u32,
 };
 
 @vertex
@@ -63,10 +71,11 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 
     var out: VertexOutput;
     out.clip_position = vec4<f32>(clip_pos, 0.0, 1.0);
-
-    // local_pos is normalized object space (so `local_pos * size` yields pixels).
-    out.local_pos = in.position - 0.5
-        + (2.0 * in.position - 1.0) * pad / max(instance_size, vec2f(EPS_DISCARD));
+    out.rect = instance.position;
+    out.corner_radii = instance.corner_radii;
+    out.corner_g2 = instance.corner_g2;
+    out.primary_color = instance.primary_color;
+    out.mode_params = vec2f(instance.render_mode, instance.border_width);
     out.instance_index = in.instance_index;
     return out;
 }
@@ -104,19 +113,21 @@ fn sample_g2_rounded_box(p: vec2f, b: vec2f, r: vec4f, k: vec4f) -> vec3f {
     let v_y = max(q.y, 0.0);
 
     var dist_corner_shape: f32;
-    if abs(corner_k - 2.0) < 0.001 {
+    let axis_aligned = v_x == 0.0 || v_y == 0.0;
+    if abs(corner_k - 2.0) < 0.001 || axis_aligned {
         dist_corner_shape = length(vec2f(v_x, v_y));
     } else {
-        if v_x == 0.0 && v_y == 0.0 {
-            dist_corner_shape = 0.0;
-        } else {
-            dist_corner_shape = pow(pow(v_x, corner_k) + pow(v_y, corner_k), 1.0 / corner_k);
-        }
+        dist_corner_shape = pow(pow(v_x, corner_k) + pow(v_y, corner_k), 1.0 / corner_k);
     }
 
     var gradient: vec2f;
     if dist_corner_shape > 0.0 {
-        gradient = pow(vec2f(v_x, v_y) / dist_corner_shape, vec2f(corner_k - 1.0));
+        let unit = vec2f(v_x, v_y) / dist_corner_shape;
+        if abs(corner_k - 2.0) < 0.001 || axis_aligned {
+            gradient = unit;
+        } else {
+            gradient = pow(unit, vec2f(corner_k - 1.0));
+        }
     } else if q.x > q.y {
         gradient = vec2f(1.0, 0.0);
     } else {
@@ -231,119 +242,141 @@ fn calculate_ripple_mask(dist_to_center: f32, ripple_radius: f32, aa: f32) -> f3
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let instance = uniforms.instances[in.instance_index];
-    let mode = instance.render_mode;
-
-    let size = instance.position.zw;
+    let rect = in.rect;
+    let size = rect.zw;
     let half_size = size * 0.5;
-
-    let p_normalized = in.local_pos;
-    let p_object = p_normalized * size;
+    // Fragment positions are framebuffer pixels; subtract the shape origin and
+    // half extent to recover object-space coordinates, including shadow padding.
+    let p_object = in.clip_position.xy - rect.xy - half_size;
+    let corner_radii = in.corner_radii;
+    let corner_g2 = in.corner_g2;
+    let primary_color = in.primary_color;
+    let mode = in.mode_params.x;
+    let border_width = in.mode_params.y;
 
     if mode == MODE_SHADOW {
-        let alpha = instance.primary_color.a
-            * shadow_coverage(p_object, half_size, instance.corner_radii, instance.corner_g2, instance.border_width);
+        let alpha = primary_color.a
+            * shadow_coverage(p_object, half_size, corner_radii, corner_g2, border_width);
         if alpha <= EPS_DISCARD {
             discard;
         }
-        return vec4f(instance.primary_color.rgb * alpha, alpha);
+        return vec4f(primary_color.rgb * alpha, alpha);
     }
 
-    var final_color: vec4f;
+    let plain_rect = corner_radii.x == 0.0
+        && corner_radii.y == 0.0
+        && corner_radii.z == 0.0
+        && corner_radii.w == 0.0;
+    if mode == MODE_FILL && plain_rect {
+        let q = abs(p_object) - half_size;
+        let shape_mask = aa_mask(max(q.x, q.y), 0.5);
+        if shape_mask <= EPS_DISCARD {
+            discard;
+        }
+        let final_color = vec4f(primary_color.rgb, primary_color.a * shape_mask);
+        return vec4f(final_color.rgb * final_color.a, final_color.a);
+    }
 
     var shape_sample: vec3f;
     if mode == MODE_SCALED_FILL {
-        let local_scale = instance.ripple_params.xy;
+        let local_scale = uniforms.instances[in.instance_index].ripple_params.xy;
         if any(local_scale <= vec2f(0.0)) {
             discard;
         }
-        let source_sample = sample_shape(p_object / local_scale, half_size, instance.corner_radii, instance.corner_g2);
+        let source_sample = sample_shape(p_object / local_scale, half_size, corner_radii, corner_g2);
         shape_sample = vec3f(source_sample.x, source_sample.yz / local_scale);
     } else {
-        shape_sample = sample_shape(p_object, half_size, instance.corner_radii, instance.corner_g2);
+        shape_sample = sample_shape(p_object, half_size, corner_radii, corner_g2);
     }
     let dist = shape_sample.x;
     // Analytic gradients keep coverage independent of screen derivative-quad alignment.
     let dist_aa = max(0.5 * (abs(shape_sample.y) + abs(shape_sample.z)), EPS_DISCARD);
     let shape_mask = aa_mask(dist, dist_aa);
-    let ripple_center = instance.ripple_params.xy;
-    let ripple_radius = instance.ripple_params.z;
-    let ripple_alpha = instance.ripple_params.w;
-    let ripple_bounded = instance.ripple_color.a > 0.5;
-    let p_pixel = p_normalized * size;
-    let center_pixel = ripple_center * size;
-    let dist_to_center_pixel = distance(p_pixel, center_pixel);
-    let min_dimension = min(size.x, size.y);
-    let dist_norm = dist_to_center_pixel / max(min_dimension, 1.0);
-    let delta = p_pixel - center_pixel;
-    let aa_ripple = max((abs(delta.x) + abs(delta.y)) / (max(dist_to_center_pixel, EPS_DISCARD) * max(min_dimension, 1.0)), EPS_DISCARD);
 
     if mode == MODE_FILL || mode == MODE_SCALED_FILL {
         if shape_mask <= EPS_DISCARD {
             discard;
         }
-        final_color = vec4f(instance.primary_color.rgb, instance.primary_color.a * shape_mask);
-    } else if mode == MODE_OUTLINE {
-        if instance.border_width <= 0.0 {
+        let final_color = vec4f(primary_color.rgb, primary_color.a * shape_mask);
+        return vec4f(final_color.rgb * final_color.a, final_color.a);
+    }
+    if mode == MODE_OUTLINE {
+        if border_width <= 0.0 {
             discard;
         }
-        let mask = outline_mask(dist, instance.border_width, dist_aa);
+        let mask = outline_mask(dist, border_width, dist_aa);
         if mask <= EPS_DISCARD {
             discard;
         }
-        final_color = vec4f(instance.primary_color.rgb, instance.primary_color.a * mask);
-    } else if mode == MODE_RIPPLE_FILL || mode == MODE_RIPPLE_OUTLINE || mode == MODE_RIPPLE_FILLED_OUTLINE {
-        var base_rgb: vec3f;
-        var base_a: f32;
-
-        if mode == MODE_RIPPLE_FILL {
-            base_rgb = instance.primary_color.rgb;
-            base_a = instance.primary_color.a * shape_mask;
-        } else if mode == MODE_RIPPLE_OUTLINE {
-            if instance.border_width <= 0.0 {
-                discard;
-            }
-            let mask = outline_mask(dist, instance.border_width, dist_aa);
-            base_rgb = instance.primary_color.rgb;
-            base_a = instance.primary_color.a * mask;
-        } else {
-            if instance.border_width <= 0.0 {
-                if shape_mask <= EPS_DISCARD {
-                    discard;
-                }
-                base_rgb = instance.primary_color.rgb;
-                base_a = instance.primary_color.a * shape_mask;
-            } else {
-                let dist_inner_edge = dist + instance.border_width;
-                let t = smoothstep(-dist_aa, dist_aa, dist_inner_edge);
-                let coverage_a = mix(instance.primary_color.a, instance.border_color.a, t);
-                let coverage_pm_rgb = mix(
-                    instance.primary_color.rgb * instance.primary_color.a,
-                    instance.border_color.rgb * instance.border_color.a,
-                    t,
-                );
-                base_rgb = vec3f(0.0);
-                if coverage_a > 0.0 {
-                    base_rgb = coverage_pm_rgb / coverage_a;
-                }
-                base_a = coverage_a * shape_mask;
-            }
-        }
-
-        let ripple_mask = calculate_ripple_mask(dist_norm, ripple_radius, aa_ripple);
-        let bounded_mask = select(1.0, shape_mask, ripple_bounded);
-        let overlay_a = clamp(ripple_mask * ripple_alpha * bounded_mask, 0.0, 1.0);
-
-        let out_a = overlay_a + base_a * (1.0 - overlay_a);
-        if out_a <= EPS_DISCARD {
-            discard;
-        }
-
-        let out_pm_rgb = instance.ripple_color.rgb * overlay_a + base_rgb * base_a * (1.0 - overlay_a);
-        final_color = vec4f(out_pm_rgb / out_a, out_a);
-    } else {
+        let final_color = vec4f(primary_color.rgb, primary_color.a * mask);
+        return vec4f(final_color.rgb * final_color.a, final_color.a);
+    }
+    if mode != MODE_RIPPLE_FILL
+        && mode != MODE_RIPPLE_OUTLINE
+        && mode != MODE_RIPPLE_FILLED_OUTLINE
+    {
         discard;
     }
 
+    let instance = uniforms.instances[in.instance_index];
+    let ripple_params = instance.ripple_params;
+    let ripple_color = instance.ripple_color;
+    let ripple_center = ripple_params.xy;
+    let ripple_radius = ripple_params.z;
+    let ripple_alpha = ripple_params.w;
+    let ripple_bounded = ripple_color.a > 0.5;
+    let center_pixel = ripple_center * size;
+    let dist_to_center_pixel = distance(p_object, center_pixel);
+    let min_dimension = min(size.x, size.y);
+    let dist_norm = dist_to_center_pixel / max(min_dimension, 1.0);
+    let delta = p_object - center_pixel;
+    let aa_ripple = max((abs(delta.x) + abs(delta.y)) / (max(dist_to_center_pixel, EPS_DISCARD) * max(min_dimension, 1.0)), EPS_DISCARD);
+
+    var base_rgb: vec3f;
+    var base_a: f32;
+    if mode == MODE_RIPPLE_FILL {
+        base_rgb = primary_color.rgb;
+        base_a = primary_color.a * shape_mask;
+    } else if mode == MODE_RIPPLE_OUTLINE {
+        if border_width <= 0.0 {
+            discard;
+        }
+        let mask = outline_mask(dist, border_width, dist_aa);
+        base_rgb = primary_color.rgb;
+        base_a = primary_color.a * mask;
+    } else if border_width <= 0.0 {
+        if shape_mask <= EPS_DISCARD {
+            discard;
+        }
+        base_rgb = primary_color.rgb;
+        base_a = primary_color.a * shape_mask;
+    } else {
+        let border_color = instance.border_color;
+        let dist_inner_edge = dist + border_width;
+        let t = smoothstep(-dist_aa, dist_aa, dist_inner_edge);
+        let coverage_a = mix(primary_color.a, border_color.a, t);
+        let coverage_pm_rgb = mix(
+            primary_color.rgb * primary_color.a,
+            border_color.rgb * border_color.a,
+            t,
+        );
+        base_rgb = vec3f(0.0);
+        if coverage_a > 0.0 {
+            base_rgb = coverage_pm_rgb / coverage_a;
+        }
+        base_a = coverage_a * shape_mask;
+    }
+
+    let ripple_mask = calculate_ripple_mask(dist_norm, ripple_radius, aa_ripple);
+    let bounded_mask = select(1.0, shape_mask, ripple_bounded);
+    let overlay_a = clamp(ripple_mask * ripple_alpha * bounded_mask, 0.0, 1.0);
+
+    let out_a = overlay_a + base_a * (1.0 - overlay_a);
+    if out_a <= EPS_DISCARD {
+        discard;
+    }
+
+    let out_pm_rgb = ripple_color.rgb * overlay_a + base_rgb * base_a * (1.0 - overlay_a);
+    let final_color = vec4f(out_pm_rgb / out_a, out_a);
     return vec4f(final_color.rgb * final_color.a, final_color.a);
 }
