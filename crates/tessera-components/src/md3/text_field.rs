@@ -3,7 +3,6 @@
 //! ## Usage
 //!
 //! Collect short-form inputs like names, passwords, or search queries.
-use glyphon::Action as GlyphonAction;
 use tessera_foundation::{
     modifier::{InteractionVisualState, ModifierExt as _, Padding},
     pointer_gestures::{
@@ -460,6 +459,7 @@ fn build_editor_args(
         read_only: args.read_only,
         is_error: args.is_error,
         is_secure: args.obfuscation_char.is_some(),
+        external_pointer_handler: true,
         modifier: args.modifier.clone(),
         on_change: args.on_change,
         on_submit: args.on_submit,
@@ -740,10 +740,7 @@ fn prepare_context_menu_at_point(
         });
         if should_move_caret {
             controller.with_mut(|c| {
-                c.apply_pointer_action(GlyphonAction::Click {
-                    x: position.x_px().0,
-                    y: position.y_px().0,
-                });
+                c.click_at_point(ClickType::Single, position);
             });
         }
     }
@@ -899,14 +896,10 @@ async fn text_field_pointer_detector(
                         }
                     });
                     if let Some(updated) = field_drag_pointer_position(cursor, geometry, controller)
-                        && controller.with(|c| c.last_click_position()) != Some(updated.position)
+                        && controller.with(|c| c.would_drag_change_selection(updated.position))
                     {
                         controller.with_mut(|c| {
-                            c.apply_pointer_action(GlyphonAction::Drag {
-                                x: updated.position.x_px().0,
-                                y: updated.position.y_px().0,
-                            });
-                            c.update_last_click_position(updated.position);
+                            c.drag_to_point(updated.position);
                         });
                     }
                     continue;
@@ -930,6 +923,7 @@ async fn text_field_pointer_detector(
             event.block_cursor();
         }
         let mut pressed = false;
+        let mut selection_updated = false;
         for mut change in event.changes.iter().cloned() {
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left)
@@ -947,28 +941,14 @@ async fn text_field_pointer_detector(
                             .unwrap_or_else(|| event.local_to_window.map_point(cursor));
                         let kind = controller
                             .with_mut(|c| c.handle_click(position, window, change.timestamp));
-                        match kind {
-                            ClickType::Single if event.key_modifiers.shift_key() => {
-                                controller.with_mut(|c| c.extend_selection_to_point(position));
-                            }
-                            ClickType::Single => controller.with_mut(|c| {
-                                c.apply_pointer_action(GlyphonAction::Click {
-                                    x: position.x_px().0,
-                                    y: position.y_px().0,
-                                });
-                            }),
-                            ClickType::Double => controller.with_mut(|c| {
-                                c.apply_pointer_action(GlyphonAction::DoubleClick {
-                                    x: position.x_px().0,
-                                    y: position.y_px().0,
-                                });
-                            }),
-                            ClickType::Triple => controller.with_mut(|c| {
-                                c.apply_pointer_action(GlyphonAction::TripleClick {
-                                    x: position.x_px().0,
-                                    y: position.y_px().0,
-                                });
-                            }),
+                        if kind == ClickType::Single && event.key_modifiers.shift_key() {
+                            controller.with_mut(|c| {
+                                c.extend_selection_to_point(position);
+                            });
+                        } else {
+                            controller.with_mut(|c| {
+                                c.click_at_point(kind, position);
+                            });
                         }
                         controller.with_mut(|c| c.start_drag(kind));
                         lease.owns_drag = true;
@@ -982,19 +962,20 @@ async fn text_field_pointer_detector(
                     if active_pointer == Some(change.pointer_id)
                         && controller.with(|c| c.is_dragging()) =>
                 {
-                    if let Some(cursor) = cursor_pos {
-                        held = Some(cursor);
+                    let drag_cursor = cursor_pos.or_else(|| {
+                        change
+                            .position()
+                            .or(event.window_cursor_position)
+                            .map(|point| event.local_to_window.inverse_point(point))
+                    });
+                    if let Some(drag_cursor) = drag_cursor {
+                        held = Some(drag_cursor);
                         if let Some(target) =
-                            field_drag_pointer_position(cursor, geometry, controller)
-                            && controller.with(|c| c.last_click_position()) != Some(target.position)
+                            field_drag_pointer_position(drag_cursor, geometry, controller)
+                            && controller.with(|c| c.would_drag_change_selection(target.position))
                         {
-                            controller.with_mut(|c| {
-                                c.apply_pointer_action(GlyphonAction::Drag {
-                                    x: target.position.x_px().0,
-                                    y: target.position.y_px().0,
-                                });
-                                c.update_last_click_position(target.position);
-                            });
+                            selection_updated |=
+                                controller.with_mut(|c| c.drag_to_point(target.position));
                         }
                         change.consume();
                     }
@@ -1047,12 +1028,12 @@ async fn text_field_pointer_detector(
                 _ => {}
             }
         }
-        if pressed
+        if (pressed || selection_updated)
             && config.enabled
             && !config.read_only
             && controller.with(|c| c.focus_handler().is_focused())
         {
-            event.show_ime(field_ime_request(
+            let request = field_ime_request(
                 geometry,
                 controller,
                 config.is_secure,
@@ -1060,7 +1041,12 @@ async fn text_field_pointer_detector(
                     width: event.size.width,
                     height: event.size.height,
                 },
-            ));
+            );
+            if pressed {
+                event.show_ime(request);
+            } else {
+                event.update_ime(request);
+            }
         }
     }
 }
@@ -2489,7 +2475,7 @@ pub fn text_field(
             });
     } else {
         layout(TextFieldLayout { multiline })
-            .modifier(modifier.then(field_modifier))
+            .modifier(field_modifier.then(modifier))
             .child(move || {
                 text_field_inner_body(
                     menu_policy,
@@ -4219,5 +4205,332 @@ mod presentation_behavior_tests {
                 "blurred empty field must settle back at its resting Y position (outlined={outlined}): settled_blur={settled_blur:?}, resting={resting:?}"
             );
         }
+    }
+
+    #[tessera]
+    fn auto_growing_clipped_composer_fixture(
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            boxed()
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    surface()
+                        .modifier(Modifier::new().offset(Dp(16.0), Dp(24.0)).width(Dp(220.0)))
+                        .clip_content(true)
+                        .child(move || {
+                            crate::md3::text_field::text_field()
+                                .modifier(Modifier::new().fill_max_width().constrain(
+                                    None,
+                                    Some(AxisConstraint::new(
+                                        TextFieldDefaults::MIN_HEIGHT.into(),
+                                        Some(Dp(104.0).into()),
+                                    )),
+                                ))
+                                .controller(controller)
+                                .min_width(Dp::ZERO)
+                                .line_limit(TextFieldLineLimit::MultiLine)
+                                .show_scrollbar(true)
+                                .show_indicator(false)
+                                .background_color(Color::TRANSPARENT)
+                                .focus_background_color(Color::TRANSPARENT)
+                                .border_width(Dp::ZERO)
+                                .focus_border_width(Dp::ZERO)
+                                .on_change(|s| s);
+                        });
+                });
+        });
+    }
+
+    #[test]
+    fn auto_growing_wrapped_multiline_field_clamps_stale_scroll_and_keeps_first_line_visible() {
+        use glyphon::Edit as _;
+        use tessera_ui::winit::event::Ime;
+
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 240)
+            .content(move || auto_growing_clipped_composer_fixture(probe.clone()));
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        controller.with(|c| c.request_focus());
+        session.frames(2);
+
+        let chunk = "Hello world this wraps onto a second visual line!";
+        for ch in chunk.chars() {
+            session.inject_ime_event(Ime::Commit(ch.to_string()));
+            session.frames(1);
+        }
+        session.frames(2);
+
+        let (scroll_line, scroll_vertical, first_run_text) = controller.with(|c| {
+            c.editor().with_buffer(|buf| {
+                let s = buf.scroll();
+                let first = buf
+                    .layout_runs()
+                    .next()
+                    .map(|r| {
+                        let start = r.glyphs.first().map_or(0, |g| g.start);
+                        let end = r.glyphs.last().map_or(0, |g| g.end);
+                        r.text[start..end].to_string()
+                    })
+                    .unwrap_or_default();
+                (s.line, s.vertical, first)
+            })
+        });
+        assert_eq!(scroll_line, 0);
+        assert!(
+            scroll_vertical.abs() <= f32::EPSILON,
+            "growing to fit wrapped lines must clamp stale vertical scroll to 0, got {scroll_vertical}"
+        );
+        assert!(
+            first_run_text.starts_with("Hello"),
+            "first wrapped visual line must remain visible, got {first_run_text:?}"
+        );
+    }
+
+    #[test]
+    fn drag_selection_outside_clipped_surface_auto_scrolls_and_reaches_final_line() {
+        use glyphon::Edit as _;
+        use tessera_ui::MOUSE_POINTER_ID;
+
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 240)
+            .with_render_graph()
+            .content(move || auto_growing_clipped_composer_fixture(probe.clone()));
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        let lines = "Line 1 alpha\nLine 2 beta\nLine 3 gamma\nLine 4 delta\nLine 5 epsilon\nLine 6 zeta\nLine 7 omega";
+        controller.with_mut(|c| {
+            c.set_text(lines);
+            c.set_cursor_offset(0);
+        });
+        session.frames(2);
+
+        // Press on a half-scrolled top line first to verify mouse-down does not jump vertical scroll.
+        let center = PxPosition::from_f32_xy(80.0, 60.0);
+        session.pointer_scroll(MOUSE_POINTER_ID, center, 0.0, -12.0);
+        session.frames(2);
+        let scroll_before_press = controller.with(|c| {
+            c.editor()
+                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
+        });
+        assert_eq!(scroll_before_press, (0, 12.0));
+
+        let start = PxPosition::from_f32_xy(48.0, 46.0);
+        session.pointer_move(MOUSE_POINTER_ID, start);
+        session.pointer_press(MOUSE_POINTER_ID, start, PressKeyEventType::Left);
+        session.frames(1);
+        let scroll_on_press = controller.with(|c| {
+            c.editor()
+                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
+        });
+        assert_eq!(
+            scroll_on_press, scroll_before_press,
+            "pressing on partially visible text must not jump scroll under the pointer"
+        );
+        let anchor = controller.with(|c| c.cursor_offset());
+
+        // Drag far below the clipped surface card and hold so auto-scroll advances to the final line.
+        let outside_card = PxPosition::from_f32_xy(180.0, 200.0);
+        session.pointer_move(MOUSE_POINTER_ID, outside_card);
+        session.frames(14);
+        let range = controller.with(|c| c.selection_range());
+        session.pointer_release(MOUSE_POINTER_ID, outside_card, PressKeyEventType::Left);
+        session.frames(1);
+
+        assert_eq!(range.start, anchor);
+        assert!(
+            lines[range.clone()].contains("Line 7"),
+            "dragging outside a clipped surface must keep tracking and auto-scroll to Line 7, got {:?}",
+            &lines[range]
+        );
+        assert!(!controller.with(|c| c.is_dragging()));
+    }
+
+    #[tessera]
+    fn single_line_drag_ux_fixture(
+        initial: String,
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text(&initial);
+            c
+        });
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            boxed()
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    crate::md3::text_field::text_field()
+                        .outlined()
+                        .controller(controller)
+                        .modifier(Modifier::new().width(Dp(220.0)))
+                        .on_change(|s| s);
+                });
+        });
+    }
+
+    #[test]
+    fn dragging_left_in_bottom_padding_or_wiggling_near_edge_never_teleports_or_runaway_scrolls() {
+        use glyphon::Edit as _;
+        use tessera_ui::{MOUSE_POINTER_ID, testing::WorkPhase};
+
+        let text = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 160)
+            .content(move || single_line_drag_ux_fixture(text.to_string(), probe.clone()));
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+
+        // 1. Start drag at x = 120 and drag LEFT to x = 45 while pointer y enters bottom padding (y = 48).
+        let start = PxPosition::from_f32_xy(120.0, 28.0);
+        session.pointer_move(MOUSE_POINTER_ID, start);
+        session.pointer_press(MOUSE_POINTER_ID, start, PressKeyEventType::Left);
+        session.frames(1);
+        let anchor = controller.with(|c| c.cursor_offset());
+
+        let left_in_bottom_padding = PxPosition::from_f32_xy(45.0, 48.0);
+        session.pointer_move(MOUSE_POINTER_ID, left_in_bottom_padding);
+        session.frames(1);
+        let (cursor_after_left, left_range) =
+            controller.with(|c| (c.cursor_offset(), c.selection_range()));
+        assert!(
+            cursor_after_left < anchor && left_range.end == anchor,
+            "dragging left inside bottom padding must select backward from anchor {anchor}, got cursor={cursor_after_left}, range={left_range:?}"
+        );
+
+        // 2. Sub-pixel in-character pointer moves must not thrash text_edit_core rebuilds.
+        let mut builds = 0usize;
+        for step in 1..=10 {
+            let pt = PxPosition::from_f32_xy(45.0 + step as f32 * 0.1, 28.0);
+            session.pointer_move(MOUSE_POINTER_ID, pt);
+            session.frames(1);
+            builds += session.work().count("text_edit_core", WorkPhase::Build);
+        }
+        assert!(
+            builds <= 2,
+            "10 sub-pixel moves within 1px must not rebuild text_edit_core every frame, got {builds} builds"
+        );
+        session.pointer_release(
+            MOUSE_POINTER_ID,
+            PxPosition::from_f32_xy(46.0, 28.0),
+            PressKeyEventType::Left,
+        );
+        session.frames(1);
+
+        // 3. Scroll to end, then click & wiggle in-bounds near the left padding without runaway peek-margin scrolling.
+        controller.with_mut(|c| c.set_cursor_offset(text.len()));
+        session.frames(2);
+        let scroll_before = controller.with(|c| c.editor().with_buffer(|b| b.scroll().horizontal));
+        assert!(scroll_before > 100.0);
+
+        let near_left = PxPosition::from_f32_xy(22.0, 28.0);
+        session.pointer_move(MOUSE_POINTER_ID, near_left);
+        session.pointer_press(MOUSE_POINTER_ID, near_left, PressKeyEventType::Left);
+        session.frames(1);
+        for step in 0..6 {
+            let pt = PxPosition::from_f32_xy(22.0 + (step % 2) as f32 * 0.5, 28.0);
+            session.pointer_move(MOUSE_POINTER_ID, pt);
+            session.frames(1);
+        }
+        let scroll_after = controller.with(|c| c.editor().with_buffer(|b| b.scroll().horizontal));
+        session.pointer_release(MOUSE_POINTER_ID, near_left, PressKeyEventType::Left);
+        session.frames(1);
+        assert!(
+            (scroll_after - scroll_before).abs() <= f32::EPSILON,
+            "in-bounds click/wiggle near edge must not trigger runaway horizontal scroll: before={scroll_before}, after={scroll_after}"
+        );
+    }
+
+    #[tessera]
+    fn multiline_word_drag_fixture(
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("alpha beta\n\ngamma delta");
+            c
+        });
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            boxed()
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    crate::md3::text_field::text_field()
+                        .outlined()
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .min_lines(4)
+                        .controller(controller)
+                        .modifier(Modifier::new().width(Dp(240.0)))
+                        .on_change(|s| s);
+                });
+        });
+    }
+
+    #[test]
+    fn word_drag_across_blank_line_and_left_drag_in_lower_empty_box_stay_anchored() {
+        use tessera_ui::MOUSE_POINTER_ID;
+
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 240)
+            .content(move || multiline_word_drag_fixture(probe.clone()));
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+
+        // Double-click "gamma" on line 3 and drag upward across blank line 2.
+        let gamma_pt = PxPosition::from_f32_xy(42.0, 76.0);
+        session.pointer_move(MOUSE_POINTER_ID, gamma_pt);
+        session.pointer_press(MOUSE_POINTER_ID, gamma_pt, PressKeyEventType::Left);
+        session.frames(1);
+        session.pointer_release(MOUSE_POINTER_ID, gamma_pt, PressKeyEventType::Left);
+        session.frames(1);
+        session.pointer_press(MOUSE_POINTER_ID, gamma_pt, PressKeyEventType::Left);
+        session.frames(1);
+        assert_eq!(controller.with(|c| c.selection_range()), 12..17);
+
+        let blank_pt = PxPosition::from_f32_xy(30.0, 52.0);
+        session.pointer_move(MOUSE_POINTER_ID, blank_pt);
+        session.frames(1);
+        assert_eq!(
+            controller.with(|c| c.selection_range()),
+            11..17,
+            "dragging backward across a blank line in word-selection mode must keep the anchor word selected"
+        );
+        session.pointer_release(MOUSE_POINTER_ID, blank_pt, PressKeyEventType::Left);
+        session.frames(35);
+
+        // Press in the middle of line 3 (x = 85, y = 76) and drag LEFT while drifting into the empty lower space of the 4-line box (x = 30, y = 98).
+        let line3_mid = PxPosition::from_f32_xy(85.0, 76.0);
+        session.pointer_move(MOUSE_POINTER_ID, line3_mid);
+        session.pointer_press(MOUSE_POINTER_ID, line3_mid, PressKeyEventType::Left);
+        session.frames(1);
+        let anchor = controller.with(|c| c.cursor_offset());
+
+        let left_in_empty_space = PxPosition::from_f32_xy(30.0, 98.0);
+        session.pointer_move(MOUSE_POINTER_ID, left_in_empty_space);
+        session.frames(1);
+        let (end_cursor, range) = controller.with(|c| (c.cursor_offset(), c.selection_range()));
+        session.pointer_release(
+            MOUSE_POINTER_ID,
+            left_in_empty_space,
+            PressKeyEventType::Left,
+        );
+        session.frames(1);
+
+        assert!(
+            end_cursor < anchor && range.end == anchor,
+            "dragging left below the last line must project onto the last line instead of snapping to text end: anchor={anchor}, end_cursor={end_cursor}, range={range:?}"
+        );
     }
 }
