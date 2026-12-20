@@ -3,6 +3,8 @@
 //! ## Usage
 //!
 //! Enable copy and paste in text inputs and editors.
+use std::sync::Arc;
+
 use tessera_ui::{Plugin, PluginContext, PluginResult, with_plugin};
 
 #[cfg(target_family = "wasm")]
@@ -27,6 +29,37 @@ tessera_ui::android::jni_bind! {
         fn setText(activity: ActivityRef, text: &str) -> ();
         /// Clears clipboard contents.
         fn clear(activity: ActivityRef) -> ();
+    }
+}
+
+/// Decoded RGBA8 image read from or written to the system clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardImage {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Row-major RGBA8 pixel data (`width * height * 4` bytes).
+    pub rgba: Arc<[u8]>,
+}
+
+impl ClipboardImage {
+    /// Creates a clipboard image when dimensions are non-zero and `rgba` holds
+    /// `width * height * 4` bytes.
+    pub fn new(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        let rgba: Arc<[u8]> = rgba.into();
+        (rgba.len() == expected).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
     }
 }
 
@@ -177,6 +210,53 @@ impl Clipboard {
         }
     }
 
+    /// Writes an RGBA8 image to the clipboard when supported by the host
+    /// platform.
+    pub fn set_image(&mut self, image: &ClipboardImage) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+        {
+            let Ok(width) = usize::try_from(image.width) else {
+                return false;
+            };
+            let Ok(height) = usize::try_from(image.height) else {
+                return false;
+            };
+            let expected = width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if expected != Some(image.rgba.len()) {
+                return false;
+            }
+            self.manager
+                .set_image(arboard::ImageData {
+                    width,
+                    height,
+                    bytes: std::borrow::Cow::Borrowed(&image.rgba),
+                })
+                .is_ok()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+        {
+            let _ = image;
+            false
+        }
+    }
+
+    /// Reads an RGBA8 image from the clipboard when available synchronously.
+    pub fn get_image(&mut self) -> Option<ClipboardImage> {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+        {
+            let image = self.manager.get_image().ok()?;
+            let width = u32::try_from(image.width).ok()?;
+            let height = u32::try_from(image.height).ok()?;
+            ClipboardImage::new(width, height, image.bytes.into_owned())
+        }
+        #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+        {
+            None
+        }
+    }
+
     /// Clears clipboard contents.
     pub fn clear(&mut self) {
         #[cfg(target_os = "ios")]
@@ -225,4 +305,29 @@ pub fn get_text() -> Option<String> {
 /// Clears clipboard contents when clipboard access is available.
 pub fn clear() {
     let _ = with_clipboard_mut(|clipboard| clipboard.clear());
+}
+
+/// Writes an RGBA8 image to the clipboard when supported by the platform.
+pub fn set_image(image: &ClipboardImage) -> bool {
+    with_clipboard_mut(|clipboard| clipboard.set_image(image)).unwrap_or(false)
+}
+
+/// Reads an RGBA8 image from the clipboard when synchronous image access is
+/// available.
+pub fn get_image() -> Option<ClipboardImage> {
+    with_clipboard_mut(|clipboard| clipboard.get_image()).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClipboardImage;
+
+    #[test]
+    fn clipboard_image_validates_non_zero_dimensions_and_rgba_byte_length() {
+        assert!(ClipboardImage::new(0, 2, vec![0u8; 8]).is_none());
+        assert!(ClipboardImage::new(2, 0, vec![0u8; 8]).is_none());
+        assert!(ClipboardImage::new(2, 2, vec![0u8; 15]).is_none());
+        let image = ClipboardImage::new(2, 2, vec![255u8; 16]).expect("valid 2x2 RGBA8");
+        assert_eq!((image.width, image.height, image.rgba.len()), (2, 2, 16));
+    }
 }

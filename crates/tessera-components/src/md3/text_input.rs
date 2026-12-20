@@ -4,9 +4,7 @@
 //!
 //! Collect short-form input when the full text field decoration is not needed.
 use glyphon::Action as GlyphonAction;
-use tessera_foundation::modifier::{
-    InteractionState, InteractionVisualState, ModifierExt as _, Padding,
-};
+use tessera_foundation::modifier::{InteractionState, InteractionVisualState, ModifierExt as _};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
     ComputedData, Constraint, CursorEventContent, Dp, ImeInput, ImeInputModifierNode, ImeRequest,
@@ -21,9 +19,11 @@ use tessera_ui::{
     tessera, use_context, winit,
 };
 
+pub use tessera_platform::ClipboardImage;
+
 use crate::{
     md3::{
-        scrollable::scrollbar::{ScrollbarDefaults, editor_scrollbar},
+        scrollable::scrollbar::editor_scrollbar,
         surface::{SurfaceStyle, surface},
         text_edit_core::{ClickType, PlannedImeEvent, text_edit_core},
         theme::{
@@ -35,7 +35,7 @@ use crate::{
 };
 
 pub use crate::md3::text_edit_core::{
-    DisplayTransform, RectDef, TextEditorController as TextInputController,
+    DisplayTransform, PasteContent, RectDef, TextEditorController as TextInputController,
     TransformedText as DisplayTransformText,
 };
 
@@ -124,6 +124,11 @@ impl ClipboardInputModifierNode for TextInputClipboardModifierNode {
         match input.action {
             ClipboardAction::Paste(text) => {
                 if !self.args.read_only {
+                    if let Some(hook) = self.args.on_paste
+                        && hook.call(PasteContent::Text(text.clone()))
+                    {
+                        return;
+                    }
                     controller.with_mut(|c| {
                         c.replace_selected_text_with_pipeline(
                             text,
@@ -278,6 +283,9 @@ pub(crate) struct TextInputProps {
     /// Optional key interceptor invoked before built-in key handling; returning
     /// `true` consumes the key event.
     pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
+    /// Optional paste interceptor receiving text or RGBA image clipboard
+    /// content; returning `true` consumes the paste.
+    pub on_paste: Option<CallbackWith<PasteContent, bool>>,
     pub show_scrollbar: bool,
     /// Optional transform applied to text changes before on_change.
     pub input_transform: Option<CallbackWith<String, String>>,
@@ -327,6 +335,7 @@ impl Default for TextInputProps {
             accepts_tab: false,
             submit_trigger: SubmitTrigger::SingleLineEnter,
             on_key_event: None,
+            on_paste: None,
             show_scrollbar: false,
             input_transform: None,
             display_transform: None,
@@ -410,13 +419,16 @@ impl TextInputBuilder {
 /// - `submit_trigger` — keyboard policy for calling `on_submit`.
 /// - `on_key_event` — optional callback invoked before built-in key handling;
 ///   return `true` to consume the event.
+/// - `on_paste` — optional callback invoked on paste with text or RGBA image
+///   clipboard content; return `true` to consume the paste instead of inserting
+///   plain text.
 /// - `input_transform` — optional transform applied to text changes before
 ///   `on_change`.
 /// - `display_transform` — optional display-only transform.
 /// - `controller` — optional external controller for text, cursor, and
 ///   selection state.
-/// - `show_scrollbar` — reserve space for a draggable scrollbar, shown only
-///   on overflow: horizontal for single-line input, vertical otherwise.
+/// - `show_scrollbar` — display a draggable overlay scrollbar when content
+///   overflows: horizontal for single-line input, vertical otherwise.
 ///
 /// ## Examples
 /// ```rust
@@ -465,6 +477,7 @@ pub fn text_input(
     accepts_tab: Option<bool>,
     submit_trigger: Option<SubmitTrigger>,
     on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
     show_scrollbar: Option<bool>,
     input_transform: Option<CallbackWith<String, String>>,
     #[prop(skip_setter)] display_transform: Option<DisplayTransform>,
@@ -544,6 +557,7 @@ pub fn text_input(
         accepts_tab: accepts_tab.unwrap_or(false),
         submit_trigger: submit_trigger.unwrap_or_default(),
         on_key_event,
+        on_paste,
         show_scrollbar: show_scrollbar.unwrap_or(false),
         input_transform,
         display_transform,
@@ -773,16 +787,10 @@ fn text_input_padded_content(
     });
     let controller = controller.expect("text_input_padded_content requires controller to be set");
     if show_scrollbar && enabled {
-        let thickness = ScrollbarDefaults::THICKNESS;
-        let gutter = if horizontal {
-            Padding::new(Dp::ZERO, Dp::ZERO, Dp::ZERO, thickness)
-        } else {
-            Padding::new(Dp::ZERO, Dp::ZERO, thickness, Dp::ZERO)
-        };
         layout(EditorScrollbarLayout { horizontal })
             .modifier(Modifier::new().padding_all(padding))
             .child(move || {
-                editor_surface(props, controller, Modifier::new().padding(gutter), true);
+                editor_surface(props, controller, Modifier::new(), true);
                 editor_scrollbar(controller, horizontal);
             });
     } else {
@@ -1090,15 +1098,7 @@ fn drag_selection_pointer_position(
     let horizontal_scroll =
         controller.with(|s| Px(s.scroll_controller().horizontal().round() as i32));
     let text_origin = text_content_origin(args);
-    let mut viewport_size = text_viewport_size_from_origin(size, text_origin);
-    if args.show_scrollbar && args.enabled {
-        let thickness = ScrollbarDefaults::THICKNESS.to_px();
-        if args.single_line {
-            viewport_size.height = (viewport_size.height - thickness).max(Px::ZERO);
-        } else {
-            viewport_size.width = (viewport_size.width - thickness).max(Px::ZERO);
-        }
-    }
+    let viewport_size = text_viewport_size_from_origin(size, text_origin);
     drag_selection_pointer_position_with_scroll(
         cursor_pos,
         viewport_size,
@@ -1336,7 +1336,11 @@ fn handle_text_input_keyboard(
                 ClipboardShortcutBehavior::Paste => {
                     if !args.read_only {
                         controller.with_mut(|s| {
-                            s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
+                            s.paste_from_clipboard_with_pipeline(
+                                args.on_paste,
+                                *on_change,
+                                *input_transform,
+                            );
                         });
                     }
                 }
@@ -1391,7 +1395,11 @@ fn handle_text_input_keyboard(
                 EditorShortcutCommand::Paste => {
                     if !args.read_only {
                         controller.with_mut(|s| {
-                            s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
+                            s.paste_from_clipboard_with_pipeline(
+                                args.on_paste,
+                                *on_change,
+                                *input_transform,
+                            );
                         });
                     }
                 }
@@ -3280,6 +3288,60 @@ mod tests {
                         .any(|(_, node)| node.role() == Role::ScrollBar)
                 );
             }
+        }
+
+        #[tessera]
+        fn overlay_viewport_comparison(show_scrollbar: bool) {
+            material_theme().child(move || {
+                column().children(move || {
+                    text_input()
+                        .initial_text("Short")
+                        .single_line(true)
+                        .show_scrollbar(show_scrollbar)
+                        .accessibility_label("Single-line input")
+                        .modifier(Modifier::new().width(Dp(180.0)));
+                    text_field()
+                        .initial_text("Short")
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .show_scrollbar(show_scrollbar)
+                        .accessibility_label("Multiline field")
+                        .modifier(Modifier::new().width(Dp(180.0)));
+                });
+            });
+        }
+
+        #[test]
+        fn overlay_scrollbar_preserves_full_editor_viewport_without_reserved_gutter() {
+            let measure_bounds = |show_scrollbar: bool| {
+                let mut session = UiTest::new()
+                    .viewport(240, 220)
+                    .content(move || overlay_viewport_comparison(show_scrollbar));
+                session.frames(3);
+                let single = session
+                    .accessibility_node("Single-line input")
+                    .1
+                    .bounds()
+                    .expect("single-line bounds");
+                let multi = session
+                    .accessibility_node("Multiline field")
+                    .1
+                    .bounds()
+                    .expect("multiline bounds");
+                (single, multi)
+            };
+
+            let (single_without, multi_without) = measure_bounds(false);
+            let (single_with, multi_with) = measure_bounds(true);
+            assert_eq!(
+                (single_with.width(), single_with.height()),
+                (single_without.width(), single_without.height()),
+                "single-line show_scrollbar(true) must not reserve an 8dp bottom gutter"
+            );
+            assert_eq!(
+                (multi_with.width(), multi_with.height()),
+                (multi_without.width(), multi_without.height()),
+                "multiline show_scrollbar(true) must not reserve an 8dp trailing gutter"
+            );
         }
     }
 
