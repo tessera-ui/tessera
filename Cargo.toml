@@ -49,6 +49,7 @@ winit = { package = "tessera-winit", path = "crates/tessera-winit", version = "0
 
 anyhow = "1.0.98"
 arboard = "3.7"
+block2 = { version = "0.6.1", default-features = false }
 bytemuck = "1.25"
 colored = "3.1"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
