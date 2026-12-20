@@ -191,6 +191,7 @@ struct DerivedGeometryInput {
     raw_composition: Option<(Cursor, Cursor)>,
 }
 
+#[cfg(test)]
 struct PointerActionContext<'a> {
     raw_text: &'a str,
     cursor_offset: usize,
@@ -1126,7 +1127,6 @@ impl TextEditState {
 struct TextSelectionState {
     selection_color: Color,
     last_click_time: Option<Instant>,
-    last_click_position: Option<PxPosition>,
     last_click_window_position: Option<PxPosition>,
     click_count: u32,
     is_dragging: bool,
@@ -1145,7 +1145,7 @@ impl TextSelectionState {
 
     fn handle_click(
         &mut self,
-        position: PxPosition,
+        _position: PxPosition,
         window_position: PxPosition,
         timestamp: Instant,
     ) -> ClickType {
@@ -1180,7 +1180,6 @@ impl TextSelectionState {
         };
 
         self.last_click_time = Some(timestamp);
-        self.last_click_position = Some(position);
         self.last_click_window_position = Some(window_position);
         self.is_dragging = false;
         self.drag_selection_mode = DragSelectionMode::Character;
@@ -1223,14 +1222,6 @@ impl TextSelectionState {
 
     fn drag_origin_selection(&self) -> Option<Range<usize>> {
         self.drag_origin_selection.clone()
-    }
-
-    fn last_click_position(&self) -> Option<PxPosition> {
-        self.last_click_position
-    }
-
-    fn update_last_click_position(&mut self, position: PxPosition) {
-        self.last_click_position = Some(position);
     }
 
     fn anchor_offset(&self, selection: TextSelection, cursor_offset: usize) -> usize {
@@ -1494,6 +1485,7 @@ enum PointerActionOutcome {
         cursor_offset: usize,
         selection: Option<TextSelection>,
     },
+    #[cfg(test)]
     ApplyAction(glyphon::Action),
     Ignored,
 }
@@ -1776,16 +1768,16 @@ impl TextLayoutState {
         &self,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-        x: i32,
-        y: i32,
+        x: f32,
+        y: f32,
     ) -> Option<(TransformedText, usize)> {
         let (editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
-        let hit_offset = editor_hit_offset(&editor, x, y)?;
+        let hit_offset = editor_hit_offset_f32(&editor, x, y)?;
         Some((transformed_text, hit_offset))
     }
 
-    fn raw_hit_offset(editor: &glyphon::Editor<'_>, x: i32, y: i32) -> Option<usize> {
-        editor_hit_offset(editor, x, y)
+    fn raw_hit_offset(editor: &glyphon::Editor<'_>, x: f32, y: f32) -> Option<usize> {
+        editor_hit_offset_f32(editor, x, y)
     }
 
     fn display_motion_offsets(
@@ -1868,139 +1860,227 @@ impl TextLayoutState {
         Some(transformed_text.map_to_raw(display_offset))
     }
 
-    fn display_drag_selection(
+    fn display_drag_outcome(
         &self,
-        origin: Range<usize>,
+        origin: Option<Range<usize>>,
         cursor_offset: usize,
         selection: Option<TextSelection>,
         mode: DragSelectionMode,
-        x: i32,
-        y: i32,
-    ) -> Option<TextSelection> {
+        x: f32,
+        y: f32,
+    ) -> Option<PointerActionOutcome> {
         let (transformed_text, hit_offset) =
-            self.display_hit_offset(cursor_offset, selection, x, y)?;
-        if matches!(mode, DragSelectionMode::Character) {
-            let anchor = origin.start;
-            return (hit_offset != transformed_text.map_from_raw(anchor)).then(|| TextSelection {
-                start: anchor,
-                end: transformed_text.map_to_raw(hit_offset),
+            self.display_hit_offset(cursor_offset, selection.clone(), x, y)?;
+        let anchor = origin.as_ref().map_or_else(
+            || selection.as_ref().map_or(cursor_offset, |sel| sel.start),
+            |o| o.start,
+        );
+        if matches!(mode, DragSelectionMode::Character) || origin.is_none() {
+            let anchor_display = transformed_text.map_from_raw(anchor);
+            if hit_offset == anchor_display {
+                return Some(PointerActionOutcome::Cursor {
+                    cursor_offset: anchor,
+                    selection: None,
+                });
+            }
+            let end = if hit_offset >= anchor_display {
+                transformed_text.map_to_raw_forward(hit_offset)
+            } else {
+                transformed_text.map_to_raw(hit_offset)
+            };
+            return Some(if end == anchor {
+                PointerActionOutcome::Cursor {
+                    cursor_offset: anchor,
+                    selection: None,
+                }
+            } else {
+                PointerActionOutcome::Selection(TextSelection { start: anchor, end })
             });
         }
+        let origin = origin?;
         let display_range = match mode {
-            DragSelectionMode::Word => word_range_at_offset(transformed_text.text(), hit_offset)?,
+            DragSelectionMode::Word => word_range_at_offset(transformed_text.text(), hit_offset)
+                .unwrap_or(hit_offset..hit_offset),
             DragSelectionMode::Line => line_range_at_offset(transformed_text.text(), hit_offset),
             DragSelectionMode::Character => unreachable!(),
         };
         let target = transformed_text.map_to_raw(display_range.start)
             ..transformed_text.map_to_raw_forward(display_range.end);
-        Some(extend_selection_range(&origin, &target))
+        Some(PointerActionOutcome::Selection(extend_selection_range(
+            &origin, &target,
+        )))
     }
 
-    fn display_pointer_selection(
+    fn display_pointer_outcome(
         &self,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-        action: glyphon::Action,
-    ) -> Option<TextSelection> {
-        let (x, y) = match action {
-            glyphon::Action::DoubleClick { x, y } | glyphon::Action::TripleClick { x, y } => (x, y),
-            _ => return None,
-        };
+        kind: ClickType,
+        x: f32,
+        y: f32,
+    ) -> Option<PointerActionOutcome> {
         let (transformed_text, hit_offset) =
             self.display_hit_offset(cursor_offset, selection, x, y)?;
-        let display_range = match action {
-            glyphon::Action::DoubleClick { .. } => {
-                word_range_at_offset(transformed_text.text(), hit_offset)?
+        match kind {
+            ClickType::Single => Some(PointerActionOutcome::Cursor {
+                cursor_offset: transformed_text.map_to_raw(hit_offset),
+                selection: None,
+            }),
+            ClickType::Double => {
+                let Some(display_range) = word_range_at_offset(transformed_text.text(), hit_offset)
+                else {
+                    return Some(PointerActionOutcome::Cursor {
+                        cursor_offset: transformed_text.map_to_raw(hit_offset),
+                        selection: None,
+                    });
+                };
+                Some(PointerActionOutcome::Selection(TextSelection {
+                    start: transformed_text.map_to_raw(display_range.start),
+                    end: transformed_text.map_to_raw_forward(display_range.end),
+                }))
             }
-            glyphon::Action::TripleClick { .. } => {
-                line_range_at_offset(transformed_text.text(), hit_offset)
+            ClickType::Triple => {
+                let display_range = line_range_at_offset(transformed_text.text(), hit_offset);
+                Some(PointerActionOutcome::Selection(TextSelection {
+                    start: transformed_text.map_to_raw(display_range.start),
+                    end: transformed_text.map_to_raw_forward(display_range.end),
+                }))
             }
-            _ => return None,
-        };
-        Some(TextSelection {
-            start: transformed_text.map_to_raw(display_range.start),
-            end: transformed_text.map_to_raw_forward(display_range.end),
-        })
+        }
     }
 
-    fn raw_drag_selection(
+    fn raw_drag_outcome(
         editor: &glyphon::Editor<'_>,
-        origin: Range<usize>,
+        origin: Option<Range<usize>>,
+        cursor_offset: usize,
+        selection: Option<TextSelection>,
         text: &str,
         mode: DragSelectionMode,
-        x: i32,
-        y: i32,
-    ) -> Option<TextSelection> {
+        x: f32,
+        y: f32,
+    ) -> Option<PointerActionOutcome> {
         let hit_offset = Self::raw_hit_offset(editor, x, y)?;
-        if matches!(mode, DragSelectionMode::Character) {
-            return (hit_offset != origin.start).then_some(TextSelection {
-                start: origin.start,
-                end: hit_offset,
+        let anchor = origin.as_ref().map_or_else(
+            || selection.as_ref().map_or(cursor_offset, |sel| sel.start),
+            |o| o.start,
+        );
+        if matches!(mode, DragSelectionMode::Character) || origin.is_none() {
+            return Some(if hit_offset == anchor {
+                PointerActionOutcome::Cursor {
+                    cursor_offset: anchor,
+                    selection: None,
+                }
+            } else {
+                PointerActionOutcome::Selection(TextSelection {
+                    start: anchor,
+                    end: hit_offset,
+                })
             });
         }
+        let origin = origin?;
         let target = match mode {
-            DragSelectionMode::Word => word_range_at_offset(text, hit_offset)?,
+            DragSelectionMode::Word => {
+                word_range_at_offset(text, hit_offset).unwrap_or(hit_offset..hit_offset)
+            }
             DragSelectionMode::Line => line_range_at_offset(text, hit_offset),
             DragSelectionMode::Character => unreachable!(),
         };
-        Some(extend_selection_range(&origin, &target))
+        Some(PointerActionOutcome::Selection(extend_selection_range(
+            &origin, &target,
+        )))
     }
 
-    fn raw_pointer_selection(
+    fn raw_pointer_outcome(
         editor: &glyphon::Editor<'_>,
         text: &str,
-        action: glyphon::Action,
-    ) -> Option<TextSelection> {
-        let (x, y) = match action {
-            glyphon::Action::DoubleClick { x, y } | glyphon::Action::TripleClick { x, y } => (x, y),
-            _ => return None,
-        };
+        kind: ClickType,
+        x: f32,
+        y: f32,
+    ) -> Option<PointerActionOutcome> {
         let hit_offset = Self::raw_hit_offset(editor, x, y)?;
-        let target = match action {
-            glyphon::Action::DoubleClick { .. } => word_range_at_offset(text, hit_offset)?,
-            glyphon::Action::TripleClick { .. } => line_range_at_offset(text, hit_offset),
-            _ => return None,
-        };
-        Some(TextSelection {
-            start: target.start,
-            end: target.end,
-        })
+        match kind {
+            ClickType::Single => Some(PointerActionOutcome::Cursor {
+                cursor_offset: hit_offset,
+                selection: None,
+            }),
+            ClickType::Double => {
+                let Some(target) = word_range_at_offset(text, hit_offset) else {
+                    return Some(PointerActionOutcome::Cursor {
+                        cursor_offset: hit_offset,
+                        selection: None,
+                    });
+                };
+                Some(PointerActionOutcome::Selection(TextSelection {
+                    start: target.start,
+                    end: target.end,
+                }))
+            }
+            ClickType::Triple => {
+                let target = line_range_at_offset(text, hit_offset);
+                Some(PointerActionOutcome::Selection(TextSelection {
+                    start: target.start,
+                    end: target.end,
+                }))
+            }
+        }
     }
 
-    fn display_action_result(
+    fn pointer_drag_outcome_at(
         &self,
+        editor: &glyphon::Editor<'_>,
+        raw_text: &str,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-        action: glyphon::Action,
-    ) -> Option<(usize, Option<TextSelection>)> {
-        let (mut editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
-        editor.action(&mut shaping_fonts(), action);
-        let cursor_offset = transformed_text.map_to_raw(editor_cursor_offset(&editor));
-        let selection = Self::display_selection_to_raw(&editor, &transformed_text);
-        Some((cursor_offset, selection))
+        drag_selection_mode: DragSelectionMode,
+        drag_origin_selection: Option<Range<usize>>,
+        x: f32,
+        y: f32,
+    ) -> PointerActionOutcome {
+        if self.cloned_transformed_text().is_some() {
+            return self
+                .display_drag_outcome(
+                    drag_origin_selection,
+                    cursor_offset,
+                    selection,
+                    drag_selection_mode,
+                    x,
+                    y,
+                )
+                .unwrap_or(PointerActionOutcome::Ignored);
+        }
+        Self::raw_drag_outcome(
+            editor,
+            drag_origin_selection,
+            cursor_offset,
+            selection,
+            raw_text,
+            drag_selection_mode,
+            x,
+            y,
+        )
+        .unwrap_or(PointerActionOutcome::Ignored)
     }
 
-    fn display_selection_to_raw(
-        display_editor: &glyphon::Editor<'_>,
-        transformed_text: &TransformedText,
-    ) -> Option<TextSelection> {
-        let anchor = match display_editor.selection() {
-            Selection::None => return None,
-            Selection::Normal(anchor) | Selection::Line(anchor) | Selection::Word(anchor) => anchor,
-        };
-        let anchor_offset =
-            display_editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, anchor));
-        let cursor_offset = editor_cursor_offset(display_editor);
-        Some(TextSelection {
-            start: transformed_text.map_to_raw(anchor_offset),
-            end: if cursor_offset >= anchor_offset {
-                transformed_text.map_to_raw_forward(cursor_offset)
-            } else {
-                transformed_text.map_to_raw(cursor_offset)
-            },
-        })
+    fn pointer_click_outcome_at(
+        &self,
+        editor: &glyphon::Editor<'_>,
+        raw_text: &str,
+        cursor_offset: usize,
+        selection: Option<TextSelection>,
+        kind: ClickType,
+        x: f32,
+        y: f32,
+    ) -> PointerActionOutcome {
+        if self.cloned_transformed_text().is_some() {
+            return self
+                .display_pointer_outcome(cursor_offset, selection, kind, x, y)
+                .unwrap_or(PointerActionOutcome::Ignored);
+        }
+        Self::raw_pointer_outcome(editor, raw_text, kind, x, y)
+            .unwrap_or(PointerActionOutcome::Ignored)
     }
 
+    #[cfg(test)]
     fn pointer_action_outcome(
         &self,
         editor: &glyphon::Editor<'_>,
@@ -2013,59 +2093,48 @@ impl TextLayoutState {
             drag_selection_mode,
             drag_origin_selection,
             action,
-            ..
         } = context;
 
-        if self.cloned_transformed_text().is_some() {
-            if let glyphon::Action::Drag { x, y } = action
-                && let Some(origin) = drag_origin_selection
-                && let Some(selection) = self.display_drag_selection(
-                    origin,
-                    cursor_offset,
-                    selection.clone(),
-                    drag_selection_mode,
-                    x,
-                    y,
-                )
-            {
-                return PointerActionOutcome::Selection(selection);
-            }
-
-            if let Some(selection) =
-                self.display_pointer_selection(cursor_offset, selection.clone(), action)
-            {
-                return PointerActionOutcome::Selection(selection);
-            }
-
-            if matches!(
-                action,
-                glyphon::Action::DoubleClick { .. } | glyphon::Action::TripleClick { .. }
-            ) {
-                return PointerActionOutcome::Ignored;
-            }
-
-            return self
-                .display_action_result(cursor_offset, selection, action)
-                .map(|(cursor_offset, selection)| PointerActionOutcome::Cursor {
-                    cursor_offset,
-                    selection,
-                })
-                .unwrap_or(PointerActionOutcome::Ignored);
+        match action {
+            glyphon::Action::Drag { x, y } => self.pointer_drag_outcome_at(
+                editor,
+                raw_text,
+                cursor_offset,
+                selection,
+                drag_selection_mode,
+                drag_origin_selection,
+                x as f32,
+                y as f32,
+            ),
+            glyphon::Action::Click { x, y } => self.pointer_click_outcome_at(
+                editor,
+                raw_text,
+                cursor_offset,
+                selection,
+                ClickType::Single,
+                x as f32,
+                y as f32,
+            ),
+            glyphon::Action::DoubleClick { x, y } => self.pointer_click_outcome_at(
+                editor,
+                raw_text,
+                cursor_offset,
+                selection,
+                ClickType::Double,
+                x as f32,
+                y as f32,
+            ),
+            glyphon::Action::TripleClick { x, y } => self.pointer_click_outcome_at(
+                editor,
+                raw_text,
+                cursor_offset,
+                selection,
+                ClickType::Triple,
+                x as f32,
+                y as f32,
+            ),
+            other => PointerActionOutcome::ApplyAction(other),
         }
-
-        if let glyphon::Action::Drag { x, y } = action
-            && let Some(origin) = drag_origin_selection
-            && let Some(selection) =
-                Self::raw_drag_selection(editor, origin, raw_text, drag_selection_mode, x, y)
-        {
-            return PointerActionOutcome::Selection(selection);
-        }
-
-        if let Some(selection) = Self::raw_pointer_selection(editor, raw_text, action) {
-            return PointerActionOutcome::Selection(selection);
-        }
-
-        PointerActionOutcome::ApplyAction(action)
     }
 
     #[cfg(test)]
@@ -2502,7 +2571,6 @@ impl TextEditorController {
             selection_state: TextSelectionState {
                 selection_color,
                 last_click_time: None,
-                last_click_position: None,
                 last_click_window_position: None,
                 click_count: 0,
                 is_dragging: false,
@@ -2564,6 +2632,7 @@ impl TextEditorController {
 
         self.edit_state
             .sync_size_and_shape_until_scroll(&constraint);
+        self.clamp_scroll_to_extents();
         self.sync_scroll_state_from_editor();
 
         let (display_buffer, transformed_text) = if let Some(transformed) = display {
@@ -2769,20 +2838,64 @@ impl TextEditorController {
         self.scroll_controller().horizontal() - before
     }
 
+    fn clamp_scroll_to_extents(&mut self) {
+        if self.single_line() {
+            self.edit_state.editor.with_buffer_mut(|buffer| {
+                let viewport_width = buffer.size().0.unwrap_or(0.0);
+                if viewport_width <= 0.0 {
+                    return;
+                }
+                let content_width = buffer
+                    .layout_runs()
+                    .fold(0.0f32, |width, run| width.max(run.line_w));
+                let max_horizontal = (content_width - viewport_width).max(0.0);
+                let mut scroll = buffer.scroll();
+                let clamped = scroll.horizontal.clamp(0.0, max_horizontal);
+                if (clamped - scroll.horizontal).abs() > f32::EPSILON {
+                    scroll.horizontal = clamped;
+                    buffer.set_scroll(scroll);
+                }
+            });
+            return;
+        }
+        let (total, visible, before) = self.vertical_scroll_extents();
+        if visible <= 0.0 {
+            return;
+        }
+        let max_offset = (total - visible).max(0.0);
+        let next = before.clamp(0.0, max_offset);
+        if (next - before).abs() <= f32::EPSILON {
+            return;
+        }
+        let tops = &self.vertical_scroll_layout.tops;
+        let line = tops.partition_point(|&top| top <= next).saturating_sub(1);
+        let mut scroll = self.edit_state.scroll();
+        scroll.line = line;
+        scroll.vertical = (next - tops.get(line).copied().unwrap_or(0.0)).max(0.0);
+        self.edit_state.editor.with_buffer_mut(|buffer| {
+            buffer.set_scroll(scroll);
+            buffer.shape_until_scroll(&mut shaping_fonts(), false);
+        });
+    }
+
     pub(crate) fn scroll_vertical_consumed(&mut self, delta: f32) -> f32 {
         let (total, visible, before) = self.vertical_scroll_extents();
-        if visible <= 0.0 || total <= visible {
+        if visible <= 0.0 {
             return 0.0;
         }
-        let next = (before + delta).clamp(0.0, total - visible);
+        let max_offset = (total - visible).max(0.0);
+        if max_offset <= 0.0 && before <= 0.0 {
+            return 0.0;
+        }
+        let next = (before + delta).clamp(0.0, max_offset);
         if next == before {
             return 0.0;
         }
         let tops = &self.vertical_scroll_layout.tops;
-        let line = tops.partition_point(|&top| top <= next) - 1;
+        let line = tops.partition_point(|&top| top <= next).saturating_sub(1);
         let mut scroll = self.scroll_controller.as_scroll();
         scroll.line = line;
-        scroll.vertical = next - tops[line];
+        scroll.vertical = (next - tops.get(line).copied().unwrap_or(0.0)).max(0.0);
         self.edit_state.editor.with_buffer_mut(|buffer| {
             buffer.set_scroll(scroll);
             buffer.shape_until_scroll(&mut shaping_fonts(), false);
@@ -2798,8 +2911,8 @@ impl TextEditorController {
     }
 
     pub(crate) fn has_vertical_overflow(&mut self) -> bool {
-        let (total, visible, _) = self.vertical_scroll_extents();
-        visible > 0.0 && total > visible
+        let (total, visible, offset) = self.vertical_scroll_extents();
+        visible > 0.0 && (total > visible + f32::EPSILON || offset > f32::EPSILON)
     }
 
     fn vertical_scroll_extents(&mut self) -> (f32, f32, f32) {
@@ -2910,16 +3023,6 @@ impl TextEditorController {
         self.selection_state.stop_drag();
     }
 
-    // Returns the last click position, if any.
-    pub(crate) fn last_click_position(&self) -> Option<PxPosition> {
-        self.selection_state.last_click_position()
-    }
-
-    // Updates the last click position (used for drag tracking).
-    pub(crate) fn update_last_click_position(&mut self, position: PxPosition) {
-        self.selection_state.update_last_click_position(position);
-    }
-
     fn ensure_cursor_visible(&mut self) {
         let mut scroll_after = self.edit_state.shape_until_cursor();
         if self.single_line() && (scroll_after.line != 0 || scroll_after.vertical != 0.0) {
@@ -2965,27 +3068,133 @@ impl TextEditorController {
         self.invalidate_layout_geometry();
     }
 
+    fn apply_pointer_cursor_and_selection_offsets(
+        &mut self,
+        cursor_offset: usize,
+        selection: Option<TextSelection>,
+    ) -> bool {
+        let normalized_selection = selection.filter(|sel| !sel.is_collapsed());
+        let expected_selection = normalized_selection
+            .clone()
+            .unwrap_or_else(|| TextSelection::collapsed(cursor_offset));
+        if self.cursor_offset() == cursor_offset && self.selection() == expected_selection {
+            return false;
+        }
+        self.edit_state
+            .set_cursor_and_selection_offsets(cursor_offset, normalized_selection);
+        self.reset_cursor_blink();
+        self.invalidate_layout_geometry();
+        true
+    }
+
     pub(crate) fn hit_offset_at_point(&self, position: PxPosition) -> Option<usize> {
         if let Some((transformed_text, hit_offset)) = self.layout_state.display_hit_offset(
             self.cursor_offset(),
             self.has_selection().then(|| self.selection()),
-            position.x_px().0,
-            position.y_px().0,
+            position.x,
+            position.y,
         ) {
             return Some(transformed_text.map_to_raw(hit_offset));
         }
-        TextLayoutState::raw_hit_offset(
-            self.edit_state.editor(),
-            position.x_px().0,
-            position.y_px().0,
-        )
+        TextLayoutState::raw_hit_offset(self.edit_state.editor(), position.x, position.y)
     }
 
+    pub(crate) fn would_drag_change_selection(&self, position: PxPosition) -> bool {
+        let text = self.text();
+        let outcome = self.layout_state.pointer_drag_outcome_at(
+            self.edit_state.editor(),
+            &text,
+            self.cursor_offset(),
+            self.has_selection().then(|| self.selection()),
+            self.selection_state.drag_selection_mode(),
+            self.selection_state.drag_origin_selection(),
+            position.x,
+            position.y,
+        );
+        match outcome {
+            PointerActionOutcome::Selection(selection) => {
+                let normalized = if selection.is_collapsed() {
+                    TextSelection::collapsed(selection.end)
+                } else {
+                    selection
+                };
+                self.cursor_offset() != normalized.end || self.selection() != normalized
+            }
+            PointerActionOutcome::Cursor {
+                cursor_offset,
+                selection,
+            } => {
+                let expected = selection
+                    .filter(|sel| !sel.is_collapsed())
+                    .unwrap_or_else(|| TextSelection::collapsed(cursor_offset));
+                self.cursor_offset() != cursor_offset || self.selection() != expected
+            }
+            #[cfg(test)]
+            PointerActionOutcome::ApplyAction(_) => true,
+            PointerActionOutcome::Ignored => false,
+        }
+    }
+
+    pub(crate) fn click_at_point(&mut self, kind: ClickType, position: PxPosition) {
+        self.undo_history.break_coalescing();
+        self.edit_state.clear_preferred_cursor_x();
+        let text = self.text();
+        let outcome = self.layout_state.pointer_click_outcome_at(
+            self.edit_state.editor(),
+            &text,
+            self.cursor_offset(),
+            self.has_selection().then(|| self.selection()),
+            kind,
+            position.x,
+            position.y,
+        );
+        self.apply_pointer_outcome(outcome);
+    }
+
+    pub(crate) fn drag_to_point(&mut self, position: PxPosition) -> bool {
+        self.undo_history.break_coalescing();
+        self.edit_state.clear_preferred_cursor_x();
+        let text = self.text();
+        let outcome = self.layout_state.pointer_drag_outcome_at(
+            self.edit_state.editor(),
+            &text,
+            self.cursor_offset(),
+            self.has_selection().then(|| self.selection()),
+            self.selection_state.drag_selection_mode(),
+            self.selection_state.drag_origin_selection(),
+            position.x,
+            position.y,
+        );
+        self.apply_pointer_outcome(outcome)
+    }
+
+    fn apply_pointer_outcome(&mut self, outcome: PointerActionOutcome) -> bool {
+        match outcome {
+            PointerActionOutcome::Selection(selection) => {
+                self.apply_pointer_cursor_and_selection_offsets(selection.end, Some(selection))
+            }
+            PointerActionOutcome::Cursor {
+                cursor_offset,
+                selection,
+            } => self.apply_pointer_cursor_and_selection_offsets(cursor_offset, selection),
+            #[cfg(test)]
+            PointerActionOutcome::ApplyAction(action) => {
+                self.edit_state.apply_action(action);
+                self.reset_cursor_blink();
+                self.ensure_cursor_visible();
+                self.invalidate_text_layout();
+                true
+            }
+            PointerActionOutcome::Ignored => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_pointer_action(&mut self, action: glyphon::Action) {
         self.undo_history.break_coalescing();
         self.edit_state.clear_preferred_cursor_x();
         let text = self.text();
-        match self.layout_state.pointer_action_outcome(
+        let outcome = self.layout_state.pointer_action_outcome(
             self.edit_state.editor(),
             PointerActionContext {
                 raw_text: &text,
@@ -2995,24 +3204,8 @@ impl TextEditorController {
                 drag_origin_selection: self.selection_state.drag_origin_selection(),
                 action,
             },
-        ) {
-            PointerActionOutcome::Selection(selection) => {
-                self.apply_cursor_and_selection_offsets(selection.end, Some(selection));
-            }
-            PointerActionOutcome::Cursor {
-                cursor_offset,
-                selection,
-            } => {
-                self.apply_cursor_and_selection_offsets(cursor_offset, selection);
-            }
-            PointerActionOutcome::ApplyAction(action) => {
-                self.edit_state.apply_action(action);
-                self.reset_cursor_blink();
-                self.ensure_cursor_visible();
-                self.invalidate_text_layout();
-            }
-            PointerActionOutcome::Ignored => {}
-        }
+        );
+        self.apply_pointer_outcome(outcome);
     }
 
     fn motion_target_offset(&mut self, motion: cosmic_text::Motion) -> Option<usize> {
@@ -3103,36 +3296,41 @@ impl TextEditorController {
     }
 
     pub(crate) fn extend_selection_to_point(&mut self, position: PxPosition) -> bool {
+        self.undo_history.break_coalescing();
         self.edit_state.clear_preferred_cursor_x();
         let selection = self.selection();
         let cursor_offset = self.cursor_offset();
         if let Some((transformed_text, next_offset)) = self.layout_state.display_hit_offset(
             cursor_offset,
             self.has_selection().then(|| selection.clone()),
-            position.x_px().0,
-            position.y_px().0,
+            position.x,
+            position.y,
         ) {
-            let next_offset = transformed_text.map_to_raw(next_offset);
-            let next_selection = self.selection_state.extended_selection(
-                selection.clone(),
-                cursor_offset,
-                next_offset,
-            );
-            self.apply_cursor_and_selection_offsets(next_offset, next_selection);
+            let anchor = self
+                .selection_state
+                .anchor_offset(selection.clone(), cursor_offset);
+            let anchor_display = transformed_text.map_from_raw(anchor);
+            let next_raw = if next_offset >= anchor_display {
+                transformed_text.map_to_raw_forward(next_offset)
+            } else {
+                transformed_text.map_to_raw(next_offset)
+            };
+            let next_selection =
+                self.selection_state
+                    .extended_selection(selection, cursor_offset, next_raw);
+            self.apply_pointer_cursor_and_selection_offsets(next_raw, next_selection);
             return true;
         }
 
-        let Some(next_offset) = TextLayoutState::raw_hit_offset(
-            self.edit_state.editor(),
-            position.x_px().0,
-            position.y_px().0,
-        ) else {
+        let Some(next_offset) =
+            TextLayoutState::raw_hit_offset(self.edit_state.editor(), position.x, position.y)
+        else {
             return false;
         };
         let next_selection =
             self.selection_state
                 .extended_selection(selection, cursor_offset, next_offset);
-        self.apply_cursor_and_selection_offsets(next_offset, next_selection);
+        self.apply_pointer_cursor_and_selection_offsets(next_offset, next_selection);
         true
     }
 
@@ -4112,39 +4310,40 @@ fn editor_cursor_offset(editor: &glyphon::Editor<'_>) -> usize {
     editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, editor.cursor()))
 }
 
-fn fallback_buffer_hit(buffer: &glyphon::Buffer, x: f32, y: f32) -> Option<Cursor> {
-    let mut closest_line_y = None::<(f32, f32)>;
+fn hit_cursor_on_visible_runs(buffer: &glyphon::Buffer, x: f32, y: f32) -> Option<Cursor> {
+    let mut closest_line_mid_y = None::<(f32, f32)>;
 
     for run in buffer.layout_runs() {
         let line_top = run.line_top;
         let line_bottom = line_top + run.line_height;
+        let line_mid_y = line_top + (run.line_height * 0.5);
+        if y >= line_top && y < line_bottom {
+            return buffer.hit(x, line_mid_y);
+        }
         let distance = if y < line_top {
             line_top - y
-        } else if y >= line_bottom {
-            y - line_bottom
         } else {
-            0.0
+            y - line_bottom
         };
-        let line_mid_y = line_top + (run.line_height * 0.5);
-
-        match closest_line_y {
+        match closest_line_mid_y {
             Some((best_distance, _)) if best_distance <= distance => {}
             _ => {
-                closest_line_y = Some((distance, line_mid_y));
+                closest_line_mid_y = Some((distance, line_mid_y));
             }
         }
     }
 
-    let (_, line_mid_y) = closest_line_y?;
-    buffer.hit(x, line_mid_y)
+    if let Some((_, line_mid_y)) = closest_line_mid_y {
+        buffer.hit(x, line_mid_y)
+    } else {
+        buffer
+            .hit(x, y)
+            .or_else(|| (!buffer.lines.is_empty()).then(|| Cursor::new(0, 0)))
+    }
 }
 
-fn editor_hit_offset(editor: &glyphon::Editor<'_>, x: i32, y: i32) -> Option<usize> {
-    let cursor = editor.with_buffer(|buffer| {
-        buffer
-            .hit(x as f32, y as f32)
-            .or_else(|| fallback_buffer_hit(buffer, x as f32, y as f32))
-    })?;
+fn editor_hit_offset_f32(editor: &glyphon::Editor<'_>, x: f32, y: f32) -> Option<usize> {
+    let cursor = editor.with_buffer(|buffer| hit_cursor_on_visible_runs(buffer, x, y))?;
     Some(editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, cursor)))
 }
 

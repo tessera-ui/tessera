@@ -195,7 +195,7 @@ fn apply_text_input_input_modifiers(
     } else {
         base
     };
-    modifier
+    let modifier = modifier
         .on_focus_changed(move |focus: tessera_ui::FocusState| {
             if !focus.is_focused()
                 && controller.is_alive()
@@ -207,11 +207,16 @@ fn apply_text_input_input_modifiers(
         .push_semantics(TextInputSemanticsModifierNode {
             args: args.clone(),
             controller,
-        })
-        .pointer_input((controller, args.clone()), {
+        });
+    let modifier = if args.external_pointer_handler {
+        modifier
+    } else {
+        modifier.pointer_input((controller, args.clone()), {
             let args = args.clone();
             move |scope| async_text_input(scope, args.clone(), controller)
         })
+    };
+    modifier
         .push_keyboard_input(TextInputKeyboardModifierNode {
             args: args.clone(),
             controller,
@@ -233,6 +238,7 @@ pub(crate) struct TextInputProps {
     /// Whether the field is displaying an error state.
     pub is_error: bool,
     pub(crate) is_secure: bool,
+    pub(crate) external_pointer_handler: bool,
     /// Optional modifier chain applied to the editor container.
     pub modifier: Modifier,
     /// Called when the text content changes. The closure receives the new text
@@ -306,6 +312,7 @@ impl Default for TextInputProps {
             read_only: false,
             is_error: false,
             is_secure: false,
+            external_pointer_handler: false,
             modifier: Modifier::new(),
             on_change: CallbackWith::default_value(),
             on_submit: Callback::noop(),
@@ -524,6 +531,7 @@ pub fn text_input(
         read_only,
         is_error,
         is_secure: false,
+        external_pointer_handler: false,
         modifier,
         on_change: on_change.unwrap_or_else(CallbackWith::default_value),
         on_submit: on_submit.unwrap_or_else(Callback::noop),
@@ -955,28 +963,14 @@ async fn async_text_input(
                         .unwrap_or_else(|| event.local_to_window.map_point(cursor));
                     let kind =
                         controller.with_mut(|s| s.handle_click(position, window, change.timestamp));
-                    match kind {
-                        ClickType::Single if event.key_modifiers.shift_key() => {
-                            controller.with_mut(|s| s.extend_selection_to_point(position));
-                        }
-                        ClickType::Single => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::Click {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
-                        ClickType::Double => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::DoubleClick {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
-                        ClickType::Triple => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::TripleClick {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
+                    if kind == ClickType::Single && event.key_modifiers.shift_key() {
+                        controller.with_mut(|s| {
+                            s.extend_selection_to_point(position);
+                        });
+                    } else {
+                        controller.with_mut(|s| {
+                            s.click_at_point(kind, position);
+                        });
                     }
                     controller.with_mut(|s| s.start_drag(kind));
                     pressed = true;
@@ -984,15 +978,21 @@ async fn async_text_input(
                     change.consume();
                 }
                 CursorEventContent::Moved(_) if controller.with(|s| s.is_dragging()) => {
-                    if let (Some(cursor), Some((pointer, _, _, _))) = (cursor, active)
+                    let drag_cursor = cursor.or_else(|| {
+                        change
+                            .position()
+                            .or(event.window_cursor_position)
+                            .map(|point| event.local_to_window.inverse_point(point))
+                    });
+                    if let (Some(drag_cursor), Some((pointer, _, _, _))) = (drag_cursor, active)
                         && pointer == change.pointer_id
                     {
                         let size = ComputedData {
                             width: event.size.width,
                             height: event.size.height,
                         };
-                        held = Some((cursor, size));
-                        drag_selection_to(cursor, &args, &controller, size);
+                        held = Some((drag_cursor, size));
+                        drag_selection_to(drag_cursor, &args, &controller, size);
                         change.consume();
                     }
                 }
@@ -1161,13 +1161,9 @@ fn drag_selection_to(
     size: ComputedData,
 ) {
     let target = drag_selection_pointer_position(cursor, args, controller, size);
-    if controller.with(|s| s.last_click_position()) != Some(target.position) {
+    if controller.with(|s| s.would_drag_change_selection(target.position)) {
         controller.with_mut(|s| {
-            s.apply_pointer_action(GlyphonAction::Drag {
-                x: target.position.x_px().0,
-                y: target.position.y_px().0,
-            });
-            s.update_last_click_position(target.position);
+            s.drag_to_point(target.position);
         });
     }
 }
