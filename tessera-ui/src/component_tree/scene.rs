@@ -472,6 +472,7 @@ const CHANGE_AFFECTS_PIXELS: u8 = CHANGE_OWN | CHANGE_STRUCTURE | CHANGE_TRANSLA
 #[derive(Default)]
 struct DenseBranchChanges {
     slots: Vec<u8>,
+    owners: Vec<Option<NodeId>>,
     touched: Vec<NodeId>,
 }
 
@@ -483,12 +484,20 @@ impl DenseBranchChanges {
             if let Some(slot) = self.slots.get_mut(idx) {
                 *slot = 0;
             }
+            if let Some(owner) = self.owners.get_mut(idx) {
+                *owner = None;
+            }
         }
     }
 
     #[inline]
     fn get(&self, id: NodeId) -> u8 {
-        self.slots.get(usize::from(id) - 1).copied().unwrap_or(0)
+        let idx = usize::from(id) - 1;
+        if self.owners.get(idx).is_some_and(|owner| *owner == Some(id)) {
+            self.slots.get(idx).copied().unwrap_or(0)
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -496,6 +505,14 @@ impl DenseBranchChanges {
         let idx = usize::from(id) - 1;
         if idx >= self.slots.len() {
             self.slots.resize(idx + 1, 0);
+            self.owners.resize(idx + 1, None);
+        }
+        // Freed node slots are reused with a new generation. A removed node
+        // and its replacement can both touch the same slot in one frame, so
+        // flags must not leak across node identities.
+        if self.owners[idx] != Some(id) {
+            self.owners[idx] = Some(id);
+            self.slots[idx] = 0;
         }
         let slot = &mut self.slots[idx];
         if *slot == 0 {
@@ -513,8 +530,9 @@ impl DenseBranchChanges {
     }
 
     fn trim(&mut self, max_capacity: usize) {
-        if self.slots.capacity() > max_capacity {
+        if self.slots.capacity() > max_capacity || self.owners.capacity() > max_capacity {
             self.slots = Vec::new();
+            self.owners = Vec::new();
         }
         if self.touched.capacity() > max_capacity {
             self.touched = Vec::new();
@@ -2305,5 +2323,81 @@ mod tests {
                 [(0, zero), (1, zero), (2, zero)]
             );
         });
+    }
+
+    #[test]
+    fn recycled_node_slot_replaces_removed_parent_branch_in_same_frame() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let old_parent = tree.add_node(ComponentNode::new("old_parent", NodeRole::Layout));
+        let old_child = tree.add_node(ComponentNode::new("old_child", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let zero = PxPosition::ZERO;
+        let viewport = PxSize::new(Px(100), Px(100));
+        for (id, marker) in [(root, 0), (old_parent, 1), (old_child, 2)] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: Px(16),
+                height: Px(16),
+            });
+            metadata.rel_position = Some(zero);
+            metadata.fragment.push_draw_command(Marker(marker));
+        }
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let (initial, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+        assert_eq!(drawing(&initial), [(0, zero), (1, zero), (2, zero)]);
+        tree.metadatas.geometry_changed.clear();
+
+        // The removed child dirties its old parent's branch. When the arena
+        // recycles that parent's slot for a new node in the same frame, the
+        // replacement's own paint and structure changes must still be applied.
+        tree.metadatas.remove(&old_child);
+        tree.metadatas.remove(&old_parent);
+        old_parent.remove_subtree(&mut tree.tree);
+        let filler = tree
+            .tree
+            .new_node(ComponentNode::new("filler", NodeRole::Layout));
+        let replacement = tree
+            .tree
+            .new_node(ComponentNode::new("replacement", NodeRole::Layout));
+        assert_eq!(usize::from(filler), usize::from(old_child));
+        assert_eq!(usize::from(replacement), usize::from(old_parent));
+        assert_ne!(replacement, old_parent);
+        root.append(replacement, &mut tree.tree);
+        tree.refresh_layout_children(root);
+        let metadata = tree.metadatas.entry_or_default(replacement);
+        metadata.computed_data = Some(ComputedData {
+            width: Px(16),
+            height: Px(16),
+        });
+        metadata.rel_position = Some(zero);
+        metadata.fragment.push_draw_command(Marker(3));
+        tree.metadatas.paint_changed.insert(replacement);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let changed: HashSet<NodeId> = [replacement].into_iter().collect();
+        let removed: HashSet<NodeId> = [old_parent, old_child].into_iter().collect();
+        let (recycled, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &changed,
+            &removed,
+            viewport,
+        );
+        assert_eq!(drawing(&recycled), [(0, zero), (3, zero)]);
     }
 }
