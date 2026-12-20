@@ -13,10 +13,11 @@ use tessera_foundation::{
 };
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, CursorEventContent,
-    Dp, LayoutResult, MeasurementError, Modifier, PointerEventPass, PressKeyEventType, Px,
-    PxPosition, PxSize, RenderSlot, ScrollDeltaUnit, State,
+    Dp, ImeRequest, KeyboardInput, KeyboardInputModifierNode, LayoutResult, MeasurementError,
+    Modifier, PointerEventPass, PointerWait, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
+    ScrollDeltaUnit, State,
     layout::{MeasureScope, PlacementResult, PlacementScope, layout},
-    modifier::{CursorModifierExt as _, FocusModifierExt as _},
+    modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember,
     scroll::normalize_platform_scroll_delta,
     tessera, use_context, winit,
@@ -30,10 +31,11 @@ use crate::{
         menus::{MenuAnchor, MenuController, MenuPlacement, menu_anchor, menu_item},
         surface::{SurfaceStyle, surface},
         text::text,
-        text_edit_core::DisplayTransform,
+        text_edit_core::{ClickType, DisplayTransform},
         text_input::{
-            DISABLED_CONTENT_ALPHA, DisplayTransformText, TextInputController, TextInputProps,
-            create_surface_args, text_input_core, visual_focus,
+            DISABLED_CONTENT_ALPHA, DisplayTransformText, SubmitTrigger, TextInputController,
+            TextInputKeyEvent, TextInputProps, auto_scroll_speed, create_surface_args,
+            resolve_multiline_line_bounds, text_input_core, visual_focus,
         },
         theme::{
             ContentColor, MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors,
@@ -44,6 +46,10 @@ use crate::{
     row::row,
     shape_def::{RoundedCorner, Shape},
     spacer::spacer,
+};
+
+pub use crate::md3::text_input::{
+    RectDef, SubmitTrigger as TextFieldSubmitTrigger, TextInputKeyEvent as TextFieldKeyEvent,
 };
 
 #[cfg(test)]
@@ -79,8 +85,12 @@ impl TextFieldDefaults {
     pub const ICON_TEXT_PADDING: Dp = Dp(16.0);
     /// Horizontal padding between prefix/suffix and the input text.
     pub const PREFIX_SUFFIX_PADDING: Dp = Dp(2.0);
+    /// Top padding above the supporting text and character counter row.
+    pub const SUPPORTING_TEXT_TOP_PADDING: Dp = Dp(4.0);
+    /// Horizontal spacing between supporting text and the character counter.
+    pub const SUPPORTING_TEXT_SPACING: Dp = Dp(16.0);
     /// Default obfuscation character for secure fields.
-    pub const OBFUSCATION_CHAR: char = '*';
+    pub const OBFUSCATION_CHAR: char = '•';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,10 +283,26 @@ struct TextFieldProps {
     pub prefix: Option<RenderSlot>,
     /// Optional suffix content shown after the input text.
     pub suffix: Option<RenderSlot>,
+    /// Optional helper or error message shown below the field container.
+    pub supporting_text: Option<String>,
+    /// Optional maximum character count enforced on edits.
+    pub max_length: Option<usize>,
+    /// Whether to display a live character counter below the field container.
+    pub show_counter: Option<bool>,
     /// Whether to show the filled-style indicator line.
     pub show_indicator: bool,
     /// Input line limit policy.
     pub line_limit: TextFieldLineLimit,
+    /// Optional minimum visible line count in multiline mode.
+    pub min_lines: Option<usize>,
+    /// Optional maximum visible line count before scrolling in multiline mode.
+    pub max_lines: Option<usize>,
+    /// Whether `Tab` and `Shift+Tab` edit indentation in multiline mode.
+    pub accepts_tab: bool,
+    /// Keyboard policy for invoking `on_submit`.
+    pub submit_trigger: SubmitTrigger,
+    /// Optional key interceptor invoked before built-in key handling.
+    pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     pub show_scrollbar: bool,
     /// Context menu configuration.
     pub context_menu: TextFieldContextMenu,
@@ -363,8 +389,16 @@ impl Default for TextFieldProps {
             trailing_icon: None,
             prefix: None,
             suffix: None,
+            supporting_text: None,
+            max_length: None,
+            show_counter: None,
             show_indicator: true,
             line_limit: TextFieldLineLimit::SingleLine,
+            min_lines: None,
+            max_lines: None,
+            accepts_tab: false,
+            submit_trigger: SubmitTrigger::SingleLineEnter,
+            on_key_event: None,
             show_scrollbar: false,
             context_menu: TextFieldContextMenu::default(),
             input_transform: None,
@@ -447,6 +481,12 @@ fn build_editor_args(
         line_height: args.line_height,
         style: args.style,
         single_line: matches!(args.line_limit, TextFieldLineLimit::SingleLine),
+        min_lines: args.min_lines,
+        max_lines: args.max_lines,
+        max_length: args.max_length,
+        accepts_tab: args.accepts_tab,
+        submit_trigger: args.submit_trigger,
+        on_key_event: args.on_key_event,
         show_scrollbar: args.show_scrollbar,
         input_transform,
         display_transform,
@@ -570,23 +610,213 @@ struct FieldGeometry {
     editor: Option<tessera_ui::LayoutCoordinates>,
 }
 
-fn field_click_pointer_position(
+#[derive(Clone, Copy)]
+struct FieldPointerPosition {
+    position: PxPosition,
+    overflow_x: Px,
+    overflow_y: Px,
+}
+
+fn field_drag_pointer_position(
     cursor_pos: PxPosition,
     geometry: State<FieldGeometry>,
     controller: State<TextInputController>,
-) -> Option<PxPosition> {
+    show_scrollbar: bool,
+    enabled: bool,
+) -> Option<FieldPointerPosition> {
     let (outer, editor) = geometry.with(|geometry| (geometry.outer, geometry.editor));
     let (outer, editor) = (outer?, editor?);
     let editor_cursor = editor
         .local_to_window
         .inverse_point(outer.local_to_window.map_point(cursor_pos));
-    let horizontal = controller.with(|controller| controller.scroll_controller().horizontal());
-    Some(PxPosition::from_f32_xy(
-        editor_cursor.x.clamp(0.0, editor.local_size.width.to_f32()) + horizontal,
-        editor_cursor
-            .y
-            .clamp(0.0, editor.local_size.height.to_f32()),
-    ))
+    let (horizontal, single_line) = controller.with(|controller| {
+        (
+            controller.scroll_controller().horizontal(),
+            controller.single_line(),
+        )
+    });
+    let mut viewport_width = editor.local_size.width.to_f32();
+    let mut viewport_height = editor.local_size.height.to_f32();
+    if show_scrollbar && enabled {
+        let thickness =
+            crate::md3::scrollable::scrollbar::ScrollbarDefaults::THICKNESS.to_pixels_f32();
+        if single_line {
+            viewport_height = (viewport_height - thickness).max(0.0);
+        } else {
+            viewport_width = (viewport_width - thickness).max(0.0);
+        }
+    }
+    let overflow_x = if editor_cursor.x < 0.0 {
+        Px(editor_cursor.x.round() as i32)
+    } else if editor_cursor.x > viewport_width {
+        Px((editor_cursor.x - viewport_width).round() as i32)
+    } else {
+        Px::ZERO
+    };
+    let overflow_y = if editor_cursor.y < 0.0 {
+        Px(editor_cursor.y.round() as i32)
+    } else if editor_cursor.y > viewport_height {
+        Px((editor_cursor.y - viewport_height).round() as i32)
+    } else {
+        Px::ZERO
+    };
+    Some(FieldPointerPosition {
+        position: PxPosition::from_f32_xy(
+            editor_cursor.x.clamp(0.0, viewport_width) + horizontal,
+            editor_cursor.y.clamp(0.0, viewport_height),
+        ),
+        overflow_x,
+        overflow_y,
+    })
+}
+
+fn field_click_pointer_position(
+    cursor_pos: PxPosition,
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+    show_scrollbar: bool,
+    enabled: bool,
+) -> Option<PxPosition> {
+    field_drag_pointer_position(cursor_pos, geometry, controller, show_scrollbar, enabled)
+        .map(|target| target.position)
+}
+
+fn field_ime_request(
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+    is_secure: bool,
+    outer_size: ComputedData,
+) -> ImeRequest {
+    let (ime_rect, single_line, state) = controller.with(|c| {
+        (
+            c.current_ime_rect(),
+            c.single_line(),
+            winit::event::ImeTextState {
+                text: c.text(),
+                selection: c.selection().start..c.selection().end,
+                composition: c.composition().map(|composition| composition.range.clone()),
+            },
+        )
+    });
+    let editor_origin = geometry
+        .with(|g| {
+            let (outer, editor) = (g.outer?, g.editor?);
+            Some(
+                outer
+                    .local_to_window
+                    .inverse_point(editor.local_to_window.map_point(PxPosition::ZERO)),
+            )
+        })
+        .unwrap_or(PxPosition::ZERO);
+    let request = if let Some(ime_rect) = ime_rect {
+        ImeRequest::new(PxSize::new(ime_rect.width, ime_rect.height))
+            .with_local_position(editor_origin + PxPosition::new(ime_rect.x, ime_rect.y))
+    } else {
+        ImeRequest::new(outer_size.into())
+    };
+    request
+        .with_text_state(state)
+        .with_options(winit::window::ImeOptions {
+            purpose: if is_secure {
+                winit::window::ImePurpose::Password
+            } else {
+                winit::window::ImePurpose::Normal
+            },
+            action: if single_line {
+                winit::event::ImeAction::Submit
+            } else {
+                winit::event::ImeAction::Newline
+            },
+        })
+}
+
+fn prepare_context_menu_at_point(
+    anchor: PxPosition,
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+    show_scrollbar: bool,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    if !controller.with(|c| c.focus_handler().is_focused()) {
+        controller.with(|c| *c.focus_handler()).request_focus();
+    }
+    if let Some(position) =
+        field_click_pointer_position(anchor, geometry, controller, show_scrollbar, enabled)
+    {
+        let should_move_caret = controller.with(|c| {
+            if !c.has_selection() {
+                return true;
+            }
+            let range = c.selection_range();
+            c.hit_offset_at_point(position)
+                .is_none_or(|hit| !range.contains(&hit))
+        });
+        if should_move_caret {
+            controller.with_mut(|c| {
+                c.apply_pointer_action(GlyphonAction::Click {
+                    x: position.x_px().0,
+                    y: position.y_px().0,
+                });
+            });
+        }
+    }
+}
+
+fn context_menu_keyboard_anchor(
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+    padding: Dp,
+) -> PxPosition {
+    let editor_origin = geometry
+        .with(|g| {
+            let (outer, editor) = (g.outer?, g.editor?);
+            Some(
+                outer
+                    .local_to_window
+                    .inverse_point(editor.local_to_window.map_point(PxPosition::ZERO)),
+            )
+        })
+        .unwrap_or_else(|| PxPosition::new(padding.into(), padding.into()));
+    if let Some(rect) = controller.with(|c| c.current_ime_rect()) {
+        editor_origin + PxPosition::new(rect.x, rect.y + rect.height)
+    } else {
+        let line_height = controller.with(|c| c.line_height());
+        editor_origin + PxPosition::new(Px::ZERO, line_height)
+    }
+}
+
+struct TextFieldContextMenuKeyboardNode {
+    enabled: bool,
+    padding: Dp,
+    menu_controller: State<MenuController>,
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+}
+
+impl KeyboardInputModifierNode for TextFieldContextMenuKeyboardNode {
+    fn on_keyboard_input(&self, mut input: KeyboardInput<'_>) {
+        if !self.enabled || !self.controller.with(|c| c.focus_handler().is_focused()) {
+            return;
+        }
+        let is_shift = input.key_modifiers.shift_key();
+        let triggered = input.keyboard_events.iter().any(|event| {
+            event.state == winit::event::ElementState::Pressed
+                && (event.logical_key
+                    == winit::keyboard::Key::Named(winit::keyboard::NamedKey::ContextMenu)
+                    || (is_shift
+                        && event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::F10)))
+        });
+        if triggered {
+            let anchor = context_menu_keyboard_anchor(self.geometry, self.controller, self.padding);
+            self.menu_controller
+                .with_mut(|menu| menu.open_at(MenuAnchor::at(anchor)));
+            input.block_keyboard();
+        }
+    }
 }
 
 async fn text_field_context_menu_detector(
@@ -617,15 +847,103 @@ async fn text_field_context_menu_detector(
     .await;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldPointerConfig {
+    enabled: bool,
+    read_only: bool,
+    is_secure: bool,
+    show_scrollbar: bool,
+}
+
 async fn text_field_pointer_detector(
     mut scope: tessera_ui::PointerInputScope,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
-    enabled: bool,
+    config: FieldPointerConfig,
 ) {
-    let mut active_pointer = None;
+    struct OuterSelectionLease {
+        controller: State<TextInputController>,
+        owns_drag: bool,
+    }
+    impl Drop for OuterSelectionLease {
+        fn drop(&mut self) {
+            if self.owns_drag && self.controller.is_alive() {
+                self.controller
+                    .with_mut(|controller| controller.stop_drag());
+            }
+        }
+    }
+
+    let mut lease = OuterSelectionLease {
+        controller,
+        owns_drag: false,
+    };
+    let mut active_pointer: Option<tessera_ui::PointerId> = None;
+    let mut held: Option<PxPosition> = None;
+    let mut last_frame: Option<tessera_ui::time::Instant> = None;
     loop {
-        let event = scope.await_pointer_event(PointerEventPass::Main).await;
+        let edge = held.and_then(|cursor| {
+            active_pointer?;
+            let target = field_drag_pointer_position(
+                cursor,
+                geometry,
+                controller,
+                config.show_scrollbar,
+                config.enabled,
+            )?;
+            let overflows = if controller.with(|c| c.single_line()) {
+                target.overflow_x != Px::ZERO
+            } else {
+                target.overflow_y != Px::ZERO
+            };
+            overflows.then_some((cursor, target))
+        });
+        let event = if let Some((cursor, target)) = edge {
+            match scope
+                .await_pointer_event_or_frame(PointerEventPass::Main)
+                .await
+            {
+                PointerWait::Event(event) => event,
+                PointerWait::Frame(now) => {
+                    let elapsed = last_frame.map_or(std::time::Duration::ZERO, |last| {
+                        now.saturating_duration_since(last)
+                    });
+                    last_frame = Some(now);
+                    let seconds = elapsed.as_secs_f32().min(0.05);
+                    controller.with_mut(|c| {
+                        if c.single_line() {
+                            if target.overflow_x != Px::ZERO {
+                                c.scroll_horizontal_by(
+                                    auto_scroll_speed(target.overflow_x) * seconds,
+                                );
+                            }
+                        } else if target.overflow_y != Px::ZERO {
+                            c.scroll_vertical_by(auto_scroll_speed(target.overflow_y) * seconds);
+                        }
+                    });
+                    if let Some(updated) = field_drag_pointer_position(
+                        cursor,
+                        geometry,
+                        controller,
+                        config.show_scrollbar,
+                        config.enabled,
+                    ) && controller.with(|c| c.last_click_position()) != Some(updated.position)
+                    {
+                        controller.with_mut(|c| {
+                            c.apply_pointer_action(GlyphonAction::Drag {
+                                x: updated.position.x_px().0,
+                                y: updated.position.y_px().0,
+                            });
+                            c.update_last_click_position(updated.position);
+                        });
+                    }
+                    continue;
+                }
+            }
+        } else {
+            last_frame = None;
+            scope.await_pointer_event(PointerEventPass::Main).await
+        };
         if event.is_cancelled() {
             return;
         }
@@ -639,53 +957,95 @@ async fn text_field_pointer_detector(
         if inside {
             event.block_cursor();
         }
-        for change in event.changes.iter().cloned() {
+        let mut pressed = false;
+        for mut change in event.changes.iter().cloned() {
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left)
-                    if enabled && inside && !change.is_consumed() =>
+                    if config.enabled && inside && !change.is_consumed() =>
                 {
-                    active_pointer = Some((
-                        change.pointer_id,
-                        change.timestamp,
-                        cursor_pos.unwrap_or(PxPosition::ZERO),
-                        event.key_modifiers.shift_key(),
-                    ));
+                    let cursor = cursor_pos.unwrap_or(PxPosition::ZERO);
                     controller
                         .with(|controller| *controller.focus_handler())
                         .request_focus();
-                    if controller.with(|controller| controller.last_click_time())
-                        != Some(change.timestamp)
-                        && let Some(position) = field_click_pointer_position(
-                            cursor_pos.unwrap_or(PxPosition::ZERO),
-                            geometry,
-                            controller,
-                        )
-                    {
-                        controller.with_mut(|controller| {
-                            if event.key_modifiers.shift_key() {
-                                controller.extend_selection_to_point(position);
-                            } else {
-                                controller.apply_pointer_action(GlyphonAction::Click {
+                    if let Some(position) = field_click_pointer_position(
+                        cursor,
+                        geometry,
+                        controller,
+                        config.show_scrollbar,
+                        config.enabled,
+                    ) {
+                        let window = change
+                            .position()
+                            .unwrap_or_else(|| event.local_to_window.map_point(cursor));
+                        let kind = controller
+                            .with_mut(|c| c.handle_click(position, window, change.timestamp));
+                        match kind {
+                            ClickType::Single if event.key_modifiers.shift_key() => {
+                                controller.with_mut(|c| c.extend_selection_to_point(position));
+                            }
+                            ClickType::Single => controller.with_mut(|c| {
+                                c.apply_pointer_action(GlyphonAction::Click {
                                     x: position.x_px().0,
                                     y: position.y_px().0,
                                 });
-                            }
-                        });
+                            }),
+                            ClickType::Double => controller.with_mut(|c| {
+                                c.apply_pointer_action(GlyphonAction::DoubleClick {
+                                    x: position.x_px().0,
+                                    y: position.y_px().0,
+                                });
+                            }),
+                            ClickType::Triple => controller.with_mut(|c| {
+                                c.apply_pointer_action(GlyphonAction::TripleClick {
+                                    x: position.x_px().0,
+                                    y: position.y_px().0,
+                                });
+                            }),
+                        }
+                        controller.with_mut(|c| c.start_drag(kind));
+                        lease.owns_drag = true;
+                        active_pointer = Some(change.pointer_id);
+                        held = Some(cursor);
+                        pressed = true;
+                        change.consume();
                     }
                 }
-                CursorEventContent::Released(PressKeyEventType::Left)
-                    if active_pointer
-                        .is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) =>
+                CursorEventContent::Moved(_)
+                    if active_pointer == Some(change.pointer_id)
+                        && controller.with(|c| c.is_dragging()) =>
                 {
+                    if let Some(cursor) = cursor_pos {
+                        held = Some(cursor);
+                        if let Some(target) = field_drag_pointer_position(
+                            cursor,
+                            geometry,
+                            controller,
+                            config.show_scrollbar,
+                            config.enabled,
+                        ) && controller.with(|c| c.last_click_position())
+                            != Some(target.position)
+                        {
+                            controller.with_mut(|c| {
+                                c.apply_pointer_action(GlyphonAction::Drag {
+                                    x: target.position.x_px().0,
+                                    y: target.position.y_px().0,
+                                });
+                                c.update_last_click_position(target.position);
+                            });
+                        }
+                        change.consume();
+                    }
+                }
+                CursorEventContent::Released(_) | CursorEventContent::Cancelled(_)
+                    if active_pointer == Some(change.pointer_id) =>
+                {
+                    controller.with_mut(|c| c.stop_drag());
+                    lease.owns_drag = false;
                     active_pointer = None;
+                    held = None;
+                    change.consume();
                 }
-                CursorEventContent::Cancelled(PressKeyEventType::Left)
-                    if active_pointer
-                        .is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) =>
-                {
-                    active_pointer = None
-                }
-                CursorEventContent::Scroll(ref scroll) if enabled && inside => {
+                CursorEventContent::Scroll(ref scroll) if config.enabled && inside => {
                     let mut remainder = scroll.clone();
                     let (dx, dy) = normalize_platform_scroll_delta(
                         scroll.delta_x,
@@ -724,127 +1084,34 @@ async fn text_field_pointer_detector(
                 _ => {}
             }
         }
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct OutlinedFloatingLabelLayout {
-    label_offset: PxPosition,
-}
-
-impl tessera_ui::LayoutPolicy for OutlinedFloatingLabelLayout {
-    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
-        let children = input.children();
-        debug_assert_eq!(
-            children.len(),
-            1,
-            "OutlinedFloatingLabel expects exactly one child"
-        );
-        let label = children[0];
-
-        let parent_constraint = input.parent_constraint().without_min();
-        label.measure(input, &parent_constraint)?;
-        result.place_child(label, self.label_offset);
-
-        Ok(result.with_size(ComputedData {
-            width: Px(0),
-            height: Px(0),
-        }))
-    }
-}
-
-#[tessera]
-fn outlined_floating_label(
-    label_text: Option<String>,
-    label_color: Option<Color>,
-    label_font_size: Option<Dp>,
-    label_line_height: Option<Dp>,
-    label_offset_x: Option<Dp>,
-    label_offset_y: Option<Dp>,
-    outline: Option<State<OutlineGeometry>>,
-) {
-    let typography = use_context::<MaterialTheme>()
-        .expect("MaterialTheme must be provided")
-        .get()
-        .typography;
-    let label_text = label_text.unwrap_or_default();
-    let label_color = label_color.unwrap_or(Color::TRANSPARENT);
-    let label_font_size = label_font_size.unwrap_or(Dp(0.0));
-    let label_line_height = label_line_height.unwrap_or(Dp(0.0));
-    let label_offset_x = label_offset_x.unwrap_or(Dp(0.0));
-    let label_offset_y = label_offset_y.unwrap_or(Dp(0.0));
-    let outline = outline.expect("floating outlined label requires outline geometry");
-    tessera_ui::layout::layout(OutlinedFloatingLabelLayout {
-        label_offset: PxPosition::new(label_offset_x.into(), label_offset_y.into()),
-    })
-    .child(move || {
-        text(label_text.clone())
-            .modifier(
-                Modifier::new().on_layout_size_changed(move |size: tessera_ui::PxSize| {
-                    if outline.with(|outline| outline.label_width) != size.width {
-                        outline.with_mut(|outline| outline.label_width = size.width);
-                    }
-                }),
-            )
-            .color(label_color)
-            .style(TextStyle {
-                font_size: label_font_size,
-                line_height: Some(label_line_height),
-                ..typography.body_small
-            });
-    });
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-struct OutlineGeometry {
-    size: PxSize,
-    label_width: Px,
-}
-
-#[derive(Clone, PartialEq)]
-struct OutlineSlicesLayout {
-    size: PxSize,
-    left: Px,
-    right: Px,
-    band: Px,
-}
-
-impl tessera_ui::LayoutPolicy for OutlineSlicesLayout {
-    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
-        if input.is_intrinsic() {
-            return Ok(result);
+        if pressed
+            && config.enabled
+            && !config.read_only
+            && controller.with(|c| c.focus_handler().is_focused())
+        {
+            event.show_ime(field_ime_request(
+                geometry,
+                controller,
+                config.is_secure,
+                ComputedData {
+                    width: event.size.width,
+                    height: event.size.height,
+                },
+            ));
         }
-        let slices = [
-            (
-                PxPosition::new(Px::ZERO, self.band),
-                PxSize::new(
-                    self.size.width,
-                    Px((self.size.height.0 - self.band.0).max(0)),
-                ),
-            ),
-            (PxPosition::ZERO, PxSize::new(self.left, self.band)),
-            (
-                PxPosition::new(self.right, Px::ZERO),
-                PxSize::new(Px((self.size.width.0 - self.right.0).max(0)), self.band),
-            ),
-        ];
-        for (child, (position, size)) in input.children().into_iter().zip(slices) {
-            if size.width <= Px::ZERO || size.height <= Px::ZERO {
-                continue;
-            }
-            child.measure(input, &Constraint::exact(size.width, size.height))?;
-            result.place_child(child, position);
-        }
-        Ok(result)
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineSliceKind {
+    Bottom,
+    TopLeft,
+    TopRight,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OutlineSliceLayout {
-    size: PxSize,
-    origin: PxPosition,
+    kind: OutlineSliceKind,
 }
 
 impl tessera_ui::LayoutPolicy for OutlineSliceLayout {
@@ -852,22 +1119,30 @@ impl tessera_ui::LayoutPolicy for OutlineSliceLayout {
         let Some(child) = input.children().first().copied() else {
             return Ok(LayoutResult::default());
         };
-        child.measure(input, &Constraint::exact(self.size.width, self.size.height))?;
+        let width_axis = input.parent_constraint().width();
+        let height_axis = input.parent_constraint().height();
+        let clip_width = width_axis.resolve_min();
+        let clip_height = height_axis.resolve_min();
+        let full_width = width_axis.resolve_max().unwrap_or(clip_width);
+        let full_height = height_axis.resolve_max().unwrap_or(clip_height);
+        let origin = match self.kind {
+            OutlineSliceKind::Bottom => PxPosition::new(Px::ZERO, full_height - clip_height),
+            OutlineSliceKind::TopLeft => PxPosition::ZERO,
+            OutlineSliceKind::TopRight => PxPosition::new(full_width - clip_width, Px::ZERO),
+        };
+        child.measure(input, &Constraint::exact(full_width, full_height))?;
         let mut result = LayoutResult::new(ComputedData {
-            width: input.parent_constraint().width().clamp(Px::ZERO),
-            height: input.parent_constraint().height().clamp(Px::ZERO),
+            width: clip_width.max(Px::ZERO),
+            height: clip_height.max(Px::ZERO),
         });
-        result.place_child(
-            child,
-            PxPosition::from_f32_xy(-self.origin.x, -self.origin.y),
-        );
+        result.place_child(child, PxPosition::from_f32_xy(-origin.x, -origin.y));
         Ok(result)
     }
 }
 
 #[tessera]
-fn outline_slice(origin: PxPosition, size: PxSize, color: Color, width: Dp, shape: Shape) {
-    tessera_ui::layout::layout(OutlineSliceLayout { size, origin })
+fn outline_slice(kind: OutlineSliceKind, color: Color, width: Dp, shape: Shape) {
+    tessera_ui::layout::layout(OutlineSliceLayout { kind })
         .modifier(Modifier::new().clip_shape(Shape::RECTANGLE))
         .child(move || {
             surface()
@@ -877,54 +1152,95 @@ fn outline_slice(origin: PxPosition, size: PxSize, color: Color, width: Dp, shap
         });
 }
 
-#[tessera]
-fn outlined_border(
-    geometry: OutlineGeometry,
-    padding: Dp,
-    width: Dp,
-    color: Color,
-    shape: Shape,
-    floating: bool,
-) {
-    let size = geometry.size;
-    let left = if floating {
-        Px(
-            (padding.to_px().0 - TextFieldDefaults::OUTLINED_LABEL_PADDING.to_px().0)
-                .clamp(0, size.width.0),
-        )
-    } else {
-        size.width
-    };
-    let right = if floating {
-        Px((padding.to_px().0
-            + geometry.label_width.0
-            + TextFieldDefaults::OUTLINED_LABEL_PADDING.to_px().0)
-            .clamp(left.0, size.width.0))
-    } else {
-        size.width
-    };
-    let band = Px((width.to_pixels_f32().ceil() as i32 + 1).min(size.height.0));
-    tessera_ui::layout::layout(OutlineSlicesLayout {
-        size,
-        left,
-        right,
-        band,
-    })
-    .child(move || {
-        for origin in [
-            PxPosition::new(Px::ZERO, band),
-            PxPosition::ZERO,
-            PxPosition::new(right, Px::ZERO),
-        ] {
-            outline_slice(origin, size, color, width, shape);
+#[derive(Clone, Copy, PartialEq)]
+struct OutlinedFieldStackLayout {
+    has_floating_label: bool,
+    has_border: bool,
+    horizontal_padding: Dp,
+    border_width: Dp,
+    label_offset: PxPosition,
+}
+
+impl tessera_ui::LayoutPolicy for OutlinedFieldStackLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let children = input.children();
+        let Some(&body) = children.first() else {
+            return Ok(LayoutResult::default());
+        };
+        let parent_constraint = *input.parent_constraint().as_ref();
+        if input.is_intrinsic() {
+            let intrinsic = body.probe_intrinsic(input, &parent_constraint)?;
+            return Ok(LayoutResult::new(intrinsic.size()));
         }
-    });
+
+        let body_measured = body.measure(input, &parent_constraint)?;
+        let size = PxSize::new(body_measured.width, body_measured.height);
+        let mut result = LayoutResult::new(body_measured.size());
+        result.place_child(body, PxPosition::ZERO);
+
+        let mut next_index = 1usize;
+        let mut label_width = Px::ZERO;
+        if self.has_floating_label
+            && let Some(&label_child) = children.get(next_index)
+        {
+            next_index += 1;
+            let label_constraint = input.parent_constraint().without_min();
+            let measured_label = label_child.measure(input, &label_constraint)?;
+            label_width = measured_label.width;
+            result.place_child(label_child, self.label_offset);
+        }
+
+        if self.has_border {
+            let notch_padding = TextFieldDefaults::OUTLINED_LABEL_PADDING.to_px().0;
+            let pad_px = self.horizontal_padding.to_px().0;
+            let left = if self.has_floating_label {
+                Px((pad_px - notch_padding).clamp(0, size.width.0))
+            } else {
+                size.width
+            };
+            let right = if self.has_floating_label {
+                Px((pad_px + label_width.0 + notch_padding).clamp(left.0, size.width.0))
+            } else {
+                size.width
+            };
+            let band = Px((self.border_width.to_pixels_f32().ceil() as i32 + 1).min(size.height.0));
+            let slices = [
+                (
+                    PxPosition::new(Px::ZERO, band),
+                    PxSize::new(size.width, Px((size.height.0 - band.0).max(0))),
+                ),
+                (PxPosition::ZERO, PxSize::new(left, band)),
+                (
+                    PxPosition::new(right, Px::ZERO),
+                    PxSize::new(Px((size.width.0 - right.0).max(0)), band),
+                ),
+            ];
+            for (slice_child, (position, clip_size)) in
+                children[next_index..].iter().copied().zip(slices)
+            {
+                if clip_size.width <= Px::ZERO || clip_size.height <= Px::ZERO {
+                    continue;
+                }
+                let slice_constraint = Constraint::new(
+                    AxisConstraint::new(clip_size.width, Some(size.width)),
+                    AxisConstraint::new(clip_size.height, Some(size.height)),
+                );
+                slice_child.measure(input, &slice_constraint)?;
+                result.place_child(slice_child, position);
+            }
+        }
+
+        Ok(result)
+    }
 }
 
 type FieldContentData = (TextFieldProps, TextInputProps, MaterialTheme, bool, bool);
 
-#[derive(Clone, PartialEq)]
-struct FieldBodyHeight;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldBodyHeight {
+    min_body_height: Option<Px>,
+    max_body_height: Option<Px>,
+}
 
 impl tessera_ui::LayoutPolicy for FieldBodyHeight {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
@@ -937,7 +1253,14 @@ impl tessera_ui::LayoutPolicy for FieldBodyHeight {
             _ => {
                 let natural =
                     Constraint::new(input.parent_constraint().width(), AxisConstraint::NONE);
-                axis.clamp(child.probe_intrinsic(input, &natural)?.height)
+                let mut target = child.probe_intrinsic(input, &natural)?.height;
+                if let Some(min_h) = self.min_body_height {
+                    target = target.max(min_h);
+                }
+                if let Some(max_h) = self.max_body_height {
+                    target = target.min(max_h);
+                }
+                axis.clamp(target)
             }
         };
         let constraints = Constraint::new(
@@ -1021,7 +1344,6 @@ fn text_field_content(
     let focused = visual_focus(&editor, controller);
     let empty = editor_content_len(&controller) == 0;
     let surface_args = create_surface_args(&editor, &controller, &theme.color_scheme);
-    let outline = remember(OutlineGeometry::default);
     let border = match surface_args.style {
         SurfaceStyle::FilledOutlined {
             border_color,
@@ -1048,6 +1370,17 @@ fn text_field_content(
             .on_surface
             .with_alpha(DISABLED_CONTENT_ALPHA)
     });
+    let outlined = resolve_border_width(&args, focused).0 > 0.0;
+    let floating = args.label.is_some() && (focused || !empty);
+    let horizontal_padding = args.horizontal_padding.unwrap_or(args.padding);
+    let label_style = label_floating_text_style(&theme);
+    let label_line_height = label_style
+        .line_height
+        .unwrap_or(Dp(label_style.font_size.0 * 1.2));
+    let floating_outlined_label = (outlined && floating).then(|| args.label.clone()).flatten();
+    let label_color =
+        resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
+    let shape = args.shape;
     let next = (args.clone(), editor, theme, focused, empty);
     let data = remember(|| next.clone());
     if data.with(|current| current != &next) {
@@ -1058,29 +1391,38 @@ fn text_field_content(
         .shape(surface_args.shape)
         .block_input(!args.enabled)
         .propagate_min_constraints(args.line_limit == TextFieldLineLimit::MultiLine)
-        .modifier(
-            surface_args
-                .modifier
-                .on_layout_size_changed(move |size: tessera_ui::PxSize| {
-                    if outline.with(|outline| outline.size) != size {
-                        outline.with_mut(|outline| outline.size = size);
-                    }
-                }),
-        )
+        .modifier(surface_args.modifier)
         .content_color(color)
         .child(move || {
-            layout(tessera_ui::layout::Stack).child(move || {
-                text_field_body(data, controller, geometry, outline);
-                if let Some((color, width)) = border {
-                    let args = data.with(|data| data.0.clone());
-                    outlined_border(
-                        outline.get(),
-                        args.horizontal_padding.unwrap_or(args.padding),
-                        width,
-                        color,
-                        args.shape,
-                        args.label.is_some() && (focused || !empty),
-                    );
+            let has_floating_label = floating_outlined_label.is_some();
+            let border_width = border.map_or(Dp::ZERO, |(_, width)| width);
+            layout(OutlinedFieldStackLayout {
+                has_floating_label,
+                has_border: border.is_some(),
+                horizontal_padding,
+                border_width,
+                label_offset: PxPosition::new(
+                    horizontal_padding.into(),
+                    Dp(-label_line_height.0 * 0.5).into(),
+                ),
+            })
+            .child(move || {
+                text_field_body(data, controller, geometry);
+                if let Some(label_text) = floating_outlined_label.clone() {
+                    text(label_text).color(label_color).style(TextStyle {
+                        font_size: label_style.font_size,
+                        line_height: Some(label_line_height),
+                        ..label_style
+                    });
+                }
+                if let Some((border_color, width)) = border {
+                    for kind in [
+                        OutlineSliceKind::Bottom,
+                        OutlineSliceKind::TopLeft,
+                        OutlineSliceKind::TopRight,
+                    ] {
+                        outline_slice(kind, border_color, width, shape);
+                    }
                 }
             });
         });
@@ -1091,7 +1433,6 @@ fn text_field_body(
     data: State<FieldContentData>,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
-    outline: State<OutlineGeometry>,
 ) {
     let (args, _, theme, focused, empty) = data.get();
     let outlined = resolve_border_width(&args, focused).0 > 0.0;
@@ -1130,7 +1471,22 @@ fn text_field_body(
             .on_surface
             .with_alpha(DISABLED_CONTENT_ALPHA)
     };
-    tessera_ui::layout::layout(FieldBodyHeight).child(move || {
+    let (min_lines, max_lines) = resolve_multiline_line_bounds(
+        matches!(args.line_limit, TextFieldLineLimit::SingleLine),
+        args.min_lines,
+        args.max_lines,
+    );
+    let editor_line_height_px = controller.with(|c| c.line_height());
+    let vertical_padding_px = top.to_px() + bottom.to_px();
+    let min_body_height =
+        min_lines.map(|count| vertical_padding_px + editor_line_height_px * (count as i32));
+    let max_body_height =
+        max_lines.map(|count| vertical_padding_px + editor_line_height_px * (count as i32));
+    tessera_ui::layout::layout(FieldBodyHeight {
+        min_body_height,
+        max_body_height,
+    })
+    .child(move || {
         boxed().children(move || {
             row()
                 .modifier(
@@ -1234,23 +1590,15 @@ fn text_field_body(
                         text_field_slot(content, color);
                     });
             }
-            if floating && let Some(label) = args.label.clone() {
+            if floating
+                && !outlined
+                && let Some(label) = args.label.clone()
+            {
                 let color =
                     resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
-                if outlined {
-                    outlined_floating_label()
-                        .label_text(label)
-                        .label_color(color)
-                        .label_font_size(label_style.font_size)
-                        .label_line_height(line_height)
-                        .label_offset_x(horizontal_padding)
-                        .label_offset_y(Dp(-line_height.0 * 0.5))
-                        .outline(outline);
-                } else {
-                    text(label).style(label_style).color(color).modifier(
-                        Modifier::new().offset(left, TextFieldDefaults::FLOATING_LABEL_Y_OFFSET),
-                    );
-                }
+                text(label).style(label_style).color(color).modifier(
+                    Modifier::new().offset(left, TextFieldDefaults::FLOATING_LABEL_Y_OFFSET),
+                );
             }
             if args.show_indicator && !outlined {
                 let (color, thickness) = resolve_indicator_style(
@@ -1266,6 +1614,196 @@ fn text_field_body(
             }
         });
     });
+}
+
+fn resolve_supporting_text_color(
+    scheme: &MaterialColorScheme,
+    is_error: bool,
+    enabled: bool,
+) -> Color {
+    if !enabled {
+        return scheme.on_surface.with_alpha(DISABLED_CONTENT_ALPHA);
+    }
+    if is_error {
+        return scheme.error;
+    }
+    scheme.on_surface_variant
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextFieldWithSupportingLayout;
+
+impl tessera_ui::LayoutPolicy for TextFieldWithSupportingLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let children = input.children();
+        let Some(&container) = children.first() else {
+            return Ok(LayoutResult::default());
+        };
+        let parent = *input.parent_constraint().as_ref();
+        if input.is_intrinsic() {
+            let container_size = container.probe_intrinsic(input, &parent)?;
+            let mut total_height = container_size.height;
+            if let Some(&supporting) = children.get(1) {
+                let supporting_constraint = Constraint::new(
+                    AxisConstraint::exact(container_size.width),
+                    AxisConstraint::NONE,
+                );
+                total_height += supporting
+                    .probe_intrinsic(input, &supporting_constraint)?
+                    .height;
+            }
+            return Ok(LayoutResult::new(ComputedData {
+                width: container_size.width,
+                height: parent.height.clamp(total_height),
+            }));
+        }
+
+        let container_constraint = Constraint::new(parent.width, parent.height.without_min());
+        let container_measured = container.measure(input, &container_constraint)?;
+        let mut result = LayoutResult::default();
+        result.place_child(container, PxPosition::ZERO);
+        let mut total_height = container_measured.height;
+        if let Some(&supporting) = children.get(1) {
+            let supporting_constraint = Constraint::new(
+                AxisConstraint::exact(container_measured.width),
+                AxisConstraint::NONE,
+            );
+            let supporting_measured = supporting.measure(input, &supporting_constraint)?;
+            result.place_child(supporting, PxPosition::new(Px::ZERO, total_height));
+            total_height += supporting_measured.height;
+        }
+        result.size = ComputedData {
+            width: container_measured.width,
+            height: parent.height.clamp(total_height),
+        };
+        Ok(result)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
+fn text_field_inner_body(
+    menu_policy: TextFieldContextMenu,
+    menu_controller: State<MenuController>,
+    render_args: TextFieldProps,
+    editor_args: TextInputProps,
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    on_change: CallbackWith<String, String>,
+    input_transform: Option<CallbackWith<String, String>>,
+    enabled: bool,
+    read_only: bool,
+) {
+    if menu_policy.enabled {
+        let render_args = render_args.clone();
+        let editor_args = editor_args.clone();
+        menu_anchor()
+            .placement(MenuPlacement::BelowStart)
+            .offset([Dp(0.0), Dp(4.0)])
+            // Keep the editor as the active focus/IME client while its
+            // context menu is open. The menu dismisses on outside press.
+            .focus_on_open(false)
+            .controller(menu_controller)
+            .anchor_content(move || {
+                text_field_content()
+                    .args(render_args.clone())
+                    .controller(controller)
+                    .editor(editor_args.clone())
+                    .geometry(geometry);
+            })
+            .menu_content(move |menu| {
+                text_field_menu_content(CallbackWith::new(move |action| {
+                    apply_menu_action(
+                        action,
+                        controller,
+                        on_change,
+                        input_transform,
+                        enabled,
+                        read_only,
+                    );
+                }))
+                .scope(menu)
+                .controller(controller)
+                .menu(menu_policy);
+            });
+    } else {
+        text_field_content()
+            .args(render_args)
+            .controller(controller)
+            .editor(editor_args)
+            .geometry(geometry);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
+fn text_field_container(
+    multiline: bool,
+    container_modifier: Modifier,
+    menu_policy: TextFieldContextMenu,
+    menu_controller: State<MenuController>,
+    render_args: TextFieldProps,
+    editor_args: TextInputProps,
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    on_change: CallbackWith<String, String>,
+    input_transform: Option<CallbackWith<String, String>>,
+    enabled: bool,
+    read_only: bool,
+) {
+    layout(TextFieldLayout { multiline })
+        .modifier(container_modifier)
+        .child(move || {
+            text_field_inner_body(
+                menu_policy,
+                menu_controller,
+                render_args.clone(),
+                editor_args.clone(),
+                controller,
+                geometry,
+                on_change,
+                enabled,
+                read_only,
+            )
+            .input_transform_optional(input_transform);
+        });
+}
+
+#[tessera]
+fn text_field_supporting_row(
+    supporting_text: Option<String>,
+    counter_text: Option<String>,
+    color: Color,
+    style: TextStyle,
+    horizontal_padding: Dp,
+) {
+    row()
+        .modifier(Modifier::new().fill_max_width().padding(Padding::new(
+            horizontal_padding,
+            TextFieldDefaults::SUPPORTING_TEXT_TOP_PADDING,
+            horizontal_padding,
+            Dp::ZERO,
+        )))
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .children(move || {
+            let supporting = supporting_text.clone();
+            let counter = counter_text.clone();
+            boxed()
+                .modifier(Modifier::new().weight(1.0))
+                .children(move || {
+                    if let Some(supporting) = supporting.clone() {
+                        text(supporting).color(color).style(style);
+                    }
+                });
+            if let Some(counter) = counter {
+                if supporting_text.is_some() {
+                    spacer().modifier(
+                        Modifier::new().width(TextFieldDefaults::SUPPORTING_TEXT_SPACING),
+                    );
+                }
+                text(counter).color(color).style(style);
+            }
+        });
 }
 
 #[tessera]
@@ -1411,8 +1949,22 @@ fn text_field_menu_content(
 /// - `trailing_icon` — optional trailing icon slot.
 /// - `prefix` — optional prefix slot.
 /// - `suffix` — optional suffix slot.
+/// - `supporting_text` — optional helper or error message rendered below the
+///   field container.
+/// - `max_length` — optional maximum character count enforced on edits and
+///   displayed in the character counter by default.
+/// - `show_counter` — whether to display a live character counter below the
+///   field container.
 /// - `show_indicator` — whether filled-style indicator is rendered.
 /// - `line_limit` — text line limit policy.
+/// - `min_lines` — optional minimum visible line count for multiline fields.
+/// - `max_lines` — optional maximum visible line count before scrolling for
+///   multiline fields.
+/// - `accepts_tab` — whether `Tab` and `Shift+Tab` edit indentation in
+///   multiline fields instead of traversing keyboard focus.
+/// - `submit_trigger` — keyboard policy for calling `on_submit`.
+/// - `on_key_event` — optional callback invoked before built-in key handling;
+///   return `true` to consume the event.
 /// - `show_scrollbar` — reserve space for a draggable scrollbar, shown only
 ///   on overflow: horizontal for single-line fields, vertical for multiline.
 /// - `context_menu` — context menu policy.
@@ -1473,8 +2025,16 @@ pub fn text_field(
     trailing_icon: Option<RenderSlot>,
     prefix: Option<RenderSlot>,
     suffix: Option<RenderSlot>,
+    #[prop(into)] supporting_text: Option<String>,
+    max_length: Option<usize>,
+    show_counter: Option<bool>,
     show_indicator: Option<bool>,
     line_limit: Option<TextFieldLineLimit>,
+    min_lines: Option<usize>,
+    max_lines: Option<usize>,
+    accepts_tab: Option<bool>,
+    submit_trigger: Option<SubmitTrigger>,
+    on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     show_scrollbar: Option<bool>,
     context_menu: Option<TextFieldContextMenu>,
     input_transform: Option<CallbackWith<String, String>>,
@@ -1552,8 +2112,16 @@ pub fn text_field(
         trailing_icon,
         prefix,
         suffix,
+        supporting_text,
+        max_length,
+        show_counter,
         show_indicator,
         line_limit,
+        min_lines,
+        max_lines,
+        accepts_tab: accepts_tab.unwrap_or(false),
+        submit_trigger: submit_trigger.unwrap_or_default(),
+        on_key_event,
         show_scrollbar: show_scrollbar.unwrap_or(false),
         context_menu,
         input_transform,
@@ -1612,8 +2180,22 @@ pub fn text_field(
             geometry.with_mut(|geometry| geometry.outer = Some(bounds));
         }
     });
+    let pointer_config = FieldPointerConfig {
+        enabled,
+        read_only,
+        is_secure: args.obfuscation_char.is_some(),
+        show_scrollbar: args.show_scrollbar,
+    };
     let modifier_base = if menu_policy.enabled {
+        let show_scrollbar = args.show_scrollbar;
         modifier_base
+            .push_keyboard_input(TextFieldContextMenuKeyboardNode {
+                enabled: menu_policy.enabled,
+                padding: args.padding,
+                menu_controller,
+                geometry,
+                controller,
+            })
             .pointer_input((menu_policy, menu_controller), move |scope| {
                 text_field_context_menu_detector(
                     scope,
@@ -1623,7 +2205,13 @@ pub fn text_field(
                 )
             })
             .pointer_input(
-                (menu_policy, menu_controller),
+                (
+                    menu_policy,
+                    menu_controller,
+                    controller,
+                    show_scrollbar,
+                    enabled,
+                ),
                 move |mut scope| async move {
                     detect_tap_gestures(
                         &mut scope,
@@ -1642,6 +2230,13 @@ pub fn text_field(
                                     .map(|point| down.local_to_window.inverse_point(point))
                                     .or(down.local_position)
                             {
+                                prepare_context_menu_at_point(
+                                    anchor,
+                                    geometry,
+                                    controller,
+                                    show_scrollbar,
+                                    enabled,
+                                );
                                 menu_controller
                                     .with_mut(|menu| menu.open_at(MenuAnchor::at(anchor)));
                             }
@@ -1653,55 +2248,67 @@ pub fn text_field(
     } else {
         modifier_base
     };
-    let modifier = modifier_base.pointer_input((controller, enabled), move |scope| {
-        text_field_pointer_detector(scope, controller, geometry, enabled)
+    let modifier = modifier_base.pointer_input((controller, pointer_config), move |scope| {
+        text_field_pointer_detector(scope, controller, geometry, pointer_config)
     });
 
-    layout(TextFieldLayout {
-        multiline: line_limit == TextFieldLineLimit::MultiLine,
-    })
-    .modifier(modifier.then(field_modifier))
-    .child(move || {
-        if menu_policy.enabled {
-            let render_args = render_args.clone();
-            let editor_args = editor_args.clone();
-            menu_anchor()
-                .placement(MenuPlacement::BelowStart)
-                .offset([Dp(0.0), Dp(4.0)])
-                // Keep the editor as the active focus/IME client while its
-                // context menu is open. The menu dismisses on outside press.
-                .focus_on_open(false)
-                .controller(menu_controller)
-                .anchor_content(move || {
-                    text_field_content()
-                        .args(render_args.clone())
-                        .controller(controller)
-                        .editor(editor_args.clone())
-                        .geometry(geometry);
-                })
-                .menu_content(move |menu| {
-                    text_field_menu_content(CallbackWith::new(move |action| {
-                        apply_menu_action(
-                            action,
-                            controller,
-                            on_change,
-                            input_transform,
-                            enabled,
-                            read_only,
-                        );
-                    }))
-                    .scope(menu)
-                    .controller(controller)
-                    .menu(menu_policy);
-                });
-        } else {
-            text_field_content()
-                .args(render_args.clone())
-                .controller(controller)
-                .editor(editor_args.clone())
-                .geometry(geometry);
-        }
-    });
+    let show_counter_resolved = args.show_counter.unwrap_or(args.max_length.is_some());
+    let has_supporting_row = args.supporting_text.is_some() || show_counter_resolved;
+    let supporting_color = resolve_supporting_text_color(&scheme, args.is_error, args.enabled);
+    let supporting_style = theme.typography.body_small;
+    let supporting_padding = args.horizontal_padding.unwrap_or(args.padding);
+    let supporting_message = args.supporting_text.clone();
+    let max_length_limit = args.max_length;
+
+    let multiline = line_limit == TextFieldLineLimit::MultiLine;
+    if has_supporting_row {
+        let counter_text = show_counter_resolved.then(|| {
+            let char_count = controller.with(|c| c.text().chars().count());
+            if let Some(limit) = max_length_limit {
+                format!("{char_count} / {limit}")
+            } else {
+                char_count.to_string()
+            }
+        });
+        layout(TextFieldWithSupportingLayout)
+            .modifier(field_modifier)
+            .child(move || {
+                text_field_container(
+                    multiline,
+                    modifier.clone(),
+                    menu_policy,
+                    menu_controller,
+                    render_args.clone(),
+                    editor_args.clone(),
+                    controller,
+                    geometry,
+                    on_change,
+                    enabled,
+                    read_only,
+                )
+                .input_transform_optional(input_transform);
+                text_field_supporting_row(supporting_color, supporting_style, supporting_padding)
+                    .supporting_text_optional(supporting_message.clone())
+                    .counter_text_optional(counter_text.clone());
+            });
+    } else {
+        layout(TextFieldLayout { multiline })
+            .modifier(modifier.then(field_modifier))
+            .child(move || {
+                text_field_inner_body(
+                    menu_policy,
+                    menu_controller,
+                    render_args.clone(),
+                    editor_args.clone(),
+                    controller,
+                    geometry,
+                    on_change,
+                    enabled,
+                    read_only,
+                )
+                .input_transform_optional(input_transform);
+            });
+    }
 }
 
 #[cfg(test)]
@@ -3130,5 +3737,174 @@ mod presentation_behavior_tests {
         let style = placeholder_text_style(&theme, compact.font_size, compact.line_height);
         assert_eq!(style.font_size, Dp(14.0));
         assert_eq!(style.line_height, Some(Dp(18.0)));
+    }
+
+    #[test]
+    fn secure_field_default_obfuscation_uses_bullet_character() {
+        assert_eq!(TextFieldDefaults::OBFUSCATION_CHAR, '•');
+    }
+
+    #[tessera]
+    fn auto_grow_and_supporting_fixture(
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        bounds_probe: tessera_ui::testing::TestProbe<Option<PxRect>>,
+    ) {
+        let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            let bounds_probe = bounds_probe.clone();
+            crate::column::column().children(move || {
+                let bounds_probe = bounds_probe.clone();
+                crate::md3::text_field::text_field()
+                    .outlined()
+                    .label("Message")
+                    .supporting_text("Markdown supported")
+                    .max_length(64)
+                    .line_limit(TextFieldLineLimit::MultiLine)
+                    .min_lines(2)
+                    .max_lines(4)
+                    .controller(controller)
+                    .on_change(|value| value)
+                    .modifier(
+                        Modifier::new()
+                            .width(Dp(240.0))
+                            .on_globally_positioned(move |rect| bounds_probe.set(Some(rect))),
+                    );
+            });
+        });
+    }
+
+    #[test]
+    fn multiline_field_grows_between_min_and_max_lines_and_renders_supporting_counter() {
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let bounds_probe = tessera_ui::testing::TestProbe::default();
+        let c_probe = controller_probe.clone();
+        let b_probe = bounds_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 320)
+            .content(move || auto_grow_and_supporting_fixture(c_probe.clone(), b_probe.clone()));
+        session.frames(3);
+        let controller = controller_probe.get().expect("controller");
+        let two_line_height = bounds_probe.get().expect("initial bounds").height;
+        assert!(
+            two_line_height > Dp(56.0).to_px(),
+            "min_lines(2) with supporting text must exceed single-line 56dp height"
+        );
+
+        let tree = session.accessibility_snapshot().expect("accessibility");
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Markdown supported"))
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("0 / 64"))
+        );
+
+        controller.with_mut(|c| c.set_text("1\n2\n3"));
+        session.frames(3);
+        let three_line_height = bounds_probe.get().unwrap().height;
+        assert!(three_line_height > two_line_height);
+        assert!(
+            session
+                .accessibility_snapshot()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("5 / 64"))
+        );
+
+        controller.with_mut(|c| c.set_text("1\n2\n3\n4"));
+        session.frames(3);
+        let four_line_height = bounds_probe.get().unwrap().height;
+        assert!(four_line_height > three_line_height);
+
+        controller.with_mut(|c| c.set_text("1\n2\n3\n4\n5\n6"));
+        session.frames(3);
+        let six_line_height = bounds_probe.get().unwrap().height;
+        assert_eq!(
+            six_line_height, four_line_height,
+            "max_lines(4) must cap container growth and transition to vertical overflow"
+        );
+        assert!(controller.with_mut(|c| c.has_vertical_overflow()));
+    }
+
+    #[tessera]
+    fn padding_gesture_and_menu_fixture(
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("alpha beta");
+            c
+        });
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    crate::md3::text_field::text_field()
+                        .outlined()
+                        .label("Query")
+                        .controller(controller)
+                        .on_change(|value| value)
+                        .modifier(Modifier::new().width(Dp(240.0)));
+                });
+        });
+    }
+
+    #[test]
+    fn first_frame_places_floating_label_and_padding_supports_double_click_and_keyboard_menu() {
+        use tessera_ui::{
+            MOUSE_POINTER_ID, PressKeyEventType, accesskit::Role, winit::keyboard::NamedKey,
+        };
+
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 200)
+            .content(move || padding_gesture_and_menu_fixture(probe.clone()));
+        session.frame();
+        let first_frame_tree = session.accessibility_snapshot().expect("first frame tree");
+        let label_bounds = first_frame_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Label && node.label() == Some("Query"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("floating label measured on first frame");
+        assert!(label_bounds.width() > 0.0);
+
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        // Click twice inside the top 16dp padding strip (y = 6px, above the 16..40px editor box).
+        let padding_point = PxPosition::from_f32_xy(24.0, 6.0);
+        for _ in 0..2 {
+            session.pointer_move(MOUSE_POINTER_ID, padding_point);
+            session.pointer_press(MOUSE_POINTER_ID, padding_point, PressKeyEventType::Left);
+            session.frames(1);
+            session.pointer_release(MOUSE_POINTER_ID, padding_point, PressKeyEventType::Left);
+            session.frames(1);
+        }
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("alpha".to_string()),
+            "double-clicking in outer padding must select the nearest word"
+        );
+
+        session.press_key(NamedKey::ContextMenu);
+        session.frames(2);
+        assert!(
+            session
+                .accessibility_snapshot()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::MenuItem),
+            "ContextMenu key must open the text field context menu"
+        );
     }
 }
