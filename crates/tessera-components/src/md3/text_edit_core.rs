@@ -4,7 +4,7 @@
 //!
 //! Build custom editors for short-form input, documents, and text selection.
 
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range, time::Duration};
 
 use glyphon::{
     Cursor, Edit,
@@ -31,19 +31,40 @@ use crate::{
 /// Width of the caret drawn by the text editor in device-independent pixels.
 const CURSOR_WIDTH: Dp = Dp(2.5);
 
-fn push_rect(fragment: &mut tessera_ui::render::RenderFragment, rect: &RectDef, color: Color) {
+/// Horizontal peek margin kept around the caret in single-line editors.
+const SINGLE_LINE_PEEK_MARGIN: Dp = Dp(16.0);
+
+fn push_rect_with_radius(
+    fragment: &mut tessera_ui::render::RenderFragment,
+    rect: &RectDef,
+    color: Color,
+    radius: f32,
+) {
     if rect.width <= Px::ZERO || rect.height <= Px::ZERO {
         return;
     }
     let index = fragment.push_draw_command(ShapeCommand::Rect {
         color,
-        corner_radii: glam::Vec4::ZERO.into(),
+        corner_radii: glam::Vec4::splat(radius).into(),
         corner_g2: [3.0; 4],
     });
     if let Some(op) = fragment.ops_mut().get_mut(index as usize) {
         op.position_override = Some(PxPosition::new(rect.x, rect.y));
         op.size_override = Some(tessera_ui::PxSize::new(rect.width, rect.height));
     }
+}
+
+fn push_rect(fragment: &mut tessera_ui::render::RenderFragment, rect: &RectDef, color: Color) {
+    push_rect_with_radius(fragment, rect, color, 0.0);
+}
+
+fn push_cursor_rect(
+    fragment: &mut tessera_ui::render::RenderFragment,
+    rect: &RectDef,
+    color: Color,
+) {
+    let radius = (rect.width.to_f32() * 0.5).min(rect.height.to_f32() * 0.5);
+    push_rect_with_radius(fragment, rect, color, radius);
 }
 
 fn push_highlight_rects(
@@ -218,8 +239,60 @@ fn boundary_index_for_offset(boundaries: &[usize], offset: usize) -> usize {
         .saturating_sub(1)
 }
 
-fn is_word_character(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordScript {
+    General,
+    Han,
+    Hiragana,
+    Katakana,
+    Hangul,
+}
+
+fn word_script(character: char) -> Option<WordScript> {
+    if character == '_' {
+        return Some(WordScript::General);
+    }
+    if !character.is_alphanumeric() {
+        return None;
+    }
+    let code = character as u32;
+    let script = if matches!(
+        code,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+            | 0x3005..=0x3007
+    ) {
+        WordScript::Han
+    } else if matches!(code, 0x3040..=0x309F | 0x1B001..=0x1B11F) {
+        WordScript::Hiragana
+    } else if matches!(
+        code,
+        0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F | 0x1B000
+    ) {
+        WordScript::Katakana
+    } else if matches!(
+        code,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF
+    ) {
+        WordScript::Hangul
+    } else {
+        WordScript::General
+    };
+    Some(script)
+}
+
+fn is_mid_word_apostrophe(characters: &[char], index: usize) -> bool {
+    matches!(characters.get(index), Some('\'' | '\u{2019}'))
+        && index > 0
+        && word_script(characters[index - 1]) == Some(WordScript::General)
+        && characters.get(index + 1).and_then(|&ch| word_script(ch)) == Some(WordScript::General)
 }
 
 fn next_word_boundary(text: &str, offset: usize) -> usize {
@@ -231,13 +304,41 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
         return text.len();
     }
 
-    if !is_word_character(characters[index]) {
-        while index < characters.len() && !is_word_character(characters[index]) {
-            index += 1;
-        }
-    }
-    while index < characters.len() && is_word_character(characters[index]) {
+    while index < characters.len() && selection_class(characters[index]) == SelectionClass::Space {
         index += 1;
+    }
+    if index >= characters.len() {
+        return text.len();
+    }
+
+    match selection_class(characters[index]) {
+        SelectionClass::Newline => {
+            if characters[index] == '\r' && characters.get(index + 1) == Some(&'\n') {
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        SelectionClass::Word(script) => {
+            index += 1;
+            while index < characters.len() {
+                if selection_class(characters[index]) == SelectionClass::Word(script)
+                    || (script == WordScript::General && is_mid_word_apostrophe(&characters, index))
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        SelectionClass::Punctuation => {
+            while index < characters.len()
+                && selection_class(characters[index]) == SelectionClass::Punctuation
+            {
+                index += 1;
+            }
+        }
+        SelectionClass::Space => {}
     }
 
     boundaries[index.min(boundaries.len().saturating_sub(1))]
@@ -248,11 +349,44 @@ fn previous_word_boundary(text: &str, offset: usize) -> usize {
     let characters: Vec<char> = text.chars().collect();
     let mut index = boundary_index_for_offset(&boundaries, offset.min(text.len()));
 
-    while index > 0 && !is_word_character(characters[index - 1]) {
+    if index == 0 {
+        return 0;
+    }
+
+    while index > 0 && selection_class(characters[index - 1]) == SelectionClass::Space {
         index -= 1;
     }
-    while index > 0 && is_word_character(characters[index - 1]) {
-        index -= 1;
+    if index == 0 {
+        return 0;
+    }
+
+    match selection_class(characters[index - 1]) {
+        SelectionClass::Newline => {
+            index -= 1;
+            if index > 0 && characters[index] == '\n' && characters[index - 1] == '\r' {
+                index -= 1;
+            }
+        }
+        SelectionClass::Word(script) => {
+            index -= 1;
+            while index > 0 {
+                if selection_class(characters[index - 1]) == SelectionClass::Word(script)
+                    || (script == WordScript::General
+                        && is_mid_word_apostrophe(&characters, index - 1))
+                {
+                    index -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        SelectionClass::Punctuation => {
+            while index > 0 && selection_class(characters[index - 1]) == SelectionClass::Punctuation
+            {
+                index -= 1;
+            }
+        }
+        SelectionClass::Space => {}
     }
 
     boundaries[index]
@@ -268,15 +402,15 @@ fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SelectionClass {
-    Word,
+    Word(WordScript),
     Space,
     Newline,
     Punctuation,
 }
 
 fn selection_class(character: char) -> SelectionClass {
-    if is_word_character(character) {
-        SelectionClass::Word
+    if let Some(script) = word_script(character) {
+        SelectionClass::Word(script)
     } else if character == '\n' || character == '\r' {
         SelectionClass::Newline
     } else if character.is_whitespace() {
@@ -297,10 +431,11 @@ fn word_range_at_offset(text: &str, offset: usize) -> Option<Range<usize>> {
         return None;
     }
 
+    let is_word = |class: Option<SelectionClass>| matches!(class, Some(SelectionClass::Word(_)));
     let mut index = boundary_index_for_offset(&boundaries, offset.min(text.len()));
     let before = index.checked_sub(1).map(|i| selection_class(characters[i]));
     let at = characters.get(index).map(|&c| selection_class(c));
-    if before == Some(SelectionClass::Word) && at != Some(SelectionClass::Word) {
+    if is_word(before) && !is_word(at) {
         index -= 1;
     } else if at.is_none() || at == Some(SelectionClass::Newline) {
         match before {
@@ -313,15 +448,25 @@ fn word_range_at_offset(text: &str, offset: usize) -> Option<Range<usize>> {
     if class == SelectionClass::Newline {
         return None;
     }
-    if class == SelectionClass::Punctuation {
+    if class == SelectionClass::Punctuation && !is_mid_word_apostrophe(&characters, index) {
         return Some(boundaries[index]..boundaries[index + 1]);
     }
+    let target_class = if is_mid_word_apostrophe(&characters, index) {
+        SelectionClass::Word(WordScript::General)
+    } else {
+        class
+    };
+    let matches_run = |i: usize| {
+        selection_class(characters[i]) == target_class
+            || (target_class == SelectionClass::Word(WordScript::General)
+                && is_mid_word_apostrophe(&characters, i))
+    };
     let mut start = index;
-    while start > 0 && selection_class(characters[start - 1]) == class {
+    while start > 0 && matches_run(start - 1) {
         start -= 1;
     }
     let mut end = index + 1;
-    while end < characters.len() && selection_class(characters[end]) == class {
+    while end < characters.len() && matches_run(end) {
         end += 1;
     }
     Some(boundaries[start]..boundaries[end])
@@ -532,6 +677,8 @@ struct TextEditState {
     cursor_color: Color,
     style: TextStyle,
     single_line: bool,
+    max_length: Option<usize>,
+    preferred_cursor_x: Option<i32>,
     pending_preview: Option<PendingPreview>,
 }
 
@@ -607,6 +754,18 @@ impl TextEditState {
             return false;
         }
         self.single_line = single_line;
+        true
+    }
+
+    fn max_length(&self) -> Option<usize> {
+        self.max_length
+    }
+
+    fn set_max_length(&mut self, max_length: Option<usize>) -> bool {
+        if self.max_length == max_length {
+            return false;
+        }
+        self.max_length = max_length;
         true
     }
 
@@ -690,25 +849,58 @@ impl TextEditState {
         replacement: &str,
     ) -> PreviewReplaceResult {
         let current_text = self.text();
-        let start = range.start.min(current_text.len());
-        let end = range.end.min(current_text.len()).max(start);
+        let start = clamp_to_char_boundary(&current_text, range.start);
+        let end = clamp_to_char_boundary(&current_text, range.end.max(start));
+        let capped_replacement = if let Some(max_chars) = self.max_length {
+            let unselected_chars =
+                current_text[..start].chars().count() + current_text[end..].chars().count();
+            let allowed_chars = max_chars.saturating_sub(unselected_chars);
+            let end_byte = replacement
+                .char_indices()
+                .nth(allowed_chars)
+                .map_or(replacement.len(), |(index, _)| index);
+            &replacement[..end_byte]
+        } else {
+            replacement
+        };
         let mut text = current_text;
-        text.replace_range(start..end, replacement);
+        text.replace_range(start..end, capped_replacement);
         PreviewReplaceResult {
             text,
-            replaced_range: start..(start + replacement.len()),
+            replaced_range: start..(start + capped_replacement.len()),
         }
     }
 
     fn commit_previewed_action(&mut self) {
         if let Some(preview) = self.pending_preview.take() {
             self.editor = preview.editor;
+            self.preferred_cursor_x = None;
         }
     }
 
     fn apply_action(&mut self, action: glyphon::Action) {
         self.pending_preview = None;
+        if !matches!(
+            action,
+            glyphon::Action::Motion(
+                cosmic_text::Motion::Up
+                    | cosmic_text::Motion::Down
+                    | cosmic_text::Motion::PageUp
+                    | cosmic_text::Motion::PageDown
+                    | cosmic_text::Motion::Vertical(_)
+            )
+        ) {
+            self.preferred_cursor_x = None;
+        }
         self.editor.action(&mut shaping_fonts(), action);
+    }
+
+    fn clear_preferred_cursor_x(&mut self) {
+        self.preferred_cursor_x = None;
+    }
+
+    fn preferred_cursor_x_mut(&mut self) -> &mut Option<i32> {
+        &mut self.preferred_cursor_x
     }
 
     fn set_cursor_and_selection(&mut self, cursor: Cursor, selection: Option<Selection>) {
@@ -831,23 +1023,60 @@ impl TextEditState {
 
     fn shape_until_cursor(&mut self) -> glyphon::cosmic_text::Scroll {
         let cursor = self.cursor();
+        let single_line = self.single_line;
         self.editor.with_buffer_mut(|buffer| {
             buffer.shape_until_cursor(&mut shaping_fonts(), cursor, false);
         });
+        if single_line && let Some((cursor_x, _)) = self.editor.cursor_position() {
+            self.editor.with_buffer_mut(|buffer| {
+                let viewport_width = buffer.size().0.unwrap_or(0.0);
+                if viewport_width > f32::EPSILON {
+                    let content_width = buffer
+                        .layout_runs()
+                        .fold(0.0f32, |width, run| width.max(run.line_w));
+                    let max_horizontal = (content_width - viewport_width)
+                        .max(buffer.scroll().horizontal)
+                        .max(0.0);
+                    if max_horizontal > f32::EPSILON {
+                        let margin = SINGLE_LINE_PEEK_MARGIN
+                            .to_pixels_f32()
+                            .min(viewport_width * 0.25);
+                        let cursor_w = CURSOR_WIDTH.to_pixels_f32();
+                        let mut scroll = buffer.scroll();
+                        let cursor_x = cursor_x as f32;
+                        if cursor_x < scroll.horizontal + margin {
+                            scroll.horizontal = (cursor_x - margin).clamp(0.0, max_horizontal);
+                            buffer.set_scroll(scroll);
+                        } else if cursor_x + cursor_w > scroll.horizontal + viewport_width - margin
+                        {
+                            scroll.horizontal = (cursor_x + cursor_w + margin - viewport_width)
+                                .clamp(0.0, max_horizontal);
+                            buffer.set_scroll(scroll);
+                        }
+                    }
+                }
+            });
+        }
         self.scroll()
     }
 
     fn motion_target_offset(&mut self, motion: cosmic_text::Motion) -> Option<usize> {
+        let is_vertical = is_vertical_motion(motion);
+        let cursor_x_opt = if is_vertical {
+            self.preferred_cursor_x
+        } else {
+            None
+        };
         let cursor = self.cursor();
-        let next_cursor = self.editor.with_buffer_mut(|buffer| {
-            buffer
-                .cursor_motion(&mut shaping_fonts(), cursor, None, motion)
-                .map(|(next_cursor, _)| next_cursor)
+        let (next_cursor, next_x_opt) = self.editor.with_buffer_mut(|buffer| {
+            buffer.cursor_motion(&mut shaping_fonts(), cursor, cursor_x_opt, motion)
         })?;
+        self.preferred_cursor_x = if is_vertical { next_x_opt } else { None };
         Some(self.cursor_to_text_offset(next_cursor))
     }
 
     fn set_text_and_selection(&mut self, text: &str, selection: TextSelection) {
+        self.preferred_cursor_x = None;
         self.editor.with_buffer_mut(|buffer| {
             let color = color_to_glyphon(self.text_color);
             let alignment = buffer.lines.first().and_then(|line| line.align());
@@ -860,13 +1089,15 @@ impl TextEditState {
             buffer.set_redraw(true);
         });
 
-        let start = self.editor.with_buffer(|buffer| {
-            text_offset_to_cursor_in_buffer(buffer, selection.start.min(text.len()))
-        });
-        let end = self.editor.with_buffer(|buffer| {
-            text_offset_to_cursor_in_buffer(buffer, selection.end.min(text.len()))
-        });
-        let editor_selection = if selection.is_collapsed() {
+        let clamped_start = clamp_to_char_boundary(text, selection.start);
+        let clamped_end = clamp_to_char_boundary(text, selection.end);
+        let start = self
+            .editor
+            .with_buffer(|buffer| text_offset_to_cursor_in_buffer(buffer, clamped_start));
+        let end = self
+            .editor
+            .with_buffer(|buffer| text_offset_to_cursor_in_buffer(buffer, clamped_end));
+        let editor_selection = if clamped_start == clamped_end {
             None
         } else {
             Some(Selection::Normal(start))
@@ -875,6 +1106,7 @@ impl TextEditState {
     }
 
     fn select_all(&mut self) {
+        self.preferred_cursor_x = None;
         let end = editor_content_len(&self.editor);
         let start_cursor = self.text_offset_to_cursor(0);
         let end_cursor = self.text_offset_to_cursor(end);
@@ -986,10 +1218,6 @@ impl TextSelectionState {
 
     fn last_click_position(&self) -> Option<PxPosition> {
         self.last_click_position
-    }
-
-    fn last_click_time(&self) -> Option<Instant> {
-        self.last_click_time
     }
 
     fn update_last_click_position(&mut self, position: PxPosition) {
@@ -1147,11 +1375,12 @@ impl TextImeState {
     fn plan_event(
         &self,
         selection: TextSelection,
-        single_line: bool,
+        submit_on_newline: bool,
         text: &str,
         event: &winit::event::Ime,
     ) -> Option<PlannedImeEvent> {
-        if single_line
+        if submit_on_newline
+            && self.composition.is_none()
             && matches!(
                 event,
                 winit::event::Ime::Commit(text) if matches!(text.as_str(), "\n" | "\r" | "\r\n")
@@ -1196,7 +1425,7 @@ impl TextImeState {
             }
             winit::event::Ime::Action(winit::event::ImeAction::Newline) => self.plan_event(
                 selection,
-                single_line,
+                submit_on_newline,
                 text,
                 &winit::event::Ime::Commit("\n".into()),
             ),
@@ -1555,10 +1784,11 @@ impl TextLayoutState {
         cursor_offset: usize,
         selection: Option<TextSelection>,
         motion: cosmic_text::Motion,
+        preferred_cursor_x: &mut Option<i32>,
     ) -> Option<(TransformedText, usize, usize)> {
         let (mut editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
         let current_offset = editor_cursor_offset(&editor);
-        let next_offset = editor_motion_offset(&mut editor, motion)?;
+        let next_offset = editor_motion_offset(&mut editor, motion, preferred_cursor_x)?;
         Some((transformed_text, current_offset, next_offset))
     }
 
@@ -1587,19 +1817,27 @@ impl TextLayoutState {
         cursor_offset: usize,
         selection: Option<TextSelection>,
         motion: cosmic_text::Motion,
+        preferred_cursor_x: &mut Option<i32>,
     ) -> Option<usize> {
         if let Some(transformed_text) = self.transformed_text() {
             let display_offset = transformed_text.map_from_raw(cursor_offset);
             let next_display_offset = match motion {
                 cosmic_text::Motion::LeftWord => {
+                    *preferred_cursor_x = None;
                     previous_word_boundary(transformed_text.text(), display_offset)
                 }
                 cosmic_text::Motion::RightWord => {
+                    *preferred_cursor_x = None;
                     next_word_boundary(transformed_text.text(), display_offset)
                 }
                 _ => {
-                    let (transformed_text, display_offset, next_display_offset) =
-                        self.display_motion_offsets(cursor_offset, selection, motion)?;
+                    let (transformed_text, display_offset, next_display_offset) = self
+                        .display_motion_offsets(
+                            cursor_offset,
+                            selection,
+                            motion,
+                            preferred_cursor_x,
+                        )?;
                     let moving_forward = next_display_offset > display_offset;
                     return Some(if moving_forward {
                         transformed_text.map_to_raw_forward(next_display_offset)
@@ -1617,7 +1855,7 @@ impl TextLayoutState {
         }
 
         let (transformed_text, _, display_offset) =
-            self.display_motion_offsets(cursor_offset, selection, motion)?;
+            self.display_motion_offsets(cursor_offset, selection, motion, preferred_cursor_x)?;
         Some(transformed_text.map_to_raw(display_offset))
     }
 
@@ -1832,6 +2070,185 @@ impl TextLayoutState {
     }
 }
 
+const MAX_UNDO_ENTRIES: usize = 256;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UndoSnapshot {
+    text: String,
+    selection: TextSelection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditCoalesceKind {
+    Discrete,
+    InsertWord { end_offset: usize },
+    InsertWhitespace { end_offset: usize },
+    DeleteBackward { end_offset: usize },
+    DeleteForward { end_offset: usize },
+}
+
+struct UndoEntry {
+    snapshot: UndoSnapshot,
+    kind: EditCoalesceKind,
+    timestamp: Instant,
+}
+
+#[derive(Default)]
+struct UndoHistory {
+    undo_stack: VecDeque<UndoEntry>,
+    redo_stack: Vec<UndoSnapshot>,
+    pending_ime_base: Option<UndoSnapshot>,
+}
+
+impl UndoHistory {
+    fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty() || self.pending_ime_base.is_some()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_ime_base = None;
+    }
+
+    fn break_coalescing(&mut self) {
+        if let Some(back) = self.undo_stack.back_mut() {
+            back.kind = EditCoalesceKind::Discrete;
+        }
+    }
+
+    fn push_discrete(&mut self, snapshot: UndoSnapshot, timestamp: Instant) {
+        if self
+            .undo_stack
+            .back()
+            .is_some_and(|last| last.snapshot.text == snapshot.text)
+        {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(UndoEntry {
+            snapshot,
+            kind: EditCoalesceKind::Discrete,
+            timestamp,
+        });
+    }
+
+    fn record_edit(&mut self, before: UndoSnapshot, kind: EditCoalesceKind, timestamp: Instant) {
+        self.redo_stack.clear();
+        if let Some(last) = self.undo_stack.back_mut()
+            && timestamp.saturating_duration_since(last.timestamp) <= UNDO_COALESCE_WINDOW
+            && can_coalesce_edit(last.kind, &before.selection, kind)
+        {
+            last.kind = kind;
+            last.timestamp = timestamp;
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(UndoEntry {
+            snapshot: before,
+            kind,
+            timestamp,
+        });
+    }
+
+    fn begin_ime_composition(&mut self, before: UndoSnapshot) {
+        if self.pending_ime_base.is_none() {
+            self.pending_ime_base = Some(before);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn finalize_ime_composition(&mut self, current_text: &str, timestamp: Instant) {
+        if let Some(base) = self.pending_ime_base.take()
+            && base.text != current_text
+        {
+            self.redo_stack.clear();
+            self.push_discrete(base, timestamp);
+        }
+    }
+}
+
+fn can_coalesce_edit(
+    previous: EditCoalesceKind,
+    before_selection: &TextSelection,
+    next: EditCoalesceKind,
+) -> bool {
+    if !before_selection.is_collapsed() {
+        return false;
+    }
+    let cursor = before_selection.end;
+    match (previous, next) {
+        (
+            EditCoalesceKind::InsertWord {
+                end_offset: prev_end,
+            },
+            EditCoalesceKind::InsertWord {
+                end_offset: next_end,
+            },
+        ) => prev_end == cursor && next_end > cursor,
+        (
+            EditCoalesceKind::InsertWhitespace {
+                end_offset: prev_end,
+            },
+            EditCoalesceKind::InsertWhitespace {
+                end_offset: next_end,
+            },
+        ) => prev_end == cursor && next_end > cursor,
+        (
+            EditCoalesceKind::DeleteBackward {
+                end_offset: prev_end,
+            },
+            EditCoalesceKind::DeleteBackward {
+                end_offset: next_end,
+            },
+        ) => prev_end == cursor && next_end <= cursor,
+        (
+            EditCoalesceKind::DeleteForward {
+                end_offset: prev_end,
+            },
+            EditCoalesceKind::DeleteForward {
+                end_offset: next_end,
+            },
+        ) => prev_end == cursor && next_end == cursor,
+        _ => false,
+    }
+}
+
+fn coalesce_kind_for_action(
+    action: glyphon::Action,
+    before_selection: &TextSelection,
+    after_selection: &TextSelection,
+) -> EditCoalesceKind {
+    if !before_selection.is_collapsed() {
+        return EditCoalesceKind::Discrete;
+    }
+    match action {
+        glyphon::Action::Insert(ch) if ch == '\n' || ch == '\r' => EditCoalesceKind::Discrete,
+        glyphon::Action::Insert(ch) if ch.is_whitespace() => EditCoalesceKind::InsertWhitespace {
+            end_offset: after_selection.end,
+        },
+        glyphon::Action::Insert(_) => EditCoalesceKind::InsertWord {
+            end_offset: after_selection.end,
+        },
+        glyphon::Action::Backspace => EditCoalesceKind::DeleteBackward {
+            end_offset: after_selection.end,
+        },
+        glyphon::Action::Delete => EditCoalesceKind::DeleteForward {
+            end_offset: after_selection.end,
+        },
+        _ => EditCoalesceKind::Discrete,
+    }
+}
+
 /// Shared text, selection, cursor, and focus state for an editor.
 pub struct TextEditorController {
     fonts: Option<u64>,
@@ -1842,6 +2259,7 @@ pub struct TextEditorController {
     selection_state: TextSelectionState,
     scroll_controller: TextScrollControllerState,
     ime_state: TextImeState,
+    undo_history: UndoHistory,
     layout_state: TextLayoutState,
     intrinsic_size_cache: Option<(TextLayoutCacheKey, ComputedData)>,
     vertical_scroll_layout: VerticalScrollLayout,
@@ -1927,6 +2345,23 @@ impl TextEditorController {
             ime_rect,
             computed_data,
         );
+    }
+
+    /// Returns the measured selection highlight rectangles in editor-local
+    /// pixel coordinates.
+    pub fn selection_rects(&self) -> &[RectDef] {
+        self.layout_state.selection_rects()
+    }
+
+    /// Returns the measured caret rectangle in editor-local pixel coordinates.
+    pub fn cursor_rect(&self) -> Option<RectDef> {
+        self.layout_state.cursor_rect()
+    }
+
+    /// Returns the active IME anchor rectangle (preferring composition, then
+    /// selection, then caret) in editor-local pixel coordinates.
+    pub fn active_ime_rect(&self) -> Option<RectDef> {
+        self.layout_state.ime_rect()
     }
 
     pub(crate) fn current_selection_rects(&self) -> &[RectDef] {
@@ -2030,7 +2465,7 @@ impl TextEditorController {
             &mut shaping_fonts(),
             glyphon::Metrics::new(size.to_pixels_f32(), line_height_px.to_f32()),
         );
-        buffer.set_wrap(glyphon::Wrap::Glyph);
+        buffer.set_wrap(glyphon::Wrap::WordOrGlyph);
         let scroll_controller = TextScrollControllerState::new(buffer.scroll());
         let editor = glyphon::Editor::new(buffer);
         let text_color = Color::BLACK;
@@ -2051,6 +2486,8 @@ impl TextEditorController {
                     ..Default::default()
                 },
                 single_line: false,
+                max_length: None,
+                preferred_cursor_x: None,
                 pending_preview: None,
             },
             selection_state: TextSelectionState {
@@ -2065,6 +2502,7 @@ impl TextEditorController {
             },
             scroll_controller,
             ime_state: TextImeState { composition: None },
+            undo_history: UndoHistory::default(),
             layout_state: TextLayoutState::new(),
             intrinsic_size_cache: None,
             vertical_scroll_layout: VerticalScrollLayout::default(),
@@ -2268,6 +2706,14 @@ impl TextEditorController {
         self.edit_state.single_line()
     }
 
+    pub(crate) fn max_length(&self) -> Option<usize> {
+        self.edit_state.max_length()
+    }
+
+    pub(crate) fn set_max_length(&mut self, max_length: Option<usize>) {
+        self.edit_state.set_max_length(max_length);
+    }
+
     pub(crate) fn set_single_line(&mut self, single_line: bool) {
         if !self.edit_state.set_single_line(single_line) {
             return;
@@ -2460,10 +2906,6 @@ impl TextEditorController {
         self.selection_state.last_click_position()
     }
 
-    pub(crate) fn last_click_time(&self) -> Option<Instant> {
-        self.selection_state.last_click_time()
-    }
-
     // Updates the last click position (used for drag tracking).
     pub(crate) fn update_last_click_position(&mut self, position: PxPosition) {
         self.selection_state.update_last_click_position(position);
@@ -2514,7 +2956,25 @@ impl TextEditorController {
         self.invalidate_layout_geometry();
     }
 
+    pub(crate) fn hit_offset_at_point(&self, position: PxPosition) -> Option<usize> {
+        if let Some((transformed_text, hit_offset)) = self.layout_state.display_hit_offset(
+            self.cursor_offset(),
+            self.has_selection().then(|| self.selection()),
+            position.x_px().0,
+            position.y_px().0,
+        ) {
+            return Some(transformed_text.map_to_raw(hit_offset));
+        }
+        TextLayoutState::raw_hit_offset(
+            self.edit_state.editor(),
+            position.x_px().0,
+            position.y_px().0,
+        )
+    }
+
     pub(crate) fn apply_pointer_action(&mut self, action: glyphon::Action) {
+        self.undo_history.break_coalescing();
+        self.edit_state.clear_preferred_cursor_x();
         let text = self.text();
         match self.layout_state.pointer_action_outcome(
             self.edit_state.editor(),
@@ -2547,10 +3007,13 @@ impl TextEditorController {
     }
 
     fn motion_target_offset(&mut self, motion: cosmic_text::Motion) -> Option<usize> {
+        let cursor_offset = self.cursor_offset();
+        let selection = self.has_selection().then(|| self.selection());
         if let Some(next_offset) = self.layout_state.transformed_motion_target_offset(
-            self.cursor_offset(),
-            self.has_selection().then(|| self.selection()),
+            cursor_offset,
+            selection,
             motion,
+            self.edit_state.preferred_cursor_x_mut(),
         ) {
             return Some(next_offset);
         }
@@ -2572,6 +3035,7 @@ impl TextEditorController {
     }
 
     fn move_cursor_with_paragraph_motion(&mut self, forward: bool) -> bool {
+        self.edit_state.clear_preferred_cursor_x();
         let next_offset = self.paragraph_motion_offset(forward);
         self.apply_cursor_and_selection_offsets(next_offset, None);
         true
@@ -2586,6 +3050,7 @@ impl TextEditorController {
             return false;
         };
 
+        self.edit_state.clear_preferred_cursor_x();
         self.edit_state
             .set_cursor_and_selection(self.text_offset_to_cursor(target), None);
         self.reset_cursor_blink();
@@ -2608,6 +3073,7 @@ impl TextEditorController {
     }
 
     fn extend_selection_with_paragraph_motion(&mut self, forward: bool) -> bool {
+        self.edit_state.clear_preferred_cursor_x();
         let next_offset = self.paragraph_motion_offset(forward);
         let selection = self.selection_state.extended_selection(
             self.selection(),
@@ -2628,6 +3094,7 @@ impl TextEditorController {
     }
 
     pub(crate) fn extend_selection_to_point(&mut self, position: PxPosition) -> bool {
+        self.edit_state.clear_preferred_cursor_x();
         let selection = self.selection();
         let cursor_offset = self.cursor_offset();
         if let Some((transformed_text, next_offset)) = self.layout_state.display_hit_offset(
@@ -2666,7 +3133,19 @@ impl TextEditorController {
         key_event: tessera_ui::KeyboardEvent,
         key_modifiers: winit::keyboard::ModifiersState,
     ) -> Option<Vec<glyphon::Action>> {
-        let is_ctrl = key_modifiers.control_key() || key_modifiers.super_key();
+        self.map_key_event_to_action_for_platform(
+            key_event,
+            key_modifiers,
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    pub(crate) fn map_key_event_to_action_for_platform(
+        &mut self,
+        key_event: tessera_ui::KeyboardEvent,
+        key_modifiers: winit::keyboard::ModifiersState,
+        is_macos: bool,
+    ) -> Option<Vec<glyphon::Action>> {
         let is_shift = key_modifiers.shift_key();
 
         match key_event.state {
@@ -2676,11 +3155,44 @@ impl TextEditorController {
 
         match key_event.logical_key {
             winit::keyboard::Key::Named(named_key) => {
-                self.handle_named_key(named_key, is_ctrl, is_shift)
+                if is_macos
+                    && key_modifiers.super_key()
+                    && let Some(motion) = match named_key {
+                        NamedKey::ArrowLeft => Some(cosmic_text::Motion::Home),
+                        NamedKey::ArrowRight => Some(cosmic_text::Motion::End),
+                        NamedKey::ArrowUp => Some(cosmic_text::Motion::BufferStart),
+                        NamedKey::ArrowDown => Some(cosmic_text::Motion::BufferEnd),
+                        _ => None,
+                    }
+                {
+                    self.undo_history.break_coalescing();
+                    if is_shift {
+                        self.extend_selection_with_motion(motion);
+                        return None;
+                    }
+                    if self.collapse_selection(matches!(
+                        named_key,
+                        NamedKey::ArrowRight | NamedKey::ArrowDown
+                    )) && matches!(named_key, NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                    {
+                        self.move_cursor_with_motion(motion);
+                        return None;
+                    }
+                    if self.move_cursor_with_motion(motion) {
+                        return None;
+                    }
+                    return Some(vec![glyphon::Action::Motion(motion)]);
+                }
+                let is_word_or_doc_mod = if is_macos {
+                    key_modifiers.alt_key() || key_modifiers.control_key()
+                } else {
+                    key_modifiers.control_key() || key_modifiers.super_key()
+                };
+                self.handle_named_key(named_key, is_word_or_doc_mod, is_shift)
             }
 
             winit::keyboard::Key::Character(s) => {
-                if is_ctrl {
+                if key_modifiers.control_key() || key_modifiers.super_key() {
                     return None;
                 }
                 Some(s.chars().map(glyphon::Action::Insert).collect::<Vec<_>>())
@@ -2695,12 +3207,31 @@ impl TextEditorController {
         is_ctrl: bool,
         is_shift: bool,
     ) -> Option<Vec<glyphon::Action>> {
+        if matches!(
+            named_key,
+            NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown
+                | NamedKey::PageUp
+                | NamedKey::PageDown
+                | NamedKey::Home
+                | NamedKey::End
+        ) {
+            self.undo_history.break_coalescing();
+        }
         match named_key {
             NamedKey::Backspace => Some(vec![glyphon::Action::Backspace]),
             NamedKey::Delete => Some(vec![glyphon::Action::Delete]),
             NamedKey::Enter => Some(vec![glyphon::Action::Enter]),
             NamedKey::Escape => Some(vec![glyphon::Action::Escape]),
-            NamedKey::Tab => Some(vec![glyphon::Action::Insert('\t')]),
+            NamedKey::Tab => {
+                if is_shift {
+                    None
+                } else {
+                    Some(vec![glyphon::Action::Insert('\t')])
+                }
+            }
             NamedKey::ArrowLeft => {
                 let motion = if is_ctrl {
                     cosmic_text::Motion::LeftWord
@@ -2752,6 +3283,7 @@ impl TextEditorController {
                 // if we are on the first line, we move the cursor to the
                 // beginning of the line
                 if self.edit_state.cursor_line() == 0 {
+                    self.edit_state.clear_preferred_cursor_x();
                     self.edit_state
                         .set_cursor_and_selection(self.edit_state.first_line_start_cursor(), None);
                     self.reset_cursor_blink();
@@ -2787,6 +3319,7 @@ impl TextEditorController {
                 // if we are on the last line, we move the cursor to the end of
                 // the line
                 if self.edit_state.cursor_line() >= last_line_index {
+                    self.edit_state.clear_preferred_cursor_x();
                     self.edit_state
                         .set_cursor_and_selection(self.edit_state.last_line_end_cursor(), None);
                     self.reset_cursor_blink();
@@ -2858,8 +3391,12 @@ impl TextEditorController {
     ///
     /// - `text` - The new text content to set in the editor.
     pub fn set_text(&mut self, text: &str) {
-        let cursor = self.cursor_offset();
+        let changed = self.text() != text;
+        let cursor = clamp_to_char_boundary(text, self.cursor_offset());
         self.set_text_and_selection(text, TextSelection::collapsed(cursor));
+        if changed {
+            self.undo_history.clear();
+        }
     }
 
     /// Returns the current text content.
@@ -2867,9 +3404,63 @@ impl TextEditorController {
         self.edit_state.text()
     }
 
+    /// Returns the current cursor position as a UTF-8 byte offset into
+    /// [`Self::text`].
+    pub fn cursor_offset(&self) -> usize {
+        self.edit_state.cursor_offset()
+    }
+
+    /// Moves the collapsed caret to a UTF-8 byte offset in [`Self::text`],
+    /// clamping to the nearest character boundary.
+    pub fn set_cursor_offset(&mut self, offset: usize) {
+        let text = self.text();
+        let clamped = clamp_to_char_boundary(&text, offset);
+        self.undo_history.break_coalescing();
+        self.apply_cursor_and_selection_offsets(clamped, None);
+    }
+
     /// Returns the current selection as UTF-8 byte offsets into [`Self::text`].
     pub fn selection_range(&self) -> Range<usize> {
         self.selection().ordered_range()
+    }
+
+    /// Sets the active selection range in UTF-8 byte offsets into [`Self::text`],
+    /// clamping endpoints to character boundaries.
+    pub fn set_selection_range(&mut self, range: Range<usize>) {
+        let text = self.text();
+        let start = clamp_to_char_boundary(&text, range.start);
+        let end = clamp_to_char_boundary(&text, range.end);
+        self.undo_history.break_coalescing();
+        let selection = (start != end).then_some(TextSelection { start, end });
+        self.apply_cursor_and_selection_offsets(end, selection);
+    }
+
+    /// Replaces the UTF-8 byte `range` with `replacement` and places the caret
+    /// after the inserted text. The caller owns change notification.
+    pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) {
+        let current = self.text();
+        let before_selection = self.selection();
+        let start = clamp_to_char_boundary(&current, range.start);
+        let end = clamp_to_char_boundary(&current, range.end.max(start));
+        let mut next =
+            String::with_capacity(current.len().saturating_sub(end - start) + replacement.len());
+        next.push_str(&current[..start]);
+        next.push_str(replacement);
+        next.push_str(&current[end..]);
+        let cursor = start + replacement.len();
+        if next != current {
+            self.undo_history
+                .finalize_ime_composition(&current, Instant::now());
+            self.undo_history.record_edit(
+                UndoSnapshot {
+                    text: current,
+                    selection: before_selection,
+                },
+                EditCoalesceKind::Discrete,
+                Instant::now(),
+            );
+        }
+        self.set_text_and_selection(&next, TextSelection::collapsed(cursor));
     }
 
     /// Returns whether the editor currently owns keyboard focus.
@@ -2881,28 +3472,41 @@ impl TextEditorController {
     /// the inserted text. The caller owns change notification and validation.
     pub fn insert_text(&mut self, text: &str) {
         let range = self.selection().ordered_range();
-        let current = self.text();
-        let start = clamp_to_char_boundary(&current, range.start);
-        let end = clamp_to_char_boundary(&current, range.end.max(start));
-        let mut next = String::with_capacity(current.len() + text.len());
-        next.push_str(&current[..start]);
-        next.push_str(text);
-        next.push_str(&current[end..]);
-        let cursor = start + text.len();
-        self.set_text_and_selection(&next, TextSelection::collapsed(cursor));
+        self.replace_range(range, text);
     }
 
     /// Appends `text` to the end of the current content and places the cursor
     /// after the appended text. The caller owns change notification.
     pub fn append_text(&mut self, text: &str) {
-        let mut next = self.text();
-        next.push_str(text);
-        let cursor = next.len();
-        self.set_text_and_selection(&next, TextSelection::collapsed(cursor));
+        let end = self.text().len();
+        self.replace_range(end..end, text);
     }
 
-    pub(crate) fn cursor_offset(&self) -> usize {
-        self.edit_state.cursor_offset()
+    /// Returns whether an edit can be undone.
+    pub fn can_undo(&self) -> bool {
+        self.undo_history.can_undo()
+    }
+
+    /// Returns whether an undone edit can be redone.
+    pub fn can_redo(&self) -> bool {
+        self.undo_history.can_redo()
+    }
+
+    /// Clears all recorded undo and redo history.
+    pub fn clear_history(&mut self) {
+        self.undo_history.clear();
+    }
+
+    /// Reverts the most recent edit transaction. Returns `true` when content
+    /// changed.
+    pub fn undo(&mut self) -> bool {
+        self.undo_with_pipeline(CallbackWith::identity(), None)
+    }
+
+    /// Reapplies the most recently undone edit transaction. Returns `true` when
+    /// content changed.
+    pub fn redo(&mut self) -> bool {
+        self.redo_with_pipeline(CallbackWith::identity(), None)
     }
 
     pub(crate) fn selection(&self) -> TextSelection {
@@ -2919,6 +3523,9 @@ impl TextEditorController {
     }
 
     pub(crate) fn clear_composition(&mut self) {
+        let current = self.text();
+        self.undo_history
+            .finalize_ime_composition(&current, Instant::now());
         if self.ime_state.clear() {
             self.invalidate_layout_geometry();
         }
@@ -2926,11 +3533,11 @@ impl TextEditorController {
 
     pub(crate) fn plan_ime_event(
         &self,
-        single_line: bool,
+        submit_on_newline: bool,
         event: &winit::event::Ime,
     ) -> Option<PlannedImeEvent> {
         self.ime_state
-            .plan_event(self.selection(), single_line, &self.text(), event)
+            .plan_event(self.selection(), submit_on_newline, &self.text(), event)
     }
 
     pub(crate) fn commit_ime_edit(&mut self, plan: &PlannedImeEdit, result: &ImeEditResult) {
@@ -2957,10 +3564,76 @@ impl TextEditorController {
     }
 
     pub(crate) fn select_all(&mut self) {
+        self.undo_history.break_coalescing();
         self.edit_state.select_all();
         self.reset_cursor_blink();
         self.ensure_cursor_visible();
         self.invalidate_layout_geometry();
+    }
+
+    pub(crate) fn undo_with_pipeline(
+        &mut self,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> bool {
+        let current_text = self.text();
+        let current_selection = self.selection();
+        self.clear_composition();
+        let Some(entry) = self.undo_history.undo_stack.pop_back() else {
+            return false;
+        };
+        self.undo_history.redo_stack.push(UndoSnapshot {
+            text: current_text,
+            selection: current_selection,
+        });
+        self.apply_history_snapshot(entry.snapshot, on_change, input_transform);
+        true
+    }
+
+    pub(crate) fn redo_with_pipeline(
+        &mut self,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> bool {
+        let current_text = self.text();
+        let current_selection = self.selection();
+        self.clear_composition();
+        let Some(target) = self.undo_history.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_history.push_discrete(
+            UndoSnapshot {
+                text: current_text,
+                selection: current_selection,
+            },
+            Instant::now(),
+        );
+        self.apply_history_snapshot(target, on_change, input_transform);
+        true
+    }
+
+    fn apply_history_snapshot(
+        &mut self,
+        target: UndoSnapshot,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) {
+        let transformed = if let Some(transform) = input_transform.as_ref() {
+            transform.call(target.text.clone())
+        } else {
+            target.text.clone()
+        };
+        let transformed_selection = rebase_selection(&target.text, &transformed, target.selection);
+        let accepted = on_change.call(transformed.clone());
+        let (final_text, final_selection) = if accepted != transformed {
+            (
+                accepted.clone(),
+                rebase_selection(&transformed, &accepted, transformed_selection),
+            )
+        } else {
+            (transformed, transformed_selection)
+        };
+        self.set_text_and_selection(&final_text, final_selection);
     }
 
     pub(crate) fn apply_action_with_pipeline(
@@ -2969,10 +3642,37 @@ impl TextEditorController {
         on_change: CallbackWith<String, String>,
         input_transform: Option<CallbackWith<String, String>>,
     ) {
+        if let Some(max_chars) = self.edit_state.max_length()
+            && matches!(action, glyphon::Action::Insert(_) | glyphon::Action::Enter)
+        {
+            let current = self.text();
+            let selected = self.selection().ordered_range();
+            let unselected_chars = current
+                .chars()
+                .count()
+                .saturating_sub(current[selected].chars().count());
+            if unselected_chars >= max_chars {
+                return;
+            }
+        }
+        let before_text = self.text();
+        let before_selection = self.selection();
         let can_apply_directly = input_transform.is_none() && on_change == CallbackWith::identity();
         if can_apply_directly {
             self.clear_composition();
             self.edit_state.apply_action(action);
+            let after_text = self.text();
+            if after_text != before_text {
+                let kind = coalesce_kind_for_action(action, &before_selection, &self.selection());
+                self.undo_history.record_edit(
+                    UndoSnapshot {
+                        text: before_text,
+                        selection: before_selection,
+                    },
+                    kind,
+                    Instant::now(),
+                );
+            }
             self.reset_cursor_blink();
             self.ensure_cursor_visible();
             self.invalidate_text_layout();
@@ -3010,8 +3710,54 @@ impl TextEditorController {
             self.ensure_cursor_visible();
             self.invalidate_text_layout();
         } else {
-            self.set_text_and_selection(&final_content, final_selection);
+            self.set_text_and_selection(&final_content, final_selection.clone());
         }
+        if final_content != before_text {
+            let kind = coalesce_kind_for_action(action, &before_selection, &final_selection);
+            self.undo_history.record_edit(
+                UndoSnapshot {
+                    text: before_text,
+                    selection: before_selection,
+                },
+                kind,
+                Instant::now(),
+            );
+        }
+    }
+
+    pub(crate) fn apply_ime_edit_with_pipeline(
+        &mut self,
+        plan: &PlannedImeEdit,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> ImeEditResult {
+        let before = UndoSnapshot {
+            text: self.text(),
+            selection: self.selection(),
+        };
+        if plan.composition_range.is_some() {
+            self.undo_history.begin_ime_composition(before.clone());
+        }
+        let result = self.replace_text_range_with_pipeline_inner(
+            plan.replacement_range.clone(),
+            &plan.replacement_text,
+            plan.selection.clone(),
+            on_change,
+            input_transform,
+            false,
+        );
+        self.commit_ime_edit(plan, &result);
+        if self.ime_state.composition.is_none() {
+            if self.undo_history.pending_ime_base.is_some() {
+                let after = self.text();
+                self.undo_history
+                    .finalize_ime_composition(&after, Instant::now());
+            } else if self.text() != before.text {
+                self.undo_history
+                    .record_edit(before, EditCoalesceKind::Discrete, Instant::now());
+            }
+        }
+        result
     }
 
     pub(crate) fn replace_text_range_with_pipeline(
@@ -3022,11 +3768,34 @@ impl TextEditorController {
         on_change: CallbackWith<String, String>,
         input_transform: Option<CallbackWith<String, String>>,
     ) -> ImeEditResult {
+        self.replace_text_range_with_pipeline_inner(
+            range,
+            replacement,
+            selection,
+            on_change,
+            input_transform,
+            true,
+        )
+    }
+
+    fn replace_text_range_with_pipeline_inner(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        selection: TextSelection,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+        record_undo: bool,
+    ) -> ImeEditResult {
+        let before = UndoSnapshot {
+            text: self.text(),
+            selection: self.selection(),
+        };
         let preview = self.edit_state.preview_replace_result(range, replacement);
         let raw_content_after_replace = preview.text;
         let raw_replaced_range = preview.replaced_range;
 
-        if raw_content_after_replace == self.text() {
+        if raw_content_after_replace == before.text {
             self.set_text_and_selection(&raw_content_after_replace, selection);
             return ImeEditResult {
                 selection: self.selection(),
@@ -3066,6 +3835,12 @@ impl TextEditorController {
                 )
             };
 
+        if record_undo && final_content != before.text {
+            self.undo_history
+                .finalize_ime_composition(&before.text, Instant::now());
+            self.undo_history
+                .record_edit(before, EditCoalesceKind::Discrete, Instant::now());
+        }
         self.set_text_and_selection(&final_content, final_selection.clone());
         ImeEditResult {
             selection: final_selection,
@@ -3123,6 +3898,69 @@ impl TextEditorController {
         true
     }
 
+    pub(crate) fn unindent_lines_with_pipeline(
+        &mut self,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> bool {
+        let text = self.text();
+        if text.is_empty() {
+            return false;
+        }
+        let selection = self.selection();
+        let ordered = selection.ordered_range();
+        let block_start = text[..ordered.start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let block_end = text[ordered.end..]
+            .find('\n')
+            .map_or(text.len(), |index| ordered.end + index);
+
+        let mut replacement = String::with_capacity(block_end - block_start);
+        let mut removed_before_start = 0usize;
+        let mut removed_before_end = 0usize;
+        let mut total_removed = 0usize;
+        let mut line_offset = block_start;
+
+        for segment in text[block_start..block_end].split_inclusive('\n') {
+            let removed = if segment.starts_with('\t') {
+                1
+            } else {
+                segment
+                    .bytes()
+                    .take(4)
+                    .take_while(|&byte| byte == b' ')
+                    .count()
+            };
+            total_removed += removed;
+            if line_offset < selection.start {
+                removed_before_start += removed.min(selection.start - line_offset);
+            }
+            if line_offset < selection.end {
+                removed_before_end += removed.min(selection.end - line_offset);
+            }
+            replacement.push_str(&segment[removed..]);
+            line_offset += segment.len();
+        }
+
+        if total_removed == 0 {
+            return false;
+        }
+
+        let next_selection = TextSelection {
+            start: selection.start.saturating_sub(removed_before_start),
+            end: selection.end.saturating_sub(removed_before_end),
+        };
+        self.replace_text_range_with_pipeline(
+            block_start..block_end,
+            &replacement,
+            next_selection,
+            on_change,
+            input_transform,
+        );
+        true
+    }
+
     pub(crate) fn delete_motion_with_pipeline(
         &mut self,
         motion: cosmic_text::Motion,
@@ -3158,7 +3996,7 @@ impl TextEditorController {
         if self.edit_state.single_line() {
             glyphon::Wrap::None
         } else {
-            glyphon::Wrap::Glyph
+            glyphon::Wrap::WordOrGlyph
         }
     }
 
@@ -3196,7 +4034,7 @@ fn compute_selection_rects_for_range(
     let Some((selection_start, selection_end)) = selection else {
         return Vec::new();
     };
-    compute_range_rects(buffer, selection_start, selection_end)
+    compute_range_rects(buffer, selection_start, selection_end, true)
 }
 
 fn compute_selection_rects(editor: &glyphon::Editor) -> Vec<RectDef> {
@@ -3250,16 +4088,33 @@ fn editor_hit_offset(editor: &glyphon::Editor<'_>, x: i32, y: i32) -> Option<usi
     Some(editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, cursor)))
 }
 
+fn is_vertical_motion(motion: cosmic_text::Motion) -> bool {
+    matches!(
+        motion,
+        cosmic_text::Motion::Up
+            | cosmic_text::Motion::Down
+            | cosmic_text::Motion::PageUp
+            | cosmic_text::Motion::PageDown
+            | cosmic_text::Motion::Vertical(_)
+    )
+}
+
 fn editor_motion_offset(
     editor: &mut glyphon::Editor<'_>,
     motion: cosmic_text::Motion,
+    preferred_cursor_x: &mut Option<i32>,
 ) -> Option<usize> {
+    let is_vertical = is_vertical_motion(motion);
+    let cursor_x_opt = if is_vertical {
+        *preferred_cursor_x
+    } else {
+        None
+    };
     let cursor = editor.cursor();
-    let next_cursor = editor.with_buffer_mut(|buffer| {
-        buffer
-            .cursor_motion(&mut shaping_fonts(), cursor, None, motion)
-            .map(|(next_cursor, _)| next_cursor)
+    let (next_cursor, next_x_opt) = editor.with_buffer_mut(|buffer| {
+        buffer.cursor_motion(&mut shaping_fonts(), cursor, cursor_x_opt, motion)
     })?;
+    *preferred_cursor_x = if is_vertical { next_x_opt } else { None };
     Some(editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, next_cursor)))
 }
 
@@ -3284,7 +4139,7 @@ fn text_offset_to_cursor_in_buffer(buffer: &glyphon::Buffer, offset: usize) -> C
     for (line_index, line) in buffer.lines.iter().enumerate() {
         let line_len = line.text().len();
         if remaining <= line_len {
-            return Cursor::new(line_index, remaining);
+            return Cursor::new(line_index, clamp_to_char_boundary(line.text(), remaining));
         }
 
         let line_total_len = line_len + line.ending().as_str().len();
@@ -3303,6 +4158,7 @@ fn compute_range_rects(
     buffer: &glyphon::Buffer,
     range_start: Cursor,
     range_end: Cursor,
+    include_newline_indicator: bool,
 ) -> Vec<RectDef> {
     let mut rects = Vec::new();
     let (range_start, range_end) = if cursor_to_text_offset_in_buffer(buffer, range_start)
@@ -3313,22 +4169,43 @@ fn compute_range_rects(
         (range_end, range_start)
     };
 
-    for run in buffer.layout_runs() {
+    let mut runs = buffer.layout_runs().peekable();
+    while let Some(run) = runs.next() {
         // LayoutRun::highlight clips byte offsets within endpoint paragraphs,
         // but assumes the caller excludes paragraphs outside the range.
         if run.line_i < range_start.line || run.line_i > range_end.line {
             continue;
         }
+        let is_last_run_of_paragraph = runs.peek().is_none_or(|next| next.line_i != run.line_i);
+        let includes_trailing_newline =
+            include_newline_indicator && is_last_run_of_paragraph && run.line_i < range_end.line;
+        let newline_width = Px(((run.line_height * 0.35).round() as i32).max(4));
         let line_top = Px(run.line_top as i32);
         let line_height = Px(run.line_height as i32);
 
+        let mut run_start_index = None;
         for (x, w) in run.highlight(range_start, range_end) {
+            run_start_index.get_or_insert(rects.len());
             rects.push(RectDef {
                 x: Px(x as i32),
                 y: line_top,
                 width: Px(w as i32),
                 height: line_height,
             });
+        }
+        if includes_trailing_newline {
+            if run_start_index.is_some()
+                && let Some(last) = rects.last_mut()
+            {
+                last.width += newline_width;
+            } else {
+                rects.push(RectDef {
+                    x: Px::ZERO,
+                    y: line_top,
+                    width: newline_width,
+                    height: line_height,
+                });
+            }
         }
     }
 
@@ -3357,7 +4234,7 @@ fn compute_transformed_composition_rects(
     let start =
         text_offset_to_cursor_in_buffer(buffer, transformed_text.map_from_raw(raw_range.start));
     let end = text_offset_to_cursor_in_buffer(buffer, transformed_text.map_from_raw(raw_range.end));
-    composition_underline_rects(compute_range_rects(buffer, start, end))
+    composition_underline_rects(compute_range_rects(buffer, start, end, false))
 }
 
 fn compute_composition_rects_for_range(
@@ -3367,7 +4244,7 @@ fn compute_composition_rects_for_range(
     let Some((start, end)) = composition else {
         return Vec::new();
     };
-    composition_underline_rects(compute_range_rects(buffer, start, end))
+    composition_underline_rects(compute_range_rects(buffer, start, end, false))
 }
 
 fn rect_union(rects: &[RectDef]) -> Option<RectDef> {
@@ -3736,7 +4613,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
         push_highlight_rects(fragment, &selection_rects, selection_color);
         push_highlight_rects(fragment, &composition_rects, composition_color);
         if cursor_visible && let Some(cursor_rect) = cursor_rect {
-            push_rect(fragment, &cursor_rect, cursor_color);
+            push_cursor_rect(fragment, &cursor_rect, cursor_color);
         }
         if let Some(text_data) = text_data {
             fragment.push_draw_command(TextCommand {
@@ -5578,5 +6455,247 @@ mod tests {
         let buffer = controller.editor().with_buffer(Clone::clone);
         let glyph = &buffer.layout_runs().next().unwrap().glyphs[0];
         assert_eq!(glyph.font_weight, glyphon::Weight::BOLD);
+    }
+
+    #[test]
+    fn vertical_motion_preserves_preferred_column_across_empty_line_until_horizontal_move() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let text = "iiiiii\n\niiiiiim";
+        let mut controller = controller_with_text(text);
+        let constraint = TextConstraint {
+            max_width: Some(240.0),
+            max_height: Some(120.0),
+            ..Default::default()
+        };
+        controller.text_data(constraint, controller.prepare_display());
+        controller.set_text_and_selection(text, TextSelection::collapsed(5));
+
+        assert_eq!(
+            controller.handle_named_key(NamedKey::ArrowDown, false, false),
+            None
+        );
+        assert_eq!(controller.cursor_offset(), 7);
+
+        assert_eq!(
+            controller.handle_named_key(NamedKey::ArrowDown, false, false),
+            None
+        );
+        assert_eq!(controller.cursor_offset(), 13);
+
+        assert_eq!(
+            controller.handle_named_key(NamedKey::ArrowLeft, false, false),
+            None
+        );
+        assert_eq!(controller.cursor_offset(), 12);
+
+        assert_eq!(
+            controller.handle_named_key(NamedKey::ArrowUp, false, false),
+            None
+        );
+        assert_eq!(controller.cursor_offset(), 7);
+        assert_eq!(
+            controller.handle_named_key(NamedKey::ArrowUp, false, false),
+            None
+        );
+        assert_eq!(controller.cursor_offset(), 4);
+    }
+
+    #[test]
+    fn multiline_wrapping_keeps_words_intact_when_word_fits_line_width() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let mut probe_word = controller_with_text("alpha ");
+        let alpha_width = probe_word
+            .text_data(
+                TextConstraint {
+                    max_width: None,
+                    max_height: None,
+                    ..Default::default()
+                },
+                probe_word.prepare_display(),
+            )
+            .measure_info()
+            .size[0] as f32;
+
+        let mut controller = controller_with_text("alpha beta");
+        controller.text_data(
+            TextConstraint {
+                max_width: Some(alpha_width + 12.0),
+                max_height: Some(120.0),
+                ..Default::default()
+            },
+            controller.prepare_display(),
+        );
+        let line_texts: Vec<String> = controller.editor().with_buffer(|buffer| {
+            buffer
+                .layout_runs()
+                .map(|run| {
+                    let start = run.glyphs.first().map_or(0, |glyph| glyph.start);
+                    let end = run.glyphs.last().map_or(0, |glyph| glyph.end);
+                    run.text[start..end].trim_end().to_string()
+                })
+                .collect()
+        });
+        assert_eq!(line_texts, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn undo_and_redo_coalesce_character_typing_and_group_ime_preedit_into_one_transaction() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let mut controller = TextEditorController::new(Dp(16.0), Some(Dp(24.0)));
+        assert!(!controller.can_undo());
+        assert!(!controller.can_redo());
+
+        for ch in ['h', 'i'] {
+            controller.apply_action_with_pipeline(
+                GlyphonAction::Insert(ch),
+                CallbackWith::identity(),
+                None,
+            );
+        }
+        controller.apply_action_with_pipeline(
+            GlyphonAction::Insert(' '),
+            CallbackWith::identity(),
+            None,
+        );
+        for preedit in ["n", "ni"] {
+            let Some(super::PlannedImeEvent::Edit(plan)) = controller.plan_ime_event(
+                false,
+                &winit::event::Ime::Preedit(
+                    preedit.to_string(),
+                    Some((preedit.len(), preedit.len())),
+                ),
+            ) else {
+                panic!("preedit plan expected");
+            };
+            controller.apply_ime_edit_with_pipeline(&plan, CallbackWith::identity(), None);
+        }
+        let Some(super::PlannedImeEvent::Edit(commit_plan)) =
+            controller.plan_ime_event(false, &winit::event::Ime::Commit("你".to_string()))
+        else {
+            panic!("commit plan expected");
+        };
+        controller.apply_ime_edit_with_pipeline(&commit_plan, CallbackWith::identity(), None);
+        assert_eq!(controller.text(), "hi 你");
+
+        assert!(controller.undo());
+        assert_eq!(controller.text(), "hi ");
+        assert!(controller.undo());
+        assert_eq!(controller.text(), "hi");
+        assert!(controller.undo());
+        assert_eq!(controller.text(), "");
+        assert!(!controller.can_undo());
+
+        assert!(controller.redo());
+        assert_eq!(controller.text(), "hi");
+        assert!(controller.redo());
+        assert_eq!(controller.text(), "hi ");
+        assert!(controller.redo());
+        assert_eq!(controller.text(), "hi 你");
+        assert!(!controller.can_redo());
+
+        controller.set_text("reset");
+        assert!(!controller.can_undo());
+        assert!(!controller.can_redo());
+    }
+
+    #[test]
+    fn word_boundaries_separate_cjk_scripts_punctuation_and_preserve_contractions() {
+        let mixed = "使用Tessera开发UI";
+        let mut forward = Vec::new();
+        let mut offset = 0;
+        while offset < mixed.len() {
+            let next = super::next_word_boundary(mixed, offset);
+            forward.push(&mixed[offset..next]);
+            offset = next;
+        }
+        assert_eq!(forward, vec!["使用", "Tessera", "开发", "UI"]);
+        assert_eq!(
+            super::word_range_at_offset(mixed, "使用Te".len()).map(|range| &mixed[range]),
+            Some("Tessera")
+        );
+
+        let sentence = "整理今天的进展。下一步";
+        let after_period = super::previous_word_boundary(sentence, sentence.len());
+        assert_eq!(&sentence[after_period..], "下一步");
+        let before_period = super::previous_word_boundary(sentence, after_period);
+        assert_eq!(&sentence[before_period..after_period], "。");
+        let clause_start = super::previous_word_boundary(sentence, before_period);
+        assert_eq!(&sentence[clause_start..before_period], "整理今天的进展");
+
+        let contraction = "don't stop";
+        let first_end = super::next_word_boundary(contraction, 0);
+        assert_eq!(&contraction[..first_end], "don't");
+    }
+
+    #[test]
+    fn multibyte_char_boundaries_clamp_safely_across_public_selection_and_replace_apis() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let mut controller = controller_with_text("abcd");
+        controller.set_cursor_offset(3);
+        controller.set_text("a😃中z");
+        assert!(
+            controller
+                .text()
+                .is_char_boundary(controller.cursor_offset())
+        );
+
+        controller.set_selection_range(2..7);
+        let range = controller.selection_range();
+        assert_eq!(range, 1..5);
+
+        controller.replace_range(3..7, "!");
+        assert_eq!(controller.text(), "a!中z");
+        assert_eq!(controller.cursor_offset(), 2);
+        assert!(controller.undo());
+        assert_eq!(controller.text(), "a😃中z");
+    }
+
+    #[test]
+    fn multiline_selection_highlights_empty_intermediate_lines_and_exposes_cursor_rect() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        let text = "first\n\nthird";
+        let mut controller = controller_with_text(text);
+        let constraint = TextConstraint {
+            max_width: Some(200.0),
+            max_height: Some(120.0),
+            ..Default::default()
+        };
+        controller.text_data(constraint.clone(), controller.prepare_display());
+        controller.select_all();
+        let geometry = controller
+            .current_layout_geometry()
+            .expect("layout geometry");
+        assert_eq!(geometry.selection_rects.len(), 3);
+        assert!(
+            geometry
+                .selection_rects
+                .iter()
+                .all(|rect| rect.width > Px::ZERO)
+        );
+        let cursor_pos = geometry.cursor_position.expect("cursor position");
+        let cursor_rect = RectDef {
+            x: Px(cursor_pos.0),
+            y: Px(cursor_pos.1),
+            width: super::CURSOR_WIDTH.to_px(),
+            height: controller.line_height(),
+        };
+        controller.update_layout_geometry(
+            &constraint,
+            geometry.selection_rects,
+            geometry.composition_rects,
+            Some(cursor_rect.clone()),
+            None,
+            ComputedData {
+                width: Px(200),
+                height: Px(72),
+            },
+        );
+        assert_eq!(controller.cursor_rect(), Some(cursor_rect));
+        assert_eq!(controller.selection_rects().len(), 3);
     }
 }

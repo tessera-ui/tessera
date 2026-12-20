@@ -16,16 +16,16 @@ use tessera_ui::{
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context, winit,
+    remember,
+    scroll::normalize_platform_scroll_delta,
+    tessera, use_context, winit,
 };
 
 use crate::{
     md3::{
         scrollable::scrollbar::{ScrollbarDefaults, editor_scrollbar},
         surface::{SurfaceStyle, surface},
-        text_edit_core::{
-            ClickType, ImeEditResult, PlannedImeEvent, RectDef, TextSelection, text_edit_core,
-        },
+        text_edit_core::{ClickType, PlannedImeEvent, text_edit_core},
         theme::{
             MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors, TextStyle,
         },
@@ -35,9 +35,51 @@ use crate::{
 };
 
 pub use crate::md3::text_edit_core::{
-    DisplayTransform, TextEditorController as TextInputController,
+    DisplayTransform, RectDef, TextEditorController as TextInputController,
     TransformedText as DisplayTransformText,
 };
+
+/// Keyboard trigger policy for invoking a text input's submit callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SubmitTrigger {
+    /// Submits on `Enter` in single-line inputs; inserts a newline in multiline
+    /// inputs.
+    #[default]
+    SingleLineEnter,
+    /// Submits on `Enter` without `Shift`; `Shift+Enter` inserts a newline in
+    /// multiline inputs.
+    Enter,
+    /// Submits on `Ctrl+Enter` (`Cmd+Enter` on macOS); plain `Enter` inserts a
+    /// newline in multiline inputs.
+    ActionEnter,
+    /// Disables keyboard submission.
+    None,
+}
+
+/// Keyboard event passed to [`text_input`]'s `on_key_event` callback before
+/// built-in editing behavior runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextInputKeyEvent {
+    /// Raw keyboard event.
+    pub event: tessera_ui::KeyboardEvent,
+    /// Active keyboard modifiers when the event arrived.
+    pub modifiers: winit::keyboard::ModifiersState,
+    /// Whether an IME composition is currently active.
+    pub has_composition: bool,
+}
+
+pub(crate) fn resolve_multiline_line_bounds(
+    single_line: bool,
+    min_lines: Option<usize>,
+    max_lines: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    if single_line {
+        return (None, None);
+    }
+    let min = min_lines.map(|count| count.max(1));
+    let max = max_lines.map(|count| count.max(min.unwrap_or(1)).max(1));
+    (min, max)
+}
 
 pub(crate) const DISABLED_CONTENT_ALPHA: f32 = 0.38;
 
@@ -222,6 +264,20 @@ pub(crate) struct TextInputProps {
     ///
     /// Text does not wrap and scrolls horizontally.
     pub single_line: bool,
+    /// Optional minimum visible line count in multiline mode.
+    pub min_lines: Option<usize>,
+    /// Optional maximum visible line count before scrolling in multiline mode.
+    pub max_lines: Option<usize>,
+    /// Optional maximum character count enforced on edits.
+    pub max_length: Option<usize>,
+    /// Whether `Tab` and `Shift+Tab` indent or unindent multiline text instead
+    /// of traversing focus.
+    pub accepts_tab: bool,
+    /// Keyboard policy for invoking `on_submit`.
+    pub submit_trigger: SubmitTrigger,
+    /// Optional key interceptor invoked before built-in key handling; returning
+    /// `true` consumes the key event.
+    pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     pub show_scrollbar: bool,
     /// Optional transform applied to text changes before on_change.
     pub input_transform: Option<CallbackWith<String, String>>,
@@ -265,6 +321,12 @@ impl Default for TextInputProps {
             line_height: Some(Dp(24.0)),
             style: None,
             single_line: false,
+            min_lines: None,
+            max_lines: None,
+            max_length: None,
+            accepts_tab: false,
+            submit_trigger: SubmitTrigger::SingleLineEnter,
+            on_key_event: None,
             show_scrollbar: false,
             input_transform: None,
             display_transform: None,
@@ -339,6 +401,15 @@ impl TextInputBuilder {
 /// - `style` — typography override, including weight and letter spacing.
 /// - `line_height` — optional line height in Dp.
 /// - `single_line` — whether the editor behaves as a single-line field.
+/// - `min_lines` — optional minimum visible line count for multiline editors.
+/// - `max_lines` — optional maximum visible line count before scrolling for
+///   multiline editors.
+/// - `max_length` — optional maximum character count enforced on user edits.
+/// - `accepts_tab` — whether `Tab` and `Shift+Tab` edit indentation in
+///   multiline mode instead of moving keyboard focus.
+/// - `submit_trigger` — keyboard policy for calling `on_submit`.
+/// - `on_key_event` — optional callback invoked before built-in key handling;
+///   return `true` to consume the event.
 /// - `input_transform` — optional transform applied to text changes before
 ///   `on_change`.
 /// - `display_transform` — optional display-only transform.
@@ -388,6 +459,12 @@ pub fn text_input(
     line_height: Option<Dp>,
     style: Option<TextStyle>,
     single_line: Option<bool>,
+    min_lines: Option<usize>,
+    max_lines: Option<usize>,
+    max_length: Option<usize>,
+    accepts_tab: Option<bool>,
+    submit_trigger: Option<SubmitTrigger>,
+    on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     show_scrollbar: Option<bool>,
     input_transform: Option<CallbackWith<String, String>>,
     #[prop(skip_setter)] display_transform: Option<DisplayTransform>,
@@ -461,6 +538,12 @@ pub fn text_input(
             ..style
         }),
         single_line,
+        min_lines,
+        max_lines,
+        max_length,
+        accepts_tab: accepts_tab.unwrap_or(false),
+        submit_trigger: submit_trigger.unwrap_or_default(),
+        on_key_event,
         show_scrollbar: show_scrollbar.unwrap_or(false),
         input_transform,
         display_transform,
@@ -501,26 +584,73 @@ pub fn text_input(
     );
 
     let current = editor_args;
+    let (min_lines, max_lines) =
+        resolve_multiline_line_bounds(current.single_line, current.min_lines, current.max_lines);
+    let line_height_px = controller.with(|c| c.line_height());
+    let focused_visual = visual_focus(&current, controller);
+    let chrome_px =
+        (current.padding.to_px() + determine_border_width(&current, focused_visual).to_px()) * 2;
+    let min_surface_height = min_lines.map(|count| chrome_px + line_height_px * (count as i32));
+    let max_surface_height = max_lines.map(|count| chrome_px + line_height_px * (count as i32));
     let editor_args = remember(|| current.clone());
     if editor_args.with(|args| args != &current) {
         editor_args.set(current);
     }
-    layout(Stack)
-        .modifier(modifier.then(input_modifier))
-        .child(move || {
-            let args = editor_args.get();
-            let text_input_surface = create_surface_args(&args, &controller, &scheme);
-            surface()
-                .style(text_input_surface.style)
-                .shape(text_input_surface.shape)
-                .block_input(text_input_surface.block_input)
-                .modifier(text_input_surface.modifier)
-                .child(move || {
-                    text_input_padded_content()
-                        .props(editor_args)
-                        .controller(controller);
-                });
-        });
+    layout(StandaloneInputLayout {
+        min_height: min_surface_height,
+        max_height: max_surface_height,
+    })
+    .modifier(modifier.then(input_modifier))
+    .child(move || {
+        let args = editor_args.get();
+        let text_input_surface = create_surface_args(&args, &controller, &scheme);
+        surface()
+            .style(text_input_surface.style)
+            .shape(text_input_surface.shape)
+            .block_input(text_input_surface.block_input)
+            .modifier(text_input_surface.modifier)
+            .child(move || {
+                text_input_padded_content()
+                    .props(editor_args)
+                    .controller(controller);
+            });
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StandaloneInputLayout {
+    min_height: Option<Px>,
+    max_height: Option<Px>,
+}
+
+impl tessera_ui::LayoutPolicy for StandaloneInputLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let Some(child) = input.children().first().copied() else {
+            return Ok(LayoutResult::default());
+        };
+        if self.min_height.is_none() && self.max_height.is_none() {
+            return Stack.measure(input);
+        }
+        let parent = *input.parent_constraint().as_ref();
+        let height_constraint = match parent.height.resolve_max() {
+            Some(exact) if exact == parent.height.resolve_min() => AxisConstraint::exact(exact),
+            _ => {
+                let natural = Constraint::new(parent.width, AxisConstraint::NONE);
+                let mut target = child.probe_intrinsic(input, &natural)?.height;
+                if let Some(min_h) = self.min_height {
+                    target = target.max(min_h);
+                }
+                if let Some(max_h) = self.max_height {
+                    target = target.min(max_h);
+                }
+                AxisConstraint::exact(parent.height.clamp(target))
+            }
+        };
+        let measured = child.measure(input, &Constraint::new(parent.width, height_constraint))?;
+        let mut result = LayoutResult::new(measured.size());
+        result.place_child(child, PxPosition::ZERO);
+        Ok(result)
+    }
 }
 
 #[tessera]
@@ -729,6 +859,10 @@ fn sync_text_input_controller(controller: &State<TextInputController>, args: &Te
     if needs_single_line_update {
         controller.with_mut(|c| c.set_single_line(args.single_line));
     }
+    let needs_max_length_update = controller.with(|c| c.max_length() != args.max_length);
+    if needs_max_length_update {
+        controller.with_mut(|c| c.set_max_length(args.max_length));
+    }
 }
 
 async fn async_text_input(
@@ -863,7 +997,12 @@ async fn async_text_input(
                     change.consume();
                 }
                 CursorEventContent::Scroll(scroll) if inside && args.enabled => {
-                    let (dx, dy) = scroll.pixel_delta();
+                    let (dx, dy) = normalize_platform_scroll_delta(
+                        scroll.delta_x,
+                        scroll.delta_y,
+                        scroll.unit,
+                        scroll.source,
+                    );
                     let mut remainder = scroll;
                     if controller.with(|s| s.single_line()) {
                         let requested = if dx.abs() > f32::EPSILON { dx } else { dy };
@@ -1051,7 +1190,7 @@ fn drag_overflows(
 /// Scroll speed grows with the distance past the edge, independent of how
 /// often the pointer reports movement. One frame is capped to avoid jumps
 /// after a stall.
-fn auto_scroll_speed(overflow: Px) -> f32 {
+pub(crate) fn auto_scroll_speed(overflow: Px) -> f32 {
     const BASE: f32 = 240.0;
     const PER_PX: f32 = 10.0;
     const MAX_DISTANCE: f32 = 240.0;
@@ -1105,28 +1244,73 @@ fn handle_text_input_keyboard(
         return;
     }
 
-    let is_ctrl = input.key_modifiers.control_key() || input.key_modifiers.super_key();
+    let is_macos = cfg!(target_os = "macos");
+    let is_ctrl = if is_macos {
+        input.key_modifiers.super_key()
+    } else {
+        input.key_modifiers.control_key() || input.key_modifiers.super_key()
+    };
     let is_shift = input.key_modifiers.shift_key();
     let mut all_actions = Vec::new();
     let mut should_block_keyboard = false;
     for key_event in input.keyboard_events.iter().cloned() {
+        let has_composition = controller.with(|c| c.composition().is_some());
+        if let Some(interceptor) = args.on_key_event
+            && interceptor.call(TextInputKeyEvent {
+                event: key_event.clone(),
+                modifiers: input.key_modifiers,
+                has_composition,
+            })
+        {
+            should_block_keyboard = true;
+            continue;
+        }
         if key_event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
             should_block_keyboard |= controller.with_mut(|controller| {
                 handle_editor_escape(controller, key_event.state, *on_change, *input_transform)
             });
             continue;
         }
-        if let Some(behavior) =
-            single_line_key_behavior(args.single_line, key_event.state, &key_event.logical_key)
-        {
+        if let Some(behavior) = resolve_special_key_behavior(
+            args.single_line,
+            args.accepts_tab,
+            args.submit_trigger,
+            has_composition,
+            input.key_modifiers,
+            key_event.state,
+            &key_event.logical_key,
+            is_macos,
+        ) {
             match behavior {
-                SingleLineKeyBehavior::Submit => {
+                SpecialKeyBehavior::Submit => {
                     if args.on_submit != Callback::noop() {
                         args.on_submit.call();
                         should_block_keyboard = true;
+                    } else if args.single_line {
+                        should_block_keyboard = true;
                     }
                 }
-                SingleLineKeyBehavior::Propagate => {}
+                SpecialKeyBehavior::Propagate => {}
+                SpecialKeyBehavior::ConsumeNoop => {
+                    should_block_keyboard = true;
+                }
+                SpecialKeyBehavior::TabEdit { unindent } => {
+                    should_block_keyboard = true;
+                    if !args.read_only {
+                        if unindent {
+                            controller.with_mut(|s| {
+                                s.unindent_lines_with_pipeline(*on_change, *input_transform);
+                            });
+                        } else {
+                            handle_action(
+                                controller,
+                                GlyphonAction::Insert('\t'),
+                                *on_change,
+                                *input_transform,
+                            );
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1162,9 +1346,12 @@ fn handle_text_input_keyboard(
             continue;
         }
 
-        if let Some(motion) =
-            deletion_motion_for_key(is_ctrl, key_event.state, &key_event.logical_key)
-        {
+        if let Some(motion) = deletion_motion_for_platform(
+            input.key_modifiers,
+            key_event.state,
+            &key_event.logical_key,
+            is_macos,
+        ) {
             should_block_keyboard = true;
             if !args.read_only {
                 controller.with_mut(|s| {
@@ -1174,49 +1361,62 @@ fn handle_text_input_keyboard(
             continue;
         }
 
-        should_block_keyboard = true;
-        let shortcut = if let winit::keyboard::Key::Character(s) = &key_event.logical_key {
-            if is_ctrl && key_event.state == winit::event::ElementState::Pressed {
-                Some(s.to_lowercase())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if is_context_menu_shortcut(input.key_modifiers, &key_event.logical_key) {
+            continue;
+        }
 
-        match shortcut.as_deref() {
-            Some("a") => {
-                controller.with_mut(|s| s.select_all());
-                continue;
-            }
-            Some("c") => {
-                controller.with(|s| {
-                    s.copy_selection_to_clipboard();
-                });
-                continue;
-            }
-            Some("x") => {
-                if !args.read_only {
-                    controller.with_mut(|s| {
-                        s.cut_selection_with_pipeline(*on_change, *input_transform);
+        should_block_keyboard = true;
+        if let Some(command) = editor_shortcut_for_platform(
+            input.key_modifiers,
+            key_event.state,
+            &key_event.logical_key,
+            is_macos,
+        ) {
+            match command {
+                EditorShortcutCommand::SelectAll => {
+                    controller.with_mut(|s| s.select_all());
+                }
+                EditorShortcutCommand::Copy => {
+                    controller.with(|s| {
+                        s.copy_selection_to_clipboard();
                     });
                 }
-                continue;
-            }
-            Some("v") => {
-                if !args.read_only {
-                    controller.with_mut(|s| {
-                        s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
-                    });
+                EditorShortcutCommand::Cut => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.cut_selection_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
                 }
-                continue;
+                EditorShortcutCommand::Paste => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
+                }
+                EditorShortcutCommand::Undo => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.undo_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
+                }
+                EditorShortcutCommand::Redo => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.redo_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
+                }
             }
-            _ => {}
+            continue;
         }
 
         controller.with_mut(|s| {
-            if let Some(actions) = s.map_key_event_to_action(key_event, input.key_modifiers) {
+            if let Some(actions) =
+                s.map_key_event_to_action_for_platform(key_event, input.key_modifiers, is_macos)
+            {
                 all_actions.extend(actions);
             }
         });
@@ -1274,7 +1474,8 @@ fn handle_text_input_ime(
             tessera_ui::focus::request_move_focus(direction);
             break;
         }
-        let Some(plan) = controller.with(|c| c.plan_ime_event(args.single_line, &event)) else {
+        let submit_on_newline = should_submit_on_ime_newline(args.single_line, args.submit_trigger);
+        let Some(plan) = controller.with(|c| c.plan_ime_event(submit_on_newline, &event)) else {
             continue;
         };
         match plan {
@@ -1285,15 +1486,9 @@ fn handle_text_input_ime(
                 }
             }
             PlannedImeEvent::Edit(plan) => {
-                let result = replace_text_range_with_selection(
-                    controller,
-                    plan.replacement_range.clone(),
-                    &plan.replacement_text,
-                    plan.selection.clone(),
-                    *on_change,
-                    *input_transform,
-                );
-                controller.with_mut(|c| c.commit_ime_edit(&plan, &result));
+                controller.with_mut(|c| {
+                    c.apply_ime_edit_with_pipeline(&plan, *on_change, *input_transform);
+                });
             }
         }
     }
@@ -1328,7 +1523,7 @@ fn current_ime_request(
             } else {
                 winit::window::ImePurpose::Normal
             },
-            action: if args.single_line {
+            action: if should_submit_on_ime_newline(args.single_line, args.submit_trigger) {
                 winit::event::ImeAction::Submit
             } else {
                 winit::event::ImeAction::Newline
@@ -1349,6 +1544,7 @@ fn build_ime_request(
         .unwrap_or_else(|| ImeRequest::new(computed_data.into()))
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SingleLineKeyBehavior {
     Submit,
@@ -1356,10 +1552,183 @@ enum SingleLineKeyBehavior {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecialKeyBehavior {
+    Submit,
+    Propagate,
+    ConsumeNoop,
+    TabEdit { unindent: bool },
+}
+
+fn is_context_menu_shortcut(
+    modifiers: winit::keyboard::ModifiersState,
+    logical_key: &winit::keyboard::Key,
+) -> bool {
+    *logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::ContextMenu)
+        || (modifiers.shift_key()
+            && !modifiers.control_key()
+            && !modifiers.alt_key()
+            && !modifiers.super_key()
+            && *logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::F10))
+}
+
+fn should_submit_on_ime_newline(single_line: bool, submit_trigger: SubmitTrigger) -> bool {
+    match submit_trigger {
+        SubmitTrigger::SingleLineEnter => single_line,
+        SubmitTrigger::Enter => true,
+        SubmitTrigger::ActionEnter | SubmitTrigger::None => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_special_key_behavior(
+    single_line: bool,
+    accepts_tab: bool,
+    submit_trigger: SubmitTrigger,
+    has_composition: bool,
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<SpecialKeyBehavior> {
+    if key_state != winit::event::ElementState::Pressed {
+        return None;
+    }
+
+    match logical_key {
+        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => {
+            if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
+                return None;
+            }
+            if !single_line && accepts_tab {
+                Some(SpecialKeyBehavior::TabEdit {
+                    unindent: modifiers.shift_key(),
+                })
+            } else {
+                Some(SpecialKeyBehavior::Propagate)
+            }
+        }
+        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) => {
+            if has_composition {
+                return Some(SpecialKeyBehavior::ConsumeNoop);
+            }
+            match submit_trigger {
+                SubmitTrigger::SingleLineEnter => single_line.then_some(SpecialKeyBehavior::Submit),
+                SubmitTrigger::Enter => {
+                    if !modifiers.shift_key()
+                        && !modifiers.control_key()
+                        && !modifiers.alt_key()
+                        && !modifiers.super_key()
+                    {
+                        Some(SpecialKeyBehavior::Submit)
+                    } else if single_line {
+                        Some(SpecialKeyBehavior::ConsumeNoop)
+                    } else {
+                        None
+                    }
+                }
+                SubmitTrigger::ActionEnter => {
+                    let action_mod = if is_macos {
+                        modifiers.super_key()
+                    } else {
+                        modifiers.control_key() || modifiers.super_key()
+                    };
+                    if action_mod && !modifiers.alt_key() {
+                        Some(SpecialKeyBehavior::Submit)
+                    } else if single_line {
+                        Some(SpecialKeyBehavior::ConsumeNoop)
+                    } else {
+                        None
+                    }
+                }
+                SubmitTrigger::None => single_line.then_some(SpecialKeyBehavior::ConsumeNoop),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardShortcutBehavior {
     Copy,
     Cut,
     Paste,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorShortcutCommand {
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+}
+
+fn editor_shortcut_for_platform(
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<EditorShortcutCommand> {
+    if key_state != winit::event::ElementState::Pressed || modifiers.alt_key() {
+        return None;
+    }
+    let primary = if is_macos {
+        modifiers.super_key() && !modifiers.control_key()
+    } else {
+        modifiers.control_key() || modifiers.super_key()
+    };
+    if !primary {
+        return None;
+    }
+    let winit::keyboard::Key::Character(s) = logical_key else {
+        return None;
+    };
+    let is_shift = modifiers.shift_key();
+    match s.to_lowercase().as_str() {
+        "a" if !is_shift => Some(EditorShortcutCommand::SelectAll),
+        "c" if !is_shift => Some(EditorShortcutCommand::Copy),
+        "x" if !is_shift => Some(EditorShortcutCommand::Cut),
+        "v" if !is_shift => Some(EditorShortcutCommand::Paste),
+        "z" if is_shift => Some(EditorShortcutCommand::Redo),
+        "z" => Some(EditorShortcutCommand::Undo),
+        "y" if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
+        _ => None,
+    }
+}
+
+fn deletion_motion_for_platform(
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<glyphon::cosmic_text::Motion> {
+    if key_state != winit::event::ElementState::Pressed {
+        return None;
+    }
+    if is_macos {
+        if modifiers.super_key() {
+            return match logical_key {
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
+                    Some(glyphon::cosmic_text::Motion::Home)
+                }
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
+                    Some(glyphon::cosmic_text::Motion::End)
+                }
+                _ => None,
+            };
+        }
+        return deletion_motion_for_key(
+            modifiers.alt_key() || modifiers.control_key(),
+            key_state,
+            logical_key,
+        );
+    }
+    deletion_motion_for_key(
+        modifiers.control_key() || modifiers.super_key(),
+        key_state,
+        logical_key,
+    )
 }
 
 fn deletion_motion_for_key(
@@ -1406,6 +1775,7 @@ fn clipboard_shortcut_for_key(
     }
 }
 
+#[cfg(test)]
 fn single_line_key_behavior(
     single_line: bool,
     key_state: winit::event::ElementState,
@@ -1433,25 +1803,6 @@ pub(crate) fn handle_action(
     input_transform: Option<CallbackWith<String, String>>,
 ) {
     state.with_mut(|c| c.apply_action_with_pipeline(action, on_change, input_transform));
-}
-
-fn replace_text_range_with_selection(
-    state: &State<TextInputController>,
-    range: std::ops::Range<usize>,
-    replacement: &str,
-    selection: TextSelection,
-    on_change: CallbackWith<String, String>,
-    input_transform: Option<CallbackWith<String, String>>,
-) -> ImeEditResult {
-    state.with_mut(|c| {
-        c.replace_text_range_with_pipeline(
-            range,
-            replacement,
-            selection,
-            on_change,
-            input_transform,
-        )
-    })
 }
 
 struct TextInputSemanticsModifierNode {
@@ -1669,7 +2020,11 @@ fn apply_text_input_semantics(
 ) {
     let focus = state.with(|c| *c.focus_handler());
     let submit_action_enabled = should_expose_submit_accessibility_action(
-        args.single_line,
+        args.single_line
+            || matches!(
+                args.submit_trigger,
+                SubmitTrigger::Enter | SubmitTrigger::ActionEnter
+            ),
         focus.is_focused(),
         args.on_submit != Callback::noop(),
     );
@@ -2925,6 +3280,266 @@ mod tests {
                         .any(|(_, node)| node.role() == Role::ScrollBar)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn platform_shortcuts_map_undo_redo_and_macos_or_desktop_deletions() {
+        use winit::{
+            event::ElementState,
+            keyboard::{Key, ModifiersState, NamedKey},
+        };
+
+        use super::{
+            EditorShortcutCommand, deletion_motion_for_platform, editor_shortcut_for_platform,
+        };
+
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::CONTROL,
+                ElementState::Pressed,
+                &Key::Character("z".into()),
+                false,
+            ),
+            Some(EditorShortcutCommand::Undo)
+        );
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                ElementState::Pressed,
+                &Key::Character("Z".into()),
+                false,
+            ),
+            Some(EditorShortcutCommand::Redo)
+        );
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::CONTROL,
+                ElementState::Pressed,
+                &Key::Character("y".into()),
+                false,
+            ),
+            Some(EditorShortcutCommand::Redo)
+        );
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::SUPER,
+                ElementState::Pressed,
+                &Key::Character("z".into()),
+                true,
+            ),
+            Some(EditorShortcutCommand::Undo)
+        );
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::SUPER | ModifiersState::SHIFT,
+                ElementState::Pressed,
+                &Key::Character("z".into()),
+                true,
+            ),
+            Some(EditorShortcutCommand::Redo)
+        );
+        assert_eq!(
+            editor_shortcut_for_platform(
+                ModifiersState::SUPER,
+                ElementState::Pressed,
+                &Key::Character("y".into()),
+                true,
+            ),
+            None
+        );
+
+        assert_eq!(
+            deletion_motion_for_platform(
+                ModifiersState::SUPER,
+                ElementState::Pressed,
+                &Key::Named(NamedKey::Backspace),
+                true,
+            ),
+            Some(glyphon::cosmic_text::Motion::Home)
+        );
+        assert_eq!(
+            deletion_motion_for_platform(
+                ModifiersState::ALT,
+                ElementState::Pressed,
+                &Key::Named(NamedKey::Backspace),
+                true,
+            ),
+            Some(glyphon::cosmic_text::Motion::LeftWord)
+        );
+        assert_eq!(
+            deletion_motion_for_platform(
+                ModifiersState::CONTROL,
+                ElementState::Pressed,
+                &Key::Named(NamedKey::Backspace),
+                false,
+            ),
+            Some(glyphon::cosmic_text::Motion::LeftWord)
+        );
+    }
+
+    mod keyboard_ergonomics {
+        use tessera_ui::{
+            Dp, State, remember, tessera,
+            testing::UiTest,
+            winit::{
+                event::Ime,
+                keyboard::{Key, ModifiersState, NamedKey},
+            },
+        };
+
+        use crate::{
+            column::column,
+            md3::{
+                text_input::{SubmitTrigger, TextInputController, text_input},
+                theme::material_theme,
+            },
+        };
+
+        #[derive(Clone, Default, PartialEq)]
+        struct KeyProbe {
+            first: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            second: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            submits: tessera_ui::testing::TestProbe<usize>,
+            intercepted: tessera_ui::testing::TestProbe<usize>,
+        }
+
+        #[tessera]
+        fn composer_fixture(probe: KeyProbe, accepts_tab: bool) {
+            let first = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+            let second = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+            probe.first.set(Some(first));
+            probe.second.set(Some(second));
+            let submits = probe.submits.clone();
+            let intercepted = probe.intercepted.clone();
+            material_theme().child(move || {
+                let submits = submits.clone();
+                let intercepted = intercepted.clone();
+                column().children(move || {
+                    let submits = submits.clone();
+                    let intercepted = intercepted.clone();
+                    text_input()
+                        .controller(first)
+                        .single_line(false)
+                        .accepts_tab(accepts_tab)
+                        .max_length(8)
+                        .submit_trigger(SubmitTrigger::Enter)
+                        .on_change(|value| value)
+                        .on_key_event(move |key| {
+                            if key.event.state == tessera_ui::winit::event::ElementState::Pressed
+                                && key.event.logical_key == Key::Named(NamedKey::F2)
+                                && !key.has_composition
+                            {
+                                intercepted.with_mut(|count| *count += 1);
+                                return true;
+                            }
+                            false
+                        })
+                        .on_submit(move || {
+                            submits.with_mut(|count| *count += 1);
+                        });
+                    text_input()
+                        .controller(second)
+                        .single_line(false)
+                        .on_change(|value| value);
+                });
+            });
+        }
+
+        #[test]
+        fn multiline_tab_traverses_focus_by_default_and_indents_when_opted_in() {
+            let probe = KeyProbe::default();
+            let fixture_probe = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(360, 220)
+                .content(move || composer_fixture(fixture_probe.clone(), false));
+            session.frames(3);
+            let first = probe.first.get().unwrap();
+            let second = probe.second.get().unwrap();
+            first.with(|c| c.request_focus());
+            session.frames(2);
+            assert!(first.with(|c| c.is_focused()));
+
+            session.press_key(NamedKey::Tab);
+            session.frames(2);
+            assert_eq!(first.with(|c| c.text()), "");
+            assert!(second.with(|c| c.is_focused()));
+
+            session.set_key_modifiers(ModifiersState::SHIFT);
+            session.press_key(NamedKey::Tab);
+            session.set_key_modifiers(ModifiersState::empty());
+            session.frames(2);
+            assert!(first.with(|c| c.is_focused()));
+
+            let indent_probe = KeyProbe::default();
+            let fixture_probe = indent_probe.clone();
+            let mut indent_session = UiTest::new()
+                .viewport(360, 220)
+                .content(move || composer_fixture(fixture_probe.clone(), true));
+            indent_session.frames(3);
+            let editor = indent_probe.first.get().unwrap();
+            editor.with(|c| c.request_focus());
+            editor.with_mut(|c| c.set_text("code"));
+            editor.with_mut(|c| c.set_cursor_offset(0));
+            indent_session.frames(2);
+
+            indent_session.press_key(NamedKey::Tab);
+            indent_session.frames(2);
+            assert_eq!(editor.with(|c| c.text()), "\tcode");
+
+            indent_session.set_key_modifiers(ModifiersState::SHIFT);
+            indent_session.press_key(NamedKey::Tab);
+            indent_session.set_key_modifiers(ModifiersState::empty());
+            indent_session.frames(2);
+            assert_eq!(editor.with(|c| c.text()), "code");
+        }
+
+        #[test]
+        fn multiline_enter_submit_respects_shift_newline_ime_composition_and_max_length() {
+            let probe = KeyProbe::default();
+            let fixture_probe = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(360, 220)
+                .content(move || composer_fixture(fixture_probe.clone(), false));
+            session.frames(3);
+            let first = probe.first.get().unwrap();
+            first.with(|c| c.request_focus());
+            session.frames(2);
+
+            session.press_key(NamedKey::F2);
+            session.frames(1);
+            assert_eq!(probe.intercepted.get(), 1);
+
+            session.inject_ime_event(Ime::Preedit("ni".into(), Some((2, 2))));
+            session.frames(2);
+            session.press_key(NamedKey::Enter);
+            session.frames(2);
+            assert_eq!(
+                probe.submits.get(),
+                0,
+                "Enter during active IME preedit must not submit"
+            );
+
+            session.inject_ime_event(Ime::Commit("你好".into()));
+            session.frames(2);
+            assert_eq!(first.with(|c| c.text()), "你好");
+
+            session.set_key_modifiers(ModifiersState::SHIFT);
+            session.press_key(NamedKey::Enter);
+            session.set_key_modifiers(ModifiersState::empty());
+            session.frames(2);
+            assert_eq!(first.with(|c| c.text()), "你好\n");
+            assert_eq!(probe.submits.get(), 0);
+
+            session.press_key(NamedKey::Enter);
+            session.frames(2);
+            assert_eq!(probe.submits.get(), 1);
+            assert_eq!(first.with(|c| c.text()), "你好\n");
+
+            session.inject_ime_event(Ime::Commit("123456789".into()));
+            session.frames(2);
+            assert_eq!(first.with(|c| c.text()).chars().count(), 8);
+            assert_eq!(first.with(|c| c.text()), "你好\n12345");
         }
     }
 }
