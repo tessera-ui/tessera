@@ -929,6 +929,9 @@ async fn text_field_pointer_detector(
                 CursorEventContent::Pressed(PressKeyEventType::Left)
                     if config.enabled && inside && !change.is_consumed() =>
                 {
+                    if !change.claim_tap_press() {
+                        continue;
+                    }
                     let cursor = cursor_pos.unwrap_or(PxPosition::ZERO);
                     controller
                         .with(|controller| *controller.focus_handler())
