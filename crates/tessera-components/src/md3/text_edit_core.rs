@@ -10,7 +10,7 @@ use glyphon::{
     Cursor, Edit,
     cosmic_text::{self, Selection},
 };
-use tessera_platform::clipboard;
+use tessera_platform::clipboard::{self, ClipboardImage};
 use tessera_ui::{
     CallbackWith, Color, ComputedData, Dp, FocusRequester, LayoutResult, MeasurementError, Px,
     PxPosition, State, layout::MeasureScope, remember, tessera, time::Instant, winit,
@@ -171,6 +171,15 @@ impl TransformedText {
 /// Display-only text transform applied to the text content before rendering
 /// (e.g., masking or formatting without changing the underlying buffer).
 pub type DisplayTransform = CallbackWith<String, TransformedText>;
+
+/// Clipboard payload passed to custom paste handlers before default insertion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasteContent {
+    /// Plain UTF-8 text read from the clipboard.
+    Text(String),
+    /// Decoded RGBA8 image read from the clipboard.
+    Image(ClipboardImage),
+}
 
 type CachedLayout = (Vec<RectDef>, Vec<RectDef>, Option<RectDef>, ComputedData);
 
@@ -3391,8 +3400,16 @@ impl TextEditorController {
     ///
     /// - `text` - The new text content to set in the editor.
     pub fn set_text(&mut self, text: &str) {
-        let changed = self.text() != text;
         let cursor = clamp_to_char_boundary(text, self.cursor_offset());
+        self.set_text_with_cursor(text, cursor);
+    }
+
+    /// Sets the entire text content of the editor and places the collapsed
+    /// caret at `cursor_offset` (clamped to the nearest UTF-8 character
+    /// boundary).
+    pub fn set_text_with_cursor(&mut self, text: &str, cursor_offset: usize) {
+        let changed = self.text() != text;
+        let cursor = clamp_to_char_boundary(text, cursor_offset);
         self.set_text_and_selection(text, TextSelection::collapsed(cursor));
         if changed {
             self.undo_history.clear();
@@ -3888,14 +3905,57 @@ impl TextEditorController {
 
     pub(crate) fn paste_from_clipboard_with_pipeline(
         &mut self,
+        on_paste: Option<CallbackWith<PasteContent, bool>>,
         on_change: CallbackWith<String, String>,
         input_transform: Option<CallbackWith<String, String>>,
     ) -> bool {
-        let Some(text) = clipboard::get_text() else {
-            return false;
-        };
-        self.replace_selected_text_with_pipeline(&text, on_change, input_transform);
-        true
+        let text = clipboard::get_text();
+        self.paste_payload_with_pipeline(
+            text,
+            clipboard::get_image,
+            on_paste,
+            on_change,
+            input_transform,
+        )
+    }
+
+    fn paste_payload_with_pipeline(
+        &mut self,
+        text: Option<String>,
+        image_loader: impl FnOnce() -> Option<ClipboardImage>,
+        on_paste: Option<CallbackWith<PasteContent, bool>>,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> bool {
+        if let Some(ref text_value) = text
+            && !text_value.is_empty()
+        {
+            if let Some(hook) = on_paste
+                && hook.call(PasteContent::Text(text_value.clone()))
+            {
+                return true;
+            }
+            self.replace_selected_text_with_pipeline(text_value, on_change, input_transform);
+            return true;
+        }
+        if let Some(hook) = on_paste
+            && let Some(image) = image_loader()
+        {
+            return hook.call(PasteContent::Image(image));
+        }
+        if let Some(text_value) = text {
+            if let Some(hook) = on_paste
+                && hook.call(PasteContent::Text(text_value.clone()))
+            {
+                return true;
+            }
+            if text_value.is_empty() {
+                return false;
+            }
+            self.replace_selected_text_with_pipeline(&text_value, on_change, input_transform);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn unindent_lines_with_pipeline(
@@ -4564,11 +4624,75 @@ impl tessera_ui::LayoutPolicy for TextEditLayout {
     }
 }
 
+const CARET_SOLID_VISIBLE_DURATION: std::time::Duration = std::time::Duration::from_millis(400);
+const CARET_FADE_OUT_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
+const CARET_SOLID_HIDDEN_DURATION: std::time::Duration = std::time::Duration::from_millis(400);
+const CARET_FADE_IN_DURATION: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn caret_cycle_opacity(elapsed: std::time::Duration) -> f32 {
+    let cycle_ms = (CARET_SOLID_VISIBLE_DURATION
+        + CARET_FADE_OUT_DURATION
+        + CARET_SOLID_HIDDEN_DURATION
+        + CARET_FADE_IN_DURATION)
+        .as_secs_f32();
+    let t = elapsed.as_secs_f32().rem_euclid(cycle_ms);
+    let visible_end = CARET_SOLID_VISIBLE_DURATION.as_secs_f32();
+    let fade_out_end = visible_end + CARET_FADE_OUT_DURATION.as_secs_f32();
+    let hidden_end = fade_out_end + CARET_SOLID_HIDDEN_DURATION.as_secs_f32();
+    if t < visible_end {
+        1.0
+    } else if t < fade_out_end {
+        let p = (t - visible_end) / CARET_FADE_OUT_DURATION.as_secs_f32();
+        1.0 - crate::animation::easing(p)
+    } else if t < hidden_end {
+        0.0
+    } else {
+        let p = (t - hidden_end) / CARET_FADE_IN_DURATION.as_secs_f32();
+        crate::animation::easing(p)
+    }
+}
+
+async fn animate_caret_fade(
+    controller: State<TextEditorController>,
+    blink: State<(u64, f32)>,
+    blink_epoch: u64,
+    duration: std::time::Duration,
+    fade_in: bool,
+) -> bool {
+    let mut start_time: Option<tessera_ui::time::Instant> = None;
+    loop {
+        let finished = tessera_ui::with_frame_time(|now| {
+            if !controller.with(|c| c.focus_handler().is_focused()) {
+                return Err(());
+            }
+            let start = *start_time.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(start);
+            if duration.is_zero() || elapsed >= duration {
+                let target = if fade_in { 1.0 } else { 0.0 };
+                blink.set_if_changed((blink_epoch, target));
+                Ok(true)
+            } else {
+                let progress = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                let eased = crate::animation::easing(progress);
+                let opacity = if fade_in { eased } else { 1.0 - eased };
+                blink.set_if_changed((blink_epoch, opacity));
+                Ok(false)
+            }
+        })
+        .await;
+        match finished {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct TextEditDraw {
     controller: State<TextEditorController>,
     presentation_focused: bool,
-    blink: State<(u64, bool)>,
+    blink: State<(u64, f32)>,
 }
 
 impl tessera_ui::DrawModifierNode for TextEditDraw {
@@ -4589,14 +4713,20 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
             selection_color,
             composition_color,
             cursor_color,
-            cursor_visible,
+            cursor_opacity,
             text_data,
         ) = self.controller.with(|c| {
-            let (blink_epoch, visible) = self.blink.get();
-            let cursor_visible = if focused {
-                blink_epoch != c.blink_epoch() || visible
+            let (blink_epoch, opacity) = self.blink.get();
+            let cursor_opacity = if focused {
+                if blink_epoch != c.blink_epoch() {
+                    1.0
+                } else {
+                    opacity.clamp(0.0, 1.0)
+                }
+            } else if self.presentation_focused {
+                1.0
             } else {
-                self.presentation_focused
+                0.0
             };
             (
                 c.current_selection_rects().to_vec(),
@@ -4605,15 +4735,22 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                 c.selection_color(),
                 c.cursor_color(),
                 c.cursor_color(),
-                cursor_visible,
+                cursor_opacity,
                 c.current_text_data(),
             )
         });
         let fragment = metadata.fragment_mut();
         push_highlight_rects(fragment, &selection_rects, selection_color);
         push_highlight_rects(fragment, &composition_rects, composition_color);
-        if cursor_visible && let Some(cursor_rect) = cursor_rect {
-            push_cursor_rect(fragment, &cursor_rect, cursor_color);
+        if cursor_opacity > 0.0
+            && let Some(cursor_rect) = cursor_rect
+        {
+            let color = if cursor_opacity >= 1.0 {
+                cursor_color
+            } else {
+                cursor_color.with_alpha(cursor_color.a * cursor_opacity)
+            };
+            push_cursor_rect(fragment, &cursor_rect, color);
         }
         if let Some(text_data) = text_data {
             fragment.push_draw_command(TextCommand {
@@ -4652,7 +4789,7 @@ pub fn text_edit_core(
         layout_version,
         show_scrollbar: show_scrollbar.unwrap_or(false),
     };
-    let initial_blink = (controller.with(|c| c.blink_epoch()), true);
+    let initial_blink = (controller.with(|c| c.blink_epoch()), 1.0_f32);
     let blink = remember(|| initial_blink);
     let draw = TextEditDraw {
         controller,
@@ -4666,16 +4803,39 @@ pub fn text_edit_core(
                 controller.with(|c| (c.focus_handler().is_focused(), c.blink_epoch()));
             if focused {
                 tessera_ui::launch(blink_epoch, async move {
-                    blink.set_if_changed((blink_epoch, true));
+                    let _ = caret_cycle_opacity;
+                    blink.set_if_changed((blink_epoch, 1.0));
                     loop {
-                        tessera_ui::sleep(std::time::Duration::from_millis(500)).await;
+                        tessera_ui::sleep(CARET_SOLID_VISIBLE_DURATION).await;
                         if !controller.with(|c| c.focus_handler().is_focused()) {
                             break;
                         }
-                        blink.with_mut(|(epoch, visible)| {
-                            *epoch = blink_epoch;
-                            *visible = !*visible;
-                        });
+                        if !animate_caret_fade(
+                            controller,
+                            blink,
+                            blink_epoch,
+                            CARET_FADE_OUT_DURATION,
+                            false,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        tessera_ui::sleep(CARET_SOLID_HIDDEN_DURATION).await;
+                        if !controller.with(|c| c.focus_handler().is_focused()) {
+                            break;
+                        }
+                        if !animate_caret_fade(
+                            controller,
+                            blink,
+                            blink_epoch,
+                            CARET_FADE_IN_DURATION,
+                            true,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                 });
             }
@@ -6697,5 +6857,120 @@ mod tests {
         );
         assert_eq!(controller.cursor_rect(), Some(cursor_rect));
         assert_eq!(controller.selection_rects().len(), 3);
+    }
+
+    #[test]
+    fn caret_cycle_opacity_holds_plateaus_and_fades_monotonically() {
+        use std::time::Duration;
+
+        assert_eq!(super::caret_cycle_opacity(Duration::ZERO), 1.0);
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(200)), 1.0);
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(399)), 1.0);
+
+        let fade_out_a = super::caret_cycle_opacity(Duration::from_millis(425));
+        let fade_out_b = super::caret_cycle_opacity(Duration::from_millis(450));
+        let fade_out_c = super::caret_cycle_opacity(Duration::from_millis(475));
+        assert!(
+            1.0 > fade_out_a
+                && fade_out_a > fade_out_b
+                && fade_out_b > fade_out_c
+                && fade_out_c > 0.0
+        );
+
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(500)), 0.0);
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(750)), 0.0);
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(899)), 0.0);
+
+        let fade_in_a = super::caret_cycle_opacity(Duration::from_millis(925));
+        let fade_in_b = super::caret_cycle_opacity(Duration::from_millis(950));
+        let fade_in_c = super::caret_cycle_opacity(Duration::from_millis(975));
+        assert!(
+            0.0 < fade_in_a && fade_in_a < fade_in_b && fade_in_b < fade_in_c && fade_in_c < 1.0
+        );
+        assert_eq!(super::caret_cycle_opacity(Duration::from_millis(1000)), 1.0);
+    }
+
+    #[tessera_ui::tessera]
+    fn paste_payload_hook_harness(
+        hook_probe: tessera_ui::testing::TestProbe<Option<CallbackWith<super::PasteContent, bool>>>,
+        observed_probe: tessera_ui::testing::TestProbe<Vec<super::PasteContent>>,
+    ) {
+        let hook = CallbackWith::new(move |payload: super::PasteContent| {
+            let consume = match &payload {
+                super::PasteContent::Text(value) => value.starts_with("https://"),
+                super::PasteContent::Image(_) => true,
+            };
+            observed_probe.with_mut(|items| items.push(payload));
+            consume
+        });
+        hook_probe.set(Some(hook));
+    }
+
+    #[test]
+    fn set_text_with_cursor_and_paste_payload_handle_utf8_and_rich_image_paste() {
+        let hook_probe = tessera_ui::testing::TestProbe::default();
+        let observed_probe = tessera_ui::testing::TestProbe::default();
+        let h_probe = hook_probe.clone();
+        let o_probe = observed_probe.clone();
+        let mut session = tessera_ui::testing::UiTest::new()
+            .content(move || paste_payload_hook_harness(h_probe.clone(), o_probe.clone()));
+        session.frame();
+        let consume_images_and_urls = hook_probe.get().expect("paste callback");
+
+        let mut controller = controller_with_text("seed");
+        controller.apply_action_with_pipeline(
+            GlyphonAction::Insert('!'),
+            CallbackWith::identity(),
+            None,
+        );
+        assert!(controller.can_undo());
+
+        controller.set_text_with_cursor("a😀中z", 3);
+        assert_eq!(controller.text(), "a😀中z");
+        assert_eq!(controller.cursor_offset(), 1);
+        assert!(!controller.can_undo());
+
+        controller.set_text_with_cursor("hello ", 6);
+        assert!(controller.paste_payload_with_pipeline(
+            Some("world".into()),
+            || None,
+            Some(consume_images_and_urls),
+            CallbackWith::identity(),
+            None,
+        ));
+        assert_eq!(controller.text(), "hello world");
+
+        assert!(controller.paste_payload_with_pipeline(
+            Some("https://tessera.ui".into()),
+            || None,
+            Some(consume_images_and_urls),
+            CallbackWith::identity(),
+            None,
+        ));
+        assert_eq!(
+            controller.text(),
+            "hello world",
+            "consumed text paste must not perform default insertion"
+        );
+
+        let image =
+            tessera_platform::ClipboardImage::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255])
+                .expect("valid 2x1 RGBA image");
+        let image_for_loader = image.clone();
+        assert!(controller.paste_payload_with_pipeline(
+            None,
+            move || Some(image_for_loader),
+            Some(consume_images_and_urls),
+            CallbackWith::identity(),
+            None,
+        ));
+        assert_eq!(
+            observed_probe.get(),
+            vec![
+                super::PasteContent::Text("world".into()),
+                super::PasteContent::Text("https://tessera.ui".into()),
+                super::PasteContent::Image(image),
+            ]
+        );
     }
 }

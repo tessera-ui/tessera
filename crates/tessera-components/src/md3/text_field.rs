@@ -49,7 +49,8 @@ use crate::{
 };
 
 pub use crate::md3::text_input::{
-    RectDef, SubmitTrigger as TextFieldSubmitTrigger, TextInputKeyEvent as TextFieldKeyEvent,
+    ClipboardImage, PasteContent, RectDef, SubmitTrigger as TextFieldSubmitTrigger,
+    TextInputKeyEvent as TextFieldKeyEvent,
 };
 
 #[cfg(test)]
@@ -303,6 +304,9 @@ struct TextFieldProps {
     pub submit_trigger: SubmitTrigger,
     /// Optional key interceptor invoked before built-in key handling.
     pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
+    /// Optional paste interceptor receiving text or RGBA image clipboard
+    /// content.
+    pub on_paste: Option<CallbackWith<PasteContent, bool>>,
     pub show_scrollbar: bool,
     /// Context menu configuration.
     pub context_menu: TextFieldContextMenu,
@@ -399,6 +403,7 @@ impl Default for TextFieldProps {
             accepts_tab: false,
             submit_trigger: SubmitTrigger::SingleLineEnter,
             on_key_event: None,
+            on_paste: None,
             show_scrollbar: false,
             context_menu: TextFieldContextMenu::default(),
             input_transform: None,
@@ -487,6 +492,7 @@ fn build_editor_args(
         accepts_tab: args.accepts_tab,
         submit_trigger: args.submit_trigger,
         on_key_event: args.on_key_event,
+        on_paste: args.on_paste,
         show_scrollbar: args.show_scrollbar,
         input_transform,
         display_transform,
@@ -621,31 +627,15 @@ fn field_drag_pointer_position(
     cursor_pos: PxPosition,
     geometry: State<FieldGeometry>,
     controller: State<TextInputController>,
-    show_scrollbar: bool,
-    enabled: bool,
 ) -> Option<FieldPointerPosition> {
     let (outer, editor) = geometry.with(|geometry| (geometry.outer, geometry.editor));
     let (outer, editor) = (outer?, editor?);
     let editor_cursor = editor
         .local_to_window
         .inverse_point(outer.local_to_window.map_point(cursor_pos));
-    let (horizontal, single_line) = controller.with(|controller| {
-        (
-            controller.scroll_controller().horizontal(),
-            controller.single_line(),
-        )
-    });
-    let mut viewport_width = editor.local_size.width.to_f32();
-    let mut viewport_height = editor.local_size.height.to_f32();
-    if show_scrollbar && enabled {
-        let thickness =
-            crate::md3::scrollable::scrollbar::ScrollbarDefaults::THICKNESS.to_pixels_f32();
-        if single_line {
-            viewport_height = (viewport_height - thickness).max(0.0);
-        } else {
-            viewport_width = (viewport_width - thickness).max(0.0);
-        }
-    }
+    let horizontal = controller.with(|controller| controller.scroll_controller().horizontal());
+    let viewport_width = editor.local_size.width.to_f32();
+    let viewport_height = editor.local_size.height.to_f32();
     let overflow_x = if editor_cursor.x < 0.0 {
         Px(editor_cursor.x.round() as i32)
     } else if editor_cursor.x > viewport_width {
@@ -674,11 +664,8 @@ fn field_click_pointer_position(
     cursor_pos: PxPosition,
     geometry: State<FieldGeometry>,
     controller: State<TextInputController>,
-    show_scrollbar: bool,
-    enabled: bool,
 ) -> Option<PxPosition> {
-    field_drag_pointer_position(cursor_pos, geometry, controller, show_scrollbar, enabled)
-        .map(|target| target.position)
+    field_drag_pointer_position(cursor_pos, geometry, controller).map(|target| target.position)
 }
 
 fn field_ime_request(
@@ -734,7 +721,6 @@ fn prepare_context_menu_at_point(
     anchor: PxPosition,
     geometry: State<FieldGeometry>,
     controller: State<TextInputController>,
-    show_scrollbar: bool,
     enabled: bool,
 ) {
     if !enabled {
@@ -743,9 +729,7 @@ fn prepare_context_menu_at_point(
     if !controller.with(|c| c.focus_handler().is_focused()) {
         controller.with(|c| *c.focus_handler()).request_focus();
     }
-    if let Some(position) =
-        field_click_pointer_position(anchor, geometry, controller, show_scrollbar, enabled)
-    {
+    if let Some(position) = field_click_pointer_position(anchor, geometry, controller) {
         let should_move_caret = controller.with(|c| {
             if !c.has_selection() {
                 return true;
@@ -852,7 +836,6 @@ struct FieldPointerConfig {
     enabled: bool,
     read_only: bool,
     is_secure: bool,
-    show_scrollbar: bool,
 }
 
 async fn text_field_pointer_detector(
@@ -884,13 +867,7 @@ async fn text_field_pointer_detector(
     loop {
         let edge = held.and_then(|cursor| {
             active_pointer?;
-            let target = field_drag_pointer_position(
-                cursor,
-                geometry,
-                controller,
-                config.show_scrollbar,
-                config.enabled,
-            )?;
+            let target = field_drag_pointer_position(cursor, geometry, controller)?;
             let overflows = if controller.with(|c| c.single_line()) {
                 target.overflow_x != Px::ZERO
             } else {
@@ -921,13 +898,8 @@ async fn text_field_pointer_detector(
                             c.scroll_vertical_by(auto_scroll_speed(target.overflow_y) * seconds);
                         }
                     });
-                    if let Some(updated) = field_drag_pointer_position(
-                        cursor,
-                        geometry,
-                        controller,
-                        config.show_scrollbar,
-                        config.enabled,
-                    ) && controller.with(|c| c.last_click_position()) != Some(updated.position)
+                    if let Some(updated) = field_drag_pointer_position(cursor, geometry, controller)
+                        && controller.with(|c| c.last_click_position()) != Some(updated.position)
                     {
                         controller.with_mut(|c| {
                             c.apply_pointer_action(GlyphonAction::Drag {
@@ -967,13 +939,9 @@ async fn text_field_pointer_detector(
                     controller
                         .with(|controller| *controller.focus_handler())
                         .request_focus();
-                    if let Some(position) = field_click_pointer_position(
-                        cursor,
-                        geometry,
-                        controller,
-                        config.show_scrollbar,
-                        config.enabled,
-                    ) {
+                    if let Some(position) =
+                        field_click_pointer_position(cursor, geometry, controller)
+                    {
                         let window = change
                             .position()
                             .unwrap_or_else(|| event.local_to_window.map_point(cursor));
@@ -1016,14 +984,9 @@ async fn text_field_pointer_detector(
                 {
                     if let Some(cursor) = cursor_pos {
                         held = Some(cursor);
-                        if let Some(target) = field_drag_pointer_position(
-                            cursor,
-                            geometry,
-                            controller,
-                            config.show_scrollbar,
-                            config.enabled,
-                        ) && controller.with(|c| c.last_click_position())
-                            != Some(target.position)
+                        if let Some(target) =
+                            field_drag_pointer_position(cursor, geometry, controller)
+                            && controller.with(|c| c.last_click_position()) != Some(target.position)
                         {
                             controller.with_mut(|c| {
                                 c.apply_pointer_action(GlyphonAction::Drag {
@@ -1152,9 +1115,124 @@ fn outline_slice(kind: OutlineSliceKind, color: Color, width: Dp, shape: Shape) 
         });
 }
 
+const LABEL_FLOAT_DURATION_SECS: f32 = 0.15;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LabelFloatMotion {
+    value: f32,
+    origin: f32,
+    target: f32,
+    start: Option<tessera_ui::time::Instant>,
+    duration: std::time::Duration,
+    active: bool,
+}
+
+impl LabelFloatMotion {
+    fn settled(floating: bool) -> Self {
+        let value = if floating { 1.0 } else { 0.0 };
+        Self {
+            value,
+            origin: value,
+            target: value,
+            start: None,
+            duration: std::time::Duration::ZERO,
+            active: false,
+        }
+    }
+
+    fn snap(&mut self, floating: bool) {
+        *self = Self::settled(floating);
+    }
+}
+
+impl crate::animation::Motion for LabelFloatMotion {
+    type Target = bool;
+
+    fn is_settled_at(&self, floating: &bool) -> bool {
+        let target = if *floating { 1.0 } else { 0.0 };
+        !self.active && (self.value - target).abs() <= f32::EPSILON
+    }
+
+    fn retarget(&mut self, floating: bool, now: tessera_ui::time::Instant) {
+        self.advance(now);
+        let target = if floating { 1.0 } else { 0.0 };
+        let distance = (target - self.value).abs();
+        if distance <= 1.0e-4 {
+            self.snap(floating);
+            return;
+        }
+        self.origin = self.value;
+        self.target = target;
+        self.start = Some(now);
+        self.duration = std::time::Duration::from_secs_f32(LABEL_FLOAT_DURATION_SECS * distance);
+        self.active = true;
+    }
+
+    fn advance(&mut self, now: tessera_ui::time::Instant) -> bool {
+        if !self.active {
+            return false;
+        }
+        let Some(start) = self.start else {
+            self.active = false;
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if self.duration.is_zero() || elapsed >= self.duration {
+            self.value = self.target;
+            self.origin = self.target;
+            self.active = false;
+            return false;
+        }
+        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let eased = crate::animation::easing(progress);
+        self.value = self.origin + (self.target - self.origin) * eased;
+        true
+    }
+}
+
+fn interpolate_label_style(theme: &MaterialTheme, progress: f32) -> (TextStyle, Dp) {
+    let floating = label_floating_text_style(theme);
+    let floating_lh = floating
+        .line_height
+        .unwrap_or(Dp(floating.font_size.0 * 1.2));
+    let t = progress.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (
+            TextStyle {
+                line_height: Some(floating_lh),
+                ..floating
+            },
+            floating_lh,
+        );
+    }
+    let resting = label_resting_text_style(theme);
+    let resting_lh = resting.line_height.unwrap_or(Dp(resting.font_size.0 * 1.2));
+    if t <= 0.0 {
+        return (
+            TextStyle {
+                line_height: Some(resting_lh),
+                ..resting
+            },
+            resting_lh,
+        );
+    }
+    let font_size =
+        Dp(resting.font_size.0 + (floating.font_size.0 - resting.font_size.0) * f64::from(t));
+    let line_height = Dp(resting_lh.0 + (floating_lh.0 - resting_lh.0) * f64::from(t));
+    (
+        TextStyle {
+            font_size,
+            line_height: Some(line_height),
+            ..floating
+        },
+        line_height,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct OutlinedFieldStackLayout {
     has_floating_label: bool,
+    notch_progress: f32,
     has_border: bool,
     horizontal_padding: Dp,
     border_width: Dp,
@@ -1193,15 +1271,24 @@ impl tessera_ui::LayoutPolicy for OutlinedFieldStackLayout {
         if self.has_border {
             let notch_padding = TextFieldDefaults::OUTLINED_LABEL_PADDING.to_px().0;
             let pad_px = self.horizontal_padding.to_px().0;
-            let left = if self.has_floating_label {
-                Px((pad_px - notch_padding).clamp(0, size.width.0))
+            let notch_t = self.notch_progress.clamp(0.0, 1.0);
+            let (left, right) = if self.has_floating_label && notch_t >= 1.0 {
+                let left = Px((pad_px - notch_padding).clamp(0, size.width.0));
+                let right =
+                    Px((pad_px + label_width.0 + notch_padding).clamp(left.0, size.width.0));
+                (left, right)
+            } else if self.has_floating_label && notch_t > 0.0 {
+                let target_left = (pad_px - notch_padding).clamp(0, size.width.0) as f32;
+                let target_right = (pad_px + label_width.0 + notch_padding)
+                    .clamp(target_left as i32, size.width.0)
+                    as f32;
+                let center = (target_left + target_right) * 0.5;
+                let half = (target_right - target_left) * 0.5 * notch_t;
+                let left = Px(((center - half).round() as i32).clamp(0, size.width.0));
+                let right = Px(((center + half).round() as i32).clamp(left.0, size.width.0));
+                (left, right)
             } else {
-                size.width
-            };
-            let right = if self.has_floating_label {
-                Px((pad_px + label_width.0 + notch_padding).clamp(left.0, size.width.0))
-            } else {
-                size.width
+                (size.width, size.width)
             };
             let band = Px((self.border_width.to_pixels_f32().ceil() as i32 + 1).min(size.height.0));
             let slices = [
@@ -1234,7 +1321,15 @@ impl tessera_ui::LayoutPolicy for OutlinedFieldStackLayout {
     }
 }
 
-type FieldContentData = (TextFieldProps, TextInputProps, MaterialTheme, bool, bool);
+#[derive(Clone, PartialEq)]
+struct FieldContentData {
+    args: TextFieldProps,
+    editor: TextInputProps,
+    theme: MaterialTheme,
+    focused: bool,
+    empty: bool,
+    float_progress: f32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FieldBodyHeight {
@@ -1372,16 +1467,81 @@ fn text_field_content(
     });
     let outlined = resolve_border_width(&args, focused).0 > 0.0;
     let floating = args.label.is_some() && (focused || !empty);
+    let has_presentation_override = args.presentation_state.is_some();
+    let was_presentation_override = remember(|| has_presentation_override);
+    let float_motion = remember(|| LabelFloatMotion::settled(floating));
+    if args.label.is_none()
+        || !args.enabled
+        || has_presentation_override
+        || was_presentation_override.get()
+    {
+        if !float_motion.with(|m| crate::animation::Motion::is_settled_at(m, &floating)) {
+            float_motion.with_mut(|m| m.snap(floating));
+        }
+    } else {
+        tessera_ui::launch(
+            floating,
+            crate::animation::animate_to(float_motion, floating),
+        );
+    }
+    if was_presentation_override.get() != has_presentation_override {
+        was_presentation_override.set(has_presentation_override);
+    }
+    let float_progress = if args.label.is_some() {
+        float_motion.with(|m| m.value)
+    } else {
+        0.0
+    };
+    let show_animated_label = floating || float_progress > 0.0;
     let horizontal_padding = args.horizontal_padding.unwrap_or(args.padding);
-    let label_style = label_floating_text_style(&theme);
-    let label_line_height = label_style
+    let icon_inset = Dp(36.0 + TextFieldDefaults::ICON_TEXT_PADDING.0);
+    let left_inset = if args.leading_icon.is_some() {
+        icon_inset
+    } else {
+        horizontal_padding
+    };
+    let (animated_label_style, _) = interpolate_label_style(&theme, float_progress);
+    let settled_floating_style = label_floating_text_style(&theme);
+    let settled_floating_lh = settled_floating_style
         .line_height
-        .unwrap_or(Dp(label_style.font_size.0 * 1.2));
-    let floating_outlined_label = (outlined && floating).then(|| args.label.clone()).flatten();
+        .unwrap_or(Dp(settled_floating_style.font_size.0 * 1.2));
+    let floating_outlined_label = (outlined && show_animated_label)
+        .then(|| args.label.clone())
+        .flatten();
+    let outlined_label_offset = if float_progress >= 1.0 {
+        PxPosition::new(
+            horizontal_padding.into(),
+            Dp(-settled_floating_lh.0 * 0.5).into(),
+        )
+    } else {
+        let rest_pos = PxPosition::new(left_inset.into(), args.padding.into());
+        let float_pos = PxPosition::new(
+            horizontal_padding.into(),
+            Dp(-settled_floating_lh.0 * 0.5).into(),
+        );
+        PxPosition::from_f32_xy(
+            rest_pos.x + (float_pos.x - rest_pos.x) * float_progress,
+            rest_pos.y + (float_pos.y - rest_pos.y) * float_progress,
+        )
+    };
+    let notch_progress = if float_progress >= 1.0 {
+        1.0
+    } else if float_progress <= 0.2 {
+        0.0
+    } else {
+        ((float_progress - 0.2) / 0.8).clamp(0.0, 1.0)
+    };
     let label_color =
         resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
     let shape = args.shape;
-    let next = (args.clone(), editor, theme, focused, empty);
+    let next = FieldContentData {
+        args: args.clone(),
+        editor,
+        theme,
+        focused,
+        empty,
+        float_progress,
+    };
     let data = remember(|| next.clone());
     if data.with(|current| current != &next) {
         data.set(next);
@@ -1398,22 +1558,18 @@ fn text_field_content(
             let border_width = border.map_or(Dp::ZERO, |(_, width)| width);
             layout(OutlinedFieldStackLayout {
                 has_floating_label,
+                notch_progress,
                 has_border: border.is_some(),
                 horizontal_padding,
                 border_width,
-                label_offset: PxPosition::new(
-                    horizontal_padding.into(),
-                    Dp(-label_line_height.0 * 0.5).into(),
-                ),
+                label_offset: outlined_label_offset,
             })
             .child(move || {
                 text_field_body(data, controller, geometry);
                 if let Some(label_text) = floating_outlined_label.clone() {
-                    text(label_text).color(label_color).style(TextStyle {
-                        font_size: label_style.font_size,
-                        line_height: Some(label_line_height),
-                        ..label_style
-                    });
+                    text(label_text)
+                        .color(label_color)
+                        .style(animated_label_style);
                 }
                 if let Some((border_color, width)) = border {
                     for kind in [
@@ -1434,9 +1590,17 @@ fn text_field_body(
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
 ) {
-    let (args, _, theme, focused, empty) = data.get();
+    let FieldContentData {
+        args,
+        editor: _,
+        theme,
+        focused,
+        empty,
+        float_progress,
+    } = data.get();
     let outlined = resolve_border_width(&args, focused).0 > 0.0;
     let floating = args.label.is_some() && (focused || !empty);
+    let show_animated_label = floating || float_progress > 0.0;
     let affixes = args.label.is_none() || floating;
     let padding = args.padding;
     let horizontal_padding = args.horizontal_padding.unwrap_or(padding);
@@ -1451,17 +1615,25 @@ fn text_field_body(
     } else {
         horizontal_padding
     };
-    let label_style = label_floating_text_style(&theme);
-    let line_height = label_style
+    let settled_floating_style = label_floating_text_style(&theme);
+    let settled_line_height = settled_floating_style
         .line_height
-        .unwrap_or(Dp(label_style.font_size.0 * 1.2));
-    let top = if !outlined && floating {
-        Dp(padding
-            .0
-            .max(TextFieldDefaults::FLOATING_LABEL_Y_OFFSET.0 + line_height.0))
+        .unwrap_or(Dp(settled_floating_style.font_size.0 * 1.2));
+    let floating_top = Dp(padding
+        .0
+        .max(TextFieldDefaults::FLOATING_LABEL_Y_OFFSET.0 + settled_line_height.0));
+    let top = if !outlined {
+        if floating || float_progress >= 1.0 {
+            floating_top
+        } else if float_progress > 0.0 {
+            Dp(padding.0 + (floating_top.0 - padding.0) * f64::from(float_progress))
+        } else {
+            padding
+        }
     } else {
         padding
     };
+    let (animated_label_style, _) = interpolate_label_style(&theme, float_progress);
     let bottom = Dp((padding.0 * 2.0 - top.0).max(0.0));
     let decoration = if args.enabled {
         theme.color_scheme.on_surface_variant
@@ -1497,8 +1669,8 @@ fn text_field_body(
                 )
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
-                    let (args, _, _, _, _) = data.get();
-                    if affixes && let Some(prefix) = args.prefix {
+                    let prefix = data.with(|d| d.args.prefix);
+                    if affixes && let Some(prefix) = prefix {
                         text_field_slot(prefix, decoration);
                         spacer().modifier(
                             Modifier::new().width(TextFieldDefaults::PREFIX_SUFFIX_PADDING),
@@ -1507,7 +1679,14 @@ fn text_field_body(
                     boxed()
                         .modifier(Modifier::new().weight(1.0))
                         .children(move || {
-                            let (args, mut editor, theme, focused, empty) = data.get();
+                            let FieldContentData {
+                                args,
+                                mut editor,
+                                theme,
+                                focused,
+                                empty,
+                                float_progress,
+                            } = data.get();
                             editor.modifier = Modifier::new()
                                 .fill_max_size()
                                 .on_layout_coordinates(move |bounds| {
@@ -1521,13 +1700,21 @@ fn text_field_body(
                             editor.focus_border_width = Some(Dp::ZERO);
                             text_input_core(editor, controller);
                             let floating = args.label.is_some() && (focused || !empty);
+                            let show_animated_label = floating || float_progress > 0.0;
                             if empty
                                 && (args.label.is_none() || floating)
                                 && let Some(placeholder) = args.placeholder
                             {
+                                let base_color =
+                                    resolve_placeholder_color(&theme.color_scheme, args.enabled);
+                                let placeholder_color = if args.label.is_some() {
+                                    base_color.with_alpha(base_color.a * float_progress)
+                                } else {
+                                    base_color
+                                };
                                 field_decoration(
                                     placeholder,
-                                    resolve_placeholder_color(&theme.color_scheme, args.enabled),
+                                    placeholder_color,
                                     placeholder_text_style(
                                         &theme,
                                         args.font_size,
@@ -1536,7 +1723,7 @@ fn text_field_body(
                                     matches!(args.line_limit, TextFieldLineLimit::SingleLine),
                                 );
                             }
-                            if !floating && let Some(label) = args.label {
+                            if !show_animated_label && let Some(label) = args.label {
                                 field_decoration(
                                     label,
                                     resolve_label_color(
@@ -1550,15 +1737,21 @@ fn text_field_body(
                                 );
                             }
                         });
-                    let (args, _, _, _, _) = data.get();
-                    if affixes && let Some(suffix) = args.suffix {
+                    let suffix = data.with(|d| d.args.suffix);
+                    if affixes && let Some(suffix) = suffix {
                         spacer().modifier(
                             Modifier::new().width(TextFieldDefaults::PREFIX_SUFFIX_PADDING),
                         );
                         text_field_slot(suffix, decoration);
                     }
                 });
-            let (args, _, theme, focused, _) = data.get();
+            let FieldContentData {
+                args,
+                theme,
+                focused,
+                float_progress,
+                ..
+            } = data.get();
             if let Some(content) = args.leading_icon {
                 boxed()
                     .modifier(
@@ -1590,15 +1783,23 @@ fn text_field_body(
                         text_field_slot(content, color);
                     });
             }
-            if floating
+            if show_animated_label
                 && !outlined
                 && let Some(label) = args.label.clone()
             {
                 let color =
                     resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
-                text(label).style(label_style).color(color).modifier(
-                    Modifier::new().offset(left, TextFieldDefaults::FLOATING_LABEL_Y_OFFSET),
-                );
+                let label_y = if float_progress >= 1.0 {
+                    TextFieldDefaults::FLOATING_LABEL_Y_OFFSET
+                } else {
+                    Dp(padding.0
+                        + (TextFieldDefaults::FLOATING_LABEL_Y_OFFSET.0 - padding.0)
+                            * f64::from(float_progress))
+                };
+                text(label)
+                    .style(animated_label_style)
+                    .color(color)
+                    .modifier(Modifier::new().offset(left, label_y));
             }
             if args.show_indicator && !outlined {
                 let (color, thickness) = resolve_indicator_style(
@@ -1695,6 +1896,7 @@ fn text_field_inner_body(
     read_only: bool,
 ) {
     if menu_policy.enabled {
+        let on_paste = render_args.on_paste;
         let render_args = render_args.clone();
         let editor_args = editor_args.clone();
         menu_anchor()
@@ -1716,6 +1918,7 @@ fn text_field_inner_body(
                     apply_menu_action(
                         action,
                         controller,
+                        on_paste,
                         on_change,
                         input_transform,
                         enabled,
@@ -1814,6 +2017,7 @@ fn text_field_slot(content: RenderSlot, color: Color) {
 fn apply_menu_action(
     action: TextFieldMenuAction,
     controller: State<TextInputController>,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
     on_change: CallbackWith<String, String>,
     input_transform: Option<CallbackWith<String, String>>,
     enabled: bool,
@@ -1841,7 +2045,7 @@ fn apply_menu_action(
                 return;
             }
             controller.with_mut(|c| {
-                c.paste_from_clipboard_with_pipeline(on_change, input_transform);
+                c.paste_from_clipboard_with_pipeline(on_paste, on_change, input_transform);
             });
         }
         TextFieldMenuAction::SelectAll => {
@@ -1965,8 +2169,10 @@ fn text_field_menu_content(
 /// - `submit_trigger` — keyboard policy for calling `on_submit`.
 /// - `on_key_event` — optional callback invoked before built-in key handling;
 ///   return `true` to consume the event.
-/// - `show_scrollbar` — reserve space for a draggable scrollbar, shown only
-///   on overflow: horizontal for single-line fields, vertical for multiline.
+/// - `on_paste` — optional callback invoked on paste with text or RGBA image
+///   clipboard content; return `true` to consume the paste.
+/// - `show_scrollbar` — display a draggable overlay scrollbar when content
+///   overflows: horizontal for single-line fields, vertical for multiline.
 /// - `context_menu` — context menu policy.
 /// - `input_transform` — optional input transform callback.
 /// - `obfuscation_char` — optional obfuscation character.
@@ -2035,6 +2241,7 @@ pub fn text_field(
     accepts_tab: Option<bool>,
     submit_trigger: Option<SubmitTrigger>,
     on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
     show_scrollbar: Option<bool>,
     context_menu: Option<TextFieldContextMenu>,
     input_transform: Option<CallbackWith<String, String>>,
@@ -2122,6 +2329,7 @@ pub fn text_field(
         accepts_tab: accepts_tab.unwrap_or(false),
         submit_trigger: submit_trigger.unwrap_or_default(),
         on_key_event,
+        on_paste,
         show_scrollbar: show_scrollbar.unwrap_or(false),
         context_menu,
         input_transform,
@@ -2184,10 +2392,8 @@ pub fn text_field(
         enabled,
         read_only,
         is_secure: args.obfuscation_char.is_some(),
-        show_scrollbar: args.show_scrollbar,
     };
     let modifier_base = if menu_policy.enabled {
-        let show_scrollbar = args.show_scrollbar;
         modifier_base
             .push_keyboard_input(TextFieldContextMenuKeyboardNode {
                 enabled: menu_policy.enabled,
@@ -2205,13 +2411,7 @@ pub fn text_field(
                 )
             })
             .pointer_input(
-                (
-                    menu_policy,
-                    menu_controller,
-                    controller,
-                    show_scrollbar,
-                    enabled,
-                ),
+                (menu_policy, menu_controller, controller, enabled),
                 move |mut scope| async move {
                     detect_tap_gestures(
                         &mut scope,
@@ -2231,11 +2431,7 @@ pub fn text_field(
                                     .or(down.local_position)
                             {
                                 prepare_context_menu_at_point(
-                                    anchor,
-                                    geometry,
-                                    controller,
-                                    show_scrollbar,
-                                    enabled,
+                                    anchor, geometry, controller, enabled,
                                 );
                                 menu_controller
                                     .with_mut(|menu| menu.open_at(MenuAnchor::at(anchor)));
@@ -3906,5 +4102,122 @@ mod presentation_behavior_tests {
                 .any(|(_, node)| node.role() == Role::MenuItem),
             "ContextMenu key must open the text field context menu"
         );
+    }
+
+    #[test]
+    fn label_float_motion_reverses_mid_flight_without_position_jump() {
+        use crate::animation::{Motion as _, test_instant as at};
+
+        let mut motion = LabelFloatMotion::settled(false);
+        assert!(motion.is_settled_at(&false));
+        motion.retarget(true, at(0));
+        assert!(motion.advance(at(75_000_000)));
+        let mid = motion.value;
+        assert!(
+            (mid - 0.5).abs() < 0.05,
+            "midpoint of 150ms cubic ease-in-out should be near 0.5, got {mid}"
+        );
+
+        motion.retarget(false, at(75_000_000));
+        assert_eq!(
+            motion.value, mid,
+            "reversing target mid-flight must preserve current position"
+        );
+        assert!(motion.advance(at(110_000_000)));
+        assert!(motion.value < mid && motion.value > 0.0);
+        assert!(!motion.advance(at(160_000_000)));
+        assert!(motion.is_settled_at(&false));
+    }
+
+    #[tessera]
+    fn floating_label_motion_fixture(
+        outlined: bool,
+        controller_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        controller_probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    let field = if outlined {
+                        crate::md3::text_field::text_field().outlined()
+                    } else {
+                        crate::md3::text_field::text_field().filled()
+                    };
+                    field
+                        .label("Account")
+                        .placeholder("user@example.com")
+                        .controller(controller)
+                        .leading_icon(|| {
+                            crate::md3::icon::icon()
+                                .painter(crate::md3::material_icons::filled::SEARCH_SVG)
+                                .size(Dp(24.0));
+                        })
+                        .modifier(Modifier::new().offset(Dp(20.0), Dp(20.0)).width(Dp(260.0)));
+                });
+        });
+    }
+
+    #[test]
+    fn floating_label_glides_smoothly_between_resting_and_floated_positions() {
+        use tessera_ui::accesskit::Role;
+
+        for outlined in [true, false] {
+            let controller_probe = tessera_ui::testing::TestProbe::default();
+            let probe = controller_probe.clone();
+            let mut session = UiTest::new()
+                .viewport(320, 140)
+                .content(move || floating_label_motion_fixture(outlined, probe.clone()));
+            session.frames(2);
+            let label_bounds = |session: &UiTest| {
+                session
+                    .accessibility_snapshot()
+                    .expect("accessibility tree")
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Label && node.label() == Some("Account"))
+                    .and_then(|(_, node)| node.bounds())
+                    .expect("Account label bounds")
+            };
+
+            let resting = label_bounds(&session);
+            let controller = controller_probe.get().expect("controller");
+            controller.with(|c| c.request_focus());
+            session.frames(6);
+            let mid_focus = label_bounds(&session);
+            assert!(
+                mid_focus.y0 < resting.y0,
+                "label must rise upward during focus transition (outlined={outlined}): resting={resting:?}, mid={mid_focus:?}"
+            );
+
+            session.frames(12);
+            let settled_focus = label_bounds(&session);
+            assert!(
+                settled_focus.y0 < mid_focus.y0,
+                "mid-transition label must lie strictly between resting and settled floated Y (outlined={outlined}): mid={mid_focus:?}, settled={settled_focus:?}"
+            );
+            if outlined {
+                assert!(
+                    mid_focus.x0 < resting.x0 && settled_focus.x0 < mid_focus.x0,
+                    "outlined label with leading icon must glide diagonally from icon inset to border notch: resting={resting:?}, mid={mid_focus:?}, settled={settled_focus:?}"
+                );
+            }
+
+            tessera_ui::focus::clear_focus(true);
+            session.frames(6);
+            let mid_blur = label_bounds(&session);
+            assert!(
+                mid_blur.y0 > settled_focus.y0 && mid_blur.y0 < resting.y0,
+                "blurring an empty field must animate label smoothly back toward resting (outlined={outlined}): settled={settled_focus:?}, mid_blur={mid_blur:?}, resting={resting:?}"
+            );
+            session.frames(12);
+            let settled_blur = label_bounds(&session);
+            assert!(
+                (settled_blur.y0 - resting.y0).abs() <= 1.0,
+                "blurred empty field must settle back at its resting Y position (outlined={outlined}): settled_blur={settled_blur:?}, resting={resting:?}"
+            );
+        }
     }
 }

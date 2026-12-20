@@ -16,7 +16,7 @@ pub mod window;
 
 use tessera_ui::{EntryRegistry, TesseraPackage};
 
-pub use clipboard::{Clipboard, ClipboardPlugin};
+pub use clipboard::{Clipboard, ClipboardImage, ClipboardPlugin};
 
 /// Package that registers platform plugins.
 #[derive(Clone, Debug, Default)]
