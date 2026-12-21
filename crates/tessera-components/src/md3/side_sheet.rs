@@ -113,10 +113,18 @@ impl SideSheetController {
     /// No-op if already closed; reverses an in-progress open.
     pub fn close(&mut self) {
         if self.is_open {
-            self.motion.request(false);
+            if let Some((open_fraction, norm_velocity, released_at)) =
+                self.drag.take_dismiss_handoff()
+            {
+                self.motion
+                    .request_close_from_drag(open_fraction, norm_velocity, released_at);
+                self.drag.reset();
+            } else {
+                self.motion.request(false);
+                self.drag.settle();
+            }
             self.back.on_close();
             self.is_open = false;
-            self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
         }
     }
@@ -209,7 +217,12 @@ impl SideSheetController {
         self.drag.apply_delta(delta_x * direction) * direction
     }
 
-    fn complete_drag(&mut self, velocity: f32, position: SideSheetPosition) -> bool {
+    fn complete_drag(
+        &mut self,
+        velocity: f32,
+        position: SideSheetPosition,
+        released_at: Option<Instant>,
+    ) -> bool {
         let direction = if position == SideSheetPosition::Start {
             -1.0
         } else {
@@ -220,8 +233,16 @@ impl SideSheetController {
         } else {
             MAX_SHEET_WIDTH.0
         };
+        let open_fraction = self.motion.position_fraction();
         self.requests = self.requests.wrapping_add(1);
-        self.drag.release(velocity * direction, extent * 0.5, 500.0)
+        self.drag.release(
+            velocity * direction,
+            extent * 0.5,
+            500.0,
+            open_fraction,
+            extent,
+            released_at,
+        )
     }
 }
 impl Default for SideSheetController {
@@ -338,7 +359,8 @@ fn side_sheet_pre_fling(
     if controller.with(|c| c.drag_offset()) == 0.0 {
         return ScrollVelocity::ZERO;
     }
-    let should_close = controller.with_mut(|c| c.complete_drag(input.available.x, position.get()));
+    let should_close =
+        controller.with_mut(|c| c.complete_drag(input.available.x, position.get(), None));
     if should_close {
         on_close_request.call();
     }

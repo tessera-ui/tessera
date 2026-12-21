@@ -12,9 +12,9 @@ use tessera_foundation::{
     scroll_physics::ScrollVelocityTracker,
 };
 use tessera_ui::{
-    AxisConstraint, Callback, CallbackWith, Constraint, Dp, FocusProperties, FocusRequester,
-    FocusScopeNode, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
-    RenderSlot, State, launch,
+    AxisConstraint, Callback, CallbackWith, Constraint, CursorEventContent, Dp, FocusProperties,
+    FocusRequester, FocusScopeNode, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier,
+    PointerEventPass, PressKeyEventType, Px, PxPosition, RenderSlot, State, launch,
     layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
@@ -91,7 +91,7 @@ impl BottomSheetController {
             is_dragging: false,
             drag: SheetDrag::new(),
             expansion: BottomSheetExpansion::PartiallyExpanded,
-            resize: Scalar::new(0.0),
+            resize: Scalar::with_tolerance(0.0, 0.0015),
             resize_origin: BottomSheetExpansion::PartiallyExpanded,
             resize_range: Dp::ZERO,
             can_resize: true,
@@ -117,11 +117,19 @@ impl BottomSheetController {
     /// No-op if already closed; reverses an in-progress open.
     pub fn close(&mut self) {
         if self.is_open {
-            self.motion.request(false);
+            if let Some((open_fraction, norm_velocity, released_at)) =
+                self.drag.take_dismiss_handoff()
+            {
+                self.motion
+                    .request_close_from_drag(open_fraction, norm_velocity, released_at);
+                self.drag.reset();
+            } else {
+                self.motion.request(false);
+                self.drag.settle();
+            }
             self.back.on_close();
             self.is_open = false;
             self.is_dragging = false;
-            self.drag.settle();
             self.resize.snap(self.expansion_fraction());
             self.requests = self.requests.wrapping_add(1);
         }
@@ -267,7 +275,7 @@ impl BottomSheetController {
         self.drag.offset()
     }
 
-    fn complete_drag(&mut self, velocity: f32) -> bool {
+    fn complete_drag(&mut self, velocity: f32, released_at: Option<Instant>) -> bool {
         self.is_dragging = false;
         self.requests = self.requests.wrapping_add(1);
         if self.resize_range.0 > 0.0 && self.resize.value > 0.0 {
@@ -284,14 +292,16 @@ impl BottomSheetController {
             };
             self.resize.velocity = -velocity / self.resize_range.0;
             self.resize
-                .request_start(self.expansion_fraction(), Spec::Spatial);
+                .request_start_at(self.expansion_fraction(), Spec::Spatial, released_at);
             self.drag.settle();
             false
         } else {
             if self.resize_range.0 > 0.0 {
                 self.partially_expand();
             }
-            self.drag.release(velocity, 56.0, 125.0)
+            let open_fraction = self.motion.position_fraction();
+            self.drag
+                .release(velocity, 56.0, 125.0, open_fraction, 320.0, released_at)
         }
     }
 
@@ -374,7 +384,9 @@ async fn bottom_sheet_drag_detector(
                     })
                     .unwrap_or(0.0)
             });
-            if controller.with_mut(|controller| controller.complete_drag(velocity)) {
+            if controller
+                .with_mut(|controller| controller.complete_drag(velocity, Some(change.timestamp)))
+            {
                 on_close.call();
             }
         },
@@ -388,6 +400,121 @@ async fn bottom_sheet_drag_detector(
         },
     )
     .await;
+}
+
+async fn bottom_sheet_body_pointer_detector(
+    mut scope: tessera_ui::PointerInputScope,
+    controller: State<BottomSheetController>,
+    on_close: Callback,
+) {
+    struct DragLease {
+        controller: State<BottomSheetController>,
+        claimed: bool,
+    }
+    impl Drop for DragLease {
+        fn drop(&mut self) {
+            if self.claimed && self.controller.is_alive() {
+                self.controller.with_mut(BottomSheetController::cancel_drag);
+            }
+        }
+    }
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                tessera_ui::DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(start) = down.position else { continue };
+        let mut previous = start;
+        let mut drag = DragLease {
+            controller,
+            claimed: false,
+        };
+        let mut velocity = ScrollVelocityTracker::new(
+            down.change.timestamp,
+            Duration::from_millis(90),
+            Duration::from_millis(65),
+        );
+        loop {
+            let event = scope.await_pointer_event(PointerEventPass::Initial).await;
+            if event.is_cancelled() {
+                return;
+            }
+            let Some(change) = event
+                .changes
+                .iter()
+                .find(|change| change.pointer_id == down.change.pointer_id)
+            else {
+                continue;
+            };
+            match change.content {
+                CursorEventContent::Cancelled(_) => {
+                    break;
+                }
+                CursorEventContent::Released(_) => {
+                    if drag.claimed && !change.is_consumed() {
+                        drag.claimed = false;
+                        let resolved_velocity = velocity
+                            .resolve(change.timestamp)
+                            .map(|v| {
+                                event
+                                    .local_to_window
+                                    .inverse_vector(PxPosition::from_f32_xy(0.0, v.y))
+                                    .y
+                            })
+                            .unwrap_or(0.0);
+                        if controller.with_mut(|c| {
+                            c.complete_drag(resolved_velocity, Some(change.timestamp))
+                        }) {
+                            on_close.call();
+                        }
+                    }
+                    break;
+                }
+                CursorEventContent::Moved(point) => {
+                    let travel = point - start;
+                    let delta = point - previous;
+                    previous = point;
+                    if !drag.claimed
+                        && (travel.y.abs() < Dp(8.0).to_pixels_f32()
+                            || travel.y.abs() <= travel.x.abs())
+                    {
+                        continue;
+                    }
+                    let event = scope.await_pointer_event(PointerEventPass::Main).await;
+                    if event.is_cancelled() {
+                        return;
+                    }
+                    if let Some(mut change) = event.changes.into_iter().find(|change| {
+                        change.pointer_id == down.change.pointer_id && !change.is_consumed()
+                    }) {
+                        let window_delta = delta;
+                        let local = event.local_to_window.inverse_vector(window_delta);
+                        let consumed = controller.with_mut(|controller| {
+                            if !drag.claimed {
+                                controller.set_dragging(true);
+                            }
+                            controller.apply_drag_delta(local.y)
+                        });
+                        drag.claimed = true;
+                        let consumed_window = event
+                            .local_to_window
+                            .map_vector(PxPosition::from_f32_xy(0.0, consumed));
+                        velocity.push_delta(change.timestamp, 0.0, consumed_window.y);
+                        change.consume();
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn place_bottom_sheet_if_present(
@@ -576,7 +703,7 @@ fn bottom_sheet_pre_fling(
         return ScrollVelocity::ZERO;
     }
     let resizing = controller.with(|c| c.resize_range.0 > 0.0 && c.resize_fraction() > 0.0);
-    let should_close = controller.with_mut(|c| c.complete_drag(input.available.y));
+    let should_close = controller.with_mut(|c| c.complete_drag(input.available.y, None));
     if should_close {
         on_close.call();
     }
@@ -635,6 +762,9 @@ fn bottom_sheet_content_wrapper(
                         .modifier(
                             Modifier::new()
                                 .fill_max_width()
+                                .pointer_input((controller, on_close), move |scope| {
+                                    bottom_sheet_body_pointer_detector(scope, controller, on_close)
+                                })
                                 .nested_scroll(nested_scroll_connection.clone()),
                         )
                         .cross_axis_alignment(CrossAxisAlignment::Center)

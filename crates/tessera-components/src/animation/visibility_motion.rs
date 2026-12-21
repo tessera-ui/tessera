@@ -55,6 +55,34 @@ impl VisibilityMotion {
         self.opacity.request_retarget(target, Spec::Effects);
     }
 
+    pub fn position_fraction(&self) -> f64 {
+        self.position.value.clamp(0.0, 1.0)
+    }
+
+    /// Continues a drag-initiated dismissal seamlessly from `open_fraction`
+    /// with `normalized_velocity` (`d(open_fraction)/dt`).
+    pub fn request_close_from_drag(
+        &mut self,
+        open_fraction: f64,
+        normalized_velocity: f64,
+        released_at: Option<Instant>,
+    ) {
+        let clamped = open_fraction.clamp(0.0, 1.0);
+        self.position.snap(clamped);
+        self.position.velocity = if normalized_velocity.is_finite() {
+            normalized_velocity
+        } else {
+            0.0
+        };
+        self.position
+            .request_start_at(0.0, self.spec(), released_at);
+        if self.opacity.value > clamped {
+            self.opacity.snap(clamped);
+        }
+        self.opacity
+            .request_retarget_at(0.0, Spec::Effects, released_at);
+    }
+
     pub fn sample(&self) -> VisibilitySample {
         VisibilitySample {
             position: self.position.value.clamp(0.0, 1.0) as f32,

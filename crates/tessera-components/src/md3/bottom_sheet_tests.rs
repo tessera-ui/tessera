@@ -475,3 +475,83 @@ fn bottom_sheet_predictive_back_scales_around_bottom_center_with_standard_curve(
     assert_eq!(observed.get().closes, 1);
     assert!(!renderer.run(|| controller.with(BottomSheetController::is_open)));
 }
+
+#[tessera]
+fn body_drag_fixture(
+    observed: tessera_ui::testing::TestProbe<(Option<State<BottomSheetController>>, usize, usize)>,
+) {
+    let controller = remember(|| BottomSheetController::new(true));
+    observed.with_mut(|state| state.0 = Some(controller));
+    material_theme().child(move || {
+        let click_probe = observed.clone();
+        let close_probe = observed.clone();
+        surface()
+            .modifier(Modifier::new().fill_max_size())
+            .child(|| {});
+        bottom_sheet(controller)
+            .partial_height(Dp(240.0))
+            .accessibility_label("Body draggable sheet")
+            .on_close_request(move || {
+                close_probe.with_mut(|state| state.2 += 1);
+                controller.with_mut(BottomSheetController::close);
+            })
+            .bottom_sheet_content(move || {
+                let click_probe = click_probe.clone();
+                button()
+                    .accessibility_label("Sheet action")
+                    .on_click(move || {
+                        click_probe.with_mut(|state| state.1 += 1);
+                    });
+                spacer().modifier(Modifier::new().height(Dp(120.0)));
+            });
+    });
+}
+
+#[test]
+fn bottom_sheet_body_drags_anywhere_preserves_button_taps_and_continues_release_velocity() {
+    let observed = tessera_ui::testing::TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(400, 640)
+        .frame_step(Duration::from_millis(16))
+        .content(|| body_drag_fixture(observed.clone()));
+    renderer.frames(8);
+    let controller = observed.get().0.expect("mounted controller");
+
+    // 1. Tapping a child button inside the body activates the button without dragging the sheet.
+    let btn = bounds(&renderer, "Sheet action");
+    let btn_center = PxPosition::from_f32_xy(
+        ((btn.x0 + btn.x1) * 0.5) as f32,
+        ((btn.y0 + btn.y1) * 0.5) as f32,
+    );
+    tap(&mut renderer, btn_center);
+    assert_eq!(observed.get().1, 1);
+    assert_eq!(observed.get().2, 0);
+
+    // 2. Dragging downward on the non-handle body surface (y = 580) drags the sheet smoothly
+    // and upon fast release continues downward monotonically without upward counter-spring bounce.
+    let body_start = PxPosition::from_f32_xy(200.0, 560.0);
+    renderer.touch_start(1, body_start);
+    renderer.frames(1);
+    renderer.touch_move(1, PxPosition::from_f32_xy(200.0, 580.0));
+    renderer.frames(1);
+    renderer.touch_move(1, PxPosition::from_f32_xy(200.0, 610.0));
+    renderer.frames(1);
+    let mid_drag_y = bounds(&renderer, "Body draggable sheet").y0;
+    assert!(
+        mid_drag_y > 420.0,
+        "dragging non-handle sheet body must move the sheet downward: y0={mid_drag_y}"
+    );
+    renderer.touch_end(1);
+    renderer.frames(1);
+    let release_y0 = bounds(&renderer, "Body draggable sheet").y0;
+    assert_eq!(observed.get().2, 1);
+    assert!(!controller.with(BottomSheetController::is_open));
+
+    // Verify monotonic downward exit (no upward stall/reversal from fighting SheetDrag spring!).
+    renderer.frames(1);
+    let next_y0 = bounds(&renderer, "Body draggable sheet").y0;
+    assert!(
+        next_y0 > release_y0,
+        "dismissal must continue downward immediately after release: release_y0={release_y0}, next_y0={next_y0}"
+    );
+}
