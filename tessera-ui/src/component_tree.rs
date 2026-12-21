@@ -914,6 +914,7 @@ pub struct ComponentTree {
     removed_focus_owners: HashSet<u64>,
     active_pointer_paths: HashMap<u64, Vec<u64>>,
     active_pointers: HashMap<u64, ActivePointer>,
+    unclaimed_touch_taps: HashSet<u64>,
     pointer_work: (u64, HashSet<u64>),
     focus_owner: FocusOwner,
     pending_focused_input: VecDeque<QueuedFocusedInput>,
@@ -1148,6 +1149,7 @@ impl ComponentTree {
             removed_focus_owners: HashSet::default(),
             active_pointer_paths: HashMap::default(),
             active_pointers: HashMap::default(),
+            unclaimed_touch_taps: HashSet::default(),
             pointer_work: (0, HashSet::default()),
             focus_owner: FocusOwner::new(),
             pending_focused_input: VecDeque::new(),
@@ -1213,6 +1215,7 @@ impl ComponentTree {
         self.clear();
         self.active_pointer_paths.clear();
         self.active_pointers.clear();
+        self.unclaimed_touch_taps.clear();
         self.pointer_work.1.clear();
         self.focus_owner.reset();
         self.pending_focused_input.clear();
@@ -1241,6 +1244,7 @@ impl ComponentTree {
         }
         self.active_pointer_paths.clear();
         self.active_pointers.clear();
+        self.unclaimed_touch_taps.clear();
         self.pending_focused_input.clear();
         self.focus_owner.set_owner_focused(false);
         clipboard::clear_requests();
@@ -2401,10 +2405,11 @@ impl ComponentTree {
         }
         let mut last_position = None;
         for change in pointer_changes {
+            let mut dismissed_popup = false;
             if matches!(&change.content, CursorEventContent::Pressed(_)) {
                 self.focus_owner.observe_pointer_press(change.timestamp);
                 if let Some(position) = change.resolved_position(final_position) {
-                    self.dismiss_popups_outside(position);
+                    dismissed_popup = self.dismiss_popups_outside(position);
                 }
             }
             if matches!(change.content, CursorEventContent::Scroll(_))
@@ -2431,6 +2436,41 @@ impl ComponentTree {
                 &plan,
                 &mut window_requests,
             );
+            if change.pointer_id != crate::cursor::MOUSE_POINTER_ID {
+                match change.content {
+                    CursorEventContent::Pressed(PressKeyEventType::Left) => {
+                        if !dismissed_popup
+                            && change.gesture_state == crate::cursor::GestureState::TapCandidate
+                            && !change.is_consumed()
+                            && !change.is_tap_claimed()
+                        {
+                            self.unclaimed_touch_taps.insert(change.pointer_id);
+                        } else {
+                            self.unclaimed_touch_taps.remove(&change.pointer_id);
+                        }
+                    }
+                    CursorEventContent::Moved(_) => {
+                        if change.gesture_state != crate::cursor::GestureState::TapCandidate
+                            || change.is_consumed()
+                        {
+                            self.unclaimed_touch_taps.remove(&change.pointer_id);
+                        }
+                    }
+                    CursorEventContent::Scroll(_) | CursorEventContent::Cancelled(_) => {
+                        self.unclaimed_touch_taps.remove(&change.pointer_id);
+                    }
+                    CursorEventContent::Released(PressKeyEventType::Left) => {
+                        if self.unclaimed_touch_taps.remove(&change.pointer_id)
+                            && change.gesture_state == crate::cursor::GestureState::TapCandidate
+                            && !change.is_consumed()
+                            && !change.is_tap_claimed()
+                        {
+                            self.focus_owner.clear_focus_global(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if last_position != Some(final_position)
             && !(plan.preorder.is_empty() && self.active_pointer_paths.is_empty())
@@ -3540,7 +3580,7 @@ impl ComponentTree {
         })
     }
 
-    fn dismiss_popups_outside(&mut self, position: PxPosition) {
+    fn dismiss_popups_outside(&mut self, position: PxPosition) -> bool {
         let callbacks: Vec<_> = self
             .dismissible_popups(crate::popup::PopupConfig::dismisses_on_outside_press)
             .rev()
@@ -3555,9 +3595,11 @@ impl ComponentTree {
             })
             .map(|(_, callback)| callback)
             .collect();
+        let dismissed = !callbacks.is_empty();
         for callback in callbacks {
             self.dispatch_popup_dismissal(callback);
         }
+        dismissed
     }
 
     /// Offers an unhandled Escape press to the topmost dismissible popup.

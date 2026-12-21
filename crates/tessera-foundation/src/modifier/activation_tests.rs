@@ -294,3 +294,87 @@ fn toggleable_and_selectable_publish_distinct_states_and_disable_their_actions()
         assert_eq!(value.get(), kind != 0);
     }
 }
+
+#[tessera]
+fn focus_leaf(requester: FocusRequester) {
+    use tessera_ui::modifier::FocusModifierExt as _;
+
+    layout(Stack).modifier(
+        Modifier::new()
+            .size(Dp(80.0), Dp(40.0))
+            .focus_requester(requester)
+            .focusable(),
+    );
+}
+
+#[tessera]
+fn offset_button_leaf(
+    clicks: State<usize>,
+    button_interaction: State<InteractionState>,
+    button_focus: FocusRequester,
+) {
+    use crate::modifier::ModifierExt as _;
+
+    layout(Stack).modifier(
+        Modifier::new()
+            .offset(Dp(0.0), Dp(50.0))
+            .size(Dp(80.0), Dp(40.0))
+            .clickable(ClickableArgs {
+                on_click: Callback::new(move || clicks.with_mut(|c| *c += 1)),
+                enabled: true,
+                label: Some("HelperAction".into()),
+                interaction_state: Some(button_interaction),
+                focus_requester: Some(button_focus),
+                ..Default::default()
+            }),
+    );
+}
+
+#[tessera]
+fn focus_and_button_fixture(
+    clicks: State<usize>,
+    button_interaction: State<InteractionState>,
+    editor_focus: FocusRequester,
+    button_focus: FocusRequester,
+) {
+    layout(Stack).child(move || {
+        focus_leaf(editor_focus);
+        offset_button_leaf(clicks, button_interaction, button_focus);
+    });
+}
+
+#[test]
+fn touch_tap_on_clickable_activates_without_stealing_focus_while_blank_tap_clears_focus() {
+    let test = UiTest::new().viewport(200, 200);
+    let clicks = test.state(0);
+    let button_interaction = test.state(InteractionState::new());
+    let editor_focus = test.run(FocusRequester::new);
+    let button_focus = test.run(FocusRequester::new);
+    let mut test = test.content(move || {
+        focus_and_button_fixture(clicks, button_interaction, editor_focus, button_focus);
+    });
+    test.frame();
+
+    test.run(|| editor_focus.request_focus());
+    test.frame();
+    assert!(editor_focus.is_focused());
+
+    // Touching a clickable button activates it without stealing focus from the active editor.
+    test.touch_start(1, PxPosition::from_f32_xy(20.0, 65.0));
+    test.frame();
+    assert!(button_interaction.get().is_pressed());
+    assert!(editor_focus.is_focused());
+    assert!(!button_focus.is_focused());
+    test.touch_end(1);
+    test.frame();
+    assert_eq!(clicks.get(), 1);
+    assert!(editor_focus.is_focused());
+    assert!(!button_focus.is_focused());
+
+    // Touching unclaimed blank background space clears active focus.
+    test.touch_start(2, PxPosition::from_f32_xy(150.0, 150.0));
+    test.frame();
+    test.touch_end(2);
+    test.frame();
+    assert!(!editor_focus.is_focused());
+}
