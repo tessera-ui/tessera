@@ -156,6 +156,7 @@ impl CursorState {
     /// Handles the start of a touch gesture.
     ///
     /// Registers a touch point and generates a press event.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_start(&mut self, touch_id: u64, position: PxPosition) {
         self.handle_touch_start_at(touch_id, position, Instant::now());
     }
@@ -201,6 +202,7 @@ impl CursorState {
     /// Handles touch movement and generates scroll events when appropriate.
     ///
     /// Returns a scroll event after the movement threshold when scrolling is enabled.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_move(
         &mut self,
         touch_id: u64,
@@ -264,6 +266,7 @@ impl CursorState {
     }
 
     /// Ends a touch as a completed gesture and emits a release event.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_end(&mut self, touch_id: u64) {
         self.handle_touch_end_at(touch_id, Instant::now());
     }
@@ -273,6 +276,7 @@ impl CursorState {
     }
 
     /// Cancels a touch gesture. Cancellation never produces a tap or fling.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_cancel(&mut self, touch_id: u64) {
         self.handle_touch_cancel_at(touch_id, Instant::now());
     }

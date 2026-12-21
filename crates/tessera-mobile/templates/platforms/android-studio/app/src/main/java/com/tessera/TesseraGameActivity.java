@@ -110,6 +110,7 @@ public class TesseraGameActivity extends GameActivity {
     private volatile int tesseraImeInputType;
     private volatile int tesseraImeActionId;
     private volatile int tesseraImeOptions;
+    private volatile boolean touchHistoryEnabled;
 
     private final OnBackPressedCallback backCallback = new OnBackPressedCallback(false) {
         @Override
@@ -1612,6 +1613,61 @@ public class TesseraGameActivity extends GameActivity {
         }
         return true;
     }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (touchHistoryEnabled && event != null) {
+            recordMotionEventHistory(event);
+        }
+        return super.onTouchEvent(event);
+    }
+
+    private void recordMotionEventHistory(MotionEvent event) {
+        final int action = event.getActionMasked();
+        final long eventTime = event.getEventTime();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            final int idx = event.getActionIndex();
+            recordTesseraTouchSample(
+                    event.getPointerId(idx), 0, event.getX(idx), event.getY(idx), eventTime);
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            final int pointerCount = event.getPointerCount();
+            final int historySize = event.getHistorySize();
+            for (int h = 0; h < historySize; h++) {
+                final long histTime = event.getHistoricalEventTime(h);
+                for (int p = 0; p < pointerCount; p++) {
+                    recordTesseraTouchSample(
+                            event.getPointerId(p),
+                            1,
+                            event.getHistoricalX(p, h),
+                            event.getHistoricalY(p, h),
+                            histTime);
+                }
+            }
+            for (int p = 0; p < pointerCount; p++) {
+                recordTesseraTouchSample(
+                        event.getPointerId(p), 2, event.getX(p), event.getY(p), eventTime);
+            }
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            final int idx = event.getActionIndex();
+            recordTesseraTouchSample(
+                    event.getPointerId(idx), 3, event.getX(idx), event.getY(idx), eventTime);
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            final int pointerCount = event.getPointerCount();
+            for (int p = 0; p < pointerCount; p++) {
+                recordTesseraTouchSample(
+                        event.getPointerId(p), 4, event.getX(p), event.getY(p), eventTime);
+            }
+        }
+    }
+
+    @Keep
+    public void setTesseraTouchHistoryEnabled(boolean enabled) {
+        touchHistoryEnabled = enabled;
+    }
+
+    @Keep
+    private native void recordTesseraTouchSample(
+            int pointerId, int phase, float x, float y, long uptimeMillis);
 
     private void finishBack(int phase) {
         long handler = gestureHandler != 0 ? gestureHandler : backHandler;

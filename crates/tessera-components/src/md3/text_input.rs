@@ -9,7 +9,7 @@ use glyphon::Action as GlyphonAction;
 use tessera_foundation::{
     modifier::{InteractionState, InteractionVisualState, ModifierExt as _},
     scroll_physics::{
-        ExponentialInertia, ScrollVelocity as PhysicsScrollVelocity, ScrollVelocityTracker,
+        ScrollVelocity as PhysicsScrollVelocity, ScrollVelocityTracker, SplineInertia,
     },
 };
 use tessera_ui::{
@@ -1117,12 +1117,11 @@ fn sync_text_input_controller(controller: &State<TextInputController>, args: &Te
     }
 }
 
-const EDITOR_SCROLL_INERTIA_DECAY: f32 = 5.0;
-const EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP: f32 = 10.0;
+const EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP: f32 = 15.0;
 const EDITOR_SCROLL_INERTIA_START_THRESHOLD_DP: f32 = 50.0;
-const EDITOR_SCROLL_INERTIA_MAX_VELOCITY_DP: f32 = 6000.0;
+const EDITOR_SCROLL_INERTIA_MAX_VELOCITY_DP: f32 = 8000.0;
 const EDITOR_SCROLL_VELOCITY_SAMPLE_WINDOW: Duration = Duration::from_millis(90);
-const EDITOR_SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(65);
+const EDITOR_SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(45);
 const EDITOR_MAX_OVERSCROLL_DP: Dp = Dp(16.0);
 const EDITOR_OVERSCROLL_STIFFNESS: f32 = 28.0;
 const EDITOR_OVERSCROLL_DAMPING: f32 = 0.9;
@@ -1139,7 +1138,7 @@ pub(crate) struct EditorTouchScrollDriver {
     touch_axis_lock: Option<TouchScrollAxisLock>,
     touch_engaged_editor: bool,
     velocity_tracker: Option<ScrollVelocityTracker>,
-    active_inertia: Option<ExponentialInertia>,
+    active_inertia: Option<SplineInertia>,
     inertia_last_tick: Option<Instant>,
     expected_scroll_generation: u64,
     last_transform: LocalToWindow,
@@ -1554,11 +1553,11 @@ impl EditorTouchScrollDriver {
         };
         let remaining_vel = available_vel - pre_consumed;
         if remaining_vel.x.abs() >= min_threshold || remaining_vel.y.abs() >= min_threshold {
-            self.active_inertia = Some(ExponentialInertia::new(
+            self.active_inertia = Some(SplineInertia::new(
                 0.0,
                 0.0,
                 PhysicsScrollVelocity::new(remaining_vel.x, remaining_vel.y),
-                EDITOR_SCROLL_INERTIA_DECAY,
+                scale,
             ));
             self.inertia_last_tick = Some(now);
             self.expected_scroll_generation = controller.with(|c| c.scroll_generation());
@@ -1650,19 +1649,20 @@ impl EditorTouchScrollDriver {
                 let mut boundary_velocity = ScrollVelocity::ZERO;
                 if single_line && remaining.x.abs() > 0.05 {
                     boundary_velocity.x = inertia.velocity_x;
-                    inertia.velocity_x = 0.0;
+                    inertia.stop_x();
                 }
                 if !single_line && remaining.y.abs() > 0.05 {
                     boundary_velocity.y = inertia.velocity_y;
-                    inertia.velocity_y = 0.0;
+                    inertia.stop_y();
                 }
 
                 let scale = (tessera_ui::dp::scale_factor() as f32
                     / transform.scale().max(f32::EPSILON))
                 .max(f32::EPSILON);
                 let stop_speed = EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP * scale;
-                let still_active = inertia.velocity_x.abs() >= stop_speed
-                    || inertia.velocity_y.abs() >= stop_speed;
+                let still_active = !inertia.is_finished()
+                    && (inertia.velocity_x.abs() >= stop_speed
+                        || inertia.velocity_y.abs() >= stop_speed);
                 if still_active {
                     self.active_inertia = Some(inertia);
                     self.inertia_last_tick = Some(now);
