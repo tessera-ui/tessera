@@ -10,7 +10,7 @@ use crate::modifier::ModifierExt as _;
 
 use super::*;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq)]
 struct Drags {
     starts: usize,
     deltas: Vec<f32>,
@@ -99,6 +99,92 @@ fn drag_slop_accumulates_from_press_and_cancellation_follows_attachment() {
     assert_eq!(observations.borrow().starts, 2);
     assert_eq!(observations.borrow().cancellations, 2);
     assert_eq!(observations.borrow().ends, 0);
+}
+
+#[tessera_ui::tessera]
+fn nested_drag_scroll_fixture(
+    enabled: tessera_ui::State<bool>,
+    key: tessera_ui::State<i32>,
+    #[prop(skip_eq)] drag_obs: Rc<RefCell<Drags>>,
+    #[prop(skip_eq)] scroll_x: Rc<RefCell<f32>>,
+    #[prop(skip_eq)] scroll_y: Rc<RefCell<f32>>,
+) {
+    layout(Stack)
+        .modifier(
+            Modifier::new()
+                .size(Dp(120.0), Dp(120.0))
+                .pointer_input_once(move |mut scope| {
+                    let px = scroll_x.clone();
+                    let py = scroll_y.clone();
+                    async move {
+                        detect_scroll_gestures(
+                            &mut scope,
+                            ScrollGestureConfig { consume: true },
+                            |_, _, scroll| {
+                                *px.borrow_mut() += scroll.delta_x;
+                                *py.borrow_mut() += scroll.delta_y;
+                            },
+                        )
+                        .await;
+                    }
+                }),
+        )
+        .child(move || {
+            drag_fixture(enabled, key, drag_obs.clone());
+        });
+}
+
+#[test]
+fn perpendicular_movement_aborts_axis_locked_drag_and_active_drag_consumes_touch_scroll() {
+    let drag_obs = Rc::new(RefCell::new(Drags::default()));
+    let parent_scroll_y = Rc::new(RefCell::new(0.0_f32));
+    let parent_scroll_x = Rc::new(RefCell::new(0.0_f32));
+    let test = UiTest::new();
+    let enabled = test.state(true);
+    let key = test.state(0);
+    let py = parent_scroll_y.clone();
+    let px = parent_scroll_x.clone();
+    let obs = drag_obs.clone();
+    let mut test = test
+        .content(move || {
+            nested_drag_scroll_fixture(enabled, key, obs.clone(), px.clone(), py.clone());
+        })
+        .viewport(120, 120);
+    test.frame();
+
+    // 1. Vertical touch swipe with slight horizontal drift > 8px must NOT hijack into horizontal drag.
+    test.touch_start(1, PxPosition::from_f32_xy(20.0, 20.0));
+    test.frame();
+    test.touch_move(1, PxPosition::from_f32_xy(22.0, 45.0));
+    test.frame();
+    test.touch_move(1, PxPosition::from_f32_xy(32.0, 75.0));
+    test.frame();
+    test.touch_end(1);
+    test.frame();
+    assert_eq!(
+        drag_obs.borrow().starts,
+        0,
+        "vertical gesture must abort horizontal drag detector instead of hijacking mid-swipe"
+    );
+    assert!(
+        *parent_scroll_y.borrow() > 30.0,
+        "parent vertical scroller should receive vertical touch scroll"
+    );
+
+    // 2. Dominant horizontal touch drag activates drag and suppresses touch scroll leakage to parent.
+    *parent_scroll_x.borrow_mut() = 0.0;
+    *parent_scroll_y.borrow_mut() = 0.0;
+    test.touch_start(2, PxPosition::from_f32_xy(15.0, 20.0));
+    test.frame();
+    test.touch_move(2, PxPosition::from_f32_xy(40.0, 23.0));
+    test.frame();
+    test.touch_move(2, PxPosition::from_f32_xy(65.0, 26.0));
+    test.frame();
+    test.touch_end(2);
+    test.frame();
+    assert_eq!(drag_obs.borrow().starts, 1);
+    assert_eq!(*parent_scroll_x.borrow(), 0.0);
+    assert_eq!(*parent_scroll_y.borrow(), 0.0);
 }
 
 #[tessera_ui::tessera]

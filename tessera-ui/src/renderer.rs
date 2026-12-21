@@ -360,6 +360,8 @@ pub struct Renderer<F> {
     #[cfg(target_os = "android")]
     _android_insets: Option<crate::android::insets::InsetsBridge>,
     #[cfg(target_os = "android")]
+    _android_touch_history: Option<crate::android::touch_history::TouchHistoryBridge>,
+    #[cfg(target_os = "android")]
     android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
     #[cfg(target_os = "ios")]
     ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
@@ -585,6 +587,8 @@ where
                 let _ = insets_proxy.send_event(RendererUserEvent::AndroidInsetsChanged);
             }),
         );
+        let android_touch_history =
+            crate::android::touch_history::TouchHistoryBridge::new(&android_app);
         let android_platform_view_host =
             crate::android::platform_views::PlatformViewHost::new(&android_app);
         let app = None;
@@ -610,6 +614,7 @@ where
             android_app,
             android_back,
             _android_insets: android_insets,
+            _android_touch_history: android_touch_history,
             android_platform_view_host,
             pending_desktop_window_action: Rc::default(),
             frame_index: 0,
@@ -2017,31 +2022,49 @@ where
             "Touch event: id {}, phase {:?}, position {:?}",
             touch_event.id, touch_event.phase, pos
         );
+        #[cfg(target_os = "android")]
+        let (historical_samples, hardware_time) =
+            crate::android::touch_history::take_touch_samples(touch_event.id, touch_event.phase);
+        #[cfg(not(target_os = "android"))]
+        let hardware_time: Option<Instant> = None;
+        let event_time = hardware_time.unwrap_or_else(Instant::now);
+
         match touch_event.phase {
             winit::event::TouchPhase::Started => {
                 TesseraRuntime::with_mut(|runtime| {
                     runtime
                         .component_tree
                         .focus_owner_mut()
-                        .record_pointer_press(Instant::now());
+                        .record_pointer_press(event_time);
                 });
-                // Use new touch start handling method
-                self.cursor_state.handle_touch_start(touch_event.id, pos);
+                self.cursor_state
+                    .handle_touch_start_at(touch_event.id, pos, event_time);
             }
             winit::event::TouchPhase::Moved => {
-                // Use new touch move handling method, may generate scroll event
-                if let Some(scroll_event) = self.cursor_state.handle_touch_move(touch_event.id, pos)
+                #[cfg(target_os = "android")]
+                for sample in historical_samples {
+                    if let Some(scroll_event) = self.cursor_state.handle_touch_move_at(
+                        touch_event.id,
+                        sample.position,
+                        sample.timestamp,
+                    ) {
+                        self.cursor_state.push_event(scroll_event);
+                    }
+                }
+                if let Some(scroll_event) =
+                    self.cursor_state
+                        .handle_touch_move_at(touch_event.id, pos, event_time)
                 {
-                    // Scroll event is already added to event queue in
-                    // handle_touch_move
                     self.cursor_state.push_event(scroll_event);
                 }
             }
             winit::event::TouchPhase::Ended => {
-                self.cursor_state.handle_touch_end(touch_event.id);
+                self.cursor_state
+                    .handle_touch_end_at(touch_event.id, event_time);
             }
             winit::event::TouchPhase::Cancelled => {
-                self.cursor_state.handle_touch_cancel(touch_event.id);
+                self.cursor_state
+                    .handle_touch_cancel_at(touch_event.id, event_time);
             }
         }
     }

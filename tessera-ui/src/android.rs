@@ -8,6 +8,7 @@ pub mod jni;
 /// Native Android view factories and compositor host integration.
 pub mod platform_views;
 pub(crate) mod system_back;
+pub(crate) mod touch_history;
 
 #[cfg(target_os = "android")]
 pub use crate::{java_class, jni_bind};

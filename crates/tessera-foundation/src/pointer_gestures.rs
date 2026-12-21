@@ -358,12 +358,20 @@ pub async fn detect_drag_gestures(
                         let travel = position - *start.get_or_insert(position);
                         let mut delta = position - previous.replace(position).unwrap_or(position);
                         if !cancellation.active {
-                            let distance = match config.axis {
-                                Some(DragAxis::Horizontal) => travel.x.abs(),
-                                Some(DragAxis::Vertical) => travel.y.abs(),
-                                None => travel.x.hypot(travel.y),
+                            let (main_dist, cross_dist) = match config.axis {
+                                Some(DragAxis::Horizontal) => (travel.x.abs(), travel.y.abs()),
+                                Some(DragAxis::Vertical) => (travel.y.abs(), travel.x.abs()),
+                                None => (travel.x.hypot(travel.y), 0.0),
                             };
-                            if distance < config.slop_px {
+                            if config.axis.is_some()
+                                && cross_dist >= config.slop_px
+                                && cross_dist > main_dist
+                            {
+                                break 'gesture;
+                            }
+                            if main_dist < config.slop_px
+                                || (config.axis.is_some() && main_dist < cross_dist)
+                            {
                                 continue;
                             }
                             on_start(&down);
@@ -378,6 +386,17 @@ pub async fn detect_drag_gestures(
                         if config.consume {
                             change.consume();
                         }
+                    }
+                    CursorEventContent::Scroll(ref scroll)
+                        if cancellation.active
+                            && config.consume
+                            && scroll.source == tessera_ui::ScrollEventSource::Touch =>
+                    {
+                        let mut cleared = scroll.clone();
+                        cleared.delta_x = 0.0;
+                        cleared.delta_y = 0.0;
+                        event.set_scroll_remainder(change.pointer_id, cleared);
+                        change.consume();
                     }
                     CursorEventContent::Released(PressKeyEventType::Left) => {
                         if cancellation.active && !change.is_consumed() {

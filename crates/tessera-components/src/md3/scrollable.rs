@@ -11,12 +11,13 @@ use std::time::Duration;
 use tessera_foundation::{
     modifier::ModifierExt as _,
     pointer_gestures::{ScrollGestureConfig, detect_scroll_gestures},
-    scroll_physics::{ExponentialInertia, ScrollVelocityTracker as FoundationVelocityTracker},
+    scroll_physics::{ScrollVelocityTracker as FoundationVelocityTracker, SplineInertia},
 };
 use tessera_ui::{
-    AxisConstraint, BuildModifierNode, Color, ComputedData, Constraint, Dp, LayoutCoordinates,
-    LayoutModifier, LayoutModifierChild, LayoutModifierInput, LayoutResult, MeasurementError,
-    Modifier, ModifierBuildContext, Px, PxPosition, RenderSlot, ScrollEventSource, State,
+    AxisConstraint, BuildModifierNode, Color, ComputedData, Constraint, Dp, DrawModifierContent,
+    DrawModifierContext, DrawModifierNode, GestureState, LayoutCoordinates, LayoutModifier,
+    LayoutModifierChild, LayoutModifierInput, LayoutResult, MeasurementError, Modifier,
+    ModifierBuildContext, PointerEventPass, Px, PxPosition, RenderSlot, ScrollEventSource, State,
     focus::FocusRevealRequest,
     launch_once,
     layout::{MeasureScope, Stack, layout},
@@ -30,6 +31,7 @@ use crate::{
     animation::run_frames,
     boxed::boxed,
     nested_scroll::{NestedScrollConnection, ScrollDelta, ScrollVelocity},
+    pipelines::overscroll_stretch::OverscrollStretchCommand,
     pos_misc::is_position_inside_bounds,
 };
 
@@ -37,12 +39,25 @@ pub use crate::md3::scrollable::scrollbar::{
     ScrollBarController, ScrollbarDefaults, scrollbar_h, scrollbar_v,
 };
 
-const SCROLL_INERTIA_DECAY_CONSTANT: f32 = 5.0;
-const SCROLL_INERTIA_MIN_VELOCITY_DP: f32 = 10.0;
+const SCROLL_INERTIA_MIN_VELOCITY_DP: f32 = 15.0;
 const SCROLL_INERTIA_START_THRESHOLD_DP: f32 = 50.0;
-const SCROLL_INERTIA_MAX_VELOCITY_DP: f32 = 6000.0;
+const SCROLL_INERTIA_MAX_VELOCITY_DP: f32 = 8000.0;
+const SCROLL_FLING_CATCH_VELOCITY_DP: f32 = 45.0;
+const SCROLL_FLYWHEEL_MIN_RESIDUAL_DP: f32 = 300.0;
+const SCROLL_FLYWHEEL_MIN_FLICK_DP: f32 = 400.0;
+const SCROLL_FLYWHEEL_GAIN: f32 = 0.65;
+const SCROLL_FLYWHEEL_WINDOW: Duration = Duration::from_millis(350);
 const SCROLL_VELOCITY_SAMPLE_WINDOW: Duration = Duration::from_millis(90);
-const SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(65);
+const SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(45);
+const OVERSCROLL_MAX_DP: f32 = 42.0;
+const OVERSCROLL_OMEGA: f32 = 18.0;
+const OVERSCROLL_MAX_STRETCH_RATIO: f32 = 0.14;
+const TOUCH_AXIS_LOCK_RATIO: f32 = 1.15;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const DEFAULT_OVERLAY_SCROLLBAR_THICKNESS: Dp = Dp(4.0);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const DEFAULT_OVERLAY_SCROLLBAR_THICKNESS: Dp = ScrollbarDefaults::THICKNESS;
 
 pub(crate) const DEFAULT_SCROLL_SMOOTHING: f32 = 0.75;
 
@@ -59,10 +74,9 @@ fn clamp_scroll_coordinate(value: f32, boundary: f32, enabled: bool) -> f32 {
 }
 
 /// Defines the behavior of the scrollbar visibility.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScrollBarBehavior {
     /// The scrollbar is always visible.
-    #[default]
     AlwaysVisible,
     /// The scrollbar is only visible when scrolling.
     AutoHide,
@@ -70,15 +84,40 @@ pub enum ScrollBarBehavior {
     Hidden,
 }
 
+impl Default for ScrollBarBehavior {
+    fn default() -> Self {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Self::AutoHide
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            Self::AlwaysVisible
+        }
+    }
+}
+
 /// Defines the layout of the scrollbar relative to the scrollable content.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScrollBarLayout {
     /// The scrollbar is placed alongside the content (takes up space in the
     /// layout).
-    #[default]
     Alongside,
     /// The scrollbar is overlaid on top of the content (doesn't take up space).
     Overlay,
+}
+
+impl Default for ScrollBarLayout {
+    fn default() -> Self {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Self::Overlay
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            Self::Alongside
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +133,7 @@ struct ScrollableSignals {
     animation: State<u64>,
     scrollbar_v: State<u64>,
     scrollbar_h: State<u64>,
+    stretch: State<u64>,
 }
 
 fn bump_signal(signal: State<u64>) {
@@ -135,8 +175,16 @@ pub struct ScrollableController {
     /// Velocity tracking for touch-driven inertia.
     velocity_tracker: Option<FoundationVelocityTracker>,
     /// Active inertia state after a touch release.
-    active_inertia: Option<ExponentialInertia>,
+    active_inertia: Option<SplineInertia>,
     inertia_last_tick: Option<Instant>,
+    /// Residual fling velocity captured when a touch press interrupts an active fling.
+    flywheel_residual: Option<(ScrollVelocity, Instant)>,
+    /// Active boundary overscroll stretch offset in local physical pixels.
+    overscroll: (f32, f32),
+    /// Active boundary overscroll velocity in local physical pixels per second.
+    overscroll_velocity: (f32, f32),
+    /// Whether an active touch gesture is holding or pulling boundary overscroll.
+    overscroll_dragging: bool,
     /// Whether anything other than construction has positioned this viewport.
     ///
     /// Virtualized containers need to tell "this viewport has not been set up
@@ -177,6 +225,10 @@ impl ScrollableController {
             velocity_tracker: None,
             active_inertia: None,
             inertia_last_tick: None,
+            flywheel_residual: None,
+            overscroll: (0.0, 0.0),
+            overscroll_velocity: (0.0, 0.0),
+            overscroll_dragging: false,
             positioned: false,
             signals: None,
             last_thumb_v: None,
@@ -275,6 +327,35 @@ impl ScrollableController {
         self.child_position
     }
 
+    /// Returns the active boundary overscroll stretch offset in physical pixels.
+    pub fn overscroll_offset(&self) -> PxPosition {
+        PxPosition::from_f32_xy(self.overscroll.0, self.overscroll.1)
+    }
+
+    fn notify_stretch_changed(&self) {
+        if let Some(signals) = self.signals {
+            bump_signal(signals.stretch);
+        }
+    }
+
+    fn normalized_overscroll_stretch(&self) -> (f32, f32) {
+        let w = self.visible_size.width.to_f32().max(120.0);
+        let h = self.visible_size.height.to_f32().max(120.0);
+        let sx = if self.overscroll.0.abs() < 0.05 {
+            0.0
+        } else {
+            (self.overscroll.0 / w)
+                .clamp(-OVERSCROLL_MAX_STRETCH_RATIO, OVERSCROLL_MAX_STRETCH_RATIO)
+        };
+        let sy = if self.overscroll.1.abs() < 0.05 {
+            0.0
+        } else {
+            (self.overscroll.1 / h)
+                .clamp(-OVERSCROLL_MAX_STRETCH_RATIO, OVERSCROLL_MAX_STRETCH_RATIO)
+        };
+        (sx, sy)
+    }
+
     /// Returns whether this viewport has been positioned by scrolling yet.
     ///
     /// A freshly created controller reports `false`. Any scroll input,
@@ -339,6 +420,8 @@ impl ScrollableController {
         self.update_density(tessera_ui::dp::scale_factor());
         self.cancel_inertia();
         self.velocity_tracker = None;
+        self.flywheel_residual = None;
+        self.reset_overscroll();
         self.last_frame = None;
         self.positioned = true;
         self.child_position = position;
@@ -389,11 +472,13 @@ impl ScrollableController {
         self.visible_size = scale_size(self.visible_size);
         self.override_child_size = self.override_child_size.map(scale_size);
         if let Some(inertia) = &mut self.active_inertia {
-            inertia.position_x *= ratio as f32;
-            inertia.position_y *= ratio as f32;
-            inertia.velocity_x *= ratio as f32;
-            inertia.velocity_y *= ratio as f32;
+            inertia.scale_by(ratio as f32);
         }
+        self.overscroll.0 *= ratio as f32;
+        self.overscroll.1 *= ratio as f32;
+        self.overscroll_velocity.0 *= ratio as f32;
+        self.overscroll_velocity.1 *= ratio as f32;
+        self.flywheel_residual = None;
         // Samples collected in the previous physical units cannot be mixed with
         // new input.
         self.velocity_tracker = None;
@@ -501,6 +586,7 @@ impl ScrollableController {
         );
         self.child_position =
             PxPosition::from_f32_xy(self.child_position_f32.0, self.child_position_f32.1);
+        let overscroll_changed = self.advance_overscroll_relaxation(delta_time);
         if !self.has_pending_animation_frame() {
             self.last_frame = None;
             self.animation_position = (target_x as f64, target_y as f64);
@@ -509,7 +595,164 @@ impl ScrollableController {
             self.positioned = true;
             self.notify_position_changed();
         }
-        old != self.child_position
+        if overscroll_changed {
+            self.notify_stretch_changed();
+        }
+        old != self.child_position || overscroll_changed
+    }
+
+    fn reset_overscroll(&mut self) {
+        if self.overscroll != (0.0, 0.0) || self.overscroll_velocity != (0.0, 0.0) {
+            self.overscroll = (0.0, 0.0);
+            self.overscroll_velocity = (0.0, 0.0);
+            self.overscroll_dragging = false;
+            self.notify_stretch_changed();
+        } else {
+            self.overscroll_dragging = false;
+        }
+    }
+
+    fn advance_overscroll_relaxation(&mut self, dt: f32) -> bool {
+        if self.overscroll_dragging || dt <= 0.0 {
+            return false;
+        }
+        let step_axis = |x0: f32, v0: f32| -> (f32, f32) {
+            if x0.abs() < 0.05 && v0.abs() < 0.5 {
+                return (0.0, 0.0);
+            }
+            let exp_term = (-OVERSCROLL_OMEGA * dt).exp();
+            let c2 = v0 + OVERSCROLL_OMEGA * x0;
+            let x1 = (x0 + c2 * dt) * exp_term;
+            let v1 = (v0 - OVERSCROLL_OMEGA * c2 * dt) * exp_term;
+            if x1.abs() < 0.05 && v1.abs() < 0.5 {
+                (0.0, 0.0)
+            } else {
+                (x1, v1)
+            }
+        };
+        let prev = self.overscroll;
+        let (nx, vx) = step_axis(self.overscroll.0, self.overscroll_velocity.0);
+        let (ny, vy) = step_axis(self.overscroll.1, self.overscroll_velocity.1);
+        self.overscroll = (nx, ny);
+        self.overscroll_velocity = (vx, vy);
+        (prev.0 - nx).abs() >= 0.01
+            || (prev.1 - ny).abs() >= 0.01
+            || ((nx == 0.0 || ny == 0.0) && prev != self.overscroll)
+    }
+
+    fn unwind_overscroll(&mut self, delta: ScrollDelta) -> (ScrollDelta, ScrollDelta) {
+        let unwind_axis = |cur: &mut f32, d: f32| -> (f32, f32) {
+            if cur.abs() <= 0.05 || d * (*cur) >= 0.0 {
+                return (0.0, d);
+            }
+            if (*cur + d) * (*cur) <= 0.0 {
+                let consumed = -*cur;
+                *cur = 0.0;
+                (consumed, d - consumed)
+            } else {
+                *cur += d;
+                (d, 0.0)
+            }
+        };
+        let prev = self.overscroll;
+        let (ux, rx) = unwind_axis(&mut self.overscroll.0, delta.x);
+        let (uy, ry) = unwind_axis(&mut self.overscroll.1, delta.y);
+        if self.overscroll != prev {
+            self.notify_stretch_changed();
+        }
+        (ScrollDelta::new(ux, uy), ScrollDelta::new(rx, ry))
+    }
+
+    fn pull_overscroll(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        viewport: ComputedData,
+        vertical: bool,
+        horizontal: bool,
+    ) {
+        let extent = self.override_child_size.unwrap_or(self.child_size);
+        let can_x = horizontal && extent.width > viewport.width;
+        let can_y = vertical && extent.height > viewport.height;
+        let local_density = (self.density as f32 / self.viewport_scale.max(f32::EPSILON)).max(0.5);
+        let max_px = (OVERSCROLL_MAX_DP * local_density).max(1.0);
+        let prev = self.overscroll;
+        if can_x && dx.abs() > 0.01 {
+            let resistance = 0.48 / (1.0 + (self.overscroll.0.abs() / max_px) * 2.2);
+            self.overscroll.0 = (self.overscroll.0 + dx * resistance).clamp(-max_px, max_px);
+            self.overscroll_velocity.0 = 0.0;
+        }
+        if can_y && dy.abs() > 0.01 {
+            let resistance = 0.48 / (1.0 + (self.overscroll.1.abs() / max_px) * 2.2);
+            self.overscroll.1 = (self.overscroll.1 + dy * resistance).clamp(-max_px, max_px);
+            self.overscroll_velocity.1 = 0.0;
+        }
+        if self.overscroll != prev {
+            self.overscroll_dragging = true;
+            self.notify_stretch_changed();
+        }
+    }
+
+    fn release_overscroll_drag(&mut self) {
+        if self.overscroll_dragging {
+            self.overscroll_dragging = false;
+            self.notify_animation_if_pending();
+        }
+    }
+
+    fn absorb_overscroll_velocity(
+        &mut self,
+        velocity: ScrollVelocity,
+        viewport: ComputedData,
+        vertical: bool,
+        horizontal: bool,
+    ) {
+        let extent = self.override_child_size.unwrap_or(self.child_size);
+        let can_x = horizontal && extent.width > viewport.width;
+        let can_y = vertical && extent.height > viewport.height;
+        let local_density = (self.density as f32 / self.viewport_scale.max(f32::EPSILON)).max(0.5);
+        let min_speed = SCROLL_INERTIA_MIN_VELOCITY_DP * local_density;
+        let max_px = (OVERSCROLL_MAX_DP * local_density).max(1.0);
+        let max_impulse = max_px * OVERSCROLL_OMEGA * std::f32::consts::E * 0.72;
+        let mut triggered = false;
+        if can_x && velocity.x.abs() >= min_speed {
+            self.overscroll_velocity.0 = (velocity.x * 0.20).clamp(-max_impulse, max_impulse);
+            triggered = true;
+        }
+        if can_y && velocity.y.abs() >= min_speed {
+            self.overscroll_velocity.1 = (velocity.y * 0.20).clamp(-max_impulse, max_impulse);
+            triggered = true;
+        }
+        if triggered {
+            self.overscroll_dragging = false;
+            self.notify_animation_if_pending();
+        }
+    }
+
+    fn is_catchable_fling(&self, transform_scale: f32) -> bool {
+        let Some(inertia) = &self.active_inertia else {
+            return false;
+        };
+        let threshold =
+            SCROLL_FLING_CATCH_VELOCITY_DP * (self.density as f32 / transform_scale.max(1e-4));
+        inertia.velocity_x.hypot(inertia.velocity_y) >= threshold
+    }
+
+    fn begin_touch_press(&mut self, now: Instant) {
+        self.flywheel_residual = self
+            .active_inertia
+            .as_ref()
+            .map(|i| (ScrollVelocity::new(i.velocity_x, i.velocity_y), now));
+        self.cancel_inertia();
+        self.overscroll_dragging = true;
+        self.overscroll_velocity = (0.0, 0.0);
+        self.target_position_f32 = self.child_position_f32;
+        self.target_position = self.child_position;
+        self.velocity_tracker = Some(FoundationVelocityTracker::new(
+            now,
+            SCROLL_VELOCITY_SAMPLE_WINDOW,
+            SCROLL_VELOCITY_IDLE_CUTOFF,
+        ));
     }
 
     fn cancel_inertia(&mut self) {
@@ -596,6 +839,7 @@ impl ScrollableController {
 
     fn resolve_touch_velocity(&mut self, now: Instant) -> ScrollVelocity {
         let Some(mut tracker) = self.velocity_tracker.take() else {
+            self.flywheel_residual = None;
             return ScrollVelocity::ZERO;
         };
         if let Some(velocity) = tracker.resolve(now) {
@@ -606,25 +850,75 @@ impl ScrollableController {
                 return ScrollVelocity::new(velocity.x * scale, velocity.y * scale);
             }
         }
+        self.flywheel_residual = None;
         ScrollVelocity::ZERO
+    }
+
+    fn apply_flywheel_boost(
+        &mut self,
+        now: Instant,
+        local_velocity: ScrollVelocity,
+        transform_scale: f32,
+    ) -> ScrollVelocity {
+        let Some((residual, captured_at)) = self.flywheel_residual.take() else {
+            return local_velocity;
+        };
+        if local_velocity.is_zero()
+            || now.saturating_duration_since(captured_at) > SCROLL_FLYWHEEL_WINDOW
+        {
+            return local_velocity;
+        }
+        let local_density = (self.density as f32 / transform_scale.max(1e-4)).max(0.5);
+        let min_res = SCROLL_FLYWHEEL_MIN_RESIDUAL_DP * local_density;
+        let min_flick = SCROLL_FLYWHEEL_MIN_FLICK_DP * local_density;
+        let max_speed = SCROLL_INERTIA_MAX_VELOCITY_DP * local_density;
+
+        let mut vx = local_velocity.x;
+        let mut vy = local_velocity.y;
+        if residual.x.abs() >= min_res
+            && vx.abs() >= min_flick
+            && residual.x.signum() == vx.signum()
+        {
+            vx += residual.x * SCROLL_FLYWHEEL_GAIN;
+        }
+        if residual.y.abs() >= min_res
+            && vy.abs() >= min_flick
+            && residual.y.signum() == vy.signum()
+        {
+            vy += residual.y * SCROLL_FLYWHEEL_GAIN;
+        }
+        let speed = vx.hypot(vy);
+        if speed > max_speed && speed.is_finite() {
+            let scale = max_speed / speed;
+            vx *= scale;
+            vy *= scale;
+        }
+        ScrollVelocity::new(vx, vy)
     }
 
     fn start_inertia(&mut self, now: Instant, velocity: ScrollVelocity) {
         if velocity.is_zero() {
             return;
         }
+        let local_density = (self.density as f32 / self.viewport_scale.max(1e-4)).max(0.5);
         self.inertia_last_tick = Some(now);
-        self.active_inertia = Some(ExponentialInertia::new(
+        self.active_inertia = Some(SplineInertia::new(
             self.target_position_f32.0,
             self.target_position_f32.1,
             tessera_foundation::scroll_physics::ScrollVelocity::new(velocity.x, velocity.y),
-            SCROLL_INERTIA_DECAY_CONSTANT,
+            local_density,
         ));
         self.notify_animation_if_pending();
     }
 
     fn has_pending_animation_frame(&self) -> bool {
-        self.child_position_f32 != self.target_position_f32 || self.active_inertia.is_some()
+        self.child_position_f32 != self.target_position_f32
+            || self.active_inertia.is_some()
+            || (!self.overscroll_dragging
+                && (self.overscroll.0.abs() >= 0.05
+                    || self.overscroll.1.abs() >= 0.05
+                    || self.overscroll_velocity.0.abs() >= 0.5
+                    || self.overscroll_velocity.1.abs() >= 0.5))
     }
 }
 
@@ -803,6 +1097,32 @@ pub(crate) fn apply_scroll_modifier(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverscrollStretchDrawModifier {
+    stretch_x: f32,
+    stretch_y: f32,
+}
+
+impl DrawModifierNode for OverscrollStretchDrawModifier {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        content.draw(ctx.render_input);
+        if self.stretch_x.abs() > 1e-4 || self.stretch_y.abs() > 1e-4 {
+            ctx.render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(OverscrollStretchCommand {
+                    stretch_x: self.stretch_x,
+                    stretch_y: self.stretch_y,
+                    opacity: 1.0,
+                });
+        }
+    }
+}
+
 struct ScrollBuild {
     controller: State<ScrollableController>,
     vertical: bool,
@@ -816,16 +1136,41 @@ impl BuildModifierNode for ScrollBuild {
             vertical,
             horizontal,
         } = *self;
+        let anim_signal = context.state(|| 0_u64);
+        let sb_v_signal = context.state(|| 0_u64);
+        let sb_h_signal = context.state(|| 0_u64);
+        let stretch_signal = context.state(|| 0_u64);
+        let signals = ScrollableSignals {
+            animation: anim_signal,
+            scrollbar_v: sb_v_signal,
+            scrollbar_h: sb_h_signal,
+            stretch: stretch_signal,
+        };
+        if controller.with_untracked(|c| c.signals != Some(signals)) {
+            controller.with_mut(|c| {
+                c.signals = Some(signals);
+                c.last_thumb_v = None;
+                c.last_thumb_h = None;
+            });
+        }
+        let _ = anim_signal.get();
+        let _ = stretch_signal.get();
         synchronize_scroll_density(controller);
 
         let scrollbar_state_v = ScrollBarController::viewport(controller, true);
         let scrollbar_state_h = ScrollBarController::viewport(controller, false);
-        if controller.with(|c| c.has_pending_animation_frame()) {
+        if controller.with_untracked(|c| c.has_pending_animation_frame()) {
             context.launch(run_frames(controller, |c, now| {
                 c.update_scroll_position(now, DEFAULT_SCROLL_SMOOTHING);
-                c.has_pending_animation_frame()
+                let still_pending = c.has_pending_animation_frame();
+                if !still_pending && let Some(signals) = c.signals {
+                    bump_signal(signals.animation);
+                }
+                still_pending
             }));
         }
+        let (stretch_x, stretch_y) =
+            controller.with_untracked(ScrollableController::normalized_overscroll_stretch);
         let nested_scroll_connection = context.nested_scroll_parent();
         let modifier = apply_scrollable_viewport_input_modifier(ScrollableViewportInputArgs {
             base: Modifier::new(),
@@ -850,6 +1195,14 @@ impl BuildModifierNode for ScrollBuild {
         });
         let modifier =
             apply_scrollable_focus_reveal_modifier(modifier, controller, vertical, horizontal);
+        let modifier = if stretch_x.abs() > 1e-4 || stretch_y.abs() > 1e-4 {
+            modifier.push_draw(OverscrollStretchDrawModifier {
+                stretch_x,
+                stretch_y,
+            })
+        } else {
+            modifier
+        };
         Some(
             modifier
                 .clip_to_bounds()
@@ -1085,7 +1438,7 @@ fn scrollable_with_overlay_scrollbar(
                     scrollbar_v_bound()
                         .controller(controller)
                         .scrollbar_behavior(scrollbar_behavior.clone())
-                        .thickness(ScrollbarDefaults::THICKNESS)
+                        .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
                         .track_color_optional(scrollbar_track_color)
                         .thumb_color_optional(scrollbar_thumb_color)
                         .thumb_hover_color_optional(scrollbar_thumb_hover_color)
@@ -1099,7 +1452,7 @@ fn scrollable_with_overlay_scrollbar(
                     scrollbar_h_bound()
                         .controller(controller)
                         .scrollbar_behavior(scrollbar_behavior.clone())
-                        .thickness(ScrollbarDefaults::THICKNESS)
+                        .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
                         .track_color_optional(scrollbar_track_color)
                         .thumb_color_optional(scrollbar_thumb_color)
                         .thumb_hover_color_optional(scrollbar_thumb_hover_color)
@@ -1213,6 +1566,12 @@ impl ScrollbarWheelModifierNode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchAxisLock {
+    Horizontal,
+    Vertical,
+}
+
 struct ScrollableViewportPointerModifierNode {
     controller: State<ScrollableController>,
     vertical: bool,
@@ -1221,6 +1580,9 @@ struct ScrollableViewportPointerModifierNode {
     scrollbar_state_v: ScrollBarController,
     scrollbar_state_h: ScrollBarController,
     pointer: std::cell::Cell<Option<tessera_ui::PointerId>>,
+    caught_fling_pointer: std::cell::Cell<Option<tessera_ui::PointerId>>,
+    touch_axis_lock: std::cell::Cell<Option<TouchAxisLock>>,
+    touch_axis_accum: std::cell::Cell<(f32, f32)>,
     inertia_active: std::cell::Cell<bool>,
     nested_scroll_connection: Option<NestedScrollConnection>,
 }
@@ -1262,17 +1624,42 @@ fn apply_scrollable_viewport_input_modifier(args: ScrollableViewportInputArgs) -
         scrollbar_state_v,
         scrollbar_state_h,
         pointer: std::cell::Cell::new(None),
+        caught_fling_pointer: std::cell::Cell::new(None),
+        touch_axis_lock: std::cell::Cell::new(None),
+        touch_axis_accum: std::cell::Cell::new((0.0, 0.0)),
         inertia_active: std::cell::Cell::new(false),
         nested_scroll_connection,
     });
+    let initial_catcher = input.clone();
     let lifecycle = input.clone();
     base.pointer_input(key.clone(), move |mut scope| {
+        let input = initial_catcher.clone();
+        async move {
+            loop {
+                let mut event = scope.await_pointer_event(PointerEventPass::Initial).await;
+                if event.is_cancelled() {
+                    return;
+                }
+                if event.changes.is_empty() {
+                    continue;
+                }
+                input.handle_initial_pass(
+                    &mut event.changes,
+                    event.cursor_position,
+                    ComputedData {
+                        width: event.size.width,
+                        height: event.size.height,
+                    },
+                    event.local_to_window,
+                );
+            }
+        }
+    })
+    .pointer_input(key.clone(), move |mut scope| {
         let input = lifecycle.clone();
         async move {
             loop {
-                let event = scope
-                    .await_pointer_event(tessera_ui::PointerEventPass::Main)
-                    .await;
+                let event = scope.await_pointer_event(PointerEventPass::Main).await;
                 if event.is_cancelled() {
                     return;
                 }
@@ -1303,33 +1690,192 @@ fn apply_scrollable_viewport_input_modifier(args: ScrollableViewportInputArgs) -
     .pointer_input(key, move |mut scope| {
         let input = input.clone();
         async move {
-            detect_scroll_gestures(
-                &mut scope,
-                ScrollGestureConfig::default(),
-                |event, change, scroll| {
-                    let mut change = change.clone();
-                    change.content = tessera_ui::CursorEventContent::Scroll(scroll.clone());
-                    input.handle_changes(
-                        event.pass,
-                        std::slice::from_mut(&mut change),
-                        event.cursor_position,
-                        ComputedData {
-                            width: event.size.width,
-                            height: event.size.height,
-                        },
-                        event.local_to_window,
-                    );
-                    if let tessera_ui::CursorEventContent::Scroll(remainder) = change.content {
-                        *scroll = remainder;
+            loop {
+                let event = scope.await_pointer_event(PointerEventPass::Main).await;
+                if event.is_cancelled() {
+                    return;
+                }
+                let viewport = ComputedData {
+                    width: event.size.width,
+                    height: event.size.height,
+                };
+                let mut pending_overscroll_pointers: Vec<tessera_ui::PointerId> = Vec::new();
+                for mut change in event.changes.iter().cloned() {
+                    if change.is_consumed() {
+                        continue;
                     }
-                },
-            )
-            .await;
+                    if let tessera_ui::CursorEventContent::Scroll(scroll) = change.content.clone() {
+                        let touch_source = scroll.source == ScrollEventSource::Touch;
+                        change.content = tessera_ui::CursorEventContent::Scroll(scroll);
+                        input.handle_changes(
+                            event.pass,
+                            std::slice::from_mut(&mut change),
+                            event.cursor_position,
+                            viewport,
+                            event.local_to_window,
+                        );
+                        if let tessera_ui::CursorEventContent::Scroll(ref remainder) =
+                            change.content
+                        {
+                            let exhausted = remainder.delta_x.abs() < f32::EPSILON
+                                && remainder.delta_y.abs() < f32::EPSILON;
+                            if touch_source
+                                && input.pointer.get() == Some(change.pointer_id)
+                                && ((input.horizontal && remainder.delta_x.abs() > 0.01)
+                                    || (input.vertical && remainder.delta_y.abs() > 0.01))
+                            {
+                                pending_overscroll_pointers.push(change.pointer_id);
+                            }
+                            event.set_scroll_remainder(change.pointer_id, remainder.clone());
+                            if exhausted {
+                                change.consume();
+                            }
+                        }
+                    }
+                }
+                if !pending_overscroll_pointers.is_empty() {
+                    let final_event = scope.await_pointer_event(PointerEventPass::Final).await;
+                    if final_event.is_cancelled() {
+                        return;
+                    }
+                    input.handle_final_overscroll(
+                        &pending_overscroll_pointers,
+                        &final_event.changes,
+                        viewport,
+                    );
+                }
+            }
         }
     })
 }
 
 impl ScrollableViewportPointerModifierNode {
+    fn bump_autohide_scrollbars(&self, child_consumed: ScrollDelta) {
+        if !matches!(self.scrollbar_behavior, ScrollBarBehavior::AutoHide)
+            || child_consumed.is_zero()
+        {
+            return;
+        }
+        if self.vertical && child_consumed.y.abs() > f32::EPSILON {
+            self.scrollbar_state_v.with_mut(|scrollbar_controller| {
+                scrollbar_controller.scroll_activity =
+                    scrollbar_controller.scroll_activity.wrapping_add(1);
+                scrollbar_controller.should_be_visible = true;
+            });
+        }
+        if self.horizontal && child_consumed.x.abs() > f32::EPSILON {
+            self.scrollbar_state_h.with_mut(|scrollbar_controller| {
+                scrollbar_controller.scroll_activity =
+                    scrollbar_controller.scroll_activity.wrapping_add(1);
+                scrollbar_controller.should_be_visible = true;
+            });
+        }
+    }
+
+    fn reset_pointer_gesture_state(&self) {
+        self.pointer.set(None);
+        self.caught_fling_pointer.set(None);
+        self.touch_axis_lock.set(None);
+        self.touch_axis_accum.set((0.0, 0.0));
+    }
+
+    fn handle_initial_pass(
+        &self,
+        changes: &mut [tessera_ui::PointerChange],
+        cursor_position_rel: Option<PxPosition>,
+        computed_data: ComputedData,
+        transform: tessera_ui::LocalToWindow,
+    ) {
+        let is_cursor_in_component = cursor_position_rel
+            .map(|pos| is_position_inside_bounds(computed_data, pos))
+            .unwrap_or(false);
+        for change in changes {
+            if is_cursor_in_component
+                && self.pointer.get().is_none()
+                && !change.is_consumed()
+                && matches!(
+                    change.content,
+                    tessera_ui::CursorEventContent::Pressed(tessera_ui::PressKeyEventType::Left)
+                )
+            {
+                let catchable_fling = self
+                    .controller
+                    .with(|c| c.is_catchable_fling(transform.scale()));
+                self.pointer.set(Some(change.pointer_id));
+                self.caught_fling_pointer
+                    .set(catchable_fling.then_some(change.pointer_id));
+                self.touch_axis_lock.set(None);
+                self.touch_axis_accum.set((0.0, 0.0));
+                self.inertia_active.set(false);
+                self.controller
+                    .with_mut(|c| c.begin_touch_press(change.timestamp));
+                if catchable_fling {
+                    // Intercept the press so braking a flying list never triggers an accidental
+                    // child click or focus steal underneath the finger.
+                    change.consume();
+                }
+                continue;
+            }
+
+            if self.caught_fling_pointer.get() == Some(change.pointer_id) {
+                match change.content {
+                    tessera_ui::CursorEventContent::Released(
+                        tessera_ui::PressKeyEventType::Left,
+                    ) => {
+                        self.caught_fling_pointer.set(None);
+                        if change.gesture_state == GestureState::TapCandidate {
+                            self.reset_pointer_gesture_state();
+                            self.controller.with_mut(|c| {
+                                c.velocity_tracker = None;
+                                c.flywheel_residual = None;
+                                c.release_overscroll_drag();
+                            });
+                            change.consume();
+                        }
+                    }
+                    tessera_ui::CursorEventContent::Cancelled(_) => {
+                        self.reset_pointer_gesture_state();
+                        self.inertia_active.set(false);
+                        self.controller.with_mut(|c| {
+                            c.velocity_tracker = None;
+                            c.flywheel_residual = None;
+                            c.cancel_inertia();
+                            c.release_overscroll_drag();
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn handle_final_overscroll(
+        &self,
+        pointers: &[tessera_ui::PointerId],
+        final_changes: &[tessera_ui::PointerChange],
+        viewport: ComputedData,
+    ) {
+        for change in final_changes {
+            if change.is_consumed() || !pointers.contains(&change.pointer_id) {
+                continue;
+            }
+            if let tessera_ui::CursorEventContent::Scroll(mut scroll) = change.content.clone()
+                && scroll.source == ScrollEventSource::Touch
+            {
+                scroll.normalize_to_pixels();
+                self.controller.with_mut(|c| {
+                    c.pull_overscroll(
+                        scroll.delta_x,
+                        scroll.delta_y,
+                        viewport,
+                        self.vertical,
+                        self.horizontal,
+                    );
+                });
+            }
+        }
+    }
+
     fn advance_inertia(
         &self,
         now: Instant,
@@ -1343,7 +1889,7 @@ impl ScrollableViewportPointerModifierNode {
         let step = self.controller.with_mut(|controller| {
             let mut inertia = controller.active_inertia.take()?;
             let last = controller.inertia_last_tick.replace(now).unwrap_or(now);
-            let displacement = inertia.advance(now.duration_since(last));
+            let displacement = inertia.advance(now.saturating_duration_since(last));
             Some((inertia, ScrollDelta::new(displacement.x, displacement.y)))
         });
         let Some((mut inertia, displacement)) = step else {
@@ -1363,6 +1909,7 @@ impl ScrollableViewportPointerModifierNode {
                 self.horizontal,
             )
         });
+        self.bump_autohide_scrollbars(child);
         let available = displacement - pre - child;
         let post = connection
             .as_ref()
@@ -1379,16 +1926,16 @@ impl ScrollableViewportPointerModifierNode {
         let mut velocity = ScrollVelocity::ZERO;
         if remaining.x.abs() > tolerance_x {
             velocity.x = inertia.velocity_x;
-            inertia.velocity_x = 0.0;
+            inertia.stop_x();
         }
         if remaining.y.abs() > tolerance_y {
             velocity.y = inertia.velocity_y;
-            inertia.velocity_y = 0.0;
+            inertia.stop_y();
         }
-        let stop_speed = self.controller.with(|c| c.density as f32) / transform.scale()
+        let stop_speed = self.controller.with(|c| c.density as f32) / transform.scale().max(1e-4)
             * SCROLL_INERTIA_MIN_VELOCITY_DP;
-        let active =
-            inertia.velocity_x.abs() >= stop_speed || inertia.velocity_y.abs() >= stop_speed;
+        let active = !inertia.is_finished()
+            && (inertia.velocity_x.abs() >= stop_speed || inertia.velocity_y.abs() >= stop_speed);
         self.inertia_active.set(active);
         self.controller.with_mut(|controller| {
             if active {
@@ -1396,9 +1943,58 @@ impl ScrollableViewportPointerModifierNode {
                 controller.inertia_last_tick = Some(now);
             }
         });
-        if !active && let Some(connection) = &connection {
-            connection.post_fling(velocity);
+        if !active {
+            let post_consumed = connection
+                .as_ref()
+                .map(|connection| connection.post_fling(velocity))
+                .unwrap_or(ScrollVelocity::ZERO);
+            let unabsorbed = velocity - post_consumed;
+            if !unabsorbed.is_zero() {
+                self.controller.with_mut(|controller| {
+                    controller.absorb_overscroll_velocity(
+                        unabsorbed,
+                        *viewport,
+                        self.vertical,
+                        self.horizontal,
+                    );
+                });
+            }
         }
+    }
+
+    fn resolve_single_axis_touch_lock(&self, dx: f32, dy: f32) -> Option<TouchAxisLock> {
+        if self.vertical == self.horizontal {
+            return None;
+        }
+        if let Some(existing) = self.touch_axis_lock.get() {
+            return Some(existing);
+        }
+        let (acc_x, acc_y) = self.touch_axis_accum.get();
+        let next_x = acc_x + dx;
+        let next_y = acc_y + dy;
+        self.touch_axis_accum.set((next_x, next_y));
+        let ax = next_x.abs();
+        let ay = next_y.abs();
+        if ax < 0.5 && ay < 0.5 {
+            return None;
+        }
+        let lock = if ax > ay * TOUCH_AXIS_LOCK_RATIO {
+            Some(TouchAxisLock::Horizontal)
+        } else if ay > ax * TOUCH_AXIS_LOCK_RATIO {
+            Some(TouchAxisLock::Vertical)
+        } else if ax.hypot(ay) >= 4.0 {
+            Some(if ax >= ay {
+                TouchAxisLock::Horizontal
+            } else {
+                TouchAxisLock::Vertical
+            })
+        } else {
+            None
+        };
+        if let Some(locked) = lock {
+            self.touch_axis_lock.set(Some(locked));
+        }
+        lock
     }
 
     fn handle_changes(
@@ -1431,12 +2027,11 @@ impl ScrollableViewportPointerModifierNode {
             .unwrap_or(false);
         for change in changes {
             let changes = std::slice::from_mut(change);
-            let should_handle_scroll = is_cursor_in_component
-                || matches!(
-                    changes[0].content,
-                    tessera_ui::CursorEventContent::Scroll(ref scroll)
-                        if scroll.source == ScrollEventSource::Touch
-                );
+            let is_touch_scroll = matches!(
+                changes[0].content,
+                tessera_ui::CursorEventContent::Scroll(ref scroll)
+                    if scroll.source == ScrollEventSource::Touch
+            );
             let pressed = is_cursor_in_component
                 && self.pointer.get().is_none()
                 && matches!(
@@ -1445,20 +2040,27 @@ impl ScrollableViewportPointerModifierNode {
                 );
             if pressed {
                 self.pointer.set(Some(changes[0].pointer_id));
+                self.caught_fling_pointer.set(None);
+                self.touch_axis_lock.set(None);
+                self.touch_axis_accum.set((0.0, 0.0));
                 self.inertia_active.set(false);
-                self.controller.with_mut(|c| {
-                    c.cancel_inertia();
-                    c.target_position_f32 = c.child_position_f32;
-                    c.target_position = c.child_position;
-                    c.velocity_tracker = Some(changes[0].timestamp).map(|start| {
-                        FoundationVelocityTracker::new(
-                            start,
-                            SCROLL_VELOCITY_SAMPLE_WINDOW,
-                            SCROLL_VELOCITY_IDLE_CUTOFF,
-                        )
-                    });
-                });
+                self.controller
+                    .with_mut(|c| c.begin_touch_press(changes[0].timestamp));
             }
+
+            if is_touch_scroll && self.pointer.get().is_none() {
+                self.pointer.set(Some(changes[0].pointer_id));
+                self.touch_axis_lock.set(None);
+                self.touch_axis_accum.set((0.0, 0.0));
+                self.controller
+                    .with_mut(|c| c.begin_touch_press(changes[0].timestamp));
+            }
+
+            let pointer_matches_touch =
+                !is_touch_scroll || self.pointer.get() == Some(changes[0].pointer_id);
+            let should_handle_scroll = pointer_matches_touch
+                && (is_cursor_in_component
+                    || (is_touch_scroll && self.pointer.get() == Some(changes[0].pointer_id)));
 
             // Release is intentionally handled after all scroll samples in this
             // frame.
@@ -1470,46 +2072,80 @@ impl ScrollableViewportPointerModifierNode {
                         &mut changes[0].content
                 {
                     scroll_event.normalize_to_pixels();
-                    let consumption = ScrollInputTarget {
-                        controller: self.controller,
-                        vertical: self.vertical,
-                        horizontal: self.horizontal,
-                        viewport: computed_data,
-                        connection: self.nested_scroll_connection.as_ref(),
-                        transform,
-                    }
-                    .apply(scroll_event, discrete);
-                    let child_consumed = consumption.child;
-                    let gesture_consumed = consumption.gesture;
+                    let mut skip_for_cross_axis = false;
+                    let mut suppress_cross_axis = false;
                     if scroll_event.source == ScrollEventSource::Touch
-                        && !gesture_consumed.is_zero()
+                        && self.vertical != self.horizontal
                     {
-                        self.controller.with_mut(|c| {
-                            let window = transform.map_vector(PxPosition::from_f32_xy(
-                                gesture_consumed.x,
-                                gesture_consumed.y,
-                            ));
-                            c.push_touch_delta(timestamp, window.x, window.y);
-                        });
+                        match self.resolve_single_axis_touch_lock(
+                            scroll_event.delta_x,
+                            scroll_event.delta_y,
+                        ) {
+                            Some(TouchAxisLock::Horizontal) => {
+                                if self.horizontal {
+                                    scroll_event.delta_y = 0.0;
+                                    suppress_cross_axis = true;
+                                } else {
+                                    skip_for_cross_axis = true;
+                                }
+                            }
+                            Some(TouchAxisLock::Vertical) => {
+                                if self.vertical {
+                                    scroll_event.delta_x = 0.0;
+                                    suppress_cross_axis = true;
+                                } else {
+                                    skip_for_cross_axis = true;
+                                }
+                            }
+                            None => {}
+                        }
                     }
 
-                    if matches!(self.scrollbar_behavior, ScrollBarBehavior::AutoHide)
-                        && !child_consumed.is_zero()
-                    {
-                        if self.vertical {
-                            self.scrollbar_state_v.with_mut(|scrollbar_controller| {
-                                scrollbar_controller.scroll_activity =
-                                    scrollbar_controller.scroll_activity.wrapping_add(1);
-                                scrollbar_controller.should_be_visible = true;
+                    if !skip_for_cross_axis {
+                        let unwound = if scroll_event.source == ScrollEventSource::Touch {
+                            let (unwound, after_unwind) = self.controller.with_mut(|c| {
+                                c.unwind_overscroll(ScrollDelta::new(
+                                    scroll_event.delta_x,
+                                    scroll_event.delta_y,
+                                ))
+                            });
+                            scroll_event.delta_x = after_unwind.x;
+                            scroll_event.delta_y = after_unwind.y;
+                            unwound
+                        } else {
+                            ScrollDelta::ZERO
+                        };
+
+                        let consumption = ScrollInputTarget {
+                            controller: self.controller,
+                            vertical: self.vertical,
+                            horizontal: self.horizontal,
+                            viewport: computed_data,
+                            connection: self.nested_scroll_connection.as_ref(),
+                            transform,
+                        }
+                        .apply(scroll_event, discrete);
+                        if suppress_cross_axis {
+                            if self.horizontal {
+                                scroll_event.delta_y = 0.0;
+                            } else if self.vertical {
+                                scroll_event.delta_x = 0.0;
+                            }
+                        }
+                        let child_consumed = consumption.child;
+                        let gesture_consumed = consumption.gesture + unwound;
+                        if scroll_event.source == ScrollEventSource::Touch
+                            && !gesture_consumed.is_zero()
+                        {
+                            self.controller.with_mut(|c| {
+                                let window = transform.map_vector(PxPosition::from_f32_xy(
+                                    gesture_consumed.x,
+                                    gesture_consumed.y,
+                                ));
+                                c.push_touch_delta(timestamp, window.x, window.y);
                             });
                         }
-                        if self.horizontal {
-                            self.scrollbar_state_h.with_mut(|scrollbar_controller| {
-                                scrollbar_controller.scroll_activity =
-                                    scrollbar_controller.scroll_activity.wrapping_add(1);
-                                scrollbar_controller.should_be_visible = true;
-                            });
-                        }
+                        self.bump_autohide_scrollbars(child_consumed);
                     }
                 }
 
@@ -1535,11 +2171,13 @@ impl ScrollableViewportPointerModifierNode {
                     && matches!(change.content, tessera_ui::CursorEventContent::Cancelled(_))
             });
             if cancelled {
-                self.pointer.set(None);
+                self.reset_pointer_gesture_state();
                 self.inertia_active.set(false);
                 self.controller.with_mut(|c| {
                     c.velocity_tracker = None;
+                    c.flywheel_residual = None;
                     c.cancel_inertia();
+                    c.release_overscroll_drag();
                 });
                 if let Some(connection) = &connection {
                     connection.post_fling(ScrollVelocity::ZERO);
@@ -1554,15 +2192,37 @@ impl ScrollableViewportPointerModifierNode {
                     ))
                 .then_some(change.timestamp)
             }) {
-                self.pointer.set(None);
-                let available_velocity = self
-                    .controller
-                    .with_mut(|c| c.resolve_touch_velocity(release_timestamp));
-                let local = transform.inverse_vector(PxPosition::from_f32_xy(
-                    available_velocity.x,
-                    available_velocity.y,
-                ));
-                let available_velocity = ScrollVelocity::new(local.x, local.y);
+                let axis_lock = self.touch_axis_lock.get();
+                self.reset_pointer_gesture_state();
+                let available_velocity = self.controller.with_mut(|c| {
+                    c.release_overscroll_drag();
+                    let raw_win = c.resolve_touch_velocity(release_timestamp);
+                    let local =
+                        transform.inverse_vector(PxPosition::from_f32_xy(raw_win.x, raw_win.y));
+                    let mut local_vel = ScrollVelocity::new(
+                        if self.horizontal
+                            && (self.vertical || axis_lock != Some(TouchAxisLock::Vertical))
+                        {
+                            local.x
+                        } else {
+                            0.0
+                        },
+                        if self.vertical
+                            && (self.horizontal || axis_lock != Some(TouchAxisLock::Horizontal))
+                        {
+                            local.y
+                        } else {
+                            0.0
+                        },
+                    );
+                    if !self.horizontal {
+                        local_vel.x = 0.0;
+                    }
+                    if !self.vertical {
+                        local_vel.y = 0.0;
+                    }
+                    c.apply_flywheel_boost(release_timestamp, local_vel, transform.scale())
+                });
                 let consumed_velocity = connection
                     .as_ref()
                     .map(|connection| connection.pre_fling(available_velocity))
@@ -1606,10 +2266,12 @@ fn scrollable_viewport(
     let anim_signal = remember(|| 0_u64);
     let sb_v_signal = remember(|| 0_u64);
     let sb_h_signal = remember(|| 0_u64);
+    let stretch_signal = remember(|| 0_u64);
     let signals = ScrollableSignals {
         animation: anim_signal,
         scrollbar_v: sb_v_signal,
         scrollbar_h: sb_h_signal,
+        stretch: stretch_signal,
     };
     if controller.with_untracked(|c| c.signals != Some(signals)) {
         controller.with_mut(|c| {
@@ -1618,6 +2280,9 @@ fn scrollable_viewport(
             c.last_thumb_h = None;
         });
     }
+    let _ = stretch_signal.get();
+    let (stretch_x, stretch_y) =
+        controller.with_untracked(ScrollableController::normalized_overscroll_stretch);
     let scrollbar_state_v =
         scrollbar_state_v.unwrap_or_else(|| ScrollBarController::viewport(controller, true));
     let scrollbar_state_h =
@@ -1647,6 +2312,14 @@ fn scrollable_viewport(
     });
     let modifier = if vertical || horizontal {
         apply_scrollable_focus_reveal_modifier(modifier, controller, vertical, horizontal)
+    } else {
+        modifier
+    };
+    let modifier = if stretch_x.abs() > 1e-4 || stretch_y.abs() > 1e-4 {
+        modifier.push_draw(OverscrollStretchDrawModifier {
+            stretch_x,
+            stretch_y,
+        })
     } else {
         modifier
     };
@@ -2054,7 +2727,7 @@ mod scroll_tests {
             controller.push_touch_delta(sample, 0.0, -100.0 * density as f32);
             let logical = controller.resolve_touch_velocity(sample).y / density as f32;
             assert!(
-                (logical + 6000.0).abs() < 0.01,
+                (logical + 8000.0).abs() < 0.01,
                 "Logical fling speed: {logical}"
             );
         }
@@ -2300,6 +2973,204 @@ mod scroll_tests {
 
             let snapshot = session.frames(1);
             snapshot.node("inner").y(-40);
+        }
+
+        #[tessera]
+        fn fling_catch_and_overscroll_case(
+            ctrl_out: tessera_ui::testing::TestProbe<Option<State<ScrollableController>>>,
+            clicks: tessera_ui::testing::TestProbe<Vec<usize>>,
+        ) {
+            let controller = remember(ScrollableController::new);
+            ctrl_out.set(Some(controller));
+            crate::md3::scrollable::scrollable()
+                .vertical(true)
+                .controller(controller)
+                .scrollbar_behavior(crate::md3::scrollable::ScrollBarBehavior::Hidden)
+                .child(move || {
+                    let clicks = clicks.clone();
+                    column().children(move || {
+                        for idx in 0..80 {
+                            let clicks = clicks.clone();
+                            spacer().modifier(
+                                Modifier::new().fill_max_width().height(Dp(60.0)).clickable(
+                                    tessera_foundation::modifier::ClickableArgs {
+                                        on_click: tessera_ui::Callback::new(move || {
+                                            let mut list = clicks.get();
+                                            list.push(idx);
+                                            clicks.set(list);
+                                        }),
+                                        ..Default::default()
+                                    },
+                                ),
+                            );
+                        }
+                    });
+                });
+        }
+
+        #[test]
+        fn touch_to_stop_active_fling_does_not_fire_child_click_and_stationary_tap_clicks() {
+            let ctrl_probe = tessera_ui::testing::TestProbe::default();
+            let clicks_probe = tessera_ui::testing::TestProbe::<Vec<usize>>::default();
+            let cp = ctrl_probe.clone();
+            let cl = clicks_probe.clone();
+            let mut session = UiTest::new()
+                .content(move || fling_catch_and_overscroll_case(cp.clone(), cl.clone()))
+                .viewport(360, 640);
+            session.frame();
+
+            // Fast upward flick.
+            session.touch_start(1, PxPosition::from_f32_xy(180.0, 500.0));
+            session.frame();
+            for step in 1..=5 {
+                session.advance(std::time::Duration::from_millis(8));
+                session.touch_move(
+                    1,
+                    PxPosition::from_f32_xy(180.0, 500.0 - step as f32 * 45.0),
+                );
+                session.frame();
+            }
+            session.advance(std::time::Duration::from_millis(8));
+            session.touch_end(1);
+            session.frame();
+
+            // Let inertia fly for 4 frames, then touch down & lift to brake the flying list.
+            for _ in 0..4 {
+                session.advance(std::time::Duration::from_millis(16));
+                session.frame();
+            }
+            let ctrl = ctrl_probe.get().expect("controller");
+            assert!(
+                ctrl.with(|c| c.active_inertia.is_some()),
+                "list must be actively flinging before catch"
+            );
+
+            session.touch_start(2, PxPosition::from_f32_xy(180.0, 320.0));
+            session.frame();
+            let pos_at_catch = ctrl.with(|c| c.child_position().y);
+            session.advance(std::time::Duration::from_millis(32));
+            session.touch_end(2);
+            session.frame();
+            session.advance(std::time::Duration::from_millis(32));
+            session.frame();
+
+            assert!(
+                clicks_probe.get().is_empty(),
+                "catching an active fling must never trigger child on_click, got {:?}",
+                clicks_probe.get()
+            );
+            assert_eq!(ctrl.with(|c| c.child_position().y), pos_at_catch);
+
+            // Once stationary, a normal tap clicks immediately.
+            session.touch_start(3, PxPosition::from_f32_xy(180.0, 120.0));
+            session.frame();
+            session.advance(std::time::Duration::from_millis(24));
+            session.touch_end(3);
+            session.frame();
+            assert_eq!(clicks_probe.get().len(), 1);
+        }
+
+        #[test]
+        fn top_boundary_pull_stretches_overscroll_and_relaxes_smoothly_to_zero() {
+            let ctrl_probe = tessera_ui::testing::TestProbe::default();
+            let clicks_probe = tessera_ui::testing::TestProbe::<Vec<usize>>::default();
+            let cp = ctrl_probe.clone();
+            let cl = clicks_probe.clone();
+            let mut session = UiTest::new()
+                .content(move || fling_catch_and_overscroll_case(cp.clone(), cl.clone()))
+                .viewport(360, 640);
+            session.frame();
+            let ctrl = ctrl_probe.get().expect("controller");
+
+            // Pull downward at top boundary (y = 0).
+            session.touch_start(1, PxPosition::from_f32_xy(180.0, 150.0));
+            session.frame();
+            session.touch_move(1, PxPosition::from_f32_xy(180.0, 230.0));
+            session.frame();
+            let stretched = ctrl.with(|c| c.overscroll_offset().y);
+            assert!(
+                stretched > 5.0,
+                "pulling past top boundary must build positive overscroll stretch, got {stretched}"
+            );
+
+            // Release and verify spring relaxation back to 0.
+            session.touch_end(1);
+            session.frame();
+            for _ in 0..40 {
+                session.advance(std::time::Duration::from_millis(16));
+                session.frame();
+            }
+            assert_eq!(
+                ctrl.with(|c| c.overscroll_offset()),
+                PxPosition::ZERO,
+                "overscroll stretch must relax cleanly to zero"
+            );
+        }
+
+        #[tessera]
+        fn nested_cross_axis_case(
+            outer_out: tessera_ui::testing::TestProbe<Option<State<ScrollableController>>>,
+            inner_out: tessera_ui::testing::TestProbe<Option<State<ScrollableController>>>,
+        ) {
+            let outer = remember(ScrollableController::new);
+            let inner = remember(ScrollableController::new);
+            outer_out.set(Some(outer));
+            inner_out.set(Some(inner));
+            crate::md3::scrollable::scrollable()
+                .vertical(true)
+                .controller(outer)
+                .scrollbar_behavior(crate::md3::scrollable::ScrollBarBehavior::Hidden)
+                .child(move || {
+                    column().children(move || {
+                        crate::md3::scrollable::scrollable()
+                            .modifier(Modifier::new().fill_max_width().height(Dp(180.0)))
+                            .horizontal(true)
+                            .controller(inner)
+                            .scrollbar_behavior(crate::md3::scrollable::ScrollBarBehavior::Hidden)
+                            .child(move || {
+                                crate::row::row().children(move || {
+                                    spacer().modifier(
+                                        Modifier::new().width(Dp(1200.0)).height(Dp(160.0)),
+                                    );
+                                });
+                            });
+                        spacer().modifier(Modifier::new().fill_max_width().height(Dp(1600.0)));
+                    });
+                });
+        }
+
+        #[test]
+        fn nested_horizontal_scroller_locks_cross_axis_drift_without_leaking_to_vertical_parent() {
+            let outer_probe = tessera_ui::testing::TestProbe::default();
+            let inner_probe = tessera_ui::testing::TestProbe::default();
+            let op = outer_probe.clone();
+            let ip = inner_probe.clone();
+            let mut session = UiTest::new()
+                .content(move || nested_cross_axis_case(op.clone(), ip.clone()))
+                .viewport(360, 640);
+            session.frame();
+            let outer = outer_probe.get().expect("outer");
+            let inner = inner_probe.get().expect("inner");
+
+            // Diagonal ~15-degree horizontal thumb swipe inside the horizontal inner scroller.
+            session.touch_start(1, PxPosition::from_f32_xy(300.0, 90.0));
+            session.frame();
+            session.touch_move(1, PxPosition::from_f32_xy(220.0, 110.0));
+            session.frame();
+            session.touch_move(1, PxPosition::from_f32_xy(140.0, 130.0));
+            session.frame();
+            session.touch_end(1);
+            session.frame();
+
+            assert!(
+                inner.with(|c| c.child_position().x) < -100.0,
+                "inner horizontal scroller must scroll horizontally"
+            );
+            assert_eq!(
+                outer.with(|c| c.child_position().y),
+                0.0,
+                "cross-axis vertical drift must not leak into outer vertical scroller"
+            );
         }
     }
 }
