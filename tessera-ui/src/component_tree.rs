@@ -43,9 +43,15 @@ use crate::{
 
 pub use constraint::{AxisConstraint, Constraint, ParentConstraint};
 pub use node::{
-    ComputedData, GloballyPositionedHandler, ImeInput, ImeRequest, ImeSession, KeyboardInput,
-    MeasurementError, PointerEventPass, PointerInput, PointerInputHandlerFn,
+    ComputedData, GloballyPositionedHandler, ImeAction, ImeInput, ImeRequest, ImeSession,
+    KeyboardCapitalization, KeyboardInput, KeyboardType, MeasurementError, PointerEventPass,
+    PointerInput, PointerInputHandlerFn,
 };
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) use node::encode_android_ime_editor_info;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use node::{IosImeTraits, encode_ios_ime_traits};
 
 pub(crate) use calls::{CallId, EmittedNode, SnapshotUpdate};
 pub(crate) use node::{
@@ -2864,9 +2870,13 @@ impl ComponentTree {
                         let (client, event) = &event.event;
                         (client.is_none_or(|client| {
                             Some(client) == self.focus_owner.active_handle_id()
-                        }) && !matches!(
+                        }) && matches!(
                             event,
-                            winit::event::Ime::Enabled | winit::event::Ime::Disabled
+                            winit::event::Ime::Preedit(_, _)
+                                | winit::event::Ime::Commit(_)
+                                | winit::event::Ime::DeleteSurroundingText { .. }
+                                | winit::event::Ime::TextState(_)
+                                | winit::event::Ime::Action(winit::event::ImeAction::Newline)
                         ))
                         .then_some(winit::event::ImeChangeCause::InputMethod)
                     }
@@ -3364,6 +3374,7 @@ impl ComponentTree {
                         &self.metadatas,
                         &mut self.focus_owner,
                         retry_focus_reveal,
+                        screen_size,
                     )
                 } else {
                     false
@@ -3478,6 +3489,7 @@ impl ComponentTree {
                     &self.metadatas,
                     &mut self.focus_owner,
                     retry_focus_reveal,
+                    screen_size,
                 )
             } else {
                 false
@@ -4656,6 +4668,7 @@ pub(crate) fn dispatch_pending_focus_reveal_request(
     metadatas: &ComponentNodeMetaDatas,
     focus_owner: &mut FocusOwner,
     retry_active_focus: bool,
+    screen_size: PxSize,
 ) -> bool {
     let handle_id = focus_owner.take_pending_reveal().or_else(|| {
         retry_active_focus
@@ -4665,7 +4678,31 @@ pub(crate) fn dispatch_pending_focus_reveal_request(
     let Some(handle_id) = handle_id else {
         return false;
     };
-    dispatch_focus_reveal_request(tree, metadatas, focus_owner, handle_id)
+    dispatch_focus_reveal_request(tree, metadatas, focus_owner, handle_id, screen_size)
+}
+
+fn visible_window_bounds_excluding_ime(screen_size: PxSize) -> Option<crate::FloatRect> {
+    if screen_size.width <= crate::Px::ZERO || screen_size.height <= crate::Px::ZERO {
+        return None;
+    }
+    let ime = crate::WindowInsetsController::current().peek_ime();
+    if ime.left <= crate::Dp::ZERO
+        && ime.top <= crate::Dp::ZERO
+        && ime.right <= crate::Dp::ZERO
+        && ime.bottom <= crate::Dp::ZERO
+    {
+        return None;
+    }
+    let left = ime.left.to_pixels_f32().max(0.0);
+    let top = ime.top.to_pixels_f32().max(0.0);
+    let right = (screen_size.width.to_f32() - ime.right.to_pixels_f32().max(0.0)).max(left);
+    let bottom = (screen_size.height.to_f32() - ime.bottom.to_pixels_f32().max(0.0)).max(top);
+    Some(crate::FloatRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
 }
 
 fn dispatch_focus_reveal_request(
@@ -4673,13 +4710,20 @@ fn dispatch_focus_reveal_request(
     metadatas: &ComponentNodeMetaDatas,
     focus_owner: &FocusOwner,
     handle_id: FocusHandleId,
+    screen_size: PxSize,
 ) -> bool {
     let Some(target_node_id) = focus_owner.component_node_id_of(handle_id) else {
         return false;
     };
-    let Some(target_bounds) = component_node_bounds_precise(metadatas, target_node_id) else {
+    let target_bounds = if let Some(local_rect) = focus_owner.reveal_subrect_for(handle_id) {
+        component_node_subrect_bounds_precise(metadatas, target_node_id, local_rect)
+    } else {
+        component_node_bounds_precise(metadatas, target_node_id)
+    };
+    let Some(target_bounds) = target_bounds else {
         return false;
     };
+    let unoccluded_window = visible_window_bounds_excluding_ime(screen_size);
 
     for node_id in layer_ancestors(tree, target_node_id) {
         let Some(node_ref) = tree.get(node_id) else {
@@ -4704,6 +4748,11 @@ fn dispatch_focus_reveal_request(
                         .map_or(Some(bounds), |clip| clip.intersection(bounds))
                 })
                 .unwrap_or_else(|| viewport_rect.into());
+            let viewport_bounds = unoccluded_window.map_or(viewport_bounds, |visible| {
+                viewport_bounds
+                    .intersection(visible)
+                    .unwrap_or(viewport_bounds)
+            });
             let handled = handler.call(crate::focus::FocusRevealRequest::with_geometry(
                 target_bounds,
                 viewport_bounds,
@@ -4715,6 +4764,20 @@ fn dispatch_focus_reveal_request(
         }
     }
     false
+}
+
+fn component_node_subrect_bounds_precise(
+    metadatas: &ComponentNodeMetaDatas,
+    node_id: NodeId,
+    local_rect: crate::FloatRect,
+) -> Option<crate::FloatRect> {
+    let metadata = metadatas.get(&node_id)?;
+    let origin = metadata.abs_position?;
+    let _ = metadata.computed_data?;
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
+        crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
+    });
+    Some(transform.map_rect(local_rect))
 }
 
 fn component_node_bounds_precise(
@@ -6361,7 +6424,8 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &mut tree.focus_owner,
-            false
+            false,
+            PxSize::ZERO,
         ));
         assert_eq!(
             probe.scroll.get(),
@@ -6390,7 +6454,8 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &mut tree.focus_owner,
-            true
+            true,
+            PxSize::ZERO,
         ));
         assert_eq!(
             probe.scroll.get(),
@@ -6427,7 +6492,8 @@ mod tests {
                 &tree.tree,
                 &tree.metadatas,
                 &mut tree.focus_owner,
-                false
+                false,
+                PxSize::ZERO,
             ),
             "an ordinary pointer frame must not repeat a reveal already handled by the retry"
         );
@@ -6442,7 +6508,8 @@ mod tests {
                 &tree.tree,
                 &tree.metadatas,
                 &mut tree.focus_owner,
-                true
+                true,
+                PxSize::ZERO,
             ),
             "an explicit retry without a new request still visits the active target"
         );
@@ -6523,6 +6590,7 @@ mod tests {
                         &tree.metadatas,
                         &mut tree.focus_owner,
                         false,
+                        PxSize::ZERO,
                     ),
                     newer_request_before_attach || delta_y == 0.0,
                     "a zero scroll must preserve the deferred reveal; a newer nonzero scroll must suppress it"
@@ -6543,6 +6611,7 @@ mod tests {
                     &tree.metadatas,
                     &mut tree.focus_owner,
                     false,
+                    PxSize::ZERO,
                 ));
                 let revealed_y = if newer_request_before_attach {
                     500

@@ -588,6 +588,14 @@ impl FocusRequester {
         with_focus_owner(|owner| owner.is_requester_focus_visible(self.id))
     }
 
+    /// Requests ancestor scroll containers to reveal a local sub-rectangle of
+    /// the bound target while it currently holds focus.
+    pub fn request_reveal_rect(&self, local_rect: PxRect) {
+        with_focus_owner_mut(|owner| {
+            owner.request_reveal_rect_by_requester(self.id, local_rect.into());
+        });
+    }
+
     /// Returns `true` when this node has captured focus.
     pub fn is_captured(&self) -> bool {
         self.state().is_captured()
@@ -824,6 +832,12 @@ pub fn clear_focus(force: bool) {
     });
 }
 
+pub(crate) fn request_active_focus_reveal_on_ime_growth() {
+    with_focus_owner_mut(|owner| {
+        owner.request_active_reveal();
+    });
+}
+
 /// Moves focus in the requested direction.
 pub fn move_focus(direction: FocusDirection) -> bool {
     with_focus_owner_mut(|owner| {
@@ -1020,6 +1034,7 @@ pub(crate) struct FocusOwner {
     pending: Vec<DeferredFocusCommand>,
     pending_notifications: Vec<FocusNotification>,
     pending_reveal: Option<FocusHandleId>,
+    active_reveal_rect: Option<(FocusHandleId, crate::FloatRect)>,
     pending_navigation: Option<FocusDirection>,
     keyboard_barrier: KeyboardLayoutBarrier,
     modal_root: Option<NodeId>,
@@ -1050,6 +1065,7 @@ impl FocusOwner {
             pending: Vec::new(),
             pending_notifications: Vec::new(),
             pending_reveal: None,
+            active_reveal_rect: None,
             pending_navigation: None,
             keyboard_barrier: KeyboardLayoutBarrier::None,
             modal_root: None,
@@ -1161,6 +1177,43 @@ impl FocusOwner {
 
     pub(crate) fn take_pending_reveal(&mut self) -> Option<FocusHandleId> {
         self.pending_reveal.take()
+    }
+
+    pub(crate) fn reveal_subrect_for(&self, handle_id: FocusHandleId) -> Option<crate::FloatRect> {
+        self.active_reveal_rect
+            .filter(|(id, _)| *id == handle_id)
+            .map(|(_, rect)| rect)
+    }
+
+    pub(crate) fn request_reveal_rect_by_requester(
+        &mut self,
+        id: FocusRequesterId,
+        local_rect: crate::FloatRect,
+    ) {
+        if !self.owner_focused {
+            return;
+        }
+        let Some(handle_id) = self.requester_bindings.get(&id).copied() else {
+            return;
+        };
+        if self.active != Some(handle_id) {
+            return;
+        }
+        self.active_reveal_rect = Some((handle_id, local_rect));
+        self.pending_reveal = Some(handle_id);
+        schedule_runtime_redraw();
+    }
+
+    pub(crate) fn request_active_reveal(&mut self) {
+        if !self.owner_focused {
+            return;
+        }
+        if let Some(active) = self.active {
+            if self.pending_reveal.is_none() {
+                self.pending_reveal = Some(active);
+            }
+            schedule_runtime_redraw();
+        }
     }
 
     pub(crate) fn retain_reveal_retry(&mut self) {
@@ -1320,6 +1373,7 @@ impl FocusOwner {
             self.active = None;
             self.captured = None;
             self.pending_reveal = None;
+            self.active_reveal_rect = None;
         }
         self.recompute_states();
         self.notify_state_changes(previous_states);
@@ -1643,6 +1697,7 @@ impl FocusOwner {
             self.active = None;
             self.captured = None;
             self.pending_reveal = None;
+            self.active_reveal_rect = None;
             true
         } else {
             false
@@ -1971,6 +2026,7 @@ impl FocusOwner {
         }
         self.update_scope_restore_chain(target);
         if changed {
+            self.active_reveal_rect = None;
             self.pending_reveal = Some(target);
         }
         changed
@@ -1991,6 +2047,7 @@ impl FocusOwner {
         self.active = None;
         self.captured = None;
         self.pending_reveal = None;
+        self.active_reveal_rect = None;
         true
     }
 

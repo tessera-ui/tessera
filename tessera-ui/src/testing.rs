@@ -61,6 +61,7 @@ pub struct UiTest<'a> {
     cursor: crate::cursor::CursorState,
     keyboard: crate::keyboard_state::KeyboardState,
     ime: crate::ImeState,
+    last_ime_request: Option<crate::ImeRequest>,
     diagnostics: LayoutFrameDiagnostics,
     work: crate::work::FrameWork,
     work_totals: crate::work::WorkTotals,
@@ -94,6 +95,7 @@ impl<'a> UiTest<'a> {
             cursor: Default::default(),
             keyboard: Default::default(),
             ime: Default::default(),
+            last_ime_request: None,
             diagnostics: Default::default(),
             work: Default::default(),
             work_totals: Default::default(),
@@ -513,6 +515,11 @@ impl<'a> UiTest<'a> {
         self.diagnostics
     }
 
+    /// Returns the active IME request published by the last settled frame.
+    pub fn ime_request(&self) -> Option<&crate::ImeRequest> {
+        self.last_ime_request.as_ref()
+    }
+
     /// Returns executed work from the last frame.
     pub fn work(&self) -> &crate::work::FrameWork {
         &self.work
@@ -647,13 +654,14 @@ impl<'a> UiTest<'a> {
         let modifiers = self.keyboard.modifiers();
         let mut retry_focus_move = None;
         let mut retry_focus_reveal = false;
+        let mut settled_requests = crate::component_tree::WindowRequests::default();
         for retry in 0..=crate::renderer::MAX_FRAME_SETTLING_RETRIES {
             let layout_dirty_nodes = take_layout_dirty_nodes();
-            let (diagnostics, next_move, next_reveal, next_keyboard) =
+            let (requests, diagnostics, next_move, next_reveal, next_keyboard) =
                 TesseraRuntime::with_mut(|runtime| {
                     let (
                         _graph,
-                        _requests,
+                        requests,
                         diagnostics,
                         _timings,
                         next_move,
@@ -677,8 +685,13 @@ impl<'a> UiTest<'a> {
                             ComputeMode::LayoutOnly
                         },
                     );
-                    (diagnostics, next_move, next_reveal, next_keyboard)
+                    (requests, diagnostics, next_move, next_reveal, next_keyboard)
                 });
+            if retry == 0 {
+                settled_requests = requests;
+            } else {
+                settled_requests.settle(requests);
+            }
             frame_diagnostics.accumulate_pass(diagnostics);
             flush_pending_focus_callbacks();
             crate::component_tree::flush_pending_globally_positioned_callbacks();
@@ -713,6 +726,7 @@ impl<'a> UiTest<'a> {
             }
         }
 
+        self.last_ime_request = settled_requests.ime_request;
         self.diagnostics = frame_diagnostics;
         let prev_work = std::mem::replace(&mut self.work, crate::work::finish());
         crate::work::recycle(prev_work);

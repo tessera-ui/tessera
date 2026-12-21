@@ -31,6 +31,7 @@ use tessera_ui::{
 };
 
 pub use tessera_platform::ClipboardImage;
+pub use tessera_ui::{ImeAction, KeyboardCapitalization, KeyboardType};
 
 use crate::{
     animation::Animatable,
@@ -300,6 +301,14 @@ pub(crate) struct TextInputProps {
     pub accepts_tab: bool,
     /// Keyboard policy for invoking `on_submit`.
     pub submit_trigger: SubmitTrigger,
+    /// Optional virtual keyboard layout requested from the platform IME.
+    pub keyboard_type: Option<KeyboardType>,
+    /// Optional primary action button displayed on the virtual keyboard.
+    pub ime_action: Option<ImeAction>,
+    /// Optional automatic capitalization policy requested from the virtual keyboard.
+    pub capitalization: Option<KeyboardCapitalization>,
+    /// Optional automatic spelling correction and suggestion policy.
+    pub auto_correct: Option<bool>,
     /// Optional key interceptor invoked before built-in key handling; returning
     /// `true` consumes the key event.
     pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
@@ -355,6 +364,10 @@ impl Default for TextInputProps {
             max_length: None,
             accepts_tab: false,
             submit_trigger: SubmitTrigger::SingleLineEnter,
+            keyboard_type: None,
+            ime_action: None,
+            capitalization: None,
+            auto_correct: None,
             on_key_event: None,
             on_paste: None,
             show_scrollbar: false,
@@ -438,6 +451,11 @@ impl TextInputBuilder {
 /// - `accepts_tab` — whether `Tab` and `Shift+Tab` edit indentation in
 ///   multiline mode instead of moving keyboard focus.
 /// - `submit_trigger` — keyboard policy for calling `on_submit`.
+/// - `keyboard_type` — optional virtual keyboard layout requested from the IME.
+/// - `ime_action` — optional primary action button displayed on the virtual
+///   keyboard (`Next` and `Previous` automatically move focus).
+/// - `capitalization` — optional virtual keyboard auto-capitalization mode.
+/// - `auto_correct` — optional virtual keyboard spelling correction toggle.
 /// - `on_key_event` — optional callback invoked before built-in key handling;
 ///   return `true` to consume the event.
 /// - `on_paste` — optional callback invoked on paste with text or RGBA image
@@ -497,6 +515,10 @@ pub fn text_input(
     max_length: Option<usize>,
     accepts_tab: Option<bool>,
     submit_trigger: Option<SubmitTrigger>,
+    keyboard_type: Option<KeyboardType>,
+    ime_action: Option<ImeAction>,
+    capitalization: Option<KeyboardCapitalization>,
+    auto_correct: Option<bool>,
     on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     on_paste: Option<CallbackWith<PasteContent, bool>>,
     show_scrollbar: Option<bool>,
@@ -578,6 +600,10 @@ pub fn text_input(
         max_length,
         accepts_tab: accepts_tab.unwrap_or(false),
         submit_trigger: submit_trigger.unwrap_or_default(),
+        keyboard_type,
+        ime_action,
+        capitalization,
+        auto_correct,
         on_key_event,
         on_paste,
         show_scrollbar: show_scrollbar.unwrap_or(false),
@@ -913,6 +939,7 @@ const EDITOR_MAX_OVERSCROLL_DP: Dp = Dp(16.0);
 const EDITOR_OVERSCROLL_STIFFNESS: f32 = 28.0;
 const EDITOR_OVERSCROLL_DAMPING: f32 = 0.9;
 const EDITOR_TOUCH_SLOP_DP: Dp = Dp(8.0);
+const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TouchScrollAxisLock {
@@ -1974,6 +2001,14 @@ fn handle_text_input_keyboard(
         return;
     }
 
+    let before_edit = controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        )
+    });
+
     let is_macos = cfg!(target_os = "macos");
     let is_ctrl = if is_macos {
         input.key_modifiers.super_key()
@@ -2018,6 +2053,19 @@ fn handle_text_input_keyboard(
                         should_block_keyboard = true;
                     } else if args.single_line {
                         should_block_keyboard = true;
+                    }
+                    match args.ime_action {
+                        Some(ImeAction::Next) => {
+                            tessera_ui::focus::request_move_focus(tessera_ui::FocusDirection::Next);
+                            should_block_keyboard = true;
+                        }
+                        Some(ImeAction::Previous) => {
+                            tessera_ui::focus::request_move_focus(
+                                tessera_ui::FocusDirection::Previous,
+                            );
+                            should_block_keyboard = true;
+                        }
+                        _ => {}
                     }
                 }
                 SpecialKeyBehavior::Propagate => {}
@@ -2168,8 +2216,19 @@ fn handle_text_input_keyboard(
         }
     }
 
+    let computed_data = input.computed_data;
+    if controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        ) != before_edit
+    }) {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     if !args.read_only && controller.with(|s| s.focus_handler().is_focused()) {
-        let computed_data = input.computed_data;
         input
             .ime_session()
             .update(current_ime_request(args, controller, computed_data));
@@ -2190,10 +2249,23 @@ fn handle_text_input_ime(
     if !args.enabled || !controller.with(|s| s.focus_handler().is_focused()) {
         return;
     }
+    let computed_data = input.computed_data;
     if args.read_only {
+        maybe_request_outer_caret_reveal(args, controller, computed_data);
         input.block_ime();
         return;
     }
+
+    let had_events = !input.ime_events.is_empty();
+    let before_edit = had_events.then(|| {
+        controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            )
+        })
+    });
 
     for event in input.ime_events.drain(..) {
         if !controller.with(|controller| controller.focus_handler().is_focused()) {
@@ -2209,10 +2281,15 @@ fn handle_text_input_ime(
             _ => None,
         };
         if let Some(direction) = direction {
+            controller.with_mut(|c| c.clear_composition());
             tessera_ui::focus::request_move_focus(direction);
             break;
         }
-        let submit_on_newline = should_submit_on_ime_newline(args.single_line, args.submit_trigger);
+        let submit_on_newline = should_submit_on_ime_newline_for_action(
+            args.single_line,
+            args.submit_trigger,
+            args.ime_action.unwrap_or(ImeAction::Default),
+        );
         let Some(plan) = controller.with(|c| c.plan_ime_event(submit_on_newline, &event)) else {
             continue;
         };
@@ -2231,11 +2308,149 @@ fn handle_text_input_ime(
         }
     }
 
-    let computed_data = input.computed_data;
+    if let Some(before) = before_edit
+        && controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            ) != before
+        })
+    {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     input
         .ime_session()
         .update(current_ime_request(args, controller, computed_data));
     input.block_ime();
+}
+
+fn maybe_request_outer_caret_reveal(
+    args: &TextInputProps,
+    controller: &State<TextInputController>,
+    computed_data: ComputedData,
+) {
+    let (focus, caret_rect) =
+        controller.with(|c| (*c.focus_handler(), c.take_pending_outer_caret_reveal_rect()));
+    if !focus.is_focused() {
+        return;
+    }
+    let Some(caret_rect) = caret_rect else {
+        return;
+    };
+    let origin = text_content_origin(args);
+    let origin_x = Px::saturating_from_f32(origin.x);
+    let origin_y = Px::saturating_from_f32(origin.y);
+    let margin = OUTER_CARET_REVEAL_MARGIN_DP.to_px();
+    let raw_x = origin_x + caret_rect.x;
+    let raw_w = caret_rect.width.max(Px(2));
+    let clamped_left = raw_x.max(Px::ZERO).min(computed_data.width);
+    let clamped_right = (raw_x + raw_w).max(clamped_left).min(computed_data.width);
+    let reveal_rect = tessera_ui::PxRect::new(
+        clamped_left,
+        origin_y + caret_rect.y - margin,
+        (clamped_right - clamped_left).max(Px(1)),
+        (caret_rect.height + margin * 2).max(Px(1)),
+    );
+    focus.request_reveal_rect(reveal_rect);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedEditorImeOptions {
+    pub purpose: winit::window::ImePurpose,
+    pub winit_action: winit::event::ImeAction,
+    pub keyboard_type: KeyboardType,
+    pub ime_action: ImeAction,
+    pub capitalization: KeyboardCapitalization,
+    pub auto_correct: bool,
+    pub multiline: bool,
+}
+
+pub(crate) fn resolve_editor_ime_options(
+    is_secure: bool,
+    single_line: bool,
+    submit_trigger: SubmitTrigger,
+    keyboard_type: Option<KeyboardType>,
+    ime_action: Option<ImeAction>,
+    capitalization: Option<KeyboardCapitalization>,
+    auto_correct: Option<bool>,
+) -> ResolvedEditorImeOptions {
+    let raw_keyboard_type = keyboard_type.unwrap_or(KeyboardType::Text);
+    let effective_secure = is_secure
+        || matches!(
+            raw_keyboard_type,
+            KeyboardType::Password | KeyboardType::NumberPassword
+        );
+    let effective_keyboard_type = if is_secure {
+        match raw_keyboard_type {
+            KeyboardType::Number | KeyboardType::NumberPassword => KeyboardType::NumberPassword,
+            _ => KeyboardType::Password,
+        }
+    } else {
+        raw_keyboard_type
+    };
+    let effective_ime_action = ime_action.unwrap_or(ImeAction::Default);
+    let effective_capitalization = if effective_secure
+        || !matches!(
+            effective_keyboard_type,
+            KeyboardType::Text | KeyboardType::Ascii
+        ) {
+        KeyboardCapitalization::None
+    } else {
+        capitalization.unwrap_or(KeyboardCapitalization::None)
+    };
+    let effective_auto_correct = !effective_secure
+        && auto_correct.unwrap_or(matches!(effective_keyboard_type, KeyboardType::Text));
+    let winit_action = match effective_ime_action {
+        ImeAction::Default => {
+            if should_submit_on_ime_newline_for_action(
+                single_line,
+                submit_trigger,
+                effective_ime_action,
+            ) {
+                winit::event::ImeAction::Submit
+            } else {
+                winit::event::ImeAction::Newline
+            }
+        }
+        ImeAction::None => winit::event::ImeAction::Newline,
+        ImeAction::Done | ImeAction::Go | ImeAction::Search | ImeAction::Send => {
+            winit::event::ImeAction::Submit
+        }
+        ImeAction::Next => winit::event::ImeAction::Next,
+        ImeAction::Previous => winit::event::ImeAction::Previous,
+    };
+    ResolvedEditorImeOptions {
+        purpose: if effective_secure {
+            winit::window::ImePurpose::Password
+        } else {
+            winit::window::ImePurpose::Normal
+        },
+        winit_action,
+        keyboard_type: effective_keyboard_type,
+        ime_action: effective_ime_action,
+        capitalization: effective_capitalization,
+        auto_correct: effective_auto_correct,
+        multiline: !single_line,
+    }
+}
+
+pub(crate) fn apply_editor_ime_options(
+    request: ImeRequest,
+    resolved: ResolvedEditorImeOptions,
+) -> ImeRequest {
+    request
+        .with_options(winit::window::ImeOptions {
+            purpose: resolved.purpose,
+            action: resolved.winit_action,
+        })
+        .with_keyboard_type(resolved.keyboard_type)
+        .with_ime_action(resolved.ime_action)
+        .with_capitalization(resolved.capitalization)
+        .with_auto_correct(resolved.auto_correct)
+        .with_multiline(resolved.multiline)
 }
 
 fn current_ime_request(
@@ -2253,20 +2468,20 @@ fn current_ime_request(
             },
         )
     });
-    build_ime_request(text_content_origin(args), computed_data, ime_rect)
-        .with_text_state(state)
-        .with_options(winit::window::ImeOptions {
-            purpose: if args.is_secure {
-                winit::window::ImePurpose::Password
-            } else {
-                winit::window::ImePurpose::Normal
-            },
-            action: if should_submit_on_ime_newline(args.single_line, args.submit_trigger) {
-                winit::event::ImeAction::Submit
-            } else {
-                winit::event::ImeAction::Newline
-            },
-        })
+    let resolved = resolve_editor_ime_options(
+        args.is_secure,
+        args.single_line,
+        args.submit_trigger,
+        args.keyboard_type,
+        args.ime_action,
+        args.capitalization,
+        args.auto_correct,
+    );
+    apply_editor_ime_options(
+        build_ime_request(text_content_origin(args), computed_data, ime_rect)
+            .with_text_state(state),
+        resolved,
+    )
 }
 
 fn build_ime_request(
@@ -2309,11 +2524,20 @@ fn is_context_menu_shortcut(
             && *logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::F10))
 }
 
-fn should_submit_on_ime_newline(single_line: bool, submit_trigger: SubmitTrigger) -> bool {
-    match submit_trigger {
-        SubmitTrigger::SingleLineEnter => single_line,
-        SubmitTrigger::Enter => true,
-        SubmitTrigger::ActionEnter | SubmitTrigger::None => false,
+fn should_submit_on_ime_newline_for_action(
+    single_line: bool,
+    submit_trigger: SubmitTrigger,
+    ime_action: ImeAction,
+) -> bool {
+    match ime_action {
+        ImeAction::Default => match submit_trigger {
+            SubmitTrigger::SingleLineEnter => single_line,
+            SubmitTrigger::Enter => true,
+            SubmitTrigger::ActionEnter | SubmitTrigger::None => false,
+        },
+        ImeAction::None => false,
+        ImeAction::Done | ImeAction::Go | ImeAction::Search | ImeAction::Send => true,
+        ImeAction::Next | ImeAction::Previous => false,
     }
 }
 
@@ -4332,6 +4556,85 @@ mod tests {
             session.frames(2);
             assert_eq!(first.with(|c| c.text()).chars().count(), 8);
             assert_eq!(first.with(|c| c.text()), "你好\n12345");
+        }
+
+        #[test]
+        fn text_input_publishes_keyboard_options_and_handles_ime_action_navigation() {
+            use crate::md3::{
+                text_input::{ImeAction, KeyboardCapitalization, KeyboardType},
+                theme::MaterialTheme,
+            };
+            use tessera_ui::winit;
+
+            #[derive(Clone, Default, PartialEq)]
+            struct FormProbe {
+                first: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+                second: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+                submits: tessera_ui::testing::TestProbe<usize>,
+            }
+
+            #[tessera]
+            fn form_fixture(probe: FormProbe) {
+                material_theme()
+                    .theme(MaterialTheme::default)
+                    .child(move || {
+                        let first = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                        let second =
+                            remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                        probe.first.set(Some(first));
+                        probe.second.set(Some(second));
+                        let submits = probe.submits.clone();
+                        column().children(move || {
+                            let submits = submits.clone();
+                            text_input()
+                                .controller(first)
+                                .single_line(true)
+                                .keyboard_type(KeyboardType::Uri)
+                                .ime_action(ImeAction::Next)
+                                .on_change(|v| v);
+                            text_input()
+                                .controller(second)
+                                .single_line(true)
+                                .keyboard_type(KeyboardType::Ascii)
+                                .ime_action(ImeAction::Go)
+                                .capitalization(KeyboardCapitalization::Characters)
+                                .on_submit(move || submits.with_mut(|n| *n += 1))
+                                .on_change(|v| v);
+                        });
+                    });
+            }
+
+            let probe = FormProbe::default();
+            let fixture_probe = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(360, 220)
+                .content(move || form_fixture(fixture_probe.clone()));
+            session.frames(3);
+            let first = probe.first.get().expect("first input controller");
+            let second = probe.second.get().expect("second input controller");
+
+            session.run(|| first.with(|c| c.request_focus()));
+            session.frames(2);
+            let req1 = session.ime_request().expect("first field IME request");
+            assert_eq!(req1.keyboard_type, KeyboardType::Uri);
+            assert_eq!(req1.ime_action, ImeAction::Next);
+            assert!(!req1.auto_correct);
+            assert!(!req1.multiline);
+            assert_eq!(req1.options.action, winit::event::ImeAction::Next);
+
+            session.press_key(NamedKey::Enter);
+            session.frames(2);
+            assert!(second.with(|c| c.focus_handler().is_focused()));
+            let req2 = session.ime_request().expect("second field IME request");
+            assert_eq!(req2.keyboard_type, KeyboardType::Ascii);
+            assert_eq!(req2.ime_action, ImeAction::Go);
+            assert_eq!(req2.capitalization, KeyboardCapitalization::Characters);
+            assert!(!req2.auto_correct);
+            assert_eq!(req2.options.action, winit::event::ImeAction::Submit);
+
+            session.inject_ime_event(Ime::Action(winit::event::ImeAction::Submit));
+            session.frames(2);
+            assert_eq!(probe.submits.get(), 1);
         }
     }
 }

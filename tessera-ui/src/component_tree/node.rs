@@ -1013,6 +1013,66 @@ impl ImeSession<'_> {
     }
 }
 
+/// Virtual keyboard layout requested from the platform input method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardType {
+    /// General-purpose text keyboard.
+    #[default]
+    Text,
+    /// ASCII-capable text keyboard without automatic script switching.
+    Ascii,
+    /// Unsigned integer numeric keypad.
+    Number,
+    /// Numeric keypad with decimal and sign keys.
+    Decimal,
+    /// Telephone keypad with digits and dialing symbols.
+    Phone,
+    /// Text keyboard optimized for email addresses.
+    Email,
+    /// Text keyboard optimized for URLs and domain names.
+    Uri,
+    /// Text keyboard for passwords and sensitive secrets.
+    Password,
+    /// Numeric keypad for PINs and numeric passcodes.
+    NumberPassword,
+}
+
+/// Primary action button displayed on the virtual keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImeAction {
+    /// Uses the editor's default behavior (submit for single-line, newline for multiline).
+    #[default]
+    Default,
+    /// Leaves the return key as a plain newline or default key without a special action label.
+    None,
+    /// Displays a completion action such as "Done".
+    Done,
+    /// Displays a navigation action such as "Go".
+    Go,
+    /// Displays a "Search" action.
+    Search,
+    /// Displays a "Send" action.
+    Send,
+    /// Displays a "Next" action that advances focus to the next focusable target.
+    Next,
+    /// Displays a "Previous" action that moves focus to the previous focusable target.
+    Previous,
+}
+
+/// Automatic capitalization policy requested from the virtual keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardCapitalization {
+    /// Does not automatically capitalize characters.
+    #[default]
+    None,
+    /// Capitalizes every character.
+    Characters,
+    /// Capitalizes the first character of each word.
+    Words,
+    /// Capitalizes the first character of each sentence.
+    Sentences,
+}
+
 /// Text input area, selection, and options requested from the platform IME.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImeRequest {
@@ -1024,6 +1084,16 @@ pub struct ImeRequest {
     pub text_state: winit::event::ImeTextState,
     /// Platform keyboard and input options.
     pub options: winit::window::ImeOptions,
+    /// Requested virtual keyboard layout.
+    pub keyboard_type: KeyboardType,
+    /// Requested virtual keyboard primary action key.
+    pub ime_action: ImeAction,
+    /// Requested virtual keyboard auto-capitalization mode.
+    pub capitalization: KeyboardCapitalization,
+    /// Whether the input method may apply automatic spelling correction and suggestions.
+    pub auto_correct: bool,
+    /// Whether the input target accepts multi-line text.
+    pub multiline: bool,
     pub(crate) change_cause: winit::event::ImeChangeCause,
     pub(crate) show_keyboard: bool,
     pub(crate) client_id: Option<crate::focus::FocusHandleId>,
@@ -1038,6 +1108,11 @@ impl ImeRequest {
             local_position: PxPosition::ZERO,
             text_state: winit::event::ImeTextState::default(),
             options: winit::window::ImeOptions::default(),
+            keyboard_type: KeyboardType::Text,
+            ime_action: ImeAction::Default,
+            capitalization: KeyboardCapitalization::None,
+            auto_correct: true,
+            multiline: false,
             change_cause: winit::event::ImeChangeCause::Other,
             show_keyboard: false,
             client_id: None,
@@ -1061,6 +1136,283 @@ impl ImeRequest {
     pub fn with_options(mut self, options: winit::window::ImeOptions) -> Self {
         self.options = options;
         self
+    }
+
+    /// Sets the requested virtual keyboard layout.
+    pub fn with_keyboard_type(mut self, keyboard_type: KeyboardType) -> Self {
+        self.keyboard_type = keyboard_type;
+        self
+    }
+
+    /// Sets the requested virtual keyboard action button.
+    pub fn with_ime_action(mut self, ime_action: ImeAction) -> Self {
+        self.ime_action = ime_action;
+        self
+    }
+
+    /// Sets the requested virtual keyboard auto-capitalization policy.
+    pub fn with_capitalization(mut self, capitalization: KeyboardCapitalization) -> Self {
+        self.capitalization = capitalization;
+        self
+    }
+
+    /// Sets whether automatic spelling correction and suggestions are enabled.
+    pub fn with_auto_correct(mut self, auto_correct: bool) -> Self {
+        self.auto_correct = auto_correct;
+        self
+    }
+
+    /// Sets whether the input target accepts multi-line text.
+    pub fn with_multiline(mut self, multiline: bool) -> Self {
+        self.multiline = multiline;
+        self
+    }
+
+    /// Returns the source cause associated with this published IME state update.
+    pub fn change_cause(&self) -> winit::event::ImeChangeCause {
+        self.change_cause
+    }
+
+    pub(crate) fn context_key(
+        &self,
+    ) -> (
+        Option<crate::focus::FocusHandleId>,
+        winit::window::ImeOptions,
+        KeyboardType,
+        ImeAction,
+        KeyboardCapitalization,
+        bool,
+        bool,
+    ) {
+        (
+            self.client_id,
+            self.options,
+            self.keyboard_type,
+            self.ime_action,
+            self.capitalization,
+            self.auto_correct,
+            self.multiline,
+        )
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IosImeTraits {
+    pub keyboard_type: isize,
+    pub return_key_type: isize,
+    pub autocapitalization_type: isize,
+    pub autocorrection_type: isize,
+    pub spell_checking_type: isize,
+    pub secure_text_entry: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn encode_android_ime_editor_info(request: &ImeRequest) -> (i32, i32, i32) {
+    const TYPE_CLASS_TEXT: i32 = 0x0000_0001;
+    const TYPE_CLASS_NUMBER: i32 = 0x0000_0002;
+    const TYPE_CLASS_PHONE: i32 = 0x0000_0003;
+    const TYPE_TEXT_VARIATION_URI: i32 = 0x0000_0010;
+    const TYPE_TEXT_VARIATION_EMAIL_ADDRESS: i32 = 0x0000_0020;
+    const TYPE_TEXT_VARIATION_PASSWORD: i32 = 0x0000_0080;
+    const TYPE_NUMBER_VARIATION_PASSWORD: i32 = 0x0000_0010;
+    const TYPE_NUMBER_FLAG_SIGNED: i32 = 0x0000_1000;
+    const TYPE_NUMBER_FLAG_DECIMAL: i32 = 0x0000_2000;
+    const TYPE_TEXT_FLAG_CAP_CHARACTERS: i32 = 0x0000_1000;
+    const TYPE_TEXT_FLAG_CAP_WORDS: i32 = 0x0000_2000;
+    const TYPE_TEXT_FLAG_CAP_SENTENCES: i32 = 0x0000_4000;
+    const TYPE_TEXT_FLAG_AUTO_CORRECT: i32 = 0x0000_8000;
+    const TYPE_TEXT_FLAG_MULTI_LINE: i32 = 0x0002_0000;
+    const TYPE_TEXT_FLAG_NO_SUGGESTIONS: i32 = 0x0008_0000;
+
+    const IME_ACTION_NONE: i32 = 0x0000_0001;
+    const IME_ACTION_GO: i32 = 0x0000_0002;
+    const IME_ACTION_SEARCH: i32 = 0x0000_0003;
+    const IME_ACTION_SEND: i32 = 0x0000_0004;
+    const IME_ACTION_NEXT: i32 = 0x0000_0005;
+    const IME_ACTION_DONE: i32 = 0x0000_0006;
+    const IME_ACTION_PREVIOUS: i32 = 0x0000_0007;
+
+    const IME_FLAG_NO_PERSONALIZED_LEARNING: i32 = 0x0100_0000;
+    const IME_FLAG_NO_FULLSCREEN: i32 = 0x0200_0000;
+    const IME_FLAG_NO_ENTER_ACTION: i32 = 0x4000_0000;
+    const IME_FLAG_FORCE_ASCII: i32 = 0x8000_0000u32 as i32;
+
+    let is_secure_purpose = request.options.purpose == winit::window::ImePurpose::Password;
+    let is_terminal = request.options.purpose == winit::window::ImePurpose::Terminal;
+    let is_multiline = request.multiline
+        || (request.ime_action == ImeAction::Default
+            && request.options.action == winit::event::ImeAction::Newline);
+
+    let action_id = match request.ime_action {
+        ImeAction::Default => match request.options.action {
+            winit::event::ImeAction::Newline => IME_ACTION_NONE,
+            winit::event::ImeAction::Submit => IME_ACTION_DONE,
+            winit::event::ImeAction::Next => IME_ACTION_NEXT,
+            winit::event::ImeAction::Previous => IME_ACTION_PREVIOUS,
+        },
+        ImeAction::None => IME_ACTION_NONE,
+        ImeAction::Done => IME_ACTION_DONE,
+        ImeAction::Go => IME_ACTION_GO,
+        ImeAction::Search => IME_ACTION_SEARCH,
+        ImeAction::Send => IME_ACTION_SEND,
+        ImeAction::Next => IME_ACTION_NEXT,
+        ImeAction::Previous => IME_ACTION_PREVIOUS,
+    };
+
+    let mut ime_options = IME_FLAG_NO_FULLSCREEN | action_id;
+    let input_type = match request.keyboard_type {
+        KeyboardType::Number if is_secure_purpose => {
+            ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
+            TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        KeyboardType::Number => TYPE_CLASS_NUMBER,
+        KeyboardType::NumberPassword => {
+            ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
+            TYPE_CLASS_NUMBER | TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        KeyboardType::Decimal => {
+            TYPE_CLASS_NUMBER | TYPE_NUMBER_FLAG_DECIMAL | TYPE_NUMBER_FLAG_SIGNED
+        }
+        KeyboardType::Phone => TYPE_CLASS_PHONE,
+        KeyboardType::Password => {
+            ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
+            TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD | TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        text_kind => {
+            if is_secure_purpose {
+                ime_options |= IME_FLAG_NO_PERSONALIZED_LEARNING;
+                TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD | TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            } else {
+                let mut bits = match text_kind {
+                    KeyboardType::Email => TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                    KeyboardType::Uri => TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_URI,
+                    KeyboardType::Ascii => {
+                        ime_options |= IME_FLAG_FORCE_ASCII;
+                        TYPE_CLASS_TEXT
+                    }
+                    _ => TYPE_CLASS_TEXT,
+                };
+                match request.capitalization {
+                    KeyboardCapitalization::None => {}
+                    KeyboardCapitalization::Characters => bits |= TYPE_TEXT_FLAG_CAP_CHARACTERS,
+                    KeyboardCapitalization::Words => bits |= TYPE_TEXT_FLAG_CAP_WORDS,
+                    KeyboardCapitalization::Sentences => bits |= TYPE_TEXT_FLAG_CAP_SENTENCES,
+                }
+                if !is_terminal && request.auto_correct {
+                    bits |= TYPE_TEXT_FLAG_AUTO_CORRECT;
+                } else {
+                    bits |= TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                }
+                if is_multiline {
+                    bits |= TYPE_TEXT_FLAG_MULTI_LINE;
+                    if action_id == IME_ACTION_NONE {
+                        ime_options |= IME_FLAG_NO_ENTER_ACTION;
+                    }
+                }
+                bits
+            }
+        }
+    };
+
+    (input_type, action_id, ime_options)
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn encode_ios_ime_traits(request: &ImeRequest) -> IosImeTraits {
+    const UI_KEYBOARD_TYPE_DEFAULT: isize = 0;
+    const UI_KEYBOARD_TYPE_ASCII_CAPABLE: isize = 1;
+    const UI_KEYBOARD_TYPE_URL: isize = 3;
+    const UI_KEYBOARD_TYPE_NUMBER_PAD: isize = 4;
+    const UI_KEYBOARD_TYPE_PHONE_PAD: isize = 5;
+    const UI_KEYBOARD_TYPE_EMAIL_ADDRESS: isize = 7;
+    const UI_KEYBOARD_TYPE_DECIMAL_PAD: isize = 8;
+
+    const UI_RETURN_KEY_DEFAULT: isize = 0;
+    const UI_RETURN_KEY_GO: isize = 1;
+    const UI_RETURN_KEY_NEXT: isize = 4;
+    const UI_RETURN_KEY_SEARCH: isize = 6;
+    const UI_RETURN_KEY_SEND: isize = 7;
+    const UI_RETURN_KEY_DONE: isize = 9;
+
+    const UI_TEXT_AUTOCAP_NONE: isize = 0;
+    const UI_TEXT_AUTOCAP_WORDS: isize = 1;
+    const UI_TEXT_AUTOCAP_SENTENCES: isize = 2;
+    const UI_TEXT_AUTOCAP_ALL_CHARACTERS: isize = 3;
+
+    const UI_TEXT_AUTOCORRECTION_DEFAULT: isize = 0;
+    const UI_TEXT_AUTOCORRECTION_NO: isize = 1;
+
+    const UI_TEXT_SPELL_CHECKING_DEFAULT: isize = 0;
+    const UI_TEXT_SPELL_CHECKING_NO: isize = 1;
+
+    let secure_text_entry = request.options.purpose == winit::window::ImePurpose::Password
+        || matches!(
+            request.keyboard_type,
+            KeyboardType::Password | KeyboardType::NumberPassword
+        );
+    let is_terminal = request.options.purpose == winit::window::ImePurpose::Terminal;
+
+    let keyboard_type = match request.keyboard_type {
+        KeyboardType::Text | KeyboardType::Password => UI_KEYBOARD_TYPE_DEFAULT,
+        KeyboardType::Ascii => UI_KEYBOARD_TYPE_ASCII_CAPABLE,
+        KeyboardType::Number | KeyboardType::NumberPassword => UI_KEYBOARD_TYPE_NUMBER_PAD,
+        KeyboardType::Decimal => UI_KEYBOARD_TYPE_DECIMAL_PAD,
+        KeyboardType::Phone => UI_KEYBOARD_TYPE_PHONE_PAD,
+        KeyboardType::Email => UI_KEYBOARD_TYPE_EMAIL_ADDRESS,
+        KeyboardType::Uri => UI_KEYBOARD_TYPE_URL,
+    };
+
+    let return_key_type = match request.ime_action {
+        ImeAction::Default => match request.options.action {
+            winit::event::ImeAction::Newline | winit::event::ImeAction::Previous => {
+                UI_RETURN_KEY_DEFAULT
+            }
+            winit::event::ImeAction::Submit => UI_RETURN_KEY_DONE,
+            winit::event::ImeAction::Next => UI_RETURN_KEY_NEXT,
+        },
+        ImeAction::None | ImeAction::Previous => UI_RETURN_KEY_DEFAULT,
+        ImeAction::Done => UI_RETURN_KEY_DONE,
+        ImeAction::Go => UI_RETURN_KEY_GO,
+        ImeAction::Search => UI_RETURN_KEY_SEARCH,
+        ImeAction::Send => UI_RETURN_KEY_SEND,
+        ImeAction::Next => UI_RETURN_KEY_NEXT,
+    };
+
+    let autocapitalization_type = if secure_text_entry
+        || !matches!(
+            request.keyboard_type,
+            KeyboardType::Text | KeyboardType::Ascii
+        ) {
+        UI_TEXT_AUTOCAP_NONE
+    } else {
+        match request.capitalization {
+            KeyboardCapitalization::None => UI_TEXT_AUTOCAP_NONE,
+            KeyboardCapitalization::Words => UI_TEXT_AUTOCAP_WORDS,
+            KeyboardCapitalization::Sentences => UI_TEXT_AUTOCAP_SENTENCES,
+            KeyboardCapitalization::Characters => UI_TEXT_AUTOCAP_ALL_CHARACTERS,
+        }
+    };
+
+    let allow_correction = !secure_text_entry && !is_terminal && request.auto_correct;
+    let autocorrection_type = if allow_correction {
+        UI_TEXT_AUTOCORRECTION_DEFAULT
+    } else {
+        UI_TEXT_AUTOCORRECTION_NO
+    };
+    let spell_checking_type = if allow_correction {
+        UI_TEXT_SPELL_CHECKING_DEFAULT
+    } else {
+        UI_TEXT_SPELL_CHECKING_NO
+    };
+
+    IosImeTraits {
+        keyboard_type,
+        return_key_type,
+        autocapitalization_type,
+        autocorrection_type,
+        spell_checking_type,
+        secure_text_entry,
     }
 }
 

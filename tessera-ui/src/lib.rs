@@ -122,8 +122,9 @@ pub use crate::{
     },
     color::Color,
     component_tree::{
-        AxisConstraint, ComputedData, Constraint, ImeInput, ImeRequest, ImeSession, KeyboardInput,
-        MeasurementError, ParentConstraint, PointerEventPass, PointerInput,
+        AxisConstraint, ComputedData, Constraint, ImeAction, ImeInput, ImeRequest, ImeSession,
+        KeyboardCapitalization, KeyboardInput, KeyboardType, MeasurementError, ParentConstraint,
+        PointerEventPass, PointerInput,
     },
     context::{Context, provide_context, use_context},
     cursor::{

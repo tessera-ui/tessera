@@ -34,9 +34,11 @@ use crate::{
         text::text,
         text_edit_core::{ClickType, DisplayTransform},
         text_input::{
-            DISABLED_CONTENT_ALPHA, DisplayTransformText, EditorTouchScrollDriver, SubmitTrigger,
-            TextInputController, TextInputKeyEvent, TextInputProps, auto_scroll_speed,
-            create_surface_args, resolve_multiline_line_bounds, text_input_core, visual_focus,
+            DISABLED_CONTENT_ALPHA, DisplayTransformText, EditorTouchScrollDriver,
+            ResolvedEditorImeOptions, SubmitTrigger, TextInputController, TextInputKeyEvent,
+            TextInputProps, apply_editor_ime_options, auto_scroll_speed, create_surface_args,
+            resolve_editor_ime_options, resolve_multiline_line_bounds, text_input_core,
+            visual_focus,
         },
         theme::{
             ContentColor, MaterialAlpha, MaterialColorScheme, MaterialShapes, MaterialTheme,
@@ -51,8 +53,8 @@ use crate::{
 };
 
 pub use crate::md3::text_input::{
-    ClipboardImage, PasteContent, RectDef, SubmitTrigger as TextFieldSubmitTrigger,
-    TextInputKeyEvent as TextFieldKeyEvent,
+    ClipboardImage, ImeAction, KeyboardCapitalization, KeyboardType, PasteContent, RectDef,
+    SubmitTrigger as TextFieldSubmitTrigger, TextInputKeyEvent as TextFieldKeyEvent,
 };
 
 #[cfg(test)]
@@ -304,6 +306,14 @@ struct TextFieldProps {
     pub accepts_tab: bool,
     /// Keyboard policy for invoking `on_submit`.
     pub submit_trigger: SubmitTrigger,
+    /// Optional virtual keyboard layout requested from the platform IME.
+    pub keyboard_type: Option<KeyboardType>,
+    /// Optional primary action button displayed on the virtual keyboard.
+    pub ime_action: Option<ImeAction>,
+    /// Optional automatic capitalization policy requested from the virtual keyboard.
+    pub capitalization: Option<KeyboardCapitalization>,
+    /// Optional automatic spelling correction and suggestion policy.
+    pub auto_correct: Option<bool>,
     /// Optional key interceptor invoked before built-in key handling.
     pub on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     /// Optional paste interceptor receiving text or RGBA image clipboard
@@ -346,6 +356,8 @@ impl TextFieldBuilder {
     pub fn secure(self) -> Self {
         self.obfuscation_char(TextFieldDefaults::OBFUSCATION_CHAR)
             .line_limit(TextFieldLineLimit::SingleLine)
+            .keyboard_type(KeyboardType::Password)
+            .auto_correct(false)
             .context_menu(TextFieldContextMenu::secure_default())
     }
 
@@ -354,6 +366,8 @@ impl TextFieldBuilder {
         self.outlined()
             .obfuscation_char(TextFieldDefaults::OBFUSCATION_CHAR)
             .line_limit(TextFieldLineLimit::SingleLine)
+            .keyboard_type(KeyboardType::Password)
+            .auto_correct(false)
             .context_menu(TextFieldContextMenu::secure_default())
     }
 }
@@ -404,6 +418,10 @@ impl Default for TextFieldProps {
             max_lines: None,
             accepts_tab: false,
             submit_trigger: SubmitTrigger::SingleLineEnter,
+            keyboard_type: None,
+            ime_action: None,
+            capitalization: None,
+            auto_correct: None,
             on_key_event: None,
             on_paste: None,
             show_scrollbar: false,
@@ -494,6 +512,10 @@ fn build_editor_args(
         max_length: args.max_length,
         accepts_tab: args.accepts_tab,
         submit_trigger: args.submit_trigger,
+        keyboard_type: args.keyboard_type,
+        ime_action: args.ime_action,
+        capitalization: args.capitalization,
+        auto_correct: args.auto_correct,
         on_key_event: args.on_key_event,
         on_paste: args.on_paste,
         show_scrollbar: args.show_scrollbar,
@@ -674,13 +696,12 @@ fn field_click_pointer_position(
 fn field_ime_request(
     geometry: State<FieldGeometry>,
     controller: State<TextInputController>,
-    is_secure: bool,
+    ime_options: ResolvedEditorImeOptions,
     outer_size: ComputedData,
 ) -> ImeRequest {
-    let (ime_rect, single_line, state) = controller.with(|c| {
+    let (ime_rect, state) = controller.with(|c| {
         (
             c.current_ime_rect(),
-            c.single_line(),
             winit::event::ImeTextState {
                 text: c.text(),
                 selection: c.selection().start..c.selection().end,
@@ -704,20 +725,7 @@ fn field_ime_request(
     } else {
         ImeRequest::new(outer_size.into())
     };
-    request
-        .with_text_state(state)
-        .with_options(winit::window::ImeOptions {
-            purpose: if is_secure {
-                winit::window::ImePurpose::Password
-            } else {
-                winit::window::ImePurpose::Normal
-            },
-            action: if single_line {
-                winit::event::ImeAction::Submit
-            } else {
-                winit::event::ImeAction::Newline
-            },
-        })
+    apply_editor_ime_options(request.with_text_state(state), ime_options)
 }
 
 fn prepare_context_menu_at_point(
@@ -1433,7 +1441,7 @@ async fn touch_handle_drag_detector(
             let request = field_ime_request(
                 geometry,
                 controller,
-                config.is_secure,
+                config.ime_options,
                 ComputedData {
                     width: outer.local_size.width,
                     height: outer.local_size.height,
@@ -1600,7 +1608,7 @@ fn touch_selection_handle_popup(
 struct FieldPointerConfig {
     enabled: bool,
     read_only: bool,
-    is_secure: bool,
+    ime_options: ResolvedEditorImeOptions,
     menu_enabled: bool,
 }
 
@@ -2181,7 +2189,7 @@ async fn text_field_pointer_detector(
             let request = field_ime_request(
                 geometry,
                 controller,
-                config.is_secure,
+                config.ime_options,
                 ComputedData {
                     width: event.size.width,
                     height: event.size.height,
@@ -3387,6 +3395,11 @@ fn text_field_menu_content(
 /// - `accepts_tab` — whether `Tab` and `Shift+Tab` edit indentation in
 ///   multiline fields instead of traversing keyboard focus.
 /// - `submit_trigger` — keyboard policy for calling `on_submit`.
+/// - `keyboard_type` — optional virtual keyboard layout requested from the IME.
+/// - `ime_action` — optional primary action button displayed on the virtual
+///   keyboard (`Next` and `Previous` automatically move focus).
+/// - `capitalization` — optional virtual keyboard auto-capitalization mode.
+/// - `auto_correct` — optional virtual keyboard spelling correction toggle.
 /// - `on_key_event` — optional callback invoked before built-in key handling;
 ///   return `true` to consume the event.
 /// - `on_paste` — optional callback invoked on paste with text or RGBA image
@@ -3460,6 +3473,10 @@ pub fn text_field(
     max_lines: Option<usize>,
     accepts_tab: Option<bool>,
     submit_trigger: Option<SubmitTrigger>,
+    keyboard_type: Option<KeyboardType>,
+    ime_action: Option<ImeAction>,
+    capitalization: Option<KeyboardCapitalization>,
+    auto_correct: Option<bool>,
     on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     on_paste: Option<CallbackWith<PasteContent, bool>>,
     show_scrollbar: Option<bool>,
@@ -3548,6 +3565,10 @@ pub fn text_field(
         max_lines,
         accepts_tab: accepts_tab.unwrap_or(false),
         submit_trigger: submit_trigger.unwrap_or_default(),
+        keyboard_type,
+        ime_action,
+        capitalization,
+        auto_correct,
         on_key_event,
         on_paste,
         show_scrollbar: show_scrollbar.unwrap_or(false),
@@ -3717,7 +3738,15 @@ pub fn text_field(
     let pointer_config = FieldPointerConfig {
         enabled,
         read_only,
-        is_secure: args.obfuscation_char.is_some(),
+        ime_options: resolve_editor_ime_options(
+            args.obfuscation_char.is_some(),
+            matches!(args.line_limit, TextFieldLineLimit::SingleLine),
+            args.submit_trigger,
+            args.keyboard_type,
+            args.ime_action,
+            args.capitalization,
+            args.auto_correct,
+        ),
         menu_enabled: menu_policy.enabled,
     };
     let modifier_base = if menu_policy.enabled {
@@ -6509,5 +6538,310 @@ mod presentation_behavior_tests {
             (0.0, 0.0),
             "released boundary overscroll must relax smoothly back to zero"
         );
+    }
+
+    #[tessera]
+    fn ime_avoidance_and_growing_editor_fixture(
+        scroll_probe: tessera_ui::testing::TestProbe<
+            Option<State<crate::md3::scrollable::ScrollableController>>,
+        >,
+        growing_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        bottom_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        use crate::md3::modifier::ModifierExt as _;
+
+        let scroll = remember(crate::md3::scrollable::ScrollableController::new);
+        let growing = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        let bottom = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("Bottom field");
+            c
+        });
+        scroll_probe.set(Some(scroll));
+        growing_probe.set(Some(growing));
+        bottom_probe.set(Some(bottom));
+
+        crate::md3::theme::material_theme().child(move || {
+            crate::column::column()
+                .modifier(Modifier::new().fill_max_size().vertical_scroll(scroll))
+                .children(move || {
+                    spacer().modifier(Modifier::new().height(Dp(140.0)));
+                    text_field()
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .min_lines(2)
+                        .controller(growing)
+                        .modifier(Modifier::new().width(Dp(260.0)));
+                    spacer().modifier(Modifier::new().height(Dp(160.0)));
+                    text_field()
+                        .line_limit(TextFieldLineLimit::SingleLine)
+                        .controller(bottom)
+                        .modifier(Modifier::new().width(Dp(260.0)));
+                    spacer().modifier(Modifier::new().height(Dp(400.0)));
+                });
+        });
+    }
+
+    #[test]
+    fn ime_insets_growth_reveals_focused_bottom_field_and_multiline_typing_keeps_caret_above_ime() {
+        let scroll_probe = tessera_ui::testing::TestProbe::default();
+        let growing_probe = tessera_ui::testing::TestProbe::default();
+        let bottom_probe = tessera_ui::testing::TestProbe::default();
+        let sp = scroll_probe.clone();
+        let gp = growing_probe.clone();
+        let bp = bottom_probe.clone();
+        let mut session = UiTest::new().viewport(360, 480).content(move || {
+            ime_avoidance_and_growing_editor_fixture(sp.clone(), gp.clone(), bp.clone());
+        });
+        session.frames(3);
+        let scroll = scroll_probe.get().unwrap();
+        let growing = growing_probe.get().unwrap();
+        let bottom = bottom_probe.get().unwrap();
+
+        // Initially at y ~350..406 inside a 480px window (no IME open yet), focusing needs no scroll.
+        session.run(|| bottom.with(|c| c.request_focus()));
+        session.frames(2);
+        assert!(bottom.with(|c| c.focus_handler().is_focused()));
+        assert_eq!(scroll.with(|s| s.child_position().y), 0.0);
+
+        // When the soft keyboard rises by 220dp (leaving 0..260px unoccluded), the active bottom field
+        // automatically scrolls above the keyboard without any new tap!
+        session.run(|| {
+            tessera_ui::WindowInsetsController::current().set(
+                tessera_ui::Insets::default(),
+                tessera_ui::Insets::bottom(Dp(220.0)),
+            );
+        });
+        session.frames(4);
+        let scrolled_for_ime = scroll.with(|s| s.child_position().y);
+        assert!(
+            scrolled_for_ime < -120.0,
+            "rising WindowInsets::Ime must reveal the focused bottom field above the keyboard, got child_position.y = {scrolled_for_ime}"
+        );
+
+        // Reset scroll to top and focus the auto-growing multiline editor (max_lines unset) while IME=220dp.
+        session.run(|| {
+            scroll.with_mut(|s| s.set_scroll_position(PxPosition::ZERO));
+            growing.with(|c| c.request_focus());
+        });
+        session.frames(3);
+        let base_scroll = scroll.with(|s| s.child_position().y);
+
+        // Typing 8 newlines grows the multiline editor downward past the 260px unoccluded IME ceiling;
+        // caret sub-rect BringIntoView must scroll the outer page to keep the caret above the keyboard.
+        for idx in 1..=8 {
+            session.inject_text(&format!("Line {idx}\n"));
+            session.frames(2);
+        }
+        let after_typing_scroll = scroll.with(|s| s.child_position().y);
+        assert!(
+            after_typing_scroll < base_scroll - 100.0,
+            "typing newlines in an auto-growing multiline editor must advance outer scroll above IME: before={base_scroll}, after={after_typing_scroll}"
+        );
+    }
+
+    #[tessera]
+    fn ime_sync_and_undo_fixture(
+        probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        clear_on_submit: bool,
+    ) {
+        let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            text_field()
+                .line_limit(TextFieldLineLimit::SingleLine)
+                .controller(controller)
+                .on_submit(move || {
+                    if clear_on_submit {
+                        controller.with_mut(|c| c.set_text(""));
+                    }
+                });
+        });
+    }
+
+    #[test]
+    fn external_set_text_and_submit_clear_sync_ime_request_and_text_state_coalesces_word_undo() {
+        let probe = tessera_ui::testing::TestProbe::default();
+        let p = probe.clone();
+        let mut session = UiTest::new().viewport(320, 160).content(move || {
+            ime_sync_and_undo_fixture(p.clone(), true);
+        });
+        session.frames(2);
+        let controller = probe.get().unwrap();
+        session.run(|| controller.with(|c| c.request_focus()));
+        session.frames(2);
+
+        // 1) Rapid Android Ime::TextState typing of "hello" without composition coalesces into 1 word Undo.
+        for prefix in ["h", "he", "hel", "hell", "hello"] {
+            session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+                text: prefix.into(),
+                selection: prefix.len()..prefix.len(),
+                composition: None,
+            }));
+            session.frames(1);
+        }
+        assert_eq!(controller.with(|c| c.text()), "hello");
+        assert!(session.run(|| controller.with_mut(|c| c.undo())));
+        assert_eq!(
+            controller.with(|c| c.text()),
+            "",
+            "rapid Ime::TextState typing of 'hello' must coalesce into a single word-level undo step"
+        );
+        assert!(session.run(|| controller.with_mut(|c| c.redo())));
+        assert_eq!(controller.with(|c| c.text()), "hello");
+
+        // 2) Active composition + programmatic controller.set_text("") on an idle frame publishes
+        // empty text_state with composition=None and ImeChangeCause::Other.
+        session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+            text: "draft".into(),
+            selection: 5..5,
+            composition: Some(0..5),
+        }));
+        session.frames(1);
+        assert_eq!(
+            session.ime_request().map(|r| r.text_state.text.as_str()),
+            Some("draft")
+        );
+        session.run(|| controller.with_mut(|c| c.set_text("")));
+        session.frames(1);
+        let published = session
+            .ime_request()
+            .expect("focused editor publishes ImeRequest");
+        assert_eq!(published.text_state.text, "");
+        assert_eq!(published.text_state.selection, 0..0);
+        assert_eq!(published.text_state.composition, None);
+        assert_eq!(
+            published.change_cause(),
+            winit::event::ImeChangeCause::Other
+        );
+
+        // 3) Gboard Submit action whose on_submit clears controller.set_text("") also publishes Other.
+        session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+            text: "send me".into(),
+            selection: 7..7,
+            composition: Some(0..7),
+        }));
+        session.frames(1);
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Submit));
+        session.frames(2);
+        let after_submit = session
+            .ime_request()
+            .expect("focused editor stays active after submit");
+        assert_eq!(after_submit.text_state.text, "");
+        assert_eq!(after_submit.text_state.composition, None);
+        assert_eq!(
+            after_submit.change_cause(),
+            winit::event::ImeChangeCause::Other
+        );
+    }
+
+    #[test]
+    fn text_field_keyboard_options_defaults_secure_promotion_and_ime_next_previous() {
+        #[derive(Clone, Default, PartialEq)]
+        struct FieldOptionsProbe {
+            email: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            pin: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            notes: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            sent: tessera_ui::testing::TestProbe<usize>,
+        }
+
+        #[tessera]
+        fn options_fixture(probe: FieldOptionsProbe) {
+            crate::md3::theme::material_theme()
+                .theme(MaterialTheme::default)
+                .child(move || {
+                    let email = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                    let pin = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                    let notes = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                    probe.email.set(Some(email));
+                    probe.pin.set(Some(pin));
+                    probe.notes.set(Some(notes));
+                    let sent = probe.sent.clone();
+                    column().children(move || {
+                        let sent = sent.clone();
+                        text_field()
+                            .controller(email)
+                            .label("Email")
+                            .keyboard_type(KeyboardType::Email)
+                            .ime_action(ImeAction::Next)
+                            .on_change(|v| v);
+                        text_field()
+                            .secure()
+                            .controller(pin)
+                            .label("PIN")
+                            .keyboard_type(KeyboardType::Number)
+                            .ime_action(ImeAction::Next)
+                            .on_change(|v| v);
+                        text_field()
+                            .controller(notes)
+                            .label("Message")
+                            .line_limit(TextFieldLineLimit::MultiLine)
+                            .capitalization(KeyboardCapitalization::Sentences)
+                            .ime_action(ImeAction::Send)
+                            .on_submit(move || sent.with_mut(|n| *n += 1))
+                            .on_change(|v| v);
+                    });
+                });
+        }
+
+        let probe = FieldOptionsProbe::default();
+        let fixture_probe = probe.clone();
+        let mut session = UiTest::new()
+            .viewport(400, 360)
+            .content(move || options_fixture(fixture_probe.clone()));
+        session.frames(3);
+        let email = probe.email.get().expect("email controller");
+        let pin = probe.pin.get().expect("pin controller");
+        let notes = probe.notes.get().expect("notes controller");
+
+        // Touch-focusing the email field publishes Email keyboard type, auto_correct=false, and Next action.
+        session.touch_start(1, PxPosition::from_f32_xy(60.0, 28.0));
+        session.touch_end(1);
+        session.frames(2);
+        assert!(email.with(|c| c.focus_handler().is_focused()));
+        let email_req = session.ime_request().expect("email IME request");
+        assert_eq!(email_req.keyboard_type, KeyboardType::Email);
+        assert_eq!(email_req.ime_action, ImeAction::Next);
+        assert!(!email_req.auto_correct);
+        assert_eq!(email_req.options.action, winit::event::ImeAction::Next);
+
+        // Active IME preedit is finalized and focus advances to PIN on Ime::Action(Next).
+        session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+            text: "a@b.co".into(),
+            selection: 6..6,
+            composition: Some(4..6),
+        }));
+        session.frames(1);
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Next));
+        session.frames(2);
+        assert!(email.with(|c| c.composition().is_none()));
+        assert!(pin.with(|c| c.focus_handler().is_focused()));
+
+        // Secure + KeyboardType::Number automatically promotes to NumberPassword with Password purpose.
+        let pin_req = session.ime_request().expect("PIN IME request");
+        assert_eq!(pin_req.keyboard_type, KeyboardType::NumberPassword);
+        assert_eq!(pin_req.options.purpose, winit::window::ImePurpose::Password);
+        assert!(!pin_req.auto_correct);
+        assert_eq!(pin_req.capitalization, KeyboardCapitalization::None);
+
+        // Next advances to multiline message field with Sentences capitalization, auto_correct=true, and Send action.
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Next));
+        session.frames(2);
+        assert!(notes.with(|c| c.focus_handler().is_focused()));
+        let notes_req = session.ime_request().expect("notes IME request");
+        assert_eq!(notes_req.keyboard_type, KeyboardType::Text);
+        assert_eq!(notes_req.ime_action, ImeAction::Send);
+        assert_eq!(notes_req.capitalization, KeyboardCapitalization::Sentences);
+        assert!(notes_req.auto_correct);
+        assert!(notes_req.multiline);
+        assert_eq!(notes_req.options.action, winit::event::ImeAction::Submit);
+
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Submit));
+        session.frames(2);
+        assert_eq!(probe.sent.get(), 1);
+
+        // Ime::Action(Previous) navigates back to PIN.
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Previous));
+        session.frames(2);
+        assert!(pin.with(|c| c.focus_handler().is_focused()));
     }
 }

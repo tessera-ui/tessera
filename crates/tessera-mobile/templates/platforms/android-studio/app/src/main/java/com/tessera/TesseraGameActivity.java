@@ -2,8 +2,10 @@ package com.tessera;
 
 import android.os.Bundle;
 import android.os.Build;
+import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.DataSpace;
 import android.hardware.HardwareBuffer;
@@ -33,6 +35,8 @@ import android.view.ViewTreeObserver;
 import android.view.MotionEvent;
 import android.view.autofill.AutofillManager;
 import android.view.autofill.AutofillValue;
+import android.view.inputmethod.CursorAnchorInfo;
+import android.view.inputmethod.EditorBoundsInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -53,7 +57,11 @@ import java.util.concurrent.Executors;
 import androidx.activity.BackEventCompat;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.Keep;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.google.androidgamesdk.GameActivity;
 
@@ -96,6 +104,12 @@ public class TesseraGameActivity extends GameActivity {
     private Image[] pendingStagedImages;
     private long backHandler;
     private long gestureHandler;
+    private volatile long windowInsetsHandler;
+    private volatile WindowInsetsCompat latestWindowInsets;
+    private volatile boolean tesseraImeOptionsActive;
+    private volatile int tesseraImeInputType;
+    private volatile int tesseraImeActionId;
+    private volatile int tesseraImeOptions;
 
     private final OnBackPressedCallback backCallback = new OnBackPressedCallback(false) {
         @Override
@@ -140,6 +154,132 @@ public class TesseraGameActivity extends GameActivity {
         mSurfaceView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         mSurfaceView.setZOrderOnTop(Build.VERSION.SDK_INT >= 35);
         getOnBackPressedDispatcher().addCallback(this, backCallback);
+        installTesseraWindowInsetsCallbacks();
+    }
+
+    private void installTesseraWindowInsetsCallbacks() {
+        Window window = getWindow();
+        if (window == null) return;
+        View decor = window.getDecorView();
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
+            latestWindowInsets = insets;
+            WindowInsetsCompat applied = ViewCompat.onApplyWindowInsets(view, insets);
+            notifyTesseraWindowInsetsChanged();
+            return applied;
+        });
+        ViewCompat.setWindowInsetsAnimationCallback(
+                decor,
+                new WindowInsetsAnimationCompat.Callback(
+                        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    @Override
+                    public WindowInsetsCompat onProgress(
+                            WindowInsetsCompat insets,
+                            List<WindowInsetsAnimationCompat> runningAnimations) {
+                        latestWindowInsets = insets;
+                        notifyTesseraWindowInsetsChanged();
+                        return insets;
+                    }
+
+                    @Override
+                    public void onEnd(WindowInsetsAnimationCompat animation) {
+                        WindowInsetsCompat root = ViewCompat.getRootWindowInsets(decor);
+                        if (root != null) {
+                            latestWindowInsets = root;
+                        }
+                        notifyTesseraWindowInsetsChanged();
+                    }
+                });
+    }
+
+    private void notifyTesseraWindowInsetsChanged() {
+        long handler = windowInsetsHandler;
+        if (handler != 0) {
+            dispatchTesseraWindowInsetsChanged(handler);
+        }
+    }
+
+    @Keep
+    public void setTesseraWindowInsetsHandler(long handler) {
+        runOnUiThread(() -> {
+            windowInsetsHandler = handler;
+            if (handler != 0) {
+                Window window = getWindow();
+                if (window != null) {
+                    WindowInsetsCompat root = ViewCompat.getRootWindowInsets(window.getDecorView());
+                    if (root != null) {
+                        latestWindowInsets = root;
+                    }
+                }
+                notifyTesseraWindowInsetsChanged();
+            }
+        });
+    }
+
+    @Keep
+    private native void dispatchTesseraWindowInsetsChanged(long handler);
+
+    @Override
+    public Insets getWindowInsets(int type) {
+        WindowInsetsCompat insets = latestWindowInsets;
+        if (insets != null) {
+            return insets.getInsets(type);
+        }
+        return super.getWindowInsets(type);
+    }
+
+    @Override
+    public void setImeEditorInfoFields(int inputType, int actionId, int imeOptions) {
+        if (tesseraImeOptionsActive) {
+            super.setImeEditorInfoFields(
+                    tesseraImeInputType, tesseraImeActionId, tesseraImeOptions);
+        } else {
+            super.setImeEditorInfoFields(inputType, actionId, imeOptions);
+        }
+    }
+
+    @Keep
+    public void setTesseraImeInputOptions(
+            boolean active, int inputType, int actionId, int imeOptions) {
+        tesseraImeOptionsActive = active;
+        tesseraImeInputType = inputType;
+        tesseraImeActionId = actionId;
+        tesseraImeOptions = imeOptions;
+        if (active) {
+            runOnUiThread(() -> {
+                if (isDestroyed() || !tesseraImeOptionsActive || mSurfaceView == null) return;
+                super.setImeEditorInfoFields(
+                        tesseraImeInputType, tesseraImeActionId, tesseraImeOptions);
+            });
+        }
+    }
+
+    @Keep
+    public void setTesseraImeCursorArea(float x, float y, float width, float height) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || mSurfaceView == null) return;
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm == null || !imm.isActive(mSurfaceView)) return;
+            int[] surfaceLoc = new int[2];
+            mSurfaceView.getLocationOnScreen(surfaceLoc);
+            Matrix matrix = new Matrix();
+            matrix.setTranslate(surfaceLoc[0], surfaceLoc[1]);
+            float clampedWidth = Math.max(0.0f, width);
+            float clampedHeight = Math.max(1.0f, height);
+            float bottom = y + clampedHeight;
+            CursorAnchorInfo.Builder builder = new CursorAnchorInfo.Builder();
+            builder.setMatrix(matrix);
+            builder.setInsertionMarkerLocation(
+                    x, y, bottom, bottom, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                RectF bounds = new RectF(x, y, x + clampedWidth, bottom);
+                builder.setEditorBoundsInfo(
+                        new EditorBoundsInfo.Builder()
+                                .setEditorBounds(bounds)
+                                .setHandwritingBounds(bounds)
+                                .build());
+            }
+            imm.updateCursorAnchorInfo(mSurfaceView, builder.build());
+        });
     }
 
     @Keep
