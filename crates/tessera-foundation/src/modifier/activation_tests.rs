@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use tessera_ui::{
-    Callback, CallbackWith, Dp, FocusRequester, MOUSE_POINTER_ID, Modifier, PressKeyEventType,
-    PxPosition, State,
+    Callback, CallbackWith, ComputedData, Dp, FocusRequester, LayoutPolicy, LayoutResult,
+    MOUSE_POINTER_ID, MeasurementError, Modifier, PressKeyEventType, PxPosition, State,
     accesskit::{Action, Node, NodeId, Role, Toggled},
-    layout::{Stack, layout},
+    layout::{MeasureScope, Stack, layout},
     tessera,
     testing::UiTest,
     winit::keyboard::NamedKey,
@@ -330,6 +330,25 @@ fn offset_button_leaf(
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LooseRootLayout;
+
+impl LayoutPolicy for LooseRootLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *input.parent_constraint().as_ref();
+        let loose = input.parent_constraint().without_min();
+        let mut result = LayoutResult::new(ComputedData {
+            width: parent.width.resolve_max().unwrap_or_default(),
+            height: parent.height.resolve_max().unwrap_or_default(),
+        });
+        for child in input.children().iter().copied() {
+            let _ = child.measure(input, &loose)?;
+            result.place_child(child, PxPosition::ZERO);
+        }
+        Ok(result)
+    }
+}
+
 #[tessera]
 fn focus_and_button_fixture(
     clicks: State<usize>,
@@ -337,7 +356,7 @@ fn focus_and_button_fixture(
     editor_focus: FocusRequester,
     button_focus: FocusRequester,
 ) {
-    layout(Stack).child(move || {
+    layout(LooseRootLayout).child(move || {
         focus_leaf(editor_focus);
         offset_button_leaf(clicks, button_interaction, button_focus);
     });
@@ -376,5 +395,6 @@ fn touch_tap_on_clickable_activates_without_stealing_focus_while_blank_tap_clear
     test.frame();
     test.touch_end(2);
     test.frame();
+    assert_eq!(clicks.get(), 1);
     assert!(!editor_focus.is_focused());
 }
