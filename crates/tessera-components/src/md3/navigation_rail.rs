@@ -5,13 +5,15 @@
 //! Use for primary destinations on wide layouts with a collapsible side rail.
 use std::time::Duration;
 
-use tessera_foundation::modifier::{
-    InteractionState, ModifierExt as _, Padding, PointerEventContext, SelectableArgs,
+use tessera_foundation::{
+    modifier::{InteractionState, ModifierExt as _, Padding, PointerEventContext, SelectableArgs},
+    scroll_physics::ScrollVelocityTracker,
 };
 use tessera_ui::{
-    AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, FocusRequester,
-    FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, PxSize,
-    RenderSlot, State,
+    AxisConstraint, Callback, Color, ComputedData, Constraint, CursorEventContent, Dp,
+    FocusRequester, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier,
+    PointerEventPass, PointerInputScope, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
+    State,
     accesskit::Role,
     launch, launch_once,
     layout::{MeasureScope, Stack, layout},
@@ -27,7 +29,7 @@ use tessera_ui::{
 use crate::{
     alignment::{CrossAxisAlignment, MainAxisAlignment},
     animation::{
-        self, Motion, SelectionAnimation, animate_to, run_frames,
+        self, Motion, SelectionAnimation, animate_to, run_frames, sheet_drag::SheetDrag,
         visibility_motion::BackPreviewMotion,
     },
     column::column,
@@ -836,6 +838,125 @@ fn navigation_rail_content(
         });
 }
 
+async fn modal_rail_drag_detector(
+    mut scope: PointerInputScope,
+    drag: State<SheetDrag>,
+    on_close: Callback,
+) {
+    struct DragLease {
+        drag: State<SheetDrag>,
+        claimed: bool,
+    }
+    impl Drop for DragLease {
+        fn drop(&mut self) {
+            if self.claimed && self.drag.is_alive() {
+                self.drag.with_mut(SheetDrag::settle);
+            }
+        }
+    }
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                tessera_ui::DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(start) = down.position else { continue };
+        let mut previous = start;
+        let mut lease = DragLease {
+            drag,
+            claimed: false,
+        };
+        let mut velocity = ScrollVelocityTracker::new(
+            down.change.timestamp,
+            Duration::from_millis(90),
+            Duration::from_millis(65),
+        );
+        loop {
+            let event = scope.await_pointer_event(PointerEventPass::Initial).await;
+            if event.is_cancelled() {
+                return;
+            }
+            let Some(change) = event
+                .changes
+                .iter()
+                .find(|change| change.pointer_id == down.change.pointer_id)
+            else {
+                continue;
+            };
+            match change.content {
+                CursorEventContent::Cancelled(_) => break,
+                CursorEventContent::Released(_) => {
+                    if lease.claimed && !change.is_consumed() {
+                        lease.claimed = false;
+                        let vx = velocity
+                            .resolve(change.timestamp)
+                            .map(|v| {
+                                event
+                                    .local_to_window
+                                    .inverse_vector(PxPosition::from_f32_xy(v.x, 0.0))
+                                    .x
+                            })
+                            .unwrap_or(0.0);
+                        let should_close = drag.with_mut(|d| {
+                            d.release(
+                                -vx,
+                                EXPANDED_MIN_WIDTH.0 * 0.5,
+                                400.0,
+                                1.0,
+                                EXPANDED_MIN_WIDTH.0,
+                                Some(change.timestamp),
+                            )
+                        });
+                        if should_close {
+                            on_close.call();
+                        }
+                    }
+                    break;
+                }
+                CursorEventContent::Moved(point) => {
+                    let travel = point - start;
+                    let delta = point - previous;
+                    previous = point;
+                    if !lease.claimed
+                        && (travel.x.abs() < Dp(8.0).to_pixels_f32()
+                            || travel.x.abs() <= travel.y.abs()
+                            || travel.x > 0.0)
+                    {
+                        continue;
+                    }
+                    let event = scope.await_pointer_event(PointerEventPass::Main).await;
+                    if event.is_cancelled() {
+                        return;
+                    }
+                    if let Some(mut change) = event.changes.into_iter().find(|change| {
+                        change.pointer_id == down.change.pointer_id && !change.is_consumed()
+                    }) {
+                        let local = event.local_to_window.inverse_vector(delta);
+                        drag.with_mut(|d| {
+                            if !lease.claimed {
+                                d.set_extent(EXPANDED_MIN_WIDTH.0);
+                                d.grab();
+                            }
+                            d.apply_delta(-local.x);
+                        });
+                        lease.claimed = true;
+                        velocity.push_delta(change.timestamp, delta.x, 0.0);
+                        change.consume();
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// # modal_navigation_rail
 ///
 /// Show an expanded navigation rail above page content for space-constrained
@@ -901,9 +1022,12 @@ pub fn modal_navigation_rail(
 ) {
     let was_open = remember(|| false);
     let back_motion = remember(BackPreviewMotion::new);
+    let drag_motion = remember(SheetDrag::new);
+    let rail_height_dp = remember(|| 480.0_f64);
     if was_open.get() != is_open {
         was_open.set(is_open);
         back_motion.set(BackPreviewMotion::new());
+        drag_motion.with_mut(SheetDrag::reset);
     }
     if !is_open {
         return;
@@ -912,12 +1036,21 @@ pub fn modal_navigation_rail(
     if back.active {
         launch_once(run_frames(back_motion, BackPreviewMotion::advance));
     }
-    let max_x = if back.edge == BackSwipeEdge::Left {
-        16.0
+    if drag_motion.with(SheetDrag::is_animating) {
+        launch(
+            "modal_rail_drag_settle",
+            run_frames(drag_motion, SheetDrag::advance),
+        );
+    }
+    let drag_dx = -drag_motion.with(SheetDrag::offset);
+    let back_scale_x = 1.0 - (24.0 / EXPANDED_MIN_WIDTH.0) as f32 * back.progress;
+    let back_scale_y = if back.edge == BackSwipeEdge::Left {
+        1.0
     } else {
-        24.0
+        let h = rail_height_dp.get().max(48.0);
+        1.0 - ((48.0 / h).min(0.15) as f32) * back.progress
     };
-    let back_scale = 1.0 - (max_x / EXPANDED_MIN_WIDTH.0) as f32 * back.progress;
+    let close_cb = on_close_request.unwrap_or_default();
     let scheme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get()
@@ -928,14 +1061,28 @@ pub fn modal_navigation_rail(
         .on_back_preview(move |event| {
             back_motion.with_mut(|motion| motion.preview_back(event));
         })
-        .on_dismiss_request(on_close_request.unwrap_or_default())
+        .on_dismiss_request(close_cb)
         .child(move || {
             modal_scrim(scheme.scrim.with_alpha(0.32)).on_dismiss_optional(on_close_request);
-            let modifier = dialog_semantics(Modifier::new(), accessibility_label.clone(), true);
+            let modifier = dialog_semantics(Modifier::new(), accessibility_label.clone(), true)
+                .pointer_input((drag_motion, close_cb), move |scope| {
+                    modal_rail_drag_detector(scope, drag_motion, close_cb)
+                })
+                .on_layout_coordinates(move |coords: tessera_ui::LayoutCoordinates| {
+                    if back_motion.with(|m| m.sample().progress > 0.0) {
+                        return;
+                    }
+                    let h = Dp::from_pixels_f64(f64::from(coords.local_size.height.0)).0;
+                    if h > 0.0 && (rail_height_dp.get() - h).abs() > 0.5 {
+                        rail_height_dp.set(h);
+                    }
+                });
             let header = header.clone();
             let content = content.clone();
             visual_layer()
-                .scale(back_scale)
+                .scale_x(back_scale_x)
+                .scale_y(back_scale_y)
+                .translation(PxPosition::from_f32_xy(drag_dx, 0.0))
                 .pivot([0.0, 0.5])
                 .child(move || {
                     let modifier = modifier.clone();

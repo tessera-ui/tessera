@@ -217,6 +217,63 @@ fn modal_sheet_previews_back_without_closing_until_commit() {
     assert!(!session.run(|| open.with(SideSheetController::is_open)));
 }
 
+#[test]
+fn attached_edge_back_pins_vertical_edges_and_standard_side_sheet_closes_on_system_back() {
+    // 1. Attached edge (Start + Left) pins top and bottom edges while shrinking width.
+    let output = tessera_ui::testing::TestProbe::default();
+    let mut modal_session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
+    modal_session.frame();
+    modal_session.advance(Duration::from_millis(1_000));
+    let initial = modal_session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("sheet bounds");
+    modal_session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+    modal_session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 1.0,
+        edge: BackSwipeEdge::Left,
+    });
+    modal_session.advance(Duration::from_millis(16));
+    let attached_preview = modal_session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("attached preview bounds");
+    assert!(
+        attached_preview.width < initial.width - 18.0,
+        "attached-edge swipe must horizontally squish sheet: initial={initial:?}, preview={attached_preview:?}"
+    );
+    assert!(
+        (attached_preview.y - initial.y).abs() < 1.5
+            && ((attached_preview.y + attached_preview.height) - (initial.y + initial.height))
+                .abs()
+                < 1.5,
+        "attached-edge swipe must keep top and bottom vertically docked: initial={initial:?}, preview={attached_preview:?}"
+    );
+
+    // 2. Standard side sheet intercepts system back and closes instead of leaking back to host.
+    let std_output = tessera_ui::testing::TestProbe::default();
+    let mut std_session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((false, SideSheetPosition::End, 600), std_output.clone()));
+    std_session.frame();
+    std_session.advance(Duration::from_millis(1_000));
+    let std_open = std_output.get().open.expect("mounted standard sheet");
+    assert!(std_session.run(|| std_open.with(SideSheetController::is_open)));
+    std_session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Right));
+    std_session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 0.5,
+        edge: BackSwipeEdge::Right,
+    });
+    std_session.advance(Duration::from_millis(16));
+    assert!(std_session.run(|| std_open.with(SideSheetController::is_open)));
+    std_session.dispatch_system_back(SystemBackEvent::Committed);
+    assert!(!std_session.run(|| std_open.with(SideSheetController::is_open)));
+}
+
 #[tessera]
 fn configured_fixture(
     case: (bool, SideSheetPosition, i32),

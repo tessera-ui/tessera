@@ -15,7 +15,7 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
     remember,
-    system_back::{BackSwipeEdge, SystemBackEvent},
+    system_back::{BackSwipeEdge, SystemBackEvent, system_back_handler},
     tessera,
     time::Instant,
     use_context, visual_layer,
@@ -158,9 +158,9 @@ impl SideSheetController {
         self.requests = self.requests.wrapping_add(1);
     }
 
-    fn back_scale(&self, position: SideSheetPosition, back: BackPreviewSample) -> f32 {
+    fn back_scales(&self, position: SideSheetPosition, back: BackPreviewSample) -> (f32, f32) {
         if back.progress <= 0.0 {
-            return 1.0;
+            return (1.0, 1.0);
         }
         let width_dp = if self.drag.extent() > 0.0 {
             self.drag.extent()
@@ -177,21 +177,24 @@ impl SideSheetController {
             (SideSheetPosition::Start, BackSwipeEdge::Left)
                 | (SideSheetPosition::End, BackSwipeEdge::Right)
         );
-        let max_x = if matches_edge { 16.0 } else { 24.0 };
-        let max_y = if matches_edge { 36.0 } else { 48.0 };
-        let max_shrink = (max_x / width_dp.max(48.0))
-            .min(max_y / height_dp.max(48.0))
-            .min(0.15) as f32;
-        1.0 - max_shrink * back.progress
+        let max_shrink_x = (24.0 / width_dp.max(48.0)).min(0.15) as f32;
+        let scale_x = 1.0 - max_shrink_x * back.progress;
+        let scale_y = if matches_edge {
+            1.0
+        } else {
+            let max_shrink_y = (48.0 / height_dp.max(48.0)).min(0.15) as f32;
+            1.0 - max_shrink_y * back.progress
+        };
+        (scale_x, scale_y)
     }
 
-    fn snapshot(&self, position: SideSheetPosition) -> (bool, VisibilitySample, f32, f32) {
+    fn snapshot(&self, position: SideSheetPosition) -> (bool, VisibilitySample, f32, (f32, f32)) {
         let back = self.back.sample();
         (
             self.is_open,
             self.motion.sample(),
             self.drag_offset(),
-            self.back_scale(position, back),
+            self.back_scales(position, back),
         )
     }
 
@@ -302,6 +305,9 @@ fn is_close_direction(delta_x: f32, position: SideSheetPosition) -> bool {
 fn side_sheet_extent_modifier(controller: State<SideSheetController>) -> Modifier {
     Modifier::new().fill_max_height().on_layout_coordinates(
         move |coordinates: tessera_ui::LayoutCoordinates| {
+            if controller.with(|c| c.back.sample().progress > 0.0) {
+                return;
+            }
             let extent = Dp::from_pixels_f64(f64::from(coordinates.local_size.width.0)).0;
             let height = Dp::from_pixels_f64(f64::from(coordinates.local_size.height.0)).0;
             if controller.with(|c| c.drag.extent() != extent || c.sheet_height_dp != height) {
@@ -528,10 +534,14 @@ pub fn standard_side_sheet(
         Some(controller) => controller,
         None => remember(|| SideSheetController::new(false)),
     };
+    let on_close_request = match on_close_request {
+        Some(callback) => callback,
+        None => Callback::new(move || controller.with_mut(SideSheetController::close)),
+    };
     side_sheet_container(controller)
         .accessibility_label_optional(accessibility_label)
         .sheet_type(SideSheetType::Standard)
-        .on_close_request_optional(on_close_request)
+        .on_close_request_shared(on_close_request)
         .position_optional(position)
         .main_content_optional(main_content)
         .side_sheet_content_optional(side_sheet_content);
@@ -580,7 +590,7 @@ fn side_sheet_container(
         }))
         .with_parent(parent_nested_scroll)
         .with_coordinate_scale(coordinate_scale);
-    let (is_open, visibility, drag_offset, back_scale) =
+    let (is_open, visibility, drag_offset, (back_scale_x, back_scale_y)) =
         controller.with(|controller| controller.snapshot(position));
     let is_animating = controller.with(SideSheetController::is_animating);
     if is_animating {
@@ -658,7 +668,8 @@ fn side_sheet_container(
                     .sheet_type(sheet_type)
                     .position(current_position)
                     .controller(controller)
-                    .back_scale(back_scale)
+                    .back_scale_x(back_scale_x)
+                    .back_scale_y(back_scale_y)
                     .on_close_request_shared(on_close_request)
                     .content_shared(side_sheet_content);
             }
@@ -676,6 +687,12 @@ fn side_sheet_container(
             .on_dismiss_request(on_close_request)
             .child(layer);
     } else {
+        system_back_handler(is_open).on_back(move |event| {
+            controller.with_mut(|controller| controller.preview_back(event));
+            if event == SystemBackEvent::Committed {
+                on_close_request.call();
+            }
+        });
         layer.render();
     }
 }
@@ -735,12 +752,14 @@ fn side_sheet_content_wrapper(
     sheet_type: Option<SideSheetType>,
     position: Option<State<SideSheetPosition>>,
     controller: Option<State<SideSheetController>>,
-    back_scale: Option<f32>,
+    back_scale_x: Option<f32>,
+    back_scale_y: Option<f32>,
     on_close_request: Option<Callback>,
     content: Option<RenderSlot>,
 ) {
     let content_padding = side_sheet_dimension(content_padding, Dp(24.0));
-    let back_scale = back_scale.unwrap_or(1.0);
+    let back_scale_x = back_scale_x.unwrap_or(1.0);
+    let back_scale_y = back_scale_y.unwrap_or(1.0);
     let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
     let position = position.expect("sheet wrapper requires its edge state");
     let controller = controller.expect("side_sheet_content_wrapper requires controller");
@@ -801,7 +820,8 @@ fn side_sheet_content_wrapper(
         SideSheetPosition::End => [1.0, 0.5],
     };
     visual_layer()
-        .scale(back_scale)
+        .scale_x(back_scale_x)
+        .scale_y(back_scale_y)
         .pivot(pivot)
         .child(move || {
             let content = content;

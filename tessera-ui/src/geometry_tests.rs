@@ -1160,3 +1160,63 @@ fn visual_layer_scales_around_pivot_and_clips_corners_without_remeasuring_child(
         "points inside the transformed rounded bounds must hit the child"
     );
 }
+
+#[derive(Clone, Copy, PartialEq)]
+struct FillParentContent;
+
+impl LayoutPolicy for FillParentContent {
+    fn measure(
+        &self,
+        scope: &mut MeasureScope<'_>,
+    ) -> Result<LayoutResult, crate::MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        Ok(LayoutResult::new(ComputedData {
+            width: parent.width.resolve_max().unwrap_or(Px(400)),
+            height: parent.height.resolve_max().unwrap_or(Px(600)),
+        }))
+    }
+}
+
+#[crate::tessera]
+fn anisotropic_visual_layer_fixture(probe: GeometryProbe) {
+    let sx = crate::remember(|| 1.0_f32);
+    let sy = crate::remember(|| 1.0_f32);
+    probe.outer_scale.set(Some(sx));
+    probe.inner_scale.set(Some(sy));
+    visual_layer()
+        .scale_x(sx.get())
+        .scale_y(sy.get())
+        .pivot([0.0, 0.5])
+        .child(move || {
+            crate::layout::layout(FillParentContent)
+                .modifier(Modifier::new().on_layout_coordinates(probe.coordinates.recorder()));
+        });
+}
+
+#[test]
+fn anisotropic_visual_layer_pins_attached_edges_while_keeping_uniform_invertibility() {
+    let probe = GeometryProbe::default();
+    let mut session = UiTest::new()
+        .content(|| anisotropic_visual_layer_fixture(probe.clone()))
+        .viewport(400, 600);
+    session.frame();
+
+    probe.outer_scale.get().expect("scale_x").set(0.94);
+    probe.inner_scale.get().expect("scale_y").set(1.0);
+    session.frames(1);
+
+    let coords = probe
+        .coordinates
+        .with(|items| *items.last().expect("published coordinates"));
+    let bounds = coords.window_bounds();
+    assert!((bounds.x - 0.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.width - 376.0).abs() < 0.5, "got {bounds:?}");
+    assert!(
+        (bounds.y - 0.0).abs() < 0.5,
+        "top must stay pinned: {bounds:?}"
+    );
+    assert!(
+        (bounds.y + bounds.height - 600.0).abs() < 0.5,
+        "bottom must stay pinned: {bounds:?}"
+    );
+}
