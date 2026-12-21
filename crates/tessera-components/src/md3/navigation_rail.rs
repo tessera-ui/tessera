@@ -17,16 +17,18 @@ use tessera_ui::{
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
-    provide_context, remember, tessera,
+    provide_context, remember,
+    system_back::BackSwipeEdge,
+    tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{CrossAxisAlignment, MainAxisAlignment},
     animation::{
         self, Motion, SelectionAnimation, animate_to, run_frames,
-        visibility_motion::VisibilityMotion,
+        visibility_motion::BackPreviewMotion,
     },
     column::column,
     md3::{
@@ -898,18 +900,24 @@ pub fn modal_navigation_rail(
     content: Option<tessera_ui::RenderSlotWith<NavigationRailScope>>,
 ) {
     let was_open = remember(|| false);
-    let back_motion = remember(|| VisibilityMotion::new(true, true));
+    let back_motion = remember(BackPreviewMotion::new);
     if was_open.get() != is_open {
         was_open.set(is_open);
-        back_motion.set(VisibilityMotion::new(true, true));
+        back_motion.set(BackPreviewMotion::new());
     }
     if !is_open {
         return;
     }
-    let back = back_motion.with(VisibilityMotion::sample);
+    let back = back_motion.with(BackPreviewMotion::sample);
     if back.active {
-        launch_once(run_frames(back_motion, VisibilityMotion::advance));
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
     }
+    let max_x = if back.edge == BackSwipeEdge::Left {
+        16.0
+    } else {
+        24.0
+    };
+    let back_scale = 1.0 - (max_x / EXPANDED_MIN_WIDTH.0) as f32 * back.progress;
     let scheme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get()
@@ -922,40 +930,41 @@ pub fn modal_navigation_rail(
         })
         .on_dismiss_request(on_close_request.unwrap_or_default())
         .child(move || {
-            modal_scrim(scheme.scrim.with_alpha(0.32 * back.opacity))
-                .on_dismiss_optional(on_close_request);
+            modal_scrim(scheme.scrim.with_alpha(0.32)).on_dismiss_optional(on_close_request);
             let modifier = dialog_semantics(Modifier::new(), accessibility_label.clone(), true);
             let header = header.clone();
             let content = content.clone();
-            surface()
-                .modifier(
-                    modifier
-                        .width(EXPANDED_MIN_WIDTH)
-                        .fill_max_height()
-                        .offset(Dp(-48.0 * f64::from(1.0 - back.position)), Dp::ZERO)
-                        .alpha(back.opacity),
-                )
-                .style(scheme.surface_container_low.into())
-                .elevation(Dp(1.0))
-                .shape(Shape::RoundedRectangle {
-                    top_left: RoundedCorner::ZERO,
-                    top_right: RoundedCorner::manual(Dp(16.0), 2.0),
-                    bottom_right: RoundedCorner::manual(Dp(16.0), 2.0),
-                    bottom_left: RoundedCorner::ZERO,
-                })
-                .block_input(true)
+            visual_layer()
+                .scale(back_scale)
+                .pivot([0.0, 0.5])
                 .child(move || {
-                    navigation_rail_content()
-                        .composition(NavigationRailScope {
-                            icon_position: NavigationRailIconPosition::Start,
-                            indicator_start_width: Dp(
-                                EXPANDED_MIN_WIDTH.0 - ITEM_HORIZONTAL_PADDING.0 * 2.0
-                            ),
-                            item_min_height: START_ICON_ITEM_MIN_HEIGHT,
-                            item_spacing: ITEM_VERTICAL_SPACING_EXPANDED,
+                    let modifier = modifier.clone();
+                    let header = header.clone();
+                    let content = content.clone();
+                    surface()
+                        .modifier(modifier.width(EXPANDED_MIN_WIDTH).fill_max_height())
+                        .style(scheme.surface_container_low.into())
+                        .elevation(Dp(1.0))
+                        .shape(Shape::RoundedRectangle {
+                            top_left: RoundedCorner::ZERO,
+                            top_right: RoundedCorner::manual(Dp(16.0), 2.0),
+                            bottom_right: RoundedCorner::manual(Dp(16.0), 2.0),
+                            bottom_left: RoundedCorner::ZERO,
                         })
-                        .header_optional(header)
-                        .content_optional(content);
+                        .block_input(true)
+                        .child(move || {
+                            navigation_rail_content()
+                                .composition(NavigationRailScope {
+                                    icon_position: NavigationRailIconPosition::Start,
+                                    indicator_start_width: Dp(
+                                        EXPANDED_MIN_WIDTH.0 - ITEM_HORIZONTAL_PADDING.0 * 2.0
+                                    ),
+                                    item_min_height: START_ICON_ITEM_MIN_HEIGHT,
+                                    item_spacing: ITEM_VERTICAL_SPACING_EXPANDED,
+                                })
+                                .header_optional(header)
+                                .content_optional(content);
+                        });
                 });
         });
 }

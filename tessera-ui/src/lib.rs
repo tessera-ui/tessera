@@ -137,7 +137,7 @@ pub use crate::{
         FocusDirection, FocusGroupNode, FocusProperties, FocusRequester, FocusRestorationTarget,
         FocusScopeNode, FocusState, FocusTraversalPolicy, FocusTraversalStrategy,
     },
-    geometry::{FloatRect, LayoutCoordinates, LocalToWindow, scaled_box},
+    geometry::{FloatRect, LayoutCoordinates, LocalToWindow, scaled_box, visual_layer},
     keyboard_state::KeyboardEvent,
     layout::{LayoutResult, NoopDrawModifier, RenderInput, RenderMetadataMut, Stack},
     modifier::{

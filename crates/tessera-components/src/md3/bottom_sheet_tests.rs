@@ -417,3 +417,61 @@ fn gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded() {
         },
     );
 }
+
+#[test]
+fn bottom_sheet_predictive_back_scales_around_bottom_center_with_standard_curve() {
+    let observed = tessera_ui::testing::TestProbe::new(FixtureHandles {
+        partial: Some(Dp(240.0)),
+        ..Default::default()
+    });
+    let mut renderer = UiTest::new()
+        .viewport(400, 640)
+        .frame_step(Duration::from_millis(16))
+        .content(|| fixture(observed.clone()));
+    renderer.frames(8);
+    let controller = observed.get().controller.expect("mounted controller");
+    let initial = bounds(&renderer, "Resizable sheet");
+    assert_eq!(
+        (initial.x0, initial.x1, initial.y0, initial.y1),
+        (0.0, 400.0, 400.0, 640.0)
+    );
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Started(
+        tessera_ui::system_back::BackSwipeEdge::Left,
+    ));
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Progress {
+        progress: 0.25,
+        edge: tessera_ui::system_back::BackSwipeEdge::Left,
+    });
+    renderer.frames(1);
+    let mid = bounds(&renderer, "Resizable sheet");
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Progress {
+        progress: 1.0,
+        edge: tessera_ui::system_back::BackSwipeEdge::Left,
+    });
+    renderer.frames(1);
+    let full = bounds(&renderer, "Resizable sheet");
+
+    assert!((full.x0 - 24.0).abs() < 0.5, "got {full:?}");
+    assert!((full.x1 - 376.0).abs() < 0.5, "got {full:?}");
+    assert!(
+        (full.y1 - 640.0).abs() < 0.5,
+        "bottom must stay pinned: {full:?}"
+    );
+    assert!(full.y0 > 420.0 && full.y0 < 440.0, "got {full:?}");
+    assert!(
+        mid.x0 / full.x0 > 0.65,
+        "25% raw progress must follow predictive back easing: mid={mid:?}, full={full:?}"
+    );
+    assert!(renderer.run(|| controller.with(BottomSheetController::is_open)));
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Cancelled);
+    renderer.frames(24);
+    let restored = bounds(&renderer, "Resizable sheet");
+    assert_eq!(restored, initial);
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+    assert_eq!(observed.get().closes, 1);
+    assert!(!renderer.run(|| controller.with(BottomSheetController::is_open)));
+}

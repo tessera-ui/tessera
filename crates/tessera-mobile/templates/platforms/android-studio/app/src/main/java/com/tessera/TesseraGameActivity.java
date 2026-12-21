@@ -101,12 +101,24 @@ public class TesseraGameActivity extends GameActivity {
         @Override
         public void handleOnBackStarted(BackEventCompat event) {
             gestureHandler = backHandler;
-            dispatchTesseraBack(gestureHandler, 0, event.getProgress(), event.getSwipeEdge());
+            dispatchTesseraBack(
+                    gestureHandler,
+                    0,
+                    event.getProgress(),
+                    event.getSwipeEdge(),
+                    event.getTouchX(),
+                    event.getTouchY());
         }
 
         @Override
         public void handleOnBackProgressed(BackEventCompat event) {
-            dispatchTesseraBack(gestureHandler, 1, event.getProgress(), event.getSwipeEdge());
+            dispatchTesseraBack(
+                    gestureHandler,
+                    1,
+                    event.getProgress(),
+                    event.getSwipeEdge(),
+                    event.getTouchX(),
+                    event.getTouchY());
         }
 
         @Override
@@ -1464,7 +1476,7 @@ public class TesseraGameActivity extends GameActivity {
     private void finishBack(int phase) {
         long handler = gestureHandler != 0 ? gestureHandler : backHandler;
         gestureHandler = 0;
-        dispatchTesseraBack(handler, phase, 0, 0);
+        dispatchTesseraBack(handler, phase, 0, 0, Float.NaN, Float.NaN);
     }
 
     @Keep
@@ -1476,5 +1488,6 @@ public class TesseraGameActivity extends GameActivity {
     }
 
     @Keep
-    private native void dispatchTesseraBack(long handler, int phase, float progress, int edge);
+    private native void dispatchTesseraBack(
+            long handler, int phase, float progress, int edge, float touchX, float touchY);
 }

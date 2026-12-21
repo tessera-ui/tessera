@@ -17,17 +17,19 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
     provide_context, remember,
-    system_back::SystemBackEvent,
+    system_back::{BackSwipeEdge, SystemBackEvent},
     tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     animation::{
         Motion, run_frames,
-        visibility_motion::{VisibilityMotion, VisibilitySample},
+        visibility_motion::{
+            BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+        },
     },
     boxed::boxed,
     column::column,
@@ -71,6 +73,7 @@ impl DialogRole {
 pub struct DialogController {
     is_open: bool,
     motion: VisibilityMotion,
+    back: BackPreviewMotion,
     requests: u32,
 }
 
@@ -80,6 +83,7 @@ impl DialogController {
         Self {
             is_open: initial_open,
             motion: VisibilityMotion::new(initial_open, false),
+            back: BackPreviewMotion::new(),
             requests: 0,
         }
     }
@@ -88,6 +92,7 @@ impl DialogController {
     pub fn open(&mut self) {
         if !self.is_open {
             self.motion.request(true);
+            self.back.on_open();
             self.is_open = true;
             self.requests = self.requests.wrapping_add(1);
         }
@@ -97,6 +102,7 @@ impl DialogController {
     pub fn close(&mut self) {
         if self.is_open {
             self.motion.request(false);
+            self.back.on_close();
             self.is_open = false;
             self.requests = self.requests.wrapping_add(1);
         }
@@ -108,20 +114,25 @@ impl DialogController {
     }
 
     fn advance(&mut self, now: Instant) -> bool {
-        self.motion.advance(now)
+        let visibility = self.motion.advance(now);
+        let back = self.back.advance(now);
+        if !self.is_open && !visibility {
+            self.back.reset();
+        }
+        visibility || (self.is_open && back)
     }
 
     fn preview_back(&mut self, event: SystemBackEvent) {
-        self.motion.preview_back(event);
+        self.back.preview_back(event);
         self.requests = self.requests.wrapping_add(1);
     }
 
     fn is_animating(&self) -> bool {
-        self.motion.sample().active
+        self.motion.sample().active || (self.is_open && self.back.is_animating())
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample) {
-        (self.is_open, self.motion.sample())
+    fn snapshot(&self) -> (bool, VisibilitySample, BackPreviewSample) {
+        (self.is_open, self.motion.sample(), self.back.sample())
     }
 }
 
@@ -137,12 +148,18 @@ fn dialog_content_wrapper(
     accessibility_description: Option<String>,
     role: Option<DialogRole>,
     alpha: Option<f32>,
+    back_scale: Option<f32>,
+    back_translation: Option<PxPosition>,
+    back_corner_radius: Option<Dp>,
     padding: Option<Dp>,
     content: Option<RenderSlot>,
     full_screen: Option<bool>,
 ) {
     let full_screen = full_screen.unwrap_or(false);
     let alpha = alpha.unwrap_or(1.0);
+    let back_scale = back_scale.unwrap_or(1.0);
+    let back_translation = back_translation.unwrap_or(PxPosition::ZERO);
+    let back_corner_radius = back_corner_radius.unwrap_or(Dp::ZERO);
     let padding = padding.unwrap_or(Dp(24.0));
     let modifier = Modifier::new()
         .focus_group(None)
@@ -181,40 +198,49 @@ fn dialog_content_wrapper(
                         )
                         .child(move || {
                             let content = content;
-                            surface()
-                                .modifier(if full_screen {
-                                    modifier.clone().width(Dp(560.0)).fill_max_height()
-                                } else {
-                                    modifier.clone()
-                                })
-                                .style(
-                                    use_context::<MaterialTheme>()
-                                        .expect("MaterialTheme must be provided")
-                                        .get()
-                                        .color_scheme
-                                        .surface_container_high
-                                        .into(),
-                                )
-                                .elevation(if full_screen { Dp::ZERO } else { Dp(6.0) })
-                                .shape(if full_screen {
-                                    Shape::RECTANGLE
-                                } else {
-                                    Shape::RoundedRectangle {
-                                        top_left: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        top_right: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        bottom_right: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        bottom_left: RoundedCorner::manual(Dp(28.0), 3.0),
-                                    }
-                                })
-                                .block_input(true)
+                            let modifier = modifier.clone();
+                            visual_layer()
+                                .scale(back_scale)
+                                .pivot([0.5, 0.5])
+                                .translation(back_translation)
+                                .corner_radius(back_corner_radius)
                                 .child(move || {
                                     let content = content;
-                                    layout(Stack)
-                                        .modifier(Modifier::new().padding_all(padding))
-                                        .child(move || {
-                                            if let Some(content) = content {
-                                                content.render();
+                                    surface()
+                                        .modifier(if full_screen {
+                                            modifier.clone().width(Dp(560.0)).fill_max_height()
+                                        } else {
+                                            modifier.clone()
+                                        })
+                                        .style(
+                                            use_context::<MaterialTheme>()
+                                                .expect("MaterialTheme must be provided")
+                                                .get()
+                                                .color_scheme
+                                                .surface_container_high
+                                                .into(),
+                                        )
+                                        .elevation(if full_screen { Dp::ZERO } else { Dp(6.0) })
+                                        .shape(if full_screen {
+                                            Shape::RECTANGLE
+                                        } else {
+                                            Shape::RoundedRectangle {
+                                                top_left: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                top_right: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                bottom_right: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                bottom_left: RoundedCorner::manual(Dp(28.0), 3.0),
                                             }
+                                        })
+                                        .block_input(true)
+                                        .child(move || {
+                                            let content = content;
+                                            layout(Stack)
+                                                .modifier(Modifier::new().padding_all(padding))
+                                                .child(move || {
+                                                    if let Some(content) = content {
+                                                        content.render();
+                                                    }
+                                                });
                                         });
                                 });
                         });
@@ -323,7 +349,7 @@ pub fn dialog(
     };
     let full_screen = full_screen.unwrap_or(false);
     let padding = padding.unwrap_or(if full_screen { Dp::ZERO } else { Dp(24.0) });
-    let (is_open, visibility) = controller.with(DialogController::snapshot);
+    let (is_open, visibility, back) = controller.with(DialogController::snapshot);
     let animating = controller.with(DialogController::is_animating);
     if animating {
         launch(
@@ -336,6 +362,24 @@ pub fn dialog(
     }
     let alpha = visibility.opacity;
     let scrim_alpha = alpha * 0.32;
+    let back_scale = 1.0 - 0.10 * back.progress;
+    let direction = match back.edge {
+        BackSwipeEdge::Left => 1.0,
+        BackSwipeEdge::Right => -1.0,
+    };
+    let back_dx = Dp(16.0).to_pixels_f32() * back.progress * direction;
+    let y_range = Dp(240.0).to_pixels_f32().max(1.0);
+    let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
+    let back_dy = Dp(24.0).to_pixels_f32()
+        * back.progress
+        * (1.0 - (1.0 - y_ratio).powi(2))
+        * back.touch_dy.signum();
+    let back_translation = PxPosition::from_f32_xy(back_dx, back_dy);
+    let back_corner_radius = if full_screen && back.progress > 0.0 {
+        Dp(28.0 * f64::from((back.progress * 5.0).clamp(0.0, 1.0)))
+    } else {
+        Dp::ZERO
+    };
     let dismiss = Callback::new(move || {
         if controller.with(DialogController::is_open) {
             on_dismiss_request.call();
@@ -376,6 +420,9 @@ pub fn dialog(
                 .accessibility_description_optional(accessibility_description)
                 .role(role.unwrap_or_default())
                 .alpha(alpha)
+                .back_scale(back_scale)
+                .back_translation(back_translation)
+                .back_corner_radius(back_corner_radius)
                 .padding(padding)
                 .full_screen(full_screen)
                 .content_optional(content);

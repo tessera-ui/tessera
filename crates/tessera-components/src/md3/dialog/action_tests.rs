@@ -186,3 +186,66 @@ fn dialog_publishes_the_callers_label_and_description_across_content_updates() {
         assert_eq!(dialog.role(), Role::AlertDialog);
     }
 }
+
+#[tessera]
+fn dialog_back_fixture(probe: TestProbe<Option<State<DialogController>>>) {
+    material_theme().child(move || {
+        let controller = remember(|| DialogController::new(true));
+        probe.set(Some(controller));
+        dialog(move || controller.with_mut(DialogController::close))
+            .controller(controller)
+            .accessibility_label("Predictive dialog")
+            .content(|| {
+                basic_dialog()
+                    .headline("Predictive dialog")
+                    .supporting_text("Swipe back to preview dismissal.");
+            });
+    });
+}
+
+#[test]
+fn dialog_predictive_back_scales_and_shifts_with_touch_before_closing_on_commit() {
+    let probe = TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(600, 500)
+        .frame_step(Duration::from_millis(16))
+        .content(|| dialog_back_fixture(probe.clone()));
+    renderer.frames(4);
+    let controller = probe.get().expect("mounted dialog controller");
+    let initial = dialog_node(&renderer).bounds().expect("dialog bounds");
+
+    renderer.dispatch_system_back_at(
+        tessera_ui::system_back::SystemBackEvent::Started(
+            tessera_ui::system_back::BackSwipeEdge::Left,
+        ),
+        tessera_ui::PxPosition::from_f32_xy(8.0, 200.0),
+    );
+    renderer.dispatch_system_back_at(
+        tessera_ui::system_back::SystemBackEvent::Progress {
+            progress: 1.0,
+            edge: tessera_ui::system_back::BackSwipeEdge::Left,
+        },
+        tessera_ui::PxPosition::from_f32_xy(380.0, 360.0),
+    );
+    renderer.frames(1);
+    let preview = dialog_node(&renderer).bounds().expect("preview bounds");
+
+    assert!((preview.width() / initial.width() - 0.90).abs() < 0.01);
+    let initial_center_x = (initial.x0 + initial.x1) * 0.5;
+    let preview_center_x = (preview.x0 + preview.x1) * 0.5;
+    let initial_center_y = (initial.y0 + initial.y1) * 0.5;
+    let preview_center_y = (preview.y0 + preview.y1) * 0.5;
+    assert!(preview_center_x > initial_center_x + 12.0);
+    assert!(preview_center_y > initial_center_y + 10.0);
+    assert!(renderer.run(|| controller.with(DialogController::is_open)));
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Cancelled);
+    renderer.frames(24);
+    let restored = dialog_node(&renderer).bounds().expect("restored bounds");
+    assert!((restored.width() - initial.width()).abs() < 0.5);
+    assert!((restored.x0 - initial.x0).abs() < 0.5);
+    assert!((restored.y0 - initial.y0).abs() < 0.5);
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+    assert!(!renderer.run(|| controller.with(DialogController::is_open)));
+}

@@ -6,7 +6,7 @@ use crate::{
     testing::UiTest,
 };
 
-use super::{FloatRect, scaled_box};
+use super::{FloatRect, scaled_box, visual_layer};
 
 type ObservedInput = (bool, Option<PxPosition>, Option<PxPosition>, f32, bool);
 
@@ -1066,4 +1066,97 @@ fn scaled_layout_keeps_local_dimensions_maps_actual_input_and_returns_window_scr
         "Eight local units consume exactly five window units"
     );
     assert!(parent.4, "A partial wheel step must keep its animation");
+}
+
+#[crate::tessera]
+fn visual_layer_fixture(probe: GeometryProbe) {
+    let scale = crate::remember(|| 1.0_f32);
+    let offset = crate::remember(|| PxPosition::ZERO);
+    let size = crate::remember(|| ComputedData {
+        width: Px(200),
+        height: Px(100),
+    });
+    probe.outer_scale.set(Some(scale));
+    probe.parent_offset.set(Some(offset));
+    probe.content_size.set(Some(size));
+    visual_layer()
+        .scale(scale.get())
+        .pivot([0.5, 1.0])
+        .translation(offset.get())
+        .corner_radius(crate::Dp(24.0))
+        .child(move || {
+            let probe = probe.clone();
+            crate::layout::layout(SizeOnlyContent(size)).modifier(
+                Modifier::new()
+                    .on_layout_size_changed(probe.sizes.recorder())
+                    .on_layout_coordinates(probe.coordinates.recorder())
+                    .push_pointer_input(ObserveInput(true, probe.input.clone())),
+            );
+        });
+}
+
+#[test]
+fn visual_layer_scales_around_pivot_and_clips_corners_without_remeasuring_child() {
+    let probe = GeometryProbe::default();
+    let mut session = UiTest::new()
+        .with_render_graph()
+        .content(|| visual_layer_fixture(probe.clone()))
+        .viewport(300, 200);
+    session.frame();
+    assert_eq!(
+        probe.sizes.with(Clone::clone),
+        vec![crate::PxSize::new(Px(200), Px(100))]
+    );
+
+    probe.outer_scale.get().expect("mounted scale").set(0.8);
+    probe
+        .parent_offset
+        .get()
+        .expect("mounted offset")
+        .set(PxPosition::from_f32_xy(12.0, -6.0));
+    session.frames(1);
+
+    assert_eq!(
+        probe.sizes.with(Vec::len),
+        1,
+        "visual_layer transforms must not remeasure child content"
+    );
+    let coords = probe
+        .coordinates
+        .with(|items| *items.last().expect("published coordinates"));
+    assert_eq!(coords.local_size, crate::PxSize::new(Px(200), Px(100)));
+    let bounds = coords.window_bounds();
+    assert!((bounds.x - 32.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.y - 14.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.width - 160.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.height - 80.0).abs() < 1.0e-4, "got {bounds:?}");
+
+    session.pointer_scroll(
+        crate::MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(33.0, 15.0),
+        0.0,
+        16.0,
+    );
+    session.frames(1);
+    assert!(
+        probe
+            .input
+            .with(|samples| samples.iter().all(|s| s.1.is_none())),
+        "points outside the clipped rounded corner must not hit the transformed child"
+    );
+
+    probe.input.with_mut(Vec::clear);
+    session.pointer_scroll(
+        crate::MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(112.0, 54.0),
+        0.0,
+        16.0,
+    );
+    session.frames(1);
+    assert!(
+        probe
+            .input
+            .with(|samples| samples.iter().any(|s| s.1.is_some())),
+        "points inside the transformed rounded bounds must hit the child"
+    );
 }
