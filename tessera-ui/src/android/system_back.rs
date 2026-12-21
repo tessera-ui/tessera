@@ -47,7 +47,7 @@ impl BackBridge {
                 class,
                 &[NativeMethod {
                     name: "dispatchTesseraBack".into(),
-                    sig: "(JIFI)V".into(),
+                    sig: "(JIFIFF)V".into(),
                     fn_ptr: dispatch as *mut _,
                 }],
             ) {
@@ -103,6 +103,8 @@ extern "system" fn dispatch(
     phase: jint,
     progress: jfloat,
     edge: jint,
+    touch_x: jfloat,
+    touch_y: jfloat,
 ) {
     let edge = if edge == 0 {
         BackSwipeEdge::Left
@@ -116,10 +118,12 @@ extern "system" fn dispatch(
         3 => SystemBackEvent::Committed,
         _ => return,
     };
+    let touch = (touch_x.is_finite() && touch_y.is_finite())
+        .then(|| crate::PxPosition::from_f32_xy(touch_x, touch_y));
     let session = SESSIONS.lock().get(&id).copied();
     if let Some(session) = session {
         crate::dispatcher::dispatch_to_session(session, move || {
-            crate::system_back::dispatch(event)
+            crate::system_back::dispatch_with_touch(event, touch)
         });
     }
 }

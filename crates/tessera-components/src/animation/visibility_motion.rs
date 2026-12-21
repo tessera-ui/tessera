@@ -4,7 +4,12 @@
 //!
 //! Preserve position and velocity while surfaces open, close and reverse.
 
-use tessera_ui::{system_back::SystemBackEvent, time::Instant};
+use tessera_ui::{
+    system_back::{
+        BackSwipeEdge, SystemBackEvent, back_gesture_touch_delta, predictive_back_progress,
+    },
+    time::Instant,
+};
 
 use super::{
     Motion,
@@ -16,7 +21,6 @@ pub(crate) struct VisibilityMotion {
     position: Scalar,
     opacity: Scalar,
     spatial: bool,
-    back_start: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +37,6 @@ impl VisibilityMotion {
             position: Scalar::new(value),
             opacity: Scalar::new(value),
             spatial,
-            back_start: None,
         }
     }
 
@@ -47,35 +50,9 @@ impl VisibilityMotion {
 
     /// Retargets the motion at the next [`Motion::advance`].
     pub fn request(&mut self, open: bool) {
-        self.back_start = None;
         let target = f64::from(open);
         self.position.request_retarget(target, self.spec());
         self.opacity.request_retarget(target, Spec::Effects);
-    }
-
-    /// Follows a predictive back gesture; a finished gesture requests the open
-    /// state again.
-    pub fn preview_back(&mut self, event: SystemBackEvent) {
-        match event {
-            SystemBackEvent::Started(_) => {
-                let start = self.sample();
-                self.position.snap(f64::from(start.position));
-                self.opacity.snap(f64::from(start.opacity));
-                self.back_start = Some((start.position, start.opacity));
-            }
-            SystemBackEvent::Progress { progress, .. } => {
-                if let Some((position, opacity)) = self.back_start {
-                    let visible = 1.0 - progress;
-                    self.position.snap(f64::from(position * visible));
-                    self.opacity.snap(f64::from(opacity * visible));
-                }
-            }
-            SystemBackEvent::Cancelled | SystemBackEvent::Committed => {
-                if self.back_start.is_some() {
-                    self.request(true);
-                }
-            }
-        }
     }
 
     pub fn sample(&self) -> VisibilitySample {
@@ -96,7 +73,6 @@ impl Motion for VisibilityMotion {
     }
 
     fn retarget(&mut self, open: bool, now: Instant) {
-        self.back_start = None;
         let target = f64::from(open);
         self.position.retarget(target, self.spec(), now);
         self.opacity.retarget(target, Spec::Effects, now);
@@ -106,6 +82,120 @@ impl Motion for VisibilityMotion {
         self.position.advance(now);
         self.opacity.advance(now);
         self.sample().active
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct BackPreviewMotion {
+    progress: Scalar,
+    touch_dy: Scalar,
+    edge: BackSwipeEdge,
+    in_gesture: bool,
+    holding_exit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BackPreviewSample {
+    pub progress: f32,
+    pub touch_dy: f32,
+    pub edge: BackSwipeEdge,
+    pub active: bool,
+}
+
+impl BackPreviewMotion {
+    pub fn new() -> Self {
+        Self {
+            progress: Scalar::new(0.0),
+            touch_dy: Scalar::new(0.0),
+            edge: BackSwipeEdge::Left,
+            in_gesture: false,
+            holding_exit: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn on_open(&mut self) {
+        self.in_gesture = false;
+        if self.holding_exit {
+            self.holding_exit = false;
+            self.progress.request_retarget(0.0, Spec::Effects);
+            self.touch_dy.request_retarget(0.0, Spec::Effects);
+        } else {
+            self.progress.snap(0.0);
+            self.touch_dy.snap(0.0);
+        }
+    }
+
+    pub fn on_close(&mut self) {
+        self.in_gesture = false;
+        if self.progress.value > 0.0 || self.touch_dy.value.abs() > 0.5 {
+            self.holding_exit = true;
+            self.progress.snap(self.progress.value);
+            self.touch_dy.snap(self.touch_dy.value);
+        } else {
+            self.holding_exit = false;
+            self.progress.snap(0.0);
+            self.touch_dy.snap(0.0);
+        }
+    }
+
+    pub fn preview_back(&mut self, event: SystemBackEvent) {
+        match event {
+            SystemBackEvent::Started(edge) => {
+                self.edge = edge;
+                self.in_gesture = true;
+                self.holding_exit = false;
+                self.progress.snap(0.0);
+                self.touch_dy.snap(0.0);
+            }
+            SystemBackEvent::Progress { progress, edge } => {
+                if self.in_gesture {
+                    let eased = predictive_back_progress(progress);
+                    let dy = back_gesture_touch_delta().map_or(0.0, |delta| delta.y);
+                    self.edge = edge;
+                    self.progress.snap(f64::from(eased));
+                    self.touch_dy.snap(f64::from(dy));
+                }
+            }
+            SystemBackEvent::Cancelled | SystemBackEvent::Committed => {
+                if self.in_gesture {
+                    self.in_gesture = false;
+                    if let Some(delta) = back_gesture_touch_delta() {
+                        self.touch_dy.snap(f64::from(delta.y));
+                    }
+                    self.progress.request_retarget(0.0, Spec::Effects);
+                    self.touch_dy.request_retarget(0.0, Spec::Effects);
+                }
+            }
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.progress.is_animating() || self.touch_dy.is_animating()
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        self.progress.advance(now);
+        self.touch_dy.advance(now);
+        self.is_animating()
+    }
+
+    pub fn sample(&self) -> BackPreviewSample {
+        BackPreviewSample {
+            progress: self.progress.value.clamp(0.0, 1.0) as f32,
+            touch_dy: self.touch_dy.value as f32,
+            edge: self.edge,
+            active: self.is_animating(),
+        }
+    }
+}
+
+impl Default for BackPreviewMotion {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

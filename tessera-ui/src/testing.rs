@@ -450,6 +450,15 @@ impl<'a> UiTest<'a> {
         self.run(|| crate::system_back::dispatch(event));
     }
 
+    /// Delivers a system back event with a gesture touch position in physical pixels.
+    pub fn dispatch_system_back_at(
+        &self,
+        event: crate::system_back::SystemBackEvent,
+        touch: crate::PxPosition,
+    ) {
+        self.run(|| crate::system_back::dispatch_with_touch(event, Some(touch)));
+    }
+
     /// Captures component geometry and semantic metadata.
     pub fn inspect_components(&self) -> ComponentSnapshot {
         self.run(ComponentSnapshot::capture)

@@ -22,7 +22,7 @@ use tessera_ui::{
     system_back::SystemBackEvent,
     tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
@@ -32,7 +32,9 @@ use crate::{
         material_motion::{Scalar, Spec},
         run_frames,
         sheet_drag::SheetDrag,
-        visibility_motion::{VisibilityMotion, VisibilitySample},
+        visibility_motion::{
+            BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+        },
     },
     column::column,
     md3::{
@@ -66,6 +68,8 @@ pub enum BottomSheetExpansion {
 pub struct BottomSheetController {
     is_open: bool,
     motion: VisibilityMotion,
+    back: BackPreviewMotion,
+    sheet_width_dp: f64,
     is_dragging: bool,
     drag: SheetDrag,
     expansion: BottomSheetExpansion,
@@ -82,6 +86,8 @@ impl BottomSheetController {
         Self {
             is_open: initial_open,
             motion: VisibilityMotion::new(initial_open, true),
+            back: BackPreviewMotion::new(),
+            sheet_width_dp: 0.0,
             is_dragging: false,
             drag: SheetDrag::new(),
             expansion: BottomSheetExpansion::PartiallyExpanded,
@@ -99,6 +105,7 @@ impl BottomSheetController {
     pub fn open(&mut self) {
         if !self.is_open {
             self.motion.request(true);
+            self.back.on_open();
             self.is_open = true;
             self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
@@ -111,6 +118,7 @@ impl BottomSheetController {
     pub fn close(&mut self) {
         if self.is_open {
             self.motion.request(false);
+            self.back.on_close();
             self.is_open = false;
             self.is_dragging = false;
             self.drag.settle();
@@ -154,29 +162,58 @@ impl BottomSheetController {
     /// to start animating on the next frame.
     pub fn is_animating(&self) -> bool {
         self.motion.sample().active
-            || (self.is_open && (self.drag.is_animating() || self.resize.is_animating()))
+            || (self.is_open
+                && (self.drag.is_animating()
+                    || self.resize.is_animating()
+                    || self.back.is_animating()))
     }
 
     /// Advances the sheet's motions to `now` and returns whether they are
     /// still running.
     fn advance(&mut self, now: Instant) -> bool {
         self.motion.advance(now);
+        self.back.advance(now);
         self.drag.advance(now);
         self.resize.advance(now);
+        if !self.is_open && !self.motion.sample().active {
+            self.back.reset();
+        }
         self.is_animating()
     }
 
     fn preview_back(&mut self, event: SystemBackEvent) {
-        self.motion.preview_back(event);
+        self.back.preview_back(event);
         self.requests = self.requests.wrapping_add(1);
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample, f32, f64) {
+    fn back_scale(&self, back: BackPreviewSample) -> f32 {
+        if back.progress <= 0.0 {
+            return 1.0;
+        }
+        let width_dp = if self.sheet_width_dp > 0.0 {
+            self.sheet_width_dp
+        } else {
+            412.0
+        };
+        let height_dp = if self.drag.extent() > 0.0 {
+            self.drag.extent()
+        } else {
+            320.0
+        };
+        let max_shrink = (48.0 / width_dp.max(48.0))
+            .min(36.0 / height_dp.max(36.0))
+            .min(0.15) as f32;
+        1.0 - max_shrink * back.progress
+    }
+
+    fn snapshot(&self) -> (bool, VisibilitySample, f32, f64, f32) {
+        let back = self.back.sample();
         (
             self.is_open,
             self.motion.sample(),
             self.drag_offset(),
             self.resize_fraction(),
+            self.back_scale(back),
         )
     }
 
@@ -559,9 +596,11 @@ fn bottom_sheet_content_wrapper(
     nested_scroll_connection: Option<NestedScrollConnection>,
     bottom_sheet_content: Option<RenderSlot>,
     controller: Option<State<BottomSheetController>>,
+    back_scale: Option<f32>,
     on_close: Option<Callback>,
 ) {
     let on_close = on_close.unwrap_or_default();
+    let back_scale = back_scale.unwrap_or(1.0);
     let controller = controller.expect("bottom_sheet_content_wrapper requires controller");
     let bottom_sheet_content =
         bottom_sheet_content.expect("bottom_sheet_content_wrapper requires sheet content");
@@ -580,53 +619,68 @@ fn bottom_sheet_content_wrapper(
         accessibility_label,
         true,
     );
-    layout(Stack).modifier(modifier).child(move || {
-        let bottom_sheet_content = bottom_sheet_content;
-        let nested_scroll_connection = nested_scroll_connection.clone();
-        let content_wrapper = RenderSlot::new(move || {
+    visual_layer()
+        .scale(back_scale)
+        .pivot([0.5, 1.0])
+        .child(move || {
             let bottom_sheet_content = bottom_sheet_content;
             let nested_scroll_connection = nested_scroll_connection.clone();
-            column()
-                .modifier(
-                    Modifier::new()
-                        .fill_max_width()
-                        .nested_scroll(nested_scroll_connection.clone()),
-                )
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .children(move || {
-                    bottom_sheet_drag_handle()
-                        .controller(controller)
-                        .on_close_shared(on_close);
+            layout(Stack).modifier(modifier.clone()).child(move || {
+                let bottom_sheet_content = bottom_sheet_content;
+                let nested_scroll_connection = nested_scroll_connection.clone();
+                let content_wrapper = RenderSlot::new(move || {
+                    let bottom_sheet_content = bottom_sheet_content;
+                    let nested_scroll_connection = nested_scroll_connection.clone();
+                    column()
+                        .modifier(
+                            Modifier::new()
+                                .fill_max_width()
+                                .nested_scroll(nested_scroll_connection.clone()),
+                        )
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            bottom_sheet_drag_handle()
+                                .controller(controller)
+                                .on_close_shared(on_close);
 
-                    bottom_sheet_content.render();
+                            bottom_sheet_content.render();
+                        });
                 });
+                surface()
+                    .style(
+                        use_context::<MaterialTheme>()
+                            .expect("MaterialTheme must be provided")
+                            .get()
+                            .color_scheme
+                            .surface_container_low
+                            .into(),
+                    )
+                    .shape(Shape::RoundedRectangle {
+                        top_left: RoundedCorner::manual(Dp(28.0), 3.0),
+                        top_right: RoundedCorner::manual(Dp(28.0), 3.0),
+                        bottom_right: RoundedCorner::manual(Dp(0.0), 3.0),
+                        bottom_left: RoundedCorner::manual(Dp(0.0), 3.0),
+                    })
+                    .modifier(Modifier::new().fill_max_width().on_layout_coordinates(
+                        move |coordinates: tessera_ui::LayoutCoordinates| {
+                            let width =
+                                Dp::from_pixels_f64(f64::from(coordinates.local_size.width.0)).0;
+                            let extent =
+                                Dp::from_pixels_f64(f64::from(coordinates.local_size.height.0)).0;
+                            if controller
+                                .with(|c| c.drag.extent() != extent || c.sheet_width_dp != width)
+                            {
+                                controller.with_mut(|c| {
+                                    c.sheet_width_dp = width;
+                                    c.drag.set_extent(extent);
+                                });
+                            }
+                        },
+                    ))
+                    .block_input(true)
+                    .child_shared(content_wrapper);
+            });
         });
-        surface()
-            .style(
-                use_context::<MaterialTheme>()
-                    .expect("MaterialTheme must be provided")
-                    .get()
-                    .color_scheme
-                    .surface_container_low
-                    .into(),
-            )
-            .shape(Shape::RoundedRectangle {
-                top_left: RoundedCorner::manual(Dp(28.0), 3.0),
-                top_right: RoundedCorner::manual(Dp(28.0), 3.0),
-                bottom_right: RoundedCorner::manual(Dp(0.0), 3.0),
-                bottom_left: RoundedCorner::manual(Dp(0.0), 3.0),
-            })
-            .modifier(Modifier::new().fill_max_width().on_layout_coordinates(
-                move |coordinates: tessera_ui::LayoutCoordinates| {
-                    let extent = Dp::from_pixels_f64(f64::from(coordinates.local_size.height.0)).0;
-                    if controller.with(|c| c.drag.extent() != extent) {
-                        controller.with_mut(|c| c.drag.set_extent(extent));
-                    }
-                },
-            ))
-            .block_input(true)
-            .child_shared(content_wrapper);
-    });
 }
 
 /// # bottom_sheet
@@ -685,7 +739,7 @@ pub fn bottom_sheet(
     };
     let partial_height = partial_height.filter(|height| height.0.is_finite());
     let bottom_sheet_content = bottom_sheet_content.unwrap_or_else(RenderSlot::empty);
-    let (is_open, visibility, drag_offset, resize_fraction) =
+    let (is_open, visibility, drag_offset, resize_fraction, back_scale) =
         controller.with(BottomSheetController::snapshot);
     // Separate anchor feedback keeps dismissal state out of measurement
     // dependencies.
@@ -750,6 +804,7 @@ pub fn bottom_sheet(
                         .accessibility_label_optional(accessibility_label.clone())
                         .bottom_sheet_content_shared(bottom_sheet_content)
                         .controller(controller)
+                        .back_scale(back_scale)
                         .on_close_shared(on_close_request);
                 });
             });

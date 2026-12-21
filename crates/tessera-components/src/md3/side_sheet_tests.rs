@@ -154,31 +154,65 @@ fn intrinsic_hosts_bound_side_sheets_and_keep_destinations_separate_and_scrims_c
 #[test]
 fn modal_sheet_previews_back_without_closing_until_commit() {
     let output = tessera_ui::testing::TestProbe::default();
-    let mut session =
-        UiTest::new().content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
-    let initial = session.frame().node("sheet").bounds();
+    let mut session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
+    session.frame();
+    session.advance(Duration::from_millis(1_000));
+    let initial = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("sheet bounds");
     let open = output.get().open.expect("mounted sheet");
-    session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+
+    session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Right));
     session.dispatch_system_back(SystemBackEvent::Progress {
-        progress: 0.5,
-        edge: BackSwipeEdge::Left,
+        progress: 0.25,
+        edge: BackSwipeEdge::Right,
     });
-    let preview = session
-        .advance(Duration::from_millis(16))
-        .node("sheet")
-        .bounds();
-    assert!(preview.x < initial.x);
-    assert_eq!(preview.width, initial.width);
+    session.advance(Duration::from_millis(16));
+    let mid_preview = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("mid preview bounds");
+    session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 1.0,
+        edge: BackSwipeEdge::Right,
+    });
+    session.advance(Duration::from_millis(16));
+    let full_preview = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("full preview bounds");
+
+    let initial_right = initial.x + initial.width;
+    let mid_retract = initial_right - (mid_preview.x + mid_preview.width);
+    let full_retract = initial_right - (full_preview.x + full_preview.width);
+    assert!(
+        full_retract >= 20.0 && full_retract <= 26.0,
+        "full side-sheet back preview must stay bounded near 24dp instead of sliding off-screen: initial={initial:?}, full={full_preview:?}"
+    );
+    assert!(
+        mid_retract / full_retract > 0.65,
+        "25% raw progress must follow the decelerating predictive back curve: mid={mid_retract}, full={full_retract}"
+    );
+    assert!(full_preview.y > initial.y + 12.0);
     assert!(session.run(|| open.with(SideSheetController::is_open)));
 
     session.dispatch_system_back(SystemBackEvent::Cancelled);
-    session.advance(Duration::from_millis(16));
-    session.advance(Duration::from_millis(16));
+    session.frames(24);
     let restored = session
-        .advance(Duration::from_millis(952))
-        .node("sheet")
-        .bounds();
-    assert_eq!(restored, initial);
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("restored bounds");
+    assert!((restored.x - initial.x).abs() < 0.5);
+    assert!((restored.y - initial.y).abs() < 0.5);
+    assert!((restored.width - initial.width).abs() < 0.5);
+    assert!((restored.height - initial.height).abs() < 0.5);
     session.dispatch_system_back(SystemBackEvent::Committed);
     assert!(!session.run(|| open.with(SideSheetController::is_open)));
 }

@@ -15,17 +15,19 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
     remember,
-    system_back::SystemBackEvent,
+    system_back::{BackSwipeEdge, SystemBackEvent},
     tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     animation::{
         Motion, run_frames,
         sheet_drag::SheetDrag,
-        visibility_motion::{VisibilityMotion, VisibilitySample},
+        visibility_motion::{
+            BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+        },
     },
     md3::{modal_scrim::modal_scrim, surface::surface, theme::MaterialTheme},
     modifier::with_keyboard_input,
@@ -74,6 +76,8 @@ pub enum SideSheetPosition {
 pub struct SideSheetController {
     is_open: bool,
     motion: VisibilityMotion,
+    back: BackPreviewMotion,
+    sheet_height_dp: f64,
     drag: SheetDrag,
     requests: u32,
 }
@@ -84,6 +88,8 @@ impl SideSheetController {
         Self {
             is_open: initial_open,
             motion: VisibilityMotion::new(initial_open, true),
+            back: BackPreviewMotion::new(),
+            sheet_height_dp: 0.0,
             drag: SheetDrag::new(),
             requests: 0,
         }
@@ -95,6 +101,7 @@ impl SideSheetController {
     pub fn open(&mut self) {
         if !self.is_open {
             self.motion.request(true);
+            self.back.on_open();
             self.is_open = true;
             self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
@@ -107,6 +114,7 @@ impl SideSheetController {
     pub fn close(&mut self) {
         if self.is_open {
             self.motion.request(false);
+            self.back.on_close();
             self.is_open = false;
             self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
@@ -121,24 +129,62 @@ impl SideSheetController {
     /// Returns whether the side sheet is animating or is about to start
     /// animating on the next frame.
     pub fn is_animating(&self) -> bool {
-        self.motion.sample().active || (self.is_open && self.drag.is_animating())
+        self.motion.sample().active
+            || (self.is_open && (self.drag.is_animating() || self.back.is_animating()))
     }
 
     /// Advances the sheet's motions to `now` and returns whether they are
     /// still running.
     fn advance(&mut self, now: Instant) -> bool {
         self.motion.advance(now);
+        self.back.advance(now);
         self.drag.advance(now);
+        if !self.is_open && !self.motion.sample().active {
+            self.back.reset();
+        }
         self.is_animating()
     }
 
     fn preview_back(&mut self, event: SystemBackEvent) {
-        self.motion.preview_back(event);
+        self.back.preview_back(event);
         self.requests = self.requests.wrapping_add(1);
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample, f32) {
-        (self.is_open, self.motion.sample(), self.drag_offset())
+    fn back_scale(&self, position: SideSheetPosition, back: BackPreviewSample) -> f32 {
+        if back.progress <= 0.0 {
+            return 1.0;
+        }
+        let width_dp = if self.drag.extent() > 0.0 {
+            self.drag.extent()
+        } else {
+            MAX_SHEET_WIDTH.0
+        };
+        let height_dp = if self.sheet_height_dp > 0.0 {
+            self.sheet_height_dp
+        } else {
+            640.0
+        };
+        let matches_edge = matches!(
+            (position, back.edge),
+            (SideSheetPosition::Start, BackSwipeEdge::Left)
+                | (SideSheetPosition::End, BackSwipeEdge::Right)
+        );
+        let max_x = if matches_edge { 16.0 } else { 24.0 };
+        let max_y = if matches_edge { 36.0 } else { 48.0 };
+        let max_shrink = (max_x / width_dp.max(48.0))
+            .min(max_y / height_dp.max(48.0))
+            .min(0.15) as f32;
+        1.0 - max_shrink * back.progress
+    }
+
+    fn snapshot(&self, position: SideSheetPosition) -> (bool, VisibilitySample, f32, f32) {
+        let back = self.back.sample();
+        (
+            self.is_open,
+            self.motion.sample(),
+            self.drag_offset(),
+            self.back_scale(position, back),
+        )
     }
 
     fn drag_offset(&self) -> f32 {
@@ -236,8 +282,12 @@ fn side_sheet_extent_modifier(controller: State<SideSheetController>) -> Modifie
     Modifier::new().fill_max_height().on_layout_coordinates(
         move |coordinates: tessera_ui::LayoutCoordinates| {
             let extent = Dp::from_pixels_f64(f64::from(coordinates.local_size.width.0)).0;
-            if controller.with(|c| c.drag.extent() != extent) {
-                controller.with_mut(|c| c.drag.set_extent(extent));
+            let height = Dp::from_pixels_f64(f64::from(coordinates.local_size.height.0)).0;
+            if controller.with(|c| c.drag.extent() != extent || c.sheet_height_dp != height) {
+                controller.with_mut(|c| {
+                    c.drag.set_extent(extent);
+                    c.sheet_height_dp = height;
+                });
             }
         },
     )
@@ -508,7 +558,8 @@ fn side_sheet_container(
         }))
         .with_parent(parent_nested_scroll)
         .with_coordinate_scale(coordinate_scale);
-    let (is_open, visibility, drag_offset) = controller.with(SideSheetController::snapshot);
+    let (is_open, visibility, drag_offset, back_scale) =
+        controller.with(|controller| controller.snapshot(position));
     let is_animating = controller.with(SideSheetController::is_animating);
     if is_animating {
         launch(
@@ -585,6 +636,7 @@ fn side_sheet_container(
                     .sheet_type(sheet_type)
                     .position(current_position)
                     .controller(controller)
+                    .back_scale(back_scale)
                     .on_close_request_shared(on_close_request)
                     .content_shared(side_sheet_content);
             }
@@ -661,10 +713,12 @@ fn side_sheet_content_wrapper(
     sheet_type: Option<SideSheetType>,
     position: Option<State<SideSheetPosition>>,
     controller: Option<State<SideSheetController>>,
+    back_scale: Option<f32>,
     on_close_request: Option<Callback>,
     content: Option<RenderSlot>,
 ) {
     let content_padding = side_sheet_dimension(content_padding, Dp(24.0));
+    let back_scale = back_scale.unwrap_or(1.0);
     let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
     let position = position.expect("sheet wrapper requires its edge state");
     let controller = controller.expect("side_sheet_content_wrapper requires controller");
@@ -720,26 +774,37 @@ fn side_sheet_content_wrapper(
         );
     }
     let modifier = dialog_semantics(modifier, accessibility_label, is_modal);
-    layout(Stack).modifier(modifier).child(move || {
-        let content = content;
-        let nested_scroll_connection = nested_scroll_connection.clone();
-        let edge = position.get();
-        surface()
-            .elevation(if is_modal { MODAL_ELEVATION } else { Dp::ZERO })
-            .style(container_color.into())
-            .shape(sheet_shape(edge))
-            .modifier(side_sheet_extent_modifier(controller))
-            .block_input(true)
-            .child(move || {
-                side_sheet_body()
-                    .content_padding(content_padding)
-                    .controller(controller)
-                    .position(position)
-                    .on_close_shared(on_close_request)
-                    .content_shared(content)
-                    .nested_scroll_connection(nested_scroll_connection.clone());
+    let pivot = match position.get() {
+        SideSheetPosition::Start => [0.0, 0.5],
+        SideSheetPosition::End => [1.0, 0.5],
+    };
+    visual_layer()
+        .scale(back_scale)
+        .pivot(pivot)
+        .child(move || {
+            let content = content;
+            let nested_scroll_connection = nested_scroll_connection.clone();
+            layout(Stack).modifier(modifier.clone()).child(move || {
+                let content = content;
+                let nested_scroll_connection = nested_scroll_connection.clone();
+                let edge = position.get();
+                surface()
+                    .elevation(if is_modal { MODAL_ELEVATION } else { Dp::ZERO })
+                    .style(container_color.into())
+                    .shape(sheet_shape(edge))
+                    .modifier(side_sheet_extent_modifier(controller))
+                    .block_input(true)
+                    .child(move || {
+                        side_sheet_body()
+                            .content_padding(content_padding)
+                            .controller(controller)
+                            .position(position)
+                            .on_close_shared(on_close_request)
+                            .content_shared(content)
+                            .nested_scroll_connection(nested_scroll_connection.clone());
+                    });
             });
-    });
+        });
 }
 
 #[derive(Clone, PartialEq)]

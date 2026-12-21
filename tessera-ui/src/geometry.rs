@@ -319,6 +319,193 @@ pub fn scaled_box(scale: f32, child: Option<crate::RenderSlot>) {
         .child(move || child.render());
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct VisualLayerLayout {
+    scale: f32,
+    pivot: [f32; 2],
+    translation: PxPosition,
+}
+
+impl VisualLayerLayout {
+    fn window_offset(self, size: crate::ComputedData) -> PxPosition {
+        let width = size.width.to_f32();
+        let height = size.height.to_f32();
+        PxPosition::from_f32_xy(
+            width * (1.0 - self.scale) * self.pivot[0] + self.translation.x,
+            height * (1.0 - self.scale) * self.pivot[1] + self.translation.y,
+        )
+    }
+
+    fn local_child_position(self, size: crate::ComputedData) -> PxPosition {
+        let offset = self.window_offset(size);
+        PxPosition::from_f32_xy(offset.x / self.scale, offset.y / self.scale)
+    }
+}
+
+impl crate::LayoutPolicy for VisualLayerLayout {
+    fn measure_eq(&self, _other: &Self) -> bool {
+        true
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(
+        &self,
+        scope: &mut crate::layout::MeasureScope<'_>,
+    ) -> Result<crate::LayoutResult, crate::MeasurementError> {
+        let children = scope.children();
+        if children.is_empty() {
+            return Ok(crate::LayoutResult::new(
+                crate::ComputedData::min_from_constraint(scope.parent_constraint().as_ref()),
+            ));
+        }
+        if children.len() != 1 {
+            return Err(crate::MeasurementError::MeasureFnFailed(
+                "A visual layer requires at most one layout child".to_owned(),
+            ));
+        }
+        let child = children[0].measure(scope, scope.parent_constraint().as_ref())?;
+        let size = child.size();
+        let mut result = crate::LayoutResult::new(size);
+        result.place_child(child, self.local_child_position(size));
+        Ok(result)
+    }
+
+    fn place(
+        &self,
+        scope: &crate::layout::PlacementScope<'_>,
+        _measured: &crate::layout::PlacementResult,
+    ) -> Option<crate::layout::PlacementResult> {
+        let mut result = crate::LayoutResult::new(scope.size());
+        if let Some(child) = scope.children().first() {
+            let size = crate::ComputedData {
+                width: child.size().width,
+                height: child.size().height,
+            };
+            result.place_child(*child, self.local_child_position(size));
+        }
+        Some(result.into_placement_result())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VisualLayerDraw {
+    layout: VisualLayerLayout,
+    corner_radius_px: f32,
+    opacity: f32,
+}
+
+impl crate::DrawModifierNode for VisualLayerDraw {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
+    fn draw(
+        &self,
+        ctx: &mut crate::DrawModifierContext<'_, '_>,
+        content: &mut dyn crate::DrawModifierContent,
+    ) {
+        {
+            let mut metadata = ctx.render_input.metadata_mut();
+            if self.opacity < 1.0 {
+                metadata.multiply_opacity(self.opacity);
+            }
+            if self.corner_radius_px > 0.0
+                && let Some(size) = metadata.computed_data()
+            {
+                let offset = self.layout.window_offset(size);
+                metadata.set_clip_region(crate::render::ClipRegion {
+                    position: offset,
+                    size: [
+                        size.width.to_f32() * self.layout.scale,
+                        size.height.to_f32() * self.layout.scale,
+                    ],
+                    shape: crate::render::ClipShape::RoundedRectangle {
+                        radii: [self.corner_radius_px; 4],
+                        exponents: [2.0; 4],
+                    },
+                });
+            }
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+/// Transforms one layout child visually around a normalized pivot without
+/// remeasuring its content.
+///
+/// `scale` must be finite, positive, and invertible (`1.0` by default). `pivot`
+/// is normalized within the unscaled child bounds (`[0.5, 0.5]` by default).
+/// `translation` shifts the transformed content in physical pixels,
+/// `corner_radius` clips the transformed bounds to rounded corners, and
+/// `opacity` multiplies subtree opacity.
+#[crate::tessera]
+pub fn visual_layer(
+    scale: Option<f32>,
+    pivot: Option<[f32; 2]>,
+    translation: Option<PxPosition>,
+    corner_radius: Option<crate::Dp>,
+    opacity: Option<f32>,
+    child: Option<crate::RenderSlot>,
+) {
+    let scale = scale.unwrap_or(1.0);
+    let transform = LocalToWindow::new(scale, PxPosition::ZERO)
+        .expect("Scale must be finite, positive, and invertible");
+    let raw_pivot = pivot.unwrap_or([0.5, 0.5]);
+    let pivot = [
+        if raw_pivot[0].is_finite() {
+            raw_pivot[0]
+        } else {
+            0.5
+        },
+        if raw_pivot[1].is_finite() {
+            raw_pivot[1]
+        } else {
+            0.5
+        },
+    ];
+    let raw_translation = translation.unwrap_or(PxPosition::ZERO);
+    let translation = PxPosition::from_f32_xy(
+        if raw_translation.x.is_finite() {
+            raw_translation.x
+        } else {
+            0.0
+        },
+        if raw_translation.y.is_finite() {
+            raw_translation.y
+        } else {
+            0.0
+        },
+    );
+    let corner_radius_px = corner_radius
+        .map(|radius| radius.to_pixels_f32())
+        .filter(|radius| radius.is_finite() && *radius > 0.0)
+        .unwrap_or(0.0);
+    let opacity = opacity
+        .filter(|alpha| alpha.is_finite())
+        .map_or(1.0, |alpha| alpha.clamp(0.0, 1.0));
+    let child = child.unwrap_or_else(crate::RenderSlot::empty);
+    let policy = VisualLayerLayout {
+        scale: transform.scale(),
+        pivot,
+        translation,
+    };
+    let node = crate::layout::layout(policy)
+        .modifier(crate::Modifier::new().push_build(ScaleChildren(transform.scale())));
+    let node = if corner_radius_px > 0.0 || opacity < 1.0 {
+        node.draw(VisualLayerDraw {
+            layout: policy,
+            corner_radius_px,
+            opacity,
+        })
+    } else {
+        node
+    };
+    node.child(move || child.render());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
