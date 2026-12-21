@@ -43,9 +43,15 @@ use crate::{
 
 pub use constraint::{AxisConstraint, Constraint, ParentConstraint};
 pub use node::{
-    ComputedData, GloballyPositionedHandler, ImeInput, ImeRequest, ImeSession, KeyboardInput,
-    MeasurementError, PointerEventPass, PointerInput, PointerInputHandlerFn,
+    ComputedData, GloballyPositionedHandler, ImeAction, ImeInput, ImeRequest, ImeSession,
+    KeyboardCapitalization, KeyboardInput, KeyboardType, MeasurementError, PointerEventPass,
+    PointerInput, PointerInputHandlerFn,
 };
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) use node::encode_android_ime_editor_info;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use node::{IosImeTraits, encode_ios_ime_traits};
 
 pub(crate) use calls::{CallId, EmittedNode, SnapshotUpdate};
 pub(crate) use node::{
