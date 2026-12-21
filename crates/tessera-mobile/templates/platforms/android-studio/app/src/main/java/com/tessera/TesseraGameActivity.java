@@ -186,6 +186,26 @@ public class TesseraGameActivity extends GameActivity {
         }
     }
 
+    @Keep
+    public void setTesseraWindowInsetsHandler(long handler) {
+        runOnUiThread(() -> {
+            windowInsetsHandler = handler;
+            if (handler != 0) {
+                Window window = getWindow();
+                if (window != null) {
+                    WindowInsetsCompat root = ViewCompat.getRootWindowInsets(window.getDecorView());
+                    if (root != null) {
+                        latestWindowInsets = root;
+                    }
+                }
+                notifyTesseraWindowInsetsChanged();
+            }
+        });
+    }
+
+    @Keep
+    private native void dispatchTesseraWindowInsetsChanged(long handler);
+
     @Override
     public Insets getWindowInsets(int type) {
         WindowInsetsCompat insets = latestWindowInsets;
@@ -1596,25 +1616,5 @@ public class TesseraGameActivity extends GameActivity {
     }
 
     @Keep
-    public void setTesseraWindowInsetsHandler(long handler) {
-        runOnUiThread(() -> {
-            windowInsetsHandler = handler;
-            if (handler != 0) {
-                Window window = getWindow();
-                if (window != null) {
-                    WindowInsetsCompat root = ViewCompat.getRootWindowInsets(window.getDecorView());
-                    if (root != null) {
-                        latestWindowInsets = root;
-                    }
-                }
-                notifyTesseraWindowInsetsChanged();
-            }
-        });
-    }
-
-    @Keep
     private native void dispatchTesseraBack(long handler, int phase, float progress, int edge);
-
-    @Keep
-    private native void dispatchTesseraWindowInsetsChanged(long handler);
 }
