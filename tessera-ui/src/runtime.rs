@@ -43,6 +43,8 @@ use crate::{
 
 mod model;
 
+use model::ActiveStateStore;
+
 pub use model::{Model, ModelInit, ModelStore, ModelStoreScope};
 
 pub(crate) use model::{ModelScope, inject_model};
@@ -218,6 +220,7 @@ struct SlotEntry {
     active_write: bool,
     alive: bool,
     retained: bool,
+    route_retained: bool,
     last_alive_epoch: u64,
 }
 
@@ -1915,7 +1918,7 @@ pub(crate) fn drop_slots_for_instance_logic_ids(instance_logic_ids: &HashSet<u64
             let Some(entry) = table.entries.get(slot) else {
                 continue;
             };
-            if entry.retained {
+            if entry.retained || entry.route_retained {
                 continue;
             }
             freed.push(slot);
@@ -4006,6 +4009,15 @@ fn resolve_state_key<T: 'static>(
     retained: bool,
     init: impl FnOnce() -> T,
 ) -> State<T> {
+    resolve_state_key_with_lifetime(key, retained, true, init)
+}
+
+fn resolve_state_key_with_lifetime<T: 'static>(
+    key: SlotKey,
+    retained: bool,
+    allow_store_retention: bool,
+    init: impl FnOnce() -> T,
+) -> State<T> {
     let ordered = key.owned_owner.is_none();
     if let Some(state) = with_slot_order(&key, |table, cursor| {
         let slot = if ordered {
@@ -4024,22 +4036,34 @@ fn resolve_state_key<T: 'static>(
     }) {
         return state;
     }
+    let store = if allow_store_retention && ordered {
+        ActiveStateStore::current(retained)
+    } else {
+        None
+    };
+    let route_retained = store.is_some();
     let value = init();
-    let (state, unused) = with_slot_order(&key, |table, cursor| {
+    let (state, registered_slot, unused) = with_slot_order(&key, |table, cursor| {
         if let Some(slot) = table.find_slot(&key) {
             let epoch = table.epoch;
             let entry = &mut table.entries[slot];
             entry.last_alive_epoch = epoch;
             entry.retained |= retained;
             if entry.payload.is_state() || key.owned_owner.is_some() {
-                return (State::from_slot(slot, entry.generation), Some(value));
+                return (State::from_slot(slot, entry.generation), None, Some(value));
             }
             entry.payload = SlotValue::State(Box::new(value));
             entry.generation = entry
                 .generation
                 .checked_add(1)
                 .expect("state generation exhausted");
-            return (State::from_slot(slot, entry.generation), None);
+            let newly_retained = route_retained && !entry.route_retained;
+            entry.route_retained |= route_retained;
+            return (
+                State::from_slot(slot, entry.generation),
+                newly_retained.then_some(slot),
+                None,
+            );
         }
         let slot = table.entries.insert(SlotEntry {
             key,
@@ -4049,14 +4073,22 @@ fn resolve_state_key<T: 'static>(
             active_write: false,
             alive: true,
             retained,
+            route_retained,
             last_alive_epoch: table.epoch,
         });
         table.index_slot(slot);
         if ordered {
             table.record_new_slot(&key, slot, cursor);
         }
-        (State::from_slot(slot, 1), None)
+        (
+            State::from_slot(slot, 1),
+            route_retained.then_some(slot),
+            None,
+        )
     });
+    if let (Some(store), Some(slot)) = (store, registered_slot) {
+        store.register(slot);
+    }
     drop(unused);
     state
 }
@@ -4084,13 +4116,14 @@ pub(crate) fn modifier_state<T: 'static>(
         slot_hash: hash_components(&[&("modifier-state", path, ordinal)]),
         type_id: TypeId::of::<T>(),
     };
-    resolve_state_key(key, false, init)
+    resolve_state_key_with_lifetime(key, false, false, init)
 }
 
 fn resolve_state_slot<K, F, T>(
     key: K,
     init: F,
     retained: bool,
+    allow_store_retention: bool,
     _type_name: &'static str,
 ) -> State<T>
 where
@@ -4127,7 +4160,7 @@ where
         type_id: TypeId::of::<T>(),
     };
 
-    resolve_state_key(slot_key, retained, init)
+    resolve_state_key_with_lifetime(slot_key, retained, allow_store_retention, init)
 }
 
 #[cfg(test)]
@@ -4336,6 +4369,7 @@ fn remember_functor_cell<T: 'static>(init: &mut dyn FnMut() -> T) -> (Rc<T>, Fun
             active_write: false,
             alive: true,
             retained: false,
+            route_retained: false,
             last_alive_epoch: epoch,
         });
         table.index_slot(slot);
@@ -4456,6 +4490,7 @@ fn remember_render_slot_cell_in(
                 active_write: false,
                 alive: true,
                 retained: false,
+                route_retained: false,
                 last_alive_epoch: epoch,
             });
             table.index_slot(slot);
@@ -4809,7 +4844,7 @@ where
     F: FnOnce() -> T,
     T: 'static,
 {
-    resolve_state_slot(key, init, false, "remember_with_key")
+    resolve_state_slot(key, init, false, true, "remember_with_key")
 }
 
 /// Initializes state during a component build.
@@ -4834,7 +4869,7 @@ where
     F: FnOnce() -> T,
     T: 'static,
 {
-    resolve_state_slot(key, init, true, "retain_with_key")
+    resolve_state_slot(key, init, true, true, "retain_with_key")
 }
 
 /// Initializes state by call order during a build, retaining it until unmount.
@@ -4860,7 +4895,7 @@ where
     K: PartialEq + 'static,
     F: std::future::Future<Output = ()> + 'static,
 {
-    let running = remember(|| None::<(K, crate::Task)>);
+    let running = resolve_state_slot((), || None::<(K, crate::Task)>, false, false, "launch");
     if running
         .with_untracked(|running| running.as_ref().is_some_and(|(current, _)| *current == key))
     {
@@ -6349,6 +6384,7 @@ mod tests {
             active_write: false,
             alive: true,
             retained: true,
+            route_retained: false,
             last_alive_epoch: 0,
         });
         let drop_slot = table.entries.insert(SlotEntry {
@@ -6359,6 +6395,7 @@ mod tests {
             active_write: false,
             alive: true,
             retained: false,
+            route_retained: false,
             last_alive_epoch: 0,
         });
         table.index_slot(keep_slot);

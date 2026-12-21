@@ -74,23 +74,12 @@ pub fn predictive_back_progress(progress: f32) -> f32 {
 /// Returns the finger displacement in physical pixels since the current
 /// predictive back gesture started, when touch coordinates are available.
 pub fn back_gesture_touch_delta() -> Option<PxPosition> {
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
-    {
-        let handlers = crate::shared_runtime_resource::<Handlers>();
-        let (origin, current) = handlers.lock().gesture_touch?;
-        Some(current - origin)
-    }
-    #[cfg(not(any(target_os = "android", test, feature = "testing")))]
-    {
-        None
-    }
+    let handlers = crate::shared_runtime_resource::<Handlers>();
+    let (origin, current) = handlers.lock().gesture_touch?;
+    Some(current - origin)
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(any(target_os = "android", test, feature = "testing")),
-    allow(dead_code, reason = "back events are dispatched only on Android")
-)]
 enum BackCallback {
     Handler(CallbackWith<SystemBackEvent>),
     /// Popup dismissal reacts only to committed navigation; every phase
@@ -102,7 +91,6 @@ enum BackCallback {
 }
 
 impl BackCallback {
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
     fn call(self, event: SystemBackEvent) {
         match self {
             Self::Handler(callback) => callback.call(event),
@@ -127,19 +115,15 @@ pub struct BackPreviewScope(pub bool);
 struct Registry {
     next_id: u64,
     callbacks: BTreeMap<u64, BackCallback>,
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
     gesture: Option<Option<u64>>,
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
     gesture_touch: Option<(PxPosition, PxPosition)>,
 }
 
 impl Registry {
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
     fn active(&self) -> Option<u64> {
         self.callbacks.last_key_value().map(|(&id, _)| id)
     }
 
-    #[cfg(any(target_os = "android", test, feature = "testing"))]
     fn callback(
         &mut self,
         event: SystemBackEvent,
@@ -242,12 +226,23 @@ impl DismissRegistration {
     }
 }
 
-#[cfg(target_os = "android")]
-pub(crate) fn enabled() -> bool {
+/// Returns whether an enabled back handler or dismissible popup is active.
+pub fn has_active_back_handler() -> bool {
     crate::shared_runtime_resource::<Handlers>()
         .lock()
         .active()
         .is_some()
+}
+
+/// Dispatches an interactive predictive-back phase with optional touch
+/// coordinates to the topmost active back handler or dismissible popup.
+pub fn dispatch_interactive_back(event: SystemBackEvent, touch: Option<PxPosition>) {
+    dispatch_with_touch(event, touch);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn enabled() -> bool {
+    has_active_back_handler()
 }
 
 #[cfg(any(target_os = "android", test, feature = "testing"))]
@@ -255,7 +250,6 @@ pub(crate) fn dispatch(event: SystemBackEvent) {
     dispatch_with_touch(event, None);
 }
 
-#[cfg(any(target_os = "android", test, feature = "testing"))]
 pub(crate) fn dispatch_with_touch(event: SystemBackEvent, touch: Option<PxPosition>) {
     let handlers = crate::shared_runtime_resource::<Handlers>();
     let callback = handlers.lock().callback(event, touch);

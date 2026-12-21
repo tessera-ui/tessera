@@ -1,9 +1,11 @@
 use std::rc::Rc;
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
 
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, ComputedData, Dp, LayoutPolicy, LayoutResult,
     MeasurementError, ModelStore, Modifier, PointerInput, PointerInputModifierNode, PxPosition,
-    SemanticsModifierNode, State, focus, key, launch_once,
+    RenderSlot, SemanticsModifierNode, State, focus, key, launch_once,
     layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
     provide_context, remember,
@@ -15,6 +17,12 @@ use tessera_ui::{
     time::Instant,
     use_context, visual_layer, with_frame_time,
 };
+#[cfg(not(target_os = "android"))]
+use tessera_ui::{
+    CursorEventContent, DownRequirement, PointerEventPass, PointerInputScope, PressKeyEventType,
+    modifier::FocusModifierExt as _,
+    system_back::{dispatch_interactive_back, has_active_back_handler},
+};
 
 use crate::{RouterController, RouterDestination};
 
@@ -24,6 +32,16 @@ const PAGE_SEPARATION: Dp = Dp(14.0);
 const CARD_CORNER_RADIUS: Dp = Dp(28.0);
 const CANCEL_SPRING_OMEGA: f32 = 38.729_836;
 const COMMIT_DURATION_SECS: f32 = 0.30;
+const ENTERING_BASE_OPACITY: f32 = 0.72;
+const ENTERING_PREVIEW_GAIN: f32 = 0.14;
+#[cfg(not(target_os = "android"))]
+const EDGE_SWIPE_ZONE: Dp = Dp(24.0);
+#[cfg(not(target_os = "android"))]
+const EDGE_SWIPE_SLOP: Dp = Dp(8.0);
+#[cfg(not(target_os = "android"))]
+const EDGE_SWIPE_COMMIT_PROGRESS: f32 = 0.35;
+#[cfg(not(target_os = "android"))]
+const EDGE_SWIPE_COMMIT_VELOCITY_DP: f64 = 450.0;
 
 fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, progress: f32) -> f32 {
     if !progress.is_finite() || progress <= 0.0 {
@@ -125,6 +143,8 @@ fn compute_route_pair_geometry(
 struct Preview {
     route_id: u64,
     edge: BackSwipeEdge,
+    seed_eased: f32,
+    seed_dy: f32,
     eased_progress: f32,
     touch_dy: f32,
     restoring: Option<(Option<Instant>, f32, f32)>,
@@ -162,6 +182,7 @@ enum RouteDeckMode {
 #[derive(Clone, Copy, PartialEq)]
 struct RouteDeckLayout {
     mode: RouteDeckMode,
+    has_backdrop: bool,
 }
 
 impl RouteDeckLayout {
@@ -232,11 +253,18 @@ impl LayoutPolicy for RouteDeckLayout {
         };
         let (first_pos, second_pos) = self.placements(size);
         let mut result = LayoutResult::new(size);
-        if measured.len() == 1 {
-            result.place_child(measured[0], second_pos.unwrap_or(first_pos));
-        } else {
-            result.place_child(measured[0], first_pos);
-            if let Some(second) = measured.get(1).copied() {
+        let offset = usize::from(self.has_backdrop);
+        if self.has_backdrop
+            && let Some(&backdrop) = measured.first()
+        {
+            result.place_child(backdrop, PxPosition::ZERO);
+        }
+        let cards = &measured[offset.min(measured.len())..];
+        if cards.len() == 1 {
+            result.place_child(cards[0], second_pos.unwrap_or(first_pos));
+        } else if let Some(&first) = cards.first() {
+            result.place_child(first, first_pos);
+            if let Some(&second) = cards.get(1) {
                 result.place_child(second, second_pos.unwrap_or(PxPosition::ZERO));
             }
         }
@@ -255,11 +283,18 @@ impl LayoutPolicy for RouteDeckLayout {
         let (first_pos, second_pos) = self.placements(size);
         let mut result = LayoutResult::new(scope.size());
         let children = scope.children();
-        if children.len() == 1 {
-            result.place_child(children[0], second_pos.unwrap_or(first_pos));
-        } else if let Some(&first) = children.first() {
+        let offset = usize::from(self.has_backdrop);
+        if self.has_backdrop
+            && let Some(&backdrop) = children.first()
+        {
+            result.place_child(backdrop, PxPosition::ZERO);
+        }
+        let cards = &children[offset.min(children.len())..];
+        if cards.len() == 1 {
+            result.place_child(cards[0], second_pos.unwrap_or(first_pos));
+        } else if let Some(&first) = cards.first() {
             result.place_child(first, first_pos);
-            if let Some(&second) = children.get(1) {
+            if let Some(&second) = cards.get(1) {
                 result.place_child(second, second_pos.unwrap_or(PxPosition::ZERO));
             }
         }
@@ -267,8 +302,182 @@ impl LayoutPolicy for RouteDeckLayout {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+async fn edge_swipe_back_detector(mut scope: PointerInputScope, viewport_width: State<f32>) {
+    struct SwipeLease {
+        active: bool,
+    }
+    impl Drop for SwipeLease {
+        fn drop(&mut self) {
+            if self.active {
+                dispatch_interactive_back(SystemBackEvent::Cancelled, None);
+            }
+        }
+    }
+
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        if !has_active_back_handler() {
+            continue;
+        }
+        let Some(start) = down.position else {
+            continue;
+        };
+        let local_start = down.local_to_window.inverse_point(start);
+        if local_start.x > EDGE_SWIPE_ZONE.to_pixels_f32() {
+            continue;
+        }
+
+        let mut lease = SwipeLease { active: false };
+        let mut samples: [(Instant, f32); 8] = [(down.change.timestamp, start.x); 8];
+        let mut sample_len = 1usize;
+        let mut sample_head = 1usize;
+
+        loop {
+            let event = scope.await_pointer_event(PointerEventPass::Initial).await;
+            if event.is_cancelled() {
+                return;
+            }
+            let Some(change) = event
+                .changes
+                .iter()
+                .find(|change| change.pointer_id == down.change.pointer_id)
+            else {
+                continue;
+            };
+            match change.content {
+                CursorEventContent::Cancelled(_) => {
+                    if lease.active {
+                        lease.active = false;
+                        dispatch_interactive_back(SystemBackEvent::Cancelled, None);
+                    }
+                    break;
+                }
+                CursorEventContent::Released(_) => {
+                    if lease.active {
+                        lease.active = false;
+                        let latest_x = samples[(sample_head + 7) % 8].1;
+                        let width = viewport_width.get().max(1.0);
+                        let raw_progress = ((latest_x - start.x) / width).clamp(0.0, 1.0);
+                        let vx_px = estimate_horizontal_velocity(
+                            &samples,
+                            sample_len,
+                            sample_head,
+                            change.timestamp,
+                        );
+                        let vx_dp = Dp::from_pixels_f32(vx_px).0;
+                        let should_commit = vx_dp > -150.0
+                            && (raw_progress >= EDGE_SWIPE_COMMIT_PROGRESS
+                                || vx_dp >= EDGE_SWIPE_COMMIT_VELOCITY_DP);
+                        dispatch_interactive_back(
+                            if should_commit {
+                                SystemBackEvent::Committed
+                            } else {
+                                SystemBackEvent::Cancelled
+                            },
+                            None,
+                        );
+                    }
+                    break;
+                }
+                CursorEventContent::Moved(point) => {
+                    let travel = point - start;
+                    if !lease.active {
+                        let slop = EDGE_SWIPE_SLOP.to_pixels_f32();
+                        if travel.y.abs() > travel.x.abs() && travel.y.abs() >= slop {
+                            break;
+                        }
+                        if travel.x < slop || travel.x <= travel.y.abs() {
+                            continue;
+                        }
+                    }
+                    let main_event = scope.await_pointer_event(PointerEventPass::Main).await;
+                    if main_event.is_cancelled() {
+                        return;
+                    }
+                    let Some(mut main_change) = main_event.changes.into_iter().find(|change| {
+                        change.pointer_id == down.change.pointer_id && !change.is_consumed()
+                    }) else {
+                        if lease.active {
+                            lease.active = false;
+                            dispatch_interactive_back(SystemBackEvent::Cancelled, None);
+                        }
+                        break;
+                    };
+
+                    if !lease.active {
+                        if !has_active_back_handler() {
+                            break;
+                        }
+                        lease.active = true;
+                        dispatch_interactive_back(
+                            SystemBackEvent::Started(BackSwipeEdge::Left),
+                            Some(start),
+                        );
+                    }
+                    samples[sample_head] = (main_change.timestamp, point.x);
+                    sample_head = (sample_head + 1) % 8;
+                    sample_len = (sample_len + 1).min(8);
+
+                    let width = viewport_width.get().max(1.0);
+                    let progress = ((point.x - start.x) / width).clamp(0.0, 1.0);
+                    dispatch_interactive_back(
+                        SystemBackEvent::Progress {
+                            progress,
+                            edge: BackSwipeEdge::Left,
+                        },
+                        Some(point),
+                    );
+                    main_change.consume();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn estimate_horizontal_velocity(
+    samples: &[(Instant, f32); 8],
+    len: usize,
+    head: usize,
+    release_time: Instant,
+) -> f32 {
+    if len < 2 {
+        return 0.0;
+    }
+    let newest_idx = (head + 7) % 8;
+    let (newest_t, newest_x) = samples[newest_idx];
+    if release_time.saturating_duration_since(newest_t) > Duration::from_millis(65) {
+        return 0.0;
+    }
+    let mut oldest = (newest_t, newest_x);
+    for step in 1..len {
+        let idx = (head + 8 - 1 - step) % 8;
+        let candidate = samples[idx];
+        if newest_t.saturating_duration_since(candidate.0) <= Duration::from_millis(90) {
+            oldest = candidate;
+        }
+    }
+    let dt = newest_t.saturating_duration_since(oldest.0).as_secs_f32();
+    if dt <= 1.0e-4 {
+        0.0
+    } else {
+        (newest_x - oldest.1) / dt
+    }
+}
+
 #[tessera]
-pub(super) fn route_display(controller: State<RouterController>) {
+pub(super) fn route_display(controller: State<RouterController>, backdrop: Option<RenderSlot>) {
     let (route_id, route, models) = controller
         .with(|router| router.route_at_depth(0))
         .expect("Router stack should not be empty");
@@ -283,12 +492,37 @@ pub(super) fn route_display(controller: State<RouterController>) {
         });
         match event {
             SystemBackEvent::Started(edge) => {
+                let (seed_eased, seed_dy) = if let Some((active_id, _, _)) = &current {
+                    if let Some(restoring) = preview
+                        .get()
+                        .filter(|p| p.route_id == *active_id && p.restoring.is_some())
+                    {
+                        (restoring.eased_progress, restoring.touch_dy)
+                    } else if let Some(in_flight) = commit
+                        .with(Clone::clone)
+                        .filter(|c| c.target_route_id == *active_id && c.linear_t < 1.0)
+                    {
+                        let eased_t = emphasized_decelerate(in_flight.linear_t);
+                        let start_scale = 1.0 - (1.0 - MAX_BACK_SCALE) * in_flight.start_eased;
+                        let current_scale = start_scale + (1.0 - start_scale) * eased_t;
+                        let eq_eased =
+                            ((1.0 - current_scale) / (1.0 - MAX_BACK_SCALE)).clamp(0.0, 1.0);
+                        let eq_dy = in_flight.start_touch_dy * (1.0 - eased_t);
+                        (eq_eased, eq_dy)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
                 commit.set(None);
                 preview.set(current.map(|(route_id, _, _)| Preview {
                     route_id,
                     edge,
-                    eased_progress: 0.0,
-                    touch_dy: 0.0,
+                    seed_eased,
+                    seed_dy,
+                    eased_progress: seed_eased,
+                    touch_dy: seed_dy,
                     restoring: None,
                 }));
             }
@@ -298,8 +532,9 @@ pub(super) fn route_display(controller: State<RouterController>) {
                 preview.with_mut(|preview| {
                     if let Some(preview) = preview {
                         preview.edge = edge;
-                        preview.eased_progress = eased;
-                        preview.touch_dy = dy;
+                        preview.eased_progress =
+                            preview.seed_eased + (1.0 - preview.seed_eased) * eased;
+                        preview.touch_dy = preview.seed_dy * (1.0 - eased) + dy;
                         preview.restoring = None;
                     }
                 });
@@ -421,89 +656,164 @@ pub(super) fn route_display(controller: State<RouterController>) {
     let route = PtrRc(route);
     let models = PtrRc(models);
 
-    let (deck_mode, active_scale, active_radius, outgoing_visual) = if let Some(gesture) = gesture {
-        let scale = 1.0 - (1.0 - MAX_BACK_SCALE) * gesture.eased_progress;
-        let radius =
-            Dp(CARD_CORNER_RADIUS.0 * f64::from((gesture.eased_progress * 5.0).clamp(0.0, 1.0)));
-        (
-            RouteDeckMode::Preview {
-                edge: gesture.edge,
-                eased: gesture.eased_progress,
-                touch_dy: gesture.touch_dy,
-            },
-            scale,
-            radius,
-            None,
-        )
-    } else if let Some(transition) = active_commit {
-        let eased_t = emphasized_decelerate(transition.linear_t);
-        let start_scale = 1.0 - (1.0 - MAX_BACK_SCALE) * transition.start_eased;
-        let start_radius =
-            CARD_CORNER_RADIUS.0 * f64::from((transition.start_eased * 5.0).clamp(0.0, 1.0));
-        let active_scale = start_scale + (1.0 - start_scale) * eased_t;
-        let active_radius = Dp(start_radius * f64::from(1.0 - eased_t));
-        let outgoing_opacity = (1.0 - 3.0 * transition.linear_t).clamp(0.0, 1.0);
-        (
-            RouteDeckMode::Commit {
-                edge: transition.edge,
-                start_eased: transition.start_eased,
-                start_touch_dy: transition.start_touch_dy,
-                eased_t,
-            },
-            active_scale,
-            active_radius,
-            Some((
-                transition.outgoing_id,
-                transition.outgoing_models,
-                transition.outgoing_route,
-                start_scale,
-                Dp(start_radius),
-                outgoing_opacity,
-            )),
-        )
-    } else {
-        (RouteDeckMode::Idle, 1.0, Dp::ZERO, None)
-    };
+    let (deck_mode, active_scale, active_radius, entering_opacity, active_opacity, outgoing_visual) =
+        if let Some(gesture) = gesture {
+            let scale = 1.0 - (1.0 - MAX_BACK_SCALE) * gesture.eased_progress;
+            let radius =
+                Dp(CARD_CORNER_RADIUS.0
+                    * f64::from((gesture.eased_progress * 5.0).clamp(0.0, 1.0)));
+            let entering_alpha = (ENTERING_BASE_OPACITY
+                + ENTERING_PREVIEW_GAIN * gesture.eased_progress)
+                .clamp(0.0, 1.0);
+            (
+                RouteDeckMode::Preview {
+                    edge: gesture.edge,
+                    eased: gesture.eased_progress,
+                    touch_dy: gesture.touch_dy,
+                },
+                scale,
+                radius,
+                entering_alpha,
+                1.0,
+                None,
+            )
+        } else if let Some(transition) = active_commit {
+            let eased_t = emphasized_decelerate(transition.linear_t);
+            let start_scale = 1.0 - (1.0 - MAX_BACK_SCALE) * transition.start_eased;
+            let start_radius =
+                CARD_CORNER_RADIUS.0 * f64::from((transition.start_eased * 5.0).clamp(0.0, 1.0));
+            let active_scale = start_scale + (1.0 - start_scale) * eased_t;
+            let active_radius = Dp(start_radius * f64::from(1.0 - eased_t));
+            let start_entering_alpha = (ENTERING_BASE_OPACITY
+                + ENTERING_PREVIEW_GAIN * transition.start_eased)
+                .clamp(0.0, 1.0);
+            let active_alpha =
+                (start_entering_alpha + (1.0 - start_entering_alpha) * eased_t).clamp(0.0, 1.0);
+            let outgoing_opacity = (1.0 - 3.0 * transition.linear_t).clamp(0.0, 1.0);
+            (
+                RouteDeckMode::Commit {
+                    edge: transition.edge,
+                    start_eased: transition.start_eased,
+                    start_touch_dy: transition.start_touch_dy,
+                    eased_t,
+                },
+                active_scale,
+                active_radius,
+                1.0,
+                active_alpha,
+                Some((
+                    transition.outgoing_id,
+                    transition.outgoing_models,
+                    transition.outgoing_route,
+                    start_scale,
+                    Dp(start_radius),
+                    outgoing_opacity,
+                )),
+            )
+        } else {
+            (RouteDeckMode::Idle, 1.0, Dp::ZERO, 1.0, 1.0, None)
+        };
 
-    layout(RouteDeckLayout { mode: deck_mode }).child(move || {
-        if let Some((id, previous, previous_models)) = &previous {
-            key(*id, || {
-                route_layer(previous_models.get().clone(), previous.get().clone())
-                    .preview(true)
-                    .scale(active_scale)
-                    .corner_radius(active_radius)
-                    .modifier(
-                        Modifier::new()
-                            .push_semantics(HiddenRoute)
-                            .push_pointer_preview_input(HiddenRoute),
-                    );
-            });
-        }
-        key(route_id, || {
-            route_layer(models.get().clone(), route.get().clone())
-                .scale(active_scale)
-                .corner_radius(active_radius);
+    let show_backdrop = deck_mode != RouteDeckMode::Idle && backdrop.is_some();
+    #[cfg(not(target_os = "android"))]
+    let deck_modifier = {
+        let viewport_width = remember(|| 400.0_f32);
+        Modifier::new()
+            .on_layout_coordinates(move |coords: tessera_ui::LayoutCoordinates| {
+                let w = coords.window_bounds().width;
+                if w > 0.0 && (viewport_width.get() - w).abs() > 0.5 {
+                    viewport_width.set(w);
+                }
+            })
+            .pointer_input(viewport_width, move |scope| {
+                edge_swipe_back_detector(scope, viewport_width)
+            })
+    };
+    #[cfg(target_os = "android")]
+    let deck_modifier = Modifier::new();
+
+    #[derive(Clone, PartialEq)]
+    struct DeckCard {
+        id: u64,
+        models: PtrRc<ModelStore>,
+        route: PtrRc<dyn RouterDestination>,
+        preview: bool,
+        scale: f32,
+        radius: Dp,
+        opacity: f32,
+        hidden: bool,
+    }
+
+    let mut cards = Vec::with_capacity(3);
+    if let Some((id, previous_route, previous_models)) = previous {
+        cards.push(DeckCard {
+            id,
+            models: previous_models,
+            route: previous_route,
+            preview: true,
+            scale: active_scale,
+            radius: active_radius,
+            opacity: entering_opacity,
+            hidden: true,
         });
-        if let Some((
-            outgoing_id,
-            outgoing_models,
-            outgoing_route,
-            outgoing_scale,
-            outgoing_radius,
-            outgoing_opacity,
-        )) = &outgoing_visual
-        {
-            key(*outgoing_id, || {
-                route_layer(outgoing_models.get().clone(), outgoing_route.get().clone())
-                    .preview(true)
-                    .scale(*outgoing_scale)
-                    .corner_radius(*outgoing_radius)
-                    .opacity(*outgoing_opacity)
-                    .modifier(
-                        Modifier::new()
-                            .push_semantics(HiddenRoute)
-                            .push_pointer_preview_input(HiddenRoute),
-                    );
+    }
+    cards.push(DeckCard {
+        id: route_id,
+        models,
+        route,
+        preview: false,
+        scale: active_scale,
+        radius: active_radius,
+        opacity: active_opacity,
+        hidden: false,
+    });
+    if let Some((
+        outgoing_id,
+        outgoing_models,
+        outgoing_route,
+        outgoing_scale,
+        outgoing_radius,
+        outgoing_opacity,
+    )) = outgoing_visual
+    {
+        cards.push(DeckCard {
+            id: outgoing_id,
+            models: outgoing_models,
+            route: outgoing_route,
+            preview: true,
+            scale: outgoing_scale,
+            radius: outgoing_radius,
+            opacity: outgoing_opacity,
+            hidden: true,
+        });
+    }
+
+    layout(RouteDeckLayout {
+        mode: deck_mode,
+        has_backdrop: show_backdrop,
+    })
+    .modifier(deck_modifier)
+    .child(move || {
+        if show_backdrop && let Some(backdrop) = backdrop {
+            backdrop.render();
+        }
+        for card in &cards {
+            let id = card.id;
+            let card = card.clone();
+            key(id, || {
+                let modifier = if card.hidden {
+                    Modifier::new()
+                        .push_semantics(HiddenRoute)
+                        .push_pointer_preview_input(HiddenRoute)
+                } else {
+                    Modifier::new()
+                };
+                route_layer(card.models.get().clone(), card.route.get().clone())
+                    .preview(card.preview)
+                    .scale(card.scale)
+                    .corner_radius(card.radius)
+                    .opacity(card.opacity)
+                    .modifier(modifier);
             });
         }
     });
@@ -792,5 +1102,137 @@ mod tests {
                 height: 3168.0,
             }
         );
+    }
+
+    #[shard]
+    fn stateful_scroll_page(
+        page_id: Option<u8>,
+        probe: Option<TestProbe<Vec<(u8, i32, State<i32>)>>>,
+    ) {
+        let scroll_offset = remember(|| 0_i32);
+        if let (Some(page_id), Some(probe)) = (page_id, probe) {
+            probe.with_mut(|entries| entries.push((page_id, scroll_offset.get(), scroll_offset)));
+        }
+        layout(FillPageLayout);
+    }
+
+    #[tessera]
+    fn backdrop_fixture() {
+        layout(FillPageLayout);
+    }
+
+    #[tessera]
+    fn scroll_retention_and_edge_swipe_fixture(
+        probe: TestProbe<Vec<(u8, i32, State<i32>)>>,
+        router_probe: TestProbe<Option<State<RouterController>>>,
+        mid_bounds: TestProbe<tessera_ui::FloatRect>,
+    ) {
+        let router = remember(|| {
+            RouterController::with_root(StatefulScrollPageDestination {
+                page_id: Some(1),
+                probe: Some(probe.clone()),
+            })
+        });
+        router_probe.set(Some(router));
+        shard_home().controller(router).backdrop(backdrop_fixture);
+        let _ = mid_bounds;
+    }
+
+    #[test]
+    fn route_retains_scroll_state_on_back_stack_releases_on_pop_and_handles_edge_swipe_and_mid_commit()
+     {
+        let probe = TestProbe::default();
+        let router_probe = TestProbe::default();
+        let mid_bounds = TestProbe::default();
+        let mut session = UiTest::new().viewport(400, 800).content(|| {
+            scroll_retention_and_edge_swipe_fixture(
+                probe.clone(),
+                router_probe.clone(),
+                mid_bounds.clone(),
+            )
+        });
+        session.frame();
+        let router = router_probe.get().expect("mounted router");
+        let root_scroll_state = probe.take().last().expect("root page rendered").2;
+        session.run(|| root_scroll_state.set(-420));
+        session.frames(1);
+        probe.take();
+
+        // Push Page 2 and scroll it to -180, then push Page 3.
+        let p2_probe = probe.clone();
+        let p2_bounds = mid_bounds.clone();
+        session.run(|| {
+            router.with_mut(|r| {
+                r.push(StatefulScrollPageDestination {
+                    page_id: Some(2),
+                    probe: Some(p2_probe),
+                });
+            });
+        });
+        session.frames(1);
+        let page2_scroll_state = probe.take().last().expect("page 2 rendered").2;
+        session.run(|| page2_scroll_state.set(-180));
+        session.frames(1);
+
+        session.run(|| {
+            router.with_mut(|r| {
+                r.push(MeasuredPageDestination {
+                    bounds: Some(p2_bounds),
+                });
+            });
+        });
+        session.frames(1);
+        probe.take();
+        assert_eq!(session.run(|| router.with(RouterController::len)), 3);
+
+        // 1. Non-Android left-edge swipe (`start_x = 8.0 <= 24dp`) cancelled short keeps stack = 3
+        // while previewing Page 2 with its exact retained `-180` scroll offset!
+        session.touch_start(1, PxPosition::from_f32_xy(8.0, 400.0));
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(80.0, 405.0));
+        session.frames(1);
+        assert!(
+            probe
+                .take()
+                .iter()
+                .any(|(id, offset, _)| *id == 2 && *offset == -180),
+            "previewed back-stack page must retain its remembered scroll offset (-180)"
+        );
+        // Hold so release velocity is zero and progress (72/400 = 0.18 < 0.35) cancels.
+        session.frames(6);
+        session.touch_end(1);
+        session.frames(20);
+        assert_eq!(session.run(|| router.with(RouterController::len)), 3);
+
+        // 2. Left-edge swipe past 35% commits pop (3 -> 2), and interrupting mid-commit with a
+        // second back gesture starts smoothly from the in-flight shrunk scale instead of snapping to 1.0.
+        session.touch_start(2, PxPosition::from_f32_xy(6.0, 400.0));
+        session.frames(1);
+        session.touch_move(2, PxPosition::from_f32_xy(220.0, 410.0));
+        session.frames(6);
+        session.touch_end(2);
+        session.frames(2);
+        assert_eq!(session.run(|| router.with(RouterController::len)), 2);
+
+        // Interrupt while CommitTransition of Page 2 is still expanding (< 300ms):
+        session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+        session.frames(1);
+        assert!(
+            probe
+                .take()
+                .iter()
+                .any(|(id, offset, _)| *id == 1 && *offset == -420),
+            "interrupting mid-commit must immediately seed preview of root page with retained scroll (-420)"
+        );
+        session.dispatch_system_back(SystemBackEvent::Committed);
+        session.frames(24);
+        assert_eq!(session.run(|| router.with(RouterController::len)), 1);
+
+        // Popped Page 2's retained component state must be released once its transition completes!
+        assert!(
+            !session.run(|| page2_scroll_state.is_alive()),
+            "popped route component states must be freed when the route's ModelStore drops"
+        );
+        assert!(session.run(|| root_scroll_state.is_alive()));
     }
 }

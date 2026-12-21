@@ -44,10 +44,12 @@ impl RouterController {
     }
 
     pub(crate) fn push_route(&mut self, destination: Rc<dyn RouterDestination>) {
+        let models = ModelStore::new();
+        models.retain_component_states();
         self.route_stack.push(RouteEntry {
             id: self.next_route_id,
             destination,
-            models: Rc::new(ModelStore::new()),
+            models: Rc::new(models),
         });
         self.next_route_id += 1;
     }
