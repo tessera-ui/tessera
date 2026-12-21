@@ -19,12 +19,12 @@ use tessera_ui::{
     popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
     provide_context, remember,
     render::{ClipRegion, ClipShape},
-    tessera, use_context, winit, with_frame_time,
+    tessera, use_context, visual_layer, winit, with_frame_time,
 };
 
 use crate::{
     alignment::CrossAxisAlignment,
-    animation::{Delay, animate_to},
+    animation::{Delay, animate_to, run_frames, visibility_motion::BackPreviewMotion},
     boxed::boxed,
     column::column,
     md3::{
@@ -680,24 +680,51 @@ fn menu_popup_layer(
             }
         });
     }
+    let back_motion = remember(BackPreviewMotion::new);
+    let back = back_motion.with(BackPreviewMotion::sample);
+    if back.active {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
+    let back_scale = 1.0 - 0.10 * back.progress;
+    let back_pivot = match config.placement {
+        MenuPlacement::BelowStart | MenuPlacement::RightStart => [0.0, 0.0],
+        MenuPlacement::BelowEnd | MenuPlacement::LeftStart => [1.0, 0.0],
+        MenuPlacement::AboveStart => [0.0, 1.0],
+        MenuPlacement::AboveEnd => [1.0, 1.0],
+    };
     popup(position)
         .modifier(modifier)
         .dismiss_on_outside_press(!is_submenu && config.close_on_background)
         .dismiss_on_escape(config.close_on_escape)
+        .dismiss_on_back(config.close_on_escape)
+        .on_back_preview(move |event| {
+            back_motion.with_mut(|motion| motion.preview_back(event));
+        })
         // Dismissal can run while the layout-only runtime is borrowed.
         .on_dismiss_request(move || {
             dismiss_requested.set_if_changed(true);
         })
         .child(move || {
-            menu_panel(
-                config.clone(),
-                host,
-                controller,
-                focus_scope,
-                content,
-                dismiss_requested,
-                is_submenu,
-            );
+            let config = config.clone();
+            let panel = RenderSlot::new(move || {
+                menu_panel(
+                    config.clone(),
+                    host,
+                    controller,
+                    focus_scope,
+                    content,
+                    dismiss_requested,
+                    is_submenu,
+                );
+            });
+            if back.progress > 0.0 {
+                visual_layer()
+                    .scale(back_scale)
+                    .pivot(back_pivot)
+                    .child_shared(panel);
+            } else {
+                panel.render();
+            }
         });
 }
 

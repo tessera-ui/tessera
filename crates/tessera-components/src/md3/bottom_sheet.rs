@@ -194,9 +194,9 @@ impl BottomSheetController {
         self.requests = self.requests.wrapping_add(1);
     }
 
-    fn back_scale(&self, back: BackPreviewSample) -> f32 {
+    fn back_scales(&self, back: BackPreviewSample) -> (f32, f32) {
         if back.progress <= 0.0 {
-            return 1.0;
+            return (1.0, 1.0);
         }
         let width_dp = if self.sheet_width_dp > 0.0 {
             self.sheet_width_dp
@@ -208,20 +208,22 @@ impl BottomSheetController {
         } else {
             320.0
         };
-        let max_shrink = (48.0 / width_dp.max(48.0))
-            .min(36.0 / height_dp.max(36.0))
-            .min(0.15) as f32;
-        1.0 - max_shrink * back.progress
+        let max_shrink_x = (48.0 / width_dp.max(48.0)).min(0.15) as f32;
+        let max_shrink_y = (24.0 / height_dp.max(24.0)).min(0.15) as f32;
+        (
+            1.0 - max_shrink_x * back.progress,
+            1.0 - max_shrink_y * back.progress,
+        )
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample, f32, f64, f32) {
+    fn snapshot(&self) -> (bool, VisibilitySample, f32, f64, (f32, f32)) {
         let back = self.back.sample();
         (
             self.is_open,
             self.motion.sample(),
             self.drag_offset(),
             self.resize_fraction(),
-            self.back_scale(back),
+            self.back_scales(back),
         )
     }
 
@@ -723,11 +725,13 @@ fn bottom_sheet_content_wrapper(
     nested_scroll_connection: Option<NestedScrollConnection>,
     bottom_sheet_content: Option<RenderSlot>,
     controller: Option<State<BottomSheetController>>,
-    back_scale: Option<f32>,
+    back_scale_x: Option<f32>,
+    back_scale_y: Option<f32>,
     on_close: Option<Callback>,
 ) {
     let on_close = on_close.unwrap_or_default();
-    let back_scale = back_scale.unwrap_or(1.0);
+    let back_scale_x = back_scale_x.unwrap_or(1.0);
+    let back_scale_y = back_scale_y.unwrap_or(1.0);
     let controller = controller.expect("bottom_sheet_content_wrapper requires controller");
     let bottom_sheet_content =
         bottom_sheet_content.expect("bottom_sheet_content_wrapper requires sheet content");
@@ -747,7 +751,8 @@ fn bottom_sheet_content_wrapper(
         true,
     );
     visual_layer()
-        .scale(back_scale)
+        .scale_x(back_scale_x)
+        .scale_y(back_scale_y)
         .pivot([0.5, 1.0])
         .child(move || {
             let bottom_sheet_content = bottom_sheet_content;
@@ -793,6 +798,9 @@ fn bottom_sheet_content_wrapper(
                     })
                     .modifier(Modifier::new().fill_max_width().on_layout_coordinates(
                         move |coordinates: tessera_ui::LayoutCoordinates| {
+                            if controller.with(|c| c.back.sample().progress > 0.0) {
+                                return;
+                            }
                             let width =
                                 Dp::from_pixels_f64(f64::from(coordinates.local_size.width.0)).0;
                             let extent =
@@ -869,7 +877,7 @@ pub fn bottom_sheet(
     };
     let partial_height = partial_height.filter(|height| height.0.is_finite());
     let bottom_sheet_content = bottom_sheet_content.unwrap_or_else(RenderSlot::empty);
-    let (is_open, visibility, drag_offset, resize_fraction, back_scale) =
+    let (is_open, visibility, drag_offset, resize_fraction, (back_scale_x, back_scale_y)) =
         controller.with(BottomSheetController::snapshot);
     // Separate anchor feedback keeps dismissal state out of measurement
     // dependencies.
@@ -934,7 +942,8 @@ pub fn bottom_sheet(
                         .accessibility_label_optional(accessibility_label.clone())
                         .bottom_sheet_content_shared(bottom_sheet_content)
                         .controller(controller)
-                        .back_scale(back_scale)
+                        .back_scale_x(back_scale_x)
+                        .back_scale_y(back_scale_y)
                         .on_close_shared(on_close_request);
                 });
             });

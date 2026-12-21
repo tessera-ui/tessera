@@ -149,8 +149,8 @@ impl BackPreviewMotion {
         self.in_gesture = false;
         if self.holding_exit {
             self.holding_exit = false;
-            self.progress.request_retarget(0.0, Spec::Effects);
-            self.touch_dy.request_retarget(0.0, Spec::Effects);
+            self.progress.request_retarget(0.0, Spec::Spatial);
+            self.touch_dy.request_retarget(0.0, Spec::Spatial);
         } else {
             self.progress.snap(0.0);
             self.touch_dy.snap(0.0);
@@ -188,14 +188,24 @@ impl BackPreviewMotion {
                     self.touch_dy.snap(f64::from(dy));
                 }
             }
-            SystemBackEvent::Cancelled | SystemBackEvent::Committed => {
+            SystemBackEvent::Cancelled => {
                 if self.in_gesture {
                     self.in_gesture = false;
                     if let Some(delta) = back_gesture_touch_delta() {
                         self.touch_dy.snap(f64::from(delta.y));
                     }
-                    self.progress.request_retarget(0.0, Spec::Effects);
-                    self.touch_dy.request_retarget(0.0, Spec::Effects);
+                    self.progress.request_retarget(0.0, Spec::Spatial);
+                    self.touch_dy.request_retarget(0.0, Spec::Spatial);
+                }
+            }
+            SystemBackEvent::Committed => {
+                if self.in_gesture {
+                    self.in_gesture = false;
+                    if let Some(delta) = back_gesture_touch_delta() {
+                        self.touch_dy.snap(f64::from(delta.y));
+                    }
+                    self.holding_exit =
+                        self.progress.value > 0.0 || self.touch_dy.value.abs() > 0.5;
                 }
             }
         }

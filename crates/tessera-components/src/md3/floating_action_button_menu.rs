@@ -10,18 +10,21 @@ use tessera_ui::{
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, State,
     accesskit::{HasPopup, Role},
     focus::defer_keyboard_until_layout,
-    launch,
+    launch, launch_once,
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
     popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
     remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::{Animatable, FrameDelta, Motion, animate_to},
+    animation::{
+        Animatable, FrameDelta, Motion, animate_to, run_frames,
+        visibility_motion::BackPreviewMotion,
+    },
     column::column,
     md3::{
         icon::icon, material_icons::filled, modifier::ModifierExt as _,
@@ -577,10 +580,46 @@ fn fab_menu_popup(
     modal: bool,
 ) {
     let alignment = data.with(|data| data.alignment);
+    let expanded = data.with(|data| data.expanded);
+    let was_expanded = remember(|| expanded);
+    let back_motion = remember(BackPreviewMotion::new);
+    if was_expanded.get() != expanded {
+        was_expanded.set(expanded);
+        if expanded {
+            back_motion.with_mut(BackPreviewMotion::on_open);
+        } else {
+            back_motion.with_mut(BackPreviewMotion::on_close);
+        }
+    }
+    let back = back_motion.with(BackPreviewMotion::sample);
+    if expanded && back.active {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
+    let back_scale = 1.0 - 0.10 * back.progress;
+    let back_pivot = match alignment {
+        FloatingActionButtonMenuAlignment::Start => [0.0, 1.0],
+        FloatingActionButtonMenuAlignment::End => [1.0, 1.0],
+    };
     popup(alignment)
         .modal(modal)
-        .on_dismiss_request(move || state.with_mut(FloatingActionButtonMenuController::close))
-        .child(move || fab_menu_panel(data, state, motion, trigger, max_height));
+        .dismiss_on_back(expanded)
+        .on_back_preview(move |event| {
+            back_motion.with_mut(|motion| motion.preview_back(event));
+        })
+        .on_dismiss_request(move || dismiss(state))
+        .child(move || {
+            let panel = tessera_ui::RenderSlot::new(move || {
+                fab_menu_panel(data, state, motion, trigger, max_height);
+            });
+            if back.progress > 0.0 {
+                visual_layer()
+                    .scale(back_scale)
+                    .pivot(back_pivot)
+                    .child_shared(panel);
+            } else {
+                panel.render();
+            }
+        });
 }
 
 #[tessera]
