@@ -3,25 +3,37 @@
 //! ## Usage
 //!
 //! Collect short-form input when the full text field decoration is not needed.
+use std::time::Duration;
+
 use glyphon::Action as GlyphonAction;
-use tessera_foundation::modifier::{InteractionState, InteractionVisualState, ModifierExt as _};
+use tessera_foundation::{
+    modifier::{InteractionState, InteractionVisualState, ModifierExt as _},
+    scroll_physics::{
+        ExponentialInertia, ScrollVelocity as PhysicsScrollVelocity, ScrollVelocityTracker,
+    },
+};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
-    ComputedData, Constraint, CursorEventContent, Dp, ImeInput, ImeInputModifierNode, ImeRequest,
-    KeyboardInput, KeyboardInputModifierNode, LayoutResult, MeasurementError, Modifier,
-    PressKeyEventType, Px, PxPosition, PxSize, SemanticsModifierNode, State,
+    ComputedData, Constraint, CursorEventContent, Dp, GestureState, ImeInput, ImeInputModifierNode,
+    ImeRequest, KeyboardInput, KeyboardInputModifierNode, LayoutResult, LocalToWindow,
+    MOUSE_POINTER_ID, MeasurementError, Modifier, PointerChange, PointerEventPass, PointerId,
+    PointerWait, PressKeyEventType, Px, PxPosition, PxSize, ScrollDeltaUnit, ScrollEventContent,
+    ScrollEventSource, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     remember,
     scroll::normalize_platform_scroll_delta,
-    tessera, use_context, winit,
+    tessera,
+    time::Instant,
+    use_context, winit,
 };
 
 pub use tessera_platform::ClipboardImage;
 
 use crate::{
+    animation::Animatable,
     md3::{
         scrollable::scrollbar::editor_scrollbar,
         surface::{SurfaceStyle, surface},
@@ -30,6 +42,7 @@ use crate::{
             MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors, TextStyle,
         },
     },
+    nested_scroll::{NestedScrollConnection, ScrollDelta, ScrollVelocity},
     pos_misc::is_position_inside_bounds,
     shape_def::{RoundedCorner, Shape},
 };
@@ -189,6 +202,7 @@ fn apply_text_input_input_modifiers(
     base: Modifier,
     args: TextInputProps,
     controller: State<TextInputController>,
+    nested_scroll: Option<NestedScrollConnection>,
 ) -> Modifier {
     let modifier = if args.enabled {
         base.hover_cursor_icon(winit::window::CursorIcon::Text)
@@ -211,9 +225,9 @@ fn apply_text_input_input_modifiers(
     let modifier = if args.external_pointer_handler {
         modifier
     } else {
-        modifier.pointer_input((controller, args.clone()), {
+        modifier.pointer_input((controller, args.clone(), nested_scroll.clone()), {
             let args = args.clone();
-            move |scope| async_text_input(scope, args.clone(), controller)
+            move |scope| async_text_input(scope, args.clone(), controller, nested_scroll.clone())
         })
     };
     modifier
@@ -591,6 +605,7 @@ pub fn text_input(
         controller.with(|c| *c.focus_handler()).clear_focus();
     }
     sync_text_input_controller(&controller, &editor_args);
+    let nested_scroll = NestedScrollConnection::nearest();
     let focus = controller.with(|c| *c.focus_handler());
     let modifier = apply_text_input_input_modifiers(
         Modifier::new()
@@ -603,6 +618,7 @@ pub fn text_input(
             ),
         editor_args.clone(),
         controller,
+        nested_scroll,
     );
 
     let current = editor_args;
@@ -686,6 +702,11 @@ fn text_input_editor(props: TextInputProps) {
         controller.with(|c| *c.focus_handler()).clear_focus();
     }
     sync_text_input_controller(&controller, &editor_args);
+    let nested_scroll = if editor_args.external_pointer_handler {
+        None
+    } else {
+        NestedScrollConnection::nearest()
+    };
     let focus = controller.with(|c| *c.focus_handler());
     let modifier = apply_text_input_input_modifiers(
         editor_args.modifier.clone().then(
@@ -700,6 +721,7 @@ fn text_input_editor(props: TextInputProps) {
         ),
         editor_args.clone(),
         controller,
+        nested_scroll,
     );
 
     let show_scrollbar = editor_args.show_scrollbar && editor_args.enabled;
@@ -881,50 +903,666 @@ fn sync_text_input_controller(controller: &State<TextInputController>, args: &Te
     }
 }
 
+const EDITOR_SCROLL_INERTIA_DECAY: f32 = 5.0;
+const EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP: f32 = 10.0;
+const EDITOR_SCROLL_INERTIA_START_THRESHOLD_DP: f32 = 50.0;
+const EDITOR_SCROLL_INERTIA_MAX_VELOCITY_DP: f32 = 6000.0;
+const EDITOR_SCROLL_VELOCITY_SAMPLE_WINDOW: Duration = Duration::from_millis(90);
+const EDITOR_SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(65);
+const EDITOR_MAX_OVERSCROLL_DP: Dp = Dp(16.0);
+const EDITOR_OVERSCROLL_STIFFNESS: f32 = 28.0;
+const EDITOR_OVERSCROLL_DAMPING: f32 = 0.9;
+const EDITOR_TOUCH_SLOP_DP: Dp = Dp(8.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TouchScrollAxisLock {
+    Horizontal,
+    Vertical,
+}
+
+pub(crate) struct EditorTouchScrollDriver {
+    captured_touch_pointer: Option<PointerId>,
+    touch_axis_lock: Option<TouchScrollAxisLock>,
+    touch_engaged_editor: bool,
+    velocity_tracker: Option<ScrollVelocityTracker>,
+    active_inertia: Option<ExponentialInertia>,
+    inertia_last_tick: Option<Instant>,
+    expected_scroll_generation: u64,
+    last_transform: LocalToWindow,
+    overscroll_x: Animatable,
+    overscroll_y: Animatable,
+    overscroll_last_tick: Option<Instant>,
+}
+
+impl EditorTouchScrollDriver {
+    pub(crate) fn new() -> Self {
+        Self {
+            captured_touch_pointer: None,
+            touch_axis_lock: None,
+            touch_engaged_editor: false,
+            velocity_tracker: None,
+            active_inertia: None,
+            inertia_last_tick: None,
+            expected_scroll_generation: 0,
+            last_transform: LocalToWindow::IDENTITY,
+            overscroll_x: Animatable::spring(
+                0.0,
+                EDITOR_OVERSCROLL_STIFFNESS,
+                EDITOR_OVERSCROLL_DAMPING,
+            ),
+            overscroll_y: Animatable::spring(
+                0.0,
+                EDITOR_OVERSCROLL_STIFFNESS,
+                EDITOR_OVERSCROLL_DAMPING,
+            ),
+            overscroll_last_tick: None,
+        }
+    }
+
+    pub(crate) fn needs_frame_clock(&self) -> bool {
+        self.active_inertia.is_some()
+            || (self.captured_touch_pointer.is_none()
+                && (!self.overscroll_x.is_idle() || !self.overscroll_y.is_idle()))
+    }
+
+    pub(crate) fn on_touch_press(
+        &mut self,
+        pointer_id: PointerId,
+        now: Instant,
+        transform: LocalToWindow,
+    ) {
+        self.captured_touch_pointer = Some(pointer_id);
+        self.touch_axis_lock = None;
+        self.touch_engaged_editor = false;
+        self.active_inertia = None;
+        self.inertia_last_tick = None;
+        self.overscroll_last_tick = None;
+        self.last_transform = transform;
+        self.velocity_tracker = Some(ScrollVelocityTracker::new(
+            now,
+            EDITOR_SCROLL_VELOCITY_SAMPLE_WINDOW,
+            EDITOR_SCROLL_VELOCITY_IDLE_CUTOFF,
+        ));
+    }
+
+    pub(crate) fn cancel_for_selection_drag(&mut self, controller: State<TextInputController>) {
+        self.captured_touch_pointer = None;
+        self.touch_axis_lock = None;
+        self.touch_engaged_editor = false;
+        self.velocity_tracker = None;
+        self.active_inertia = None;
+        self.inertia_last_tick = None;
+        self.overscroll_last_tick = None;
+        self.overscroll_x =
+            Animatable::spring(0.0, EDITOR_OVERSCROLL_STIFFNESS, EDITOR_OVERSCROLL_DAMPING);
+        self.overscroll_y =
+            Animatable::spring(0.0, EDITOR_OVERSCROLL_STIFFNESS, EDITOR_OVERSCROLL_DAMPING);
+        if controller.is_alive() && controller.with(|c| c.overscroll_offset()) != (0.0, 0.0) {
+            controller.with_mut(|c| {
+                c.set_overscroll_offset(0.0, 0.0);
+            });
+        }
+    }
+
+    pub(crate) fn can_handle_scroll(
+        &self,
+        enabled: bool,
+        inside: bool,
+        pointer_id: PointerId,
+        source: ScrollEventSource,
+    ) -> bool {
+        enabled
+            && (inside
+                || (source == ScrollEventSource::Touch
+                    && self.captured_touch_pointer == Some(pointer_id)))
+    }
+
+    fn unwind_overscroll_axis(spring: &mut Animatable, delta: f32) -> (f32, f32) {
+        let current = spring.value();
+        if current.abs() <= 0.05 || delta * current >= 0.0 {
+            return (0.0, delta);
+        }
+        if (current + delta) * current <= 0.0 {
+            *spring =
+                Animatable::spring(0.0, EDITOR_OVERSCROLL_STIFFNESS, EDITOR_OVERSCROLL_DAMPING);
+            (-current, delta + current)
+        } else {
+            let next = current + delta;
+            let mut next_spring =
+                Animatable::spring(next, EDITOR_OVERSCROLL_STIFFNESS, EDITOR_OVERSCROLL_DAMPING);
+            next_spring.set_target(0.0);
+            *spring = next_spring;
+            (delta, 0.0)
+        }
+    }
+
+    fn add_drag_overscroll_axis(spring: &mut Animatable, raw_delta: f32) {
+        let max_px = EDITOR_MAX_OVERSCROLL_DP.to_pixels_f32().max(1.0);
+        let current = spring.value();
+        let resistance = 0.45 / (1.0 + (current.abs() / max_px) * 2.0);
+        let next = (current + raw_delta * resistance).clamp(-max_px, max_px);
+        let mut next_spring =
+            Animatable::spring(next, EDITOR_OVERSCROLL_STIFFNESS, EDITOR_OVERSCROLL_DAMPING);
+        next_spring.set_target(0.0);
+        *spring = next_spring;
+    }
+
+    fn sync_controller_overscroll(&self, controller: State<TextInputController>) {
+        let target = (self.overscroll_x.value(), self.overscroll_y.value());
+        let current = controller.with(|c| c.overscroll_offset());
+        if (current.0 - target.0).abs() >= 0.05
+            || (current.1 - target.1).abs() >= 0.05
+            || ((target.0 == 0.0 || target.1 == 0.0) && current != target)
+        {
+            controller.with_mut(|c| {
+                c.set_overscroll_offset(target.0, target.1);
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_scroll_sample(
+        &mut self,
+        pointer_id: PointerId,
+        timestamp: Instant,
+        scroll: &ScrollEventContent,
+        transform: LocalToWindow,
+        nested_scroll: Option<&NestedScrollConnection>,
+        controller: State<TextInputController>,
+    ) -> (ScrollEventContent, Option<(PointerId, bool)>) {
+        self.last_transform = transform;
+        let mut remainder = scroll.clone();
+        let (dx, dy) = normalize_platform_scroll_delta(
+            scroll.delta_x,
+            scroll.delta_y,
+            scroll.unit,
+            scroll.source,
+        );
+        let single_line = controller.with(|c| c.single_line());
+        let connection = nested_scroll.map(|conn| conn.in_space(transform));
+
+        if single_line {
+            if scroll.source == ScrollEventSource::Touch {
+                if self.touch_axis_lock.is_none()
+                    && (dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON)
+                {
+                    let has_h_overflow = controller.with_mut(|c| c.has_horizontal_overflow());
+                    let lock = if !has_h_overflow || dy.abs() > dx.abs() * 1.15 {
+                        TouchScrollAxisLock::Vertical
+                    } else {
+                        TouchScrollAxisLock::Horizontal
+                    };
+                    self.touch_axis_lock = Some(lock);
+                }
+                if self.touch_axis_lock != Some(TouchScrollAxisLock::Horizontal) {
+                    return (remainder, None);
+                }
+
+                let has_h_overflow = controller.with_mut(|c| c.has_horizontal_overflow());
+                self.touch_engaged_editor |= has_h_overflow;
+                let (unwound_x, dx_after_unwind) =
+                    Self::unwind_overscroll_axis(&mut self.overscroll_x, dx);
+                if unwound_x.abs() > f32::EPSILON {
+                    self.sync_controller_overscroll(controller);
+                }
+                let available = ScrollDelta::new(dx_after_unwind, 0.0);
+                let pre = connection
+                    .as_ref()
+                    .map(|conn| conn.pre_scroll(available, ScrollEventSource::Touch))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let after_pre = available - pre;
+                let child = if after_pre.x.abs() > f32::EPSILON && has_h_overflow {
+                    let consumed =
+                        controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                    ScrollDelta::new(-consumed, 0.0)
+                } else {
+                    ScrollDelta::ZERO
+                };
+                let after_child = after_pre - child;
+                let post = connection
+                    .as_ref()
+                    .map(|conn| conn.post_scroll(child, after_child, ScrollEventSource::Touch))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let remaining = after_child - post;
+
+                if has_h_overflow || !(pre + child + post).is_zero() {
+                    if let Some(tracker) = &mut self.velocity_tracker {
+                        let win_vec = transform.map_vector(PxPosition::from_f32_xy(dx, 0.0));
+                        tracker.push_delta(timestamp, win_vec.x, 0.0);
+                    }
+                }
+                remainder.delta_x = remaining.x;
+                remainder.delta_y = 0.0;
+                remainder.unit = ScrollDeltaUnit::Pixel;
+                let check_overscroll =
+                    (has_h_overflow && remaining.x.abs() > 0.01).then_some((pointer_id, true));
+                return (remainder, check_overscroll);
+            }
+
+            let use_y_as_x = scroll.source == ScrollEventSource::Wheel
+                && dx.abs() <= f32::EPSILON
+                && dy.abs() > f32::EPSILON;
+            let has_h_overflow = controller.with_mut(|c| c.has_horizontal_overflow());
+            if use_y_as_x {
+                if has_h_overflow {
+                    let consumed = controller.with_mut(|c| c.scroll_horizontal_consumed(-dy));
+                    remainder.delta_y = dy + consumed;
+                    remainder.delta_x = dx;
+                    remainder.unit = ScrollDeltaUnit::Pixel;
+                }
+                return (remainder, None);
+            }
+            if dx.abs() > f32::EPSILON {
+                let available = ScrollDelta::new(dx, 0.0);
+                let pre = connection
+                    .as_ref()
+                    .map(|conn| conn.pre_scroll(available, scroll.source))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let after_pre = available - pre;
+                let child = if after_pre.x.abs() > f32::EPSILON && has_h_overflow {
+                    let consumed =
+                        controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                    ScrollDelta::new(-consumed, 0.0)
+                } else {
+                    ScrollDelta::ZERO
+                };
+                let after_child = after_pre - child;
+                let post = connection
+                    .as_ref()
+                    .map(|conn| conn.post_scroll(child, after_child, scroll.source))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let remaining = after_child - post;
+                remainder.delta_x = remaining.x;
+                remainder.delta_y = dy;
+                remainder.unit = ScrollDeltaUnit::Pixel;
+            }
+            return (remainder, None);
+        }
+
+        let has_v_overflow = controller.with_mut(|c| c.has_vertical_overflow());
+        let mut dy_for_scroll = dy;
+        if scroll.source == ScrollEventSource::Touch {
+            self.touch_engaged_editor |= has_v_overflow;
+            let (unwound_y, dy_after_unwind) =
+                Self::unwind_overscroll_axis(&mut self.overscroll_y, dy);
+            if unwound_y.abs() > f32::EPSILON {
+                self.sync_controller_overscroll(controller);
+            }
+            dy_for_scroll = dy_after_unwind;
+        }
+        if dy_for_scroll.abs() > f32::EPSILON || connection.is_some() {
+            let available = ScrollDelta::new(0.0, dy_for_scroll);
+            let pre = connection
+                .as_ref()
+                .map(|conn| conn.pre_scroll(available, scroll.source))
+                .unwrap_or(ScrollDelta::ZERO);
+            let after_pre = available - pre;
+            let child = if after_pre.y.abs() > f32::EPSILON && has_v_overflow {
+                let consumed = controller.with_mut(|c| c.scroll_vertical_consumed(-after_pre.y));
+                ScrollDelta::new(0.0, -consumed)
+            } else {
+                ScrollDelta::ZERO
+            };
+            let after_child = after_pre - child;
+            let post = connection
+                .as_ref()
+                .map(|conn| conn.post_scroll(child, after_child, scroll.source))
+                .unwrap_or(ScrollDelta::ZERO);
+            let remaining = after_child - post;
+
+            if scroll.source == ScrollEventSource::Touch
+                && (has_v_overflow || !(pre + child + post).is_zero())
+                && let Some(tracker) = &mut self.velocity_tracker
+            {
+                let win_vec = transform.map_vector(PxPosition::from_f32_xy(0.0, dy));
+                tracker.push_delta(timestamp, 0.0, win_vec.y);
+            }
+
+            remainder.delta_y = remaining.y;
+            remainder.delta_x = dx;
+            remainder.unit = ScrollDeltaUnit::Pixel;
+            let check_overscroll = (scroll.source == ScrollEventSource::Touch
+                && has_v_overflow
+                && remaining.y.abs() > 0.01)
+                .then_some((pointer_id, false));
+            return (remainder, check_overscroll);
+        }
+
+        (remainder, None)
+    }
+
+    pub(crate) fn apply_unconsumed_final_overscroll(
+        &mut self,
+        pointer_id: PointerId,
+        single_line: bool,
+        final_changes: &[PointerChange],
+        controller: State<TextInputController>,
+    ) {
+        if self.captured_touch_pointer != Some(pointer_id) {
+            return;
+        }
+        for change in final_changes {
+            if change.pointer_id != pointer_id || change.is_consumed() {
+                continue;
+            }
+            if let CursorEventContent::Scroll(ref scroll) = change.content
+                && scroll.source == ScrollEventSource::Touch
+            {
+                let (dx, dy) = normalize_platform_scroll_delta(
+                    scroll.delta_x,
+                    scroll.delta_y,
+                    scroll.unit,
+                    scroll.source,
+                );
+                if single_line && dx.abs() > 0.01 {
+                    Self::add_drag_overscroll_axis(&mut self.overscroll_x, dx);
+                    self.sync_controller_overscroll(controller);
+                } else if !single_line && dy.abs() > 0.01 {
+                    Self::add_drag_overscroll_axis(&mut self.overscroll_y, dy);
+                    self.sync_controller_overscroll(controller);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_touch_release(
+        &mut self,
+        pointer_id: PointerId,
+        now: Instant,
+        transform: LocalToWindow,
+        nested_scroll: Option<&NestedScrollConnection>,
+        controller: State<TextInputController>,
+    ) {
+        if self.captured_touch_pointer != Some(pointer_id) {
+            return;
+        }
+        self.captured_touch_pointer = None;
+        self.last_transform = transform;
+        let axis_lock = self.touch_axis_lock.take();
+        let engaged = std::mem::replace(&mut self.touch_engaged_editor, false);
+        self.overscroll_x.set_target(0.0);
+        self.overscroll_y.set_target(0.0);
+        self.overscroll_last_tick = Some(now);
+
+        let raw_window_vel = self
+            .velocity_tracker
+            .take()
+            .and_then(|mut tracker| tracker.resolve(now))
+            .unwrap_or_default();
+        if !engaged {
+            return;
+        }
+
+        let local_vec =
+            transform.inverse_vector(PxPosition::from_f32_xy(raw_window_vel.x, raw_window_vel.y));
+        let single_line = controller.with(|c| c.single_line());
+        let scale = (tessera_ui::dp::scale_factor() as f32 / transform.scale().max(f32::EPSILON))
+            .max(f32::EPSILON);
+        let start_threshold = EDITOR_SCROLL_INERTIA_START_THRESHOLD_DP * scale;
+        let min_threshold = EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP * scale;
+        let max_vel = EDITOR_SCROLL_INERTIA_MAX_VELOCITY_DP * scale;
+
+        let mut vx = if single_line && axis_lock == Some(TouchScrollAxisLock::Horizontal) {
+            local_vec.x.clamp(-max_vel, max_vel)
+        } else {
+            0.0
+        };
+        let mut vy = if !single_line {
+            local_vec.y.clamp(-max_vel, max_vel)
+        } else {
+            0.0
+        };
+        if vx.abs() < start_threshold {
+            vx = 0.0;
+        }
+        if vy.abs() < start_threshold {
+            vy = 0.0;
+        }
+
+        let connection = nested_scroll.map(|conn| conn.in_space(transform));
+        let available_vel = ScrollVelocity::new(vx, vy);
+        let pre_consumed = if !available_vel.is_zero() {
+            connection
+                .as_ref()
+                .map(|conn| conn.pre_fling(available_vel))
+                .unwrap_or(ScrollVelocity::ZERO)
+        } else {
+            ScrollVelocity::ZERO
+        };
+        let remaining_vel = available_vel - pre_consumed;
+        if remaining_vel.x.abs() >= min_threshold || remaining_vel.y.abs() >= min_threshold {
+            self.active_inertia = Some(ExponentialInertia::new(
+                0.0,
+                0.0,
+                PhysicsScrollVelocity::new(remaining_vel.x, remaining_vel.y),
+                EDITOR_SCROLL_INERTIA_DECAY,
+            ));
+            self.inertia_last_tick = Some(now);
+            self.expected_scroll_generation = controller.with(|c| c.scroll_generation());
+        } else if let Some(conn) = &connection {
+            conn.post_fling(ScrollVelocity::ZERO);
+        }
+    }
+
+    pub(crate) fn on_touch_cancel(
+        &mut self,
+        pointer_id: PointerId,
+        transform: LocalToWindow,
+        nested_scroll: Option<&NestedScrollConnection>,
+    ) {
+        if self.captured_touch_pointer != Some(pointer_id) {
+            return;
+        }
+        self.captured_touch_pointer = None;
+        self.touch_axis_lock = None;
+        self.touch_engaged_editor = false;
+        self.velocity_tracker = None;
+        self.active_inertia = None;
+        self.inertia_last_tick = None;
+        self.overscroll_x.set_target(0.0);
+        self.overscroll_y.set_target(0.0);
+        self.overscroll_last_tick = None;
+        if let Some(conn) = nested_scroll {
+            conn.in_space(transform).post_fling(ScrollVelocity::ZERO);
+        }
+    }
+
+    pub(crate) fn on_frame(
+        &mut self,
+        now: Instant,
+        nested_scroll: Option<&NestedScrollConnection>,
+        controller: State<TextInputController>,
+    ) {
+        let transform = self.last_transform;
+        let connection = nested_scroll.map(|conn| conn.in_space(transform));
+
+        if let Some(mut inertia) = self.active_inertia.take() {
+            if controller.with(|c| c.scroll_generation()) != self.expected_scroll_generation {
+                self.inertia_last_tick = None;
+            } else {
+                let last = self.inertia_last_tick.replace(now).unwrap_or(now);
+                let dt = now.saturating_duration_since(last);
+                let step = inertia.advance(dt);
+                let displacement = ScrollDelta::new(step.x, step.y);
+                let single_line = controller.with(|c| c.single_line());
+
+                let pre = connection
+                    .as_ref()
+                    .map(|conn| conn.pre_scroll(displacement, ScrollEventSource::Touch))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let after_pre = displacement - pre;
+                let child = if single_line {
+                    if after_pre.x.abs() > f32::EPSILON
+                        && controller.with_mut(|c| c.has_horizontal_overflow())
+                    {
+                        let consumed =
+                            controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                        ScrollDelta::new(-consumed, 0.0)
+                    } else {
+                        ScrollDelta::ZERO
+                    }
+                } else if after_pre.y.abs() > f32::EPSILON
+                    && controller.with_mut(|c| c.has_vertical_overflow())
+                {
+                    let consumed =
+                        controller.with_mut(|c| c.scroll_vertical_consumed(-after_pre.y));
+                    ScrollDelta::new(0.0, -consumed)
+                } else {
+                    ScrollDelta::ZERO
+                };
+                self.expected_scroll_generation = controller.with(|c| c.scroll_generation());
+                let after_child = after_pre - child;
+                let post = connection
+                    .as_ref()
+                    .map(|conn| conn.post_scroll(child, after_child, ScrollEventSource::Touch))
+                    .unwrap_or(ScrollDelta::ZERO);
+                let remaining = after_child - post;
+
+                let mut boundary_velocity = ScrollVelocity::ZERO;
+                if single_line && remaining.x.abs() > 0.05 {
+                    boundary_velocity.x = inertia.velocity_x;
+                    inertia.velocity_x = 0.0;
+                }
+                if !single_line && remaining.y.abs() > 0.05 {
+                    boundary_velocity.y = inertia.velocity_y;
+                    inertia.velocity_y = 0.0;
+                }
+
+                let scale = (tessera_ui::dp::scale_factor() as f32
+                    / transform.scale().max(f32::EPSILON))
+                .max(f32::EPSILON);
+                let stop_speed = EDITOR_SCROLL_INERTIA_MIN_VELOCITY_DP * scale;
+                let still_active = inertia.velocity_x.abs() >= stop_speed
+                    || inertia.velocity_y.abs() >= stop_speed;
+                if still_active {
+                    self.active_inertia = Some(inertia);
+                    self.inertia_last_tick = Some(now);
+                } else {
+                    self.inertia_last_tick = None;
+                    let post_consumed = connection
+                        .as_ref()
+                        .map(|conn| conn.post_fling(boundary_velocity))
+                        .unwrap_or(ScrollVelocity::ZERO);
+                    let unabsorbed = boundary_velocity - post_consumed;
+                    let max_px = EDITOR_MAX_OVERSCROLL_DP.to_pixels_f32().max(1.0);
+                    if unabsorbed.x.abs() >= stop_speed {
+                        let cur = self.overscroll_x.value().clamp(-max_px, max_px);
+                        let mut sp = Animatable::spring(
+                            cur,
+                            EDITOR_OVERSCROLL_STIFFNESS,
+                            EDITOR_OVERSCROLL_DAMPING,
+                        )
+                        .with_velocity((unabsorbed.x * 0.2).clamp(-max_px * 18.0, max_px * 18.0));
+                        sp.set_target(0.0);
+                        self.overscroll_x = sp;
+                        self.overscroll_last_tick = Some(now);
+                    }
+                    if unabsorbed.y.abs() >= stop_speed {
+                        let cur = self.overscroll_y.value().clamp(-max_px, max_px);
+                        let mut sp = Animatable::spring(
+                            cur,
+                            EDITOR_OVERSCROLL_STIFFNESS,
+                            EDITOR_OVERSCROLL_DAMPING,
+                        )
+                        .with_velocity((unabsorbed.y * 0.2).clamp(-max_px * 18.0, max_px * 18.0));
+                        sp.set_target(0.0);
+                        self.overscroll_y = sp;
+                        self.overscroll_last_tick = Some(now);
+                    }
+                }
+            }
+        }
+
+        if self.captured_touch_pointer.is_none()
+            && (!self.overscroll_x.is_idle() || !self.overscroll_y.is_idle())
+        {
+            let last = self.overscroll_last_tick.replace(now).unwrap_or(now);
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            if dt > 0.0 {
+                let max_px = EDITOR_MAX_OVERSCROLL_DP.to_pixels_f32().max(1.0);
+                self.overscroll_x.tick(dt);
+                self.overscroll_y.tick(dt);
+                if self.overscroll_x.value().abs() > max_px {
+                    let clamped = self.overscroll_x.value().clamp(-max_px, max_px);
+                    let mut sp = Animatable::spring(
+                        clamped,
+                        EDITOR_OVERSCROLL_STIFFNESS,
+                        EDITOR_OVERSCROLL_DAMPING,
+                    );
+                    sp.set_target(0.0);
+                    self.overscroll_x = sp;
+                }
+                if self.overscroll_y.value().abs() > max_px {
+                    let clamped = self.overscroll_y.value().clamp(-max_px, max_px);
+                    let mut sp = Animatable::spring(
+                        clamped,
+                        EDITOR_OVERSCROLL_STIFFNESS,
+                        EDITOR_OVERSCROLL_DAMPING,
+                    );
+                    sp.set_target(0.0);
+                    self.overscroll_y = sp;
+                }
+                self.sync_controller_overscroll(controller);
+            }
+            if self.overscroll_x.is_idle() && self.overscroll_y.is_idle() {
+                self.overscroll_last_tick = None;
+                self.sync_controller_overscroll(controller);
+            }
+        }
+    }
+}
+
 async fn async_text_input(
     mut scope: tessera_ui::PointerInputScope,
     args: TextInputProps,
     controller: State<TextInputController>,
+    nested_scroll: Option<NestedScrollConnection>,
 ) {
     struct SelectionLease(State<TextInputController>);
     impl Drop for SelectionLease {
         fn drop(&mut self) {
             if self.0.is_alive() {
-                self.0.with_mut(|controller| controller.stop_drag());
+                self.0.with_mut(|controller| {
+                    controller.stop_drag();
+                    controller.set_overscroll_offset(0.0, 0.0);
+                });
             }
         }
     }
     let _lease = SelectionLease(controller);
-    let mut active: Option<(tessera_ui::PointerId, PxPosition, ClickType, bool)> = None;
-    // Latest drag pointer and field size. While it is past an edge, frames
-    // keep scrolling the selection even if the pointer stops moving.
+    let mut active: Option<(PointerId, PxPosition, ClickType, bool)> = None;
+    let mut pending_touch_tap: Option<(PointerId, PxPosition, PxPosition)> = None;
+    let mut scroll_driver = EditorTouchScrollDriver::new();
     let mut held: Option<(PxPosition, ComputedData)> = None;
-    let mut last_frame: Option<tessera_ui::time::Instant> = None;
+    let mut last_frame: Option<Instant> = None;
     loop {
         let edge = held.filter(|&(cursor, size)| {
             active.is_some() && drag_overflows(cursor, &args, &controller, size)
         });
-        let event = if let Some((cursor, size)) = edge {
+        let needs_frame = edge.is_some() || scroll_driver.needs_frame_clock();
+        let event = if needs_frame {
             match scope
-                .await_pointer_event_or_frame(tessera_ui::PointerEventPass::Main)
+                .await_pointer_event_or_frame(PointerEventPass::Main)
                 .await
             {
-                tessera_ui::PointerWait::Event(event) => event,
-                tessera_ui::PointerWait::Frame(now) => {
-                    let elapsed = last_frame.map_or(std::time::Duration::ZERO, |last| {
-                        now.saturating_duration_since(last)
-                    });
-                    last_frame = Some(now);
-                    auto_scroll_drag_selection(cursor, &args, &controller, size, elapsed);
-                    drag_selection_to(cursor, &args, &controller, size);
+                PointerWait::Event(event) => event,
+                PointerWait::Frame(now) => {
+                    if let Some((cursor, size)) = edge {
+                        let elapsed = last_frame
+                            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+                        last_frame = Some(now);
+                        auto_scroll_drag_selection(cursor, &args, &controller, size, elapsed);
+                        drag_selection_to(cursor, &args, &controller, size);
+                    } else {
+                        last_frame = None;
+                    }
+                    scroll_driver.on_frame(now, nested_scroll.as_ref(), controller);
                     continue;
                 }
             }
         } else {
             last_frame = None;
-            scope
-                .await_pointer_event(tessera_ui::PointerEventPass::Main)
-                .await
+            scope.await_pointer_event(PointerEventPass::Main).await
         };
         if event.is_cancelled() {
             return;
@@ -940,101 +1578,183 @@ async fn async_text_input(
                 position,
             )
         });
+        let touch_slop_px = EDITOR_TOUCH_SLOP_DP.to_pixels_f32();
+        let mut pending_overscroll_samples: Vec<(PointerId, bool)> = Vec::new();
         for mut change in event.changes.iter().cloned() {
+            let is_touch = change.pointer_id != MOUSE_POINTER_ID;
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left)
                     if args.enabled && inside && !change.is_consumed() =>
                 {
                     let Some(cursor) = cursor else { continue };
-                    if !controller.with(|s| s.focus_handler().is_focused()) {
-                        controller.with(|s| *s.focus_handler()).request_focus();
-                    }
-                    let position = click_selection_pointer_position(
-                        cursor,
-                        &args,
-                        &controller,
-                        ComputedData {
-                            width: event.size.width,
-                            height: event.size.height,
-                        },
-                    );
                     let window = change
                         .position()
                         .unwrap_or_else(|| event.local_to_window.map_point(cursor));
-                    let kind =
-                        controller.with_mut(|s| s.handle_click(position, window, change.timestamp));
-                    if kind == ClickType::Single && event.key_modifiers.shift_key() {
-                        controller.with_mut(|s| {
-                            s.extend_selection_to_point(position);
-                        });
+                    if is_touch {
+                        if !change.claim_tap_press() {
+                            continue;
+                        }
+                        pending_touch_tap = Some((change.pointer_id, cursor, window));
+                        scroll_driver.on_touch_press(
+                            change.pointer_id,
+                            change.timestamp,
+                            event.local_to_window,
+                        );
                     } else {
-                        controller.with_mut(|s| {
-                            s.click_at_point(kind, position);
-                        });
-                    }
-                    controller.with_mut(|s| s.start_drag(kind));
-                    pressed = true;
-                    active = Some((change.pointer_id, position, kind, true));
-                    change.consume();
-                }
-                CursorEventContent::Moved(_) if controller.with(|s| s.is_dragging()) => {
-                    let drag_cursor = cursor.or_else(|| {
-                        change
-                            .position()
-                            .or(event.window_cursor_position)
-                            .map(|point| event.local_to_window.inverse_point(point))
-                    });
-                    if let (Some(drag_cursor), Some((pointer, _, _, _))) = (drag_cursor, active)
-                        && pointer == change.pointer_id
-                    {
-                        let size = ComputedData {
-                            width: event.size.width,
-                            height: event.size.height,
-                        };
-                        held = Some((drag_cursor, size));
-                        drag_selection_to(drag_cursor, &args, &controller, size);
+                        if !change.claim_tap_press() {
+                            continue;
+                        }
+                        if !controller.with(|s| s.focus_handler().is_focused()) {
+                            controller.with(|s| *s.focus_handler()).request_focus();
+                        }
+                        let position = click_selection_pointer_position(
+                            cursor,
+                            &args,
+                            &controller,
+                            ComputedData {
+                                width: event.size.width,
+                                height: event.size.height,
+                            },
+                        );
+                        let kind = controller
+                            .with_mut(|s| s.handle_click(position, window, change.timestamp));
+                        if kind == ClickType::Single && event.key_modifiers.shift_key() {
+                            controller.with_mut(|s| {
+                                s.extend_selection_to_point(position);
+                            });
+                        } else {
+                            controller.with_mut(|s| {
+                                s.click_at_point(kind, position);
+                            });
+                        }
+                        controller.with_mut(|s| s.start_drag(kind));
+                        pressed = true;
+                        active = Some((change.pointer_id, position, kind, true));
                         change.consume();
                     }
                 }
-                CursorEventContent::Released(_) | CursorEventContent::Cancelled(_)
+                CursorEventContent::Moved(_) => {
+                    if let Some((tap_id, _, start_win)) = pending_touch_tap
+                        && tap_id == change.pointer_id
+                    {
+                        let move_win = change
+                            .position()
+                            .or(event.window_cursor_position)
+                            .or_else(|| cursor.map(|pt| event.local_to_window.map_point(pt)));
+                        if move_win.is_some_and(|pt| start_win.distance_to(pt) > touch_slop_px) {
+                            pending_touch_tap = None;
+                        }
+                    }
+                    if controller.with(|s| s.is_dragging()) {
+                        let drag_cursor = cursor.or_else(|| {
+                            change
+                                .position()
+                                .or(event.window_cursor_position)
+                                .map(|point| event.local_to_window.inverse_point(point))
+                        });
+                        if let (Some(drag_cursor), Some((pointer, _, _, _))) = (drag_cursor, active)
+                            && pointer == change.pointer_id
+                        {
+                            let size = ComputedData {
+                                width: event.size.width,
+                                height: event.size.height,
+                            };
+                            held = Some((drag_cursor, size));
+                            drag_selection_to(drag_cursor, &args, &controller, size);
+                            change.consume();
+                        }
+                    }
+                }
+                CursorEventContent::Released(_) => {
+                    if let Some((tap_id, start_local, _)) = pending_touch_tap
+                        && tap_id == change.pointer_id
+                    {
+                        pending_touch_tap = None;
+                        if change.gesture_state == GestureState::TapCandidate {
+                            if !controller.with(|s| s.focus_handler().is_focused()) {
+                                controller.with(|s| *s.focus_handler()).request_focus();
+                            }
+                            let release_local = cursor.unwrap_or(start_local);
+                            let position = click_selection_pointer_position(
+                                release_local,
+                                &args,
+                                &controller,
+                                ComputedData {
+                                    width: event.size.width,
+                                    height: event.size.height,
+                                },
+                            );
+                            controller.with_mut(|s| {
+                                s.click_at_point(ClickType::Single, position);
+                            });
+                            pressed = true;
+                            change.consume();
+                        }
+                    }
+                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) {
+                        controller.with_mut(|s| s.stop_drag());
+                        active = None;
+                        held = None;
+                        change.consume();
+                    }
+                    if is_touch {
+                        scroll_driver.on_touch_release(
+                            change.pointer_id,
+                            change.timestamp,
+                            event.local_to_window,
+                            nested_scroll.as_ref(),
+                            controller,
+                        );
+                    }
+                }
+                CursorEventContent::Cancelled(_) => {
+                    if pending_touch_tap.is_some_and(|(tap_id, _, _)| tap_id == change.pointer_id) {
+                        pending_touch_tap = None;
+                    }
+                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) {
+                        controller.with_mut(|s| s.stop_drag());
+                        active = None;
+                        held = None;
+                        change.consume();
+                    }
+                    if is_touch {
+                        scroll_driver.on_touch_cancel(
+                            change.pointer_id,
+                            event.local_to_window,
+                            nested_scroll.as_ref(),
+                        );
+                    }
+                }
+                CursorEventContent::Scroll(ref scroll)
                     if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) =>
                 {
-                    controller.with_mut(|s| s.stop_drag());
-                    active = None;
-                    held = None;
+                    let mut consumed_scroll = scroll.clone();
+                    consumed_scroll.delta_x = 0.0;
+                    consumed_scroll.delta_y = 0.0;
+                    event.set_scroll_remainder(change.pointer_id, consumed_scroll);
                     change.consume();
                 }
-                CursorEventContent::Scroll(scroll) if inside && args.enabled => {
-                    let (dx, dy) = normalize_platform_scroll_delta(
-                        scroll.delta_x,
-                        scroll.delta_y,
-                        scroll.unit,
+                CursorEventContent::Scroll(ref scroll)
+                    if scroll_driver.can_handle_scroll(
+                        args.enabled,
+                        inside,
+                        change.pointer_id,
                         scroll.source,
+                    ) =>
+                {
+                    if pending_touch_tap.is_some_and(|(tap_id, _, _)| tap_id == change.pointer_id) {
+                        pending_touch_tap = None;
+                    }
+                    let (remainder, overscroll_sample) = scroll_driver.on_scroll_sample(
+                        change.pointer_id,
+                        change.timestamp,
+                        scroll,
+                        event.local_to_window,
+                        nested_scroll.as_ref(),
+                        controller,
                     );
-                    let mut remainder = scroll;
-                    if controller.with(|s| s.single_line()) {
-                        let requested = if dx.abs() > f32::EPSILON { dx } else { dy };
-                        if requested.abs() > f32::EPSILON
-                            && controller.with_mut(|s| s.has_horizontal_overflow())
-                        {
-                            let consumed =
-                                controller.with_mut(|s| s.scroll_horizontal_consumed(-requested));
-                            if dx.abs() > f32::EPSILON {
-                                remainder.delta_x = dx + consumed;
-                                remainder.delta_y = dy;
-                            } else {
-                                remainder.delta_y = dy + consumed;
-                                remainder.delta_x = dx;
-                            }
-                            remainder.unit = tessera_ui::ScrollDeltaUnit::Pixel;
-                        }
-                    } else if dy.abs() > f32::EPSILON
-                        && controller.with_mut(|s| s.has_vertical_overflow())
-                    {
-                        let consumed = controller.with_mut(|s| s.scroll_vertical_consumed(-dy));
-                        remainder.delta_y = dy + consumed;
-                        remainder.delta_x = dx;
-                        remainder.unit = tessera_ui::ScrollDeltaUnit::Pixel;
+                    if let Some(sample) = overscroll_sample {
+                        pending_overscroll_samples.push(sample);
                     }
                     event.set_scroll_remainder(change.pointer_id, remainder);
                 }
@@ -1058,6 +1778,20 @@ async fn async_text_input(
                 event.show_ime(request);
             } else {
                 event.update_ime(request);
+            }
+        }
+        if !pending_overscroll_samples.is_empty() {
+            let final_event = scope.await_pointer_event(PointerEventPass::Final).await;
+            if final_event.is_cancelled() {
+                return;
+            }
+            for (pid, single_line) in pending_overscroll_samples {
+                scroll_driver.apply_unconsumed_final_overscroll(
+                    pid,
+                    single_line,
+                    &final_event.changes,
+                    controller,
+                );
             }
         }
     }

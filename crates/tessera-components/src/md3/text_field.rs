@@ -16,14 +16,11 @@ use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, CursorEventContent,
     Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, ImeRequest, KeyboardInput,
     KeyboardInputModifierNode, LayoutResult, MOUSE_POINTER_ID, MeasurementError, Modifier,
-    PointerEventPass, PointerWait, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
-    ScrollDeltaUnit, State,
+    PointerEventPass, PointerWait, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot, State,
     layout::{MeasureScope, PlacementResult, PlacementScope, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    provide_context, remember,
-    scroll::normalize_platform_scroll_delta,
-    tessera, use_context, winit,
+    provide_context, remember, tessera, use_context, winit,
 };
 
 use crate::{
@@ -37,15 +34,16 @@ use crate::{
         text::text,
         text_edit_core::{ClickType, DisplayTransform},
         text_input::{
-            DISABLED_CONTENT_ALPHA, DisplayTransformText, SubmitTrigger, TextInputController,
-            TextInputKeyEvent, TextInputProps, auto_scroll_speed, create_surface_args,
-            resolve_multiline_line_bounds, text_input_core, visual_focus,
+            DISABLED_CONTENT_ALPHA, DisplayTransformText, EditorTouchScrollDriver, SubmitTrigger,
+            TextInputController, TextInputKeyEvent, TextInputProps, auto_scroll_speed,
+            create_surface_args, resolve_multiline_line_bounds, text_input_core, visual_focus,
         },
         theme::{
             ContentColor, MaterialAlpha, MaterialColorScheme, MaterialShapes, MaterialTheme,
             TextSelectionColors, TextStyle,
         },
     },
+    nested_scroll::NestedScrollConnection,
     res::I18N,
     row::row,
     shape_def::{RoundedCorner, Shape},
@@ -1618,6 +1616,7 @@ struct PendingHoldGesture {
     outer_size: PxSize,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn text_field_pointer_detector(
     mut scope: tessera_ui::PointerInputScope,
     controller: State<TextInputController>,
@@ -1626,6 +1625,7 @@ async fn text_field_pointer_detector(
     touch_ui: State<TouchSelectionUiState>,
     haptic_flag: TouchMenuHapticFlag,
     config: FieldPointerConfig,
+    nested_scroll: Option<NestedScrollConnection>,
 ) {
     struct OuterSelectionLease {
         controller: State<TextInputController>,
@@ -1634,9 +1634,13 @@ async fn text_field_pointer_detector(
     }
     impl Drop for OuterSelectionLease {
         fn drop(&mut self) {
-            if self.owns_drag && self.controller.is_alive() {
-                self.controller
-                    .with_mut(|controller| controller.stop_drag());
+            if self.controller.is_alive() {
+                self.controller.with_mut(|controller| {
+                    if self.owns_drag {
+                        controller.stop_drag();
+                    }
+                    controller.set_overscroll_offset(0.0, 0.0);
+                });
             }
             if self.touch_ui.is_alive() {
                 self.touch_ui.with_mut(|ui| {
@@ -1658,6 +1662,7 @@ async fn text_field_pointer_detector(
     let mut pending_hold: Option<PendingHoldGesture> = None;
     let mut last_touch_tap: Option<(tessera_ui::time::Instant, PxPosition, u32)> = None;
     let mut post_long_press_origin: Option<(tessera_ui::PointerId, PxPosition)> = None;
+    let mut scroll_driver = EditorTouchScrollDriver::new();
 
     loop {
         let edge = held.and_then(|cursor| {
@@ -1670,7 +1675,8 @@ async fn text_field_pointer_detector(
             };
             overflows.then_some((cursor, target))
         });
-        let needs_frame_clock = edge.is_some() || pending_hold.is_some();
+        let needs_frame_clock =
+            edge.is_some() || pending_hold.is_some() || scroll_driver.needs_frame_clock();
         let event = if needs_frame_clock {
             match scope
                 .await_pointer_event_or_frame(PointerEventPass::Main)
@@ -1678,6 +1684,7 @@ async fn text_field_pointer_detector(
             {
                 PointerWait::Event(event) => event,
                 PointerWait::Frame(now) => {
+                    scroll_driver.on_frame(now, nested_scroll.as_ref(), controller);
                     let hold_elapsed = pending_hold.as_mut().map(|hold| {
                         let anchor = *hold
                             .frame_anchor
@@ -1689,6 +1696,7 @@ async fn text_field_pointer_detector(
                     {
                         pending_hold = None;
                         if hold.is_touch {
+                            scroll_driver.cancel_for_selection_drag(controller);
                             touch_ui.with_mut(|ui| {
                                 ui.touch_pressed = false;
                             });
@@ -1797,6 +1805,7 @@ async fn text_field_pointer_detector(
         let caret_tap_slop_px = TOUCH_CARET_TAP_SLOP_DP.to_pixels_f32();
         let mut show_ime_now = false;
         let mut selection_updated = false;
+        let mut pending_overscroll_samples: Vec<(tessera_ui::PointerId, bool)> = Vec::new();
         for mut change in event.changes.iter().cloned() {
             let is_touch = change.pointer_id != MOUSE_POINTER_ID;
             match change.content {
@@ -1836,12 +1845,18 @@ async fn text_field_pointer_detector(
                             outer_size: event.size,
                         });
                         post_long_press_origin = None;
+                        scroll_driver.on_touch_press(
+                            change.pointer_id,
+                            change.timestamp,
+                            event.local_to_window,
+                        );
                         touch_ui.with_mut(|ui| {
                             if !ui.touch_pressed {
                                 ui.touch_pressed = true;
                             }
                         });
                     } else {
+                        scroll_driver.cancel_for_selection_drag(controller);
                         pending_hold = config.menu_enabled.then_some(PendingHoldGesture {
                             pointer_id: change.pointer_id,
                             is_touch: false,
@@ -2069,6 +2084,15 @@ async fn text_field_pointer_detector(
                         }
                         change.consume();
                     }
+                    if is_touch {
+                        scroll_driver.on_touch_release(
+                            change.pointer_id,
+                            change.timestamp,
+                            event.local_to_window,
+                            nested_scroll.as_ref(),
+                            controller,
+                        );
+                    }
                 }
                 CursorEventContent::Cancelled(_) => {
                     post_long_press_origin = None;
@@ -2096,6 +2120,13 @@ async fn text_field_pointer_detector(
                         }
                         change.consume();
                     }
+                    if is_touch {
+                        scroll_driver.on_touch_cancel(
+                            change.pointer_id,
+                            event.local_to_window,
+                            nested_scroll.as_ref(),
+                        );
+                    }
                 }
                 CursorEventContent::Scroll(ref scroll)
                     if active_pointer == Some(change.pointer_id) =>
@@ -2106,7 +2137,14 @@ async fn text_field_pointer_detector(
                     event.set_scroll_remainder(change.pointer_id, consumed_scroll);
                     change.consume();
                 }
-                CursorEventContent::Scroll(ref scroll) if config.enabled && inside => {
+                CursorEventContent::Scroll(ref scroll)
+                    if scroll_driver.can_handle_scroll(
+                        config.enabled,
+                        inside,
+                        change.pointer_id,
+                        scroll.source,
+                    ) =>
+                {
                     if let Some(hold) = pending_hold
                         && hold.pointer_id == change.pointer_id
                     {
@@ -2119,38 +2157,16 @@ async fn text_field_pointer_detector(
                             });
                         }
                     }
-                    let mut remainder = scroll.clone();
-                    let (dx, dy) = normalize_platform_scroll_delta(
-                        scroll.delta_x,
-                        scroll.delta_y,
-                        scroll.unit,
-                        scroll.source,
+                    let (remainder, overscroll_sample) = scroll_driver.on_scroll_sample(
+                        change.pointer_id,
+                        change.timestamp,
+                        scroll,
+                        event.local_to_window,
+                        nested_scroll.as_ref(),
+                        controller,
                     );
-                    if controller.with(|controller| controller.single_line()) {
-                        let requested = if dx.abs() > f32::EPSILON { dx } else { dy };
-                        if requested.abs() > f32::EPSILON
-                            && controller
-                                .with_mut(|controller| controller.has_horizontal_overflow())
-                        {
-                            let consumed =
-                                controller.with_mut(|c| c.scroll_horizontal_consumed(-requested));
-                            let consumed_raw = -consumed;
-                            if dx.abs() > f32::EPSILON {
-                                remainder.delta_x = dx - consumed_raw;
-                                remainder.delta_y = dy;
-                            } else {
-                                remainder.delta_y = dy - consumed_raw;
-                                remainder.delta_x = dx;
-                            }
-                            remainder.unit = ScrollDeltaUnit::Pixel;
-                        }
-                    } else if dy.abs() > f32::EPSILON
-                        && controller.with_mut(|controller| controller.has_vertical_overflow())
-                    {
-                        let consumed = controller.with_mut(|c| c.scroll_vertical_consumed(-dy));
-                        remainder.delta_y = dy + consumed;
-                        remainder.delta_x = dx;
-                        remainder.unit = ScrollDeltaUnit::Pixel;
+                    if let Some(sample) = overscroll_sample {
+                        pending_overscroll_samples.push(sample);
                     }
                     event.set_scroll_remainder(change.pointer_id, remainder);
                 }
@@ -2175,6 +2191,20 @@ async fn text_field_pointer_detector(
                 event.show_ime(request);
             } else {
                 event.update_ime(request);
+            }
+        }
+        if !pending_overscroll_samples.is_empty() {
+            let final_event = scope.await_pointer_event(PointerEventPass::Final).await;
+            if final_event.is_cancelled() {
+                return;
+            }
+            for (pid, single_line) in pending_overscroll_samples {
+                scroll_driver.apply_unconsumed_final_overscroll(
+                    pid,
+                    single_line,
+                    &final_event.changes,
+                    controller,
+                );
             }
         }
     }
@@ -3738,18 +3768,23 @@ pub fn text_field(
     } else {
         modifier_base
     };
+    let nested_scroll = NestedScrollConnection::nearest();
     let haptic_for_detector = haptic_flag.clone();
-    let modifier = modifier_base.pointer_input((controller, pointer_config), move |scope| {
-        text_field_pointer_detector(
-            scope,
-            controller,
-            geometry,
-            menu_controller,
-            touch_ui,
-            haptic_for_detector.clone(),
-            pointer_config,
-        )
-    });
+    let modifier = modifier_base.pointer_input(
+        (controller, pointer_config, nested_scroll.clone()),
+        move |scope| {
+            text_field_pointer_detector(
+                scope,
+                controller,
+                geometry,
+                menu_controller,
+                touch_ui,
+                haptic_for_detector.clone(),
+                pointer_config,
+                nested_scroll.clone(),
+            )
+        },
+    );
 
     let show_counter_resolved = args.show_counter.unwrap_or(args.max_length.is_some());
     let has_supporting_row = args.supporting_text.is_some() || show_counter_resolved;
@@ -5066,6 +5101,8 @@ mod presentation_behavior_tests {
 
     use tessera_ui::{State, testing::UiTest};
 
+    use crate::md3::modifier::ModifierExt as _;
+
     use super::*;
 
     type Presentation = (Option<InteractionVisualState>, bool);
@@ -6112,6 +6149,365 @@ mod presentation_behavior_tests {
         assert!(
             !controller.with(|c| c.is_focused()),
             "touching unclaimed blank background space must clear text_field focus"
+        );
+    }
+
+    #[tessera]
+    fn touch_scroll_physics_fixture(
+        field_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        input_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let long_lines = (1..=45)
+            .map(|i| format!("Line {i:02} alpha beta gamma delta epsilon"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_for_input = long_lines.clone();
+        let field_controller = remember(move || {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text(&long_lines);
+            c
+        });
+        let input_controller = remember(move || {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text(&long_for_input);
+            c
+        });
+        field_probe.set(Some(field_controller));
+        input_probe.set(Some(input_controller));
+
+        crate::md3::theme::material_theme().child(move || {
+            column()
+                .modifier(Modifier::new().fill_max_size().padding_all(Dp(16.0)))
+                .children(move || {
+                    text_field()
+                        .modifier(Modifier::new().fill_max_width())
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .min_lines(3)
+                        .max_lines(3)
+                        .controller(field_controller);
+                    spacer().modifier(Modifier::new().height(Dp(24.0)));
+                    crate::md3::text_input::text_input()
+                        .modifier(Modifier::new().fill_max_width())
+                        .single_line(false)
+                        .min_lines(3)
+                        .max_lines(3)
+                        .controller(input_controller);
+                });
+        });
+    }
+
+    #[test]
+    fn touch_fling_momentum_and_pointer_capture_outside_bounds_scroll_cleanly() {
+        use glyphon::Edit as _;
+
+        let field_probe = tessera_ui::testing::TestProbe::default();
+        let input_probe = tessera_ui::testing::TestProbe::default();
+        let fp = field_probe.clone();
+        let ip = input_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(420, 640)
+            .with_render_graph()
+            .content(move || touch_scroll_physics_fixture(fp.clone(), ip.clone()));
+        session.frames(2);
+
+        let field_controller = field_probe.get().unwrap();
+        let input_controller = input_probe.get().unwrap();
+        let field_bounds = session.node("text_field").bounds();
+        let input_bounds = session.node("text_input").bounds();
+        let scroll_px = |ctrl: State<TextInputController>| {
+            ctrl.with(|c| {
+                let s = c.editor().with_buffer(|b| b.scroll());
+                s.line as f32 * 24.0 + s.vertical
+            })
+        };
+
+        let start = PxPosition::from_f32_xy(
+            (field_bounds.x + field_bounds.width / 2).to_f32(),
+            (field_bounds.y + field_bounds.height - Px(12)).to_f32(),
+        );
+        session.touch_start(1, start);
+        session.frames(1);
+        for step in 1..=6 {
+            session.touch_move(
+                1,
+                PxPosition::from_f32_xy(start.x, start.y - (step as f32) * 32.0),
+            );
+            session.frames(1);
+        }
+        let scroll_while_outside = scroll_px(field_controller);
+        session.touch_move(1, PxPosition::from_f32_xy(start.x, -120.0));
+        session.frames(1);
+        let scroll_after_outside_move = scroll_px(field_controller);
+        assert!(
+            scroll_after_outside_move > scroll_while_outside + 15.0,
+            "active touch scroll must stay captured after thumb leaves field bounds ({scroll_while_outside} -> {scroll_after_outside_move})"
+        );
+
+        session.touch_end(1);
+        session.frames(1);
+        let at_release = scroll_px(field_controller);
+        session.frames(12);
+        let after_coast = scroll_px(field_controller);
+        assert!(
+            after_coast > at_release + 40.0,
+            "multiline text_field must coast with inertial momentum after touch lift ({at_release} -> {after_coast})"
+        );
+
+        let input_start = PxPosition::from_f32_xy(
+            (input_bounds.x + input_bounds.width / 2).to_f32(),
+            (input_bounds.y + input_bounds.height - Px(12)).to_f32(),
+        );
+        session.touch_start(2, input_start);
+        session.frames(1);
+        for step in 1..=5 {
+            session.touch_move(
+                2,
+                PxPosition::from_f32_xy(input_start.x, input_start.y - (step as f32) * 28.0),
+            );
+            session.frames(1);
+        }
+        session.touch_end(2);
+        session.frames(1);
+        let input_at_release = scroll_px(input_controller);
+        session.frames(12);
+        let input_after_coast = scroll_px(input_controller);
+        assert!(
+            !input_controller.with(|c| c.has_selection()),
+            "standalone text_input touch swipe must scroll without drag-selecting text"
+        );
+        assert!(
+            input_after_coast > input_at_release + 30.0,
+            "standalone text_input must also coast with inertial momentum ({input_at_release} -> {input_after_coast})"
+        );
+    }
+
+    #[tessera]
+    fn single_line_axis_lock_fixture(
+        page_probe: tessera_ui::testing::TestProbe<
+            Option<State<crate::md3::scrollable::ScrollableController>>,
+        >,
+        field_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let page_scroll = remember(crate::md3::scrollable::ScrollableController::new);
+        let field_controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("https://tessera-ui.dev/very/long/url/that/overflows/horizontally/across/single/line/viewport/1234567890");
+            c
+        });
+        page_probe.set(Some(page_scroll));
+        field_probe.set(Some(field_controller));
+
+        crate::md3::theme::material_theme().child(move || {
+            layout(tessera_ui::layout::Stack)
+                .modifier(
+                    Modifier::new()
+                        .width(Dp(260.0))
+                        .height(Dp(180.0))
+                        .vertical_scroll(page_scroll),
+                )
+                .child(move || {
+                    column().children(move || {
+                        text_field()
+                            .modifier(Modifier::new().width(Dp(220.0)))
+                            .line_limit(TextFieldLineLimit::SingleLine)
+                            .controller(field_controller);
+                        spacer().modifier(Modifier::new().height(Dp(500.0)));
+                    });
+                });
+        });
+    }
+
+    #[test]
+    fn single_line_touch_axis_lock_prevents_horizontal_jitter_during_vertical_page_scroll() {
+        let page_probe = tessera_ui::testing::TestProbe::default();
+        let field_probe = tessera_ui::testing::TestProbe::default();
+        let pp = page_probe.clone();
+        let fp = field_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(300, 240)
+            .with_render_graph()
+            .content(move || single_line_axis_lock_fixture(pp.clone(), fp.clone()));
+        session.frames(2);
+
+        let page = page_probe.get().unwrap();
+        let field = field_probe.get().unwrap();
+        let field_bounds = session.node("text_field").bounds();
+        let origin = PxPosition::from_f32_xy(
+            (field_bounds.x + field_bounds.width / 2).to_f32(),
+            (field_bounds.y + field_bounds.height / 2).to_f32(),
+        );
+
+        session.touch_start(1, origin);
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(origin.x - 16.0, origin.y - 60.0));
+        session.frames(1);
+        session.touch_move(
+            1,
+            PxPosition::from_f32_xy(origin.x - 28.0, origin.y - 110.0),
+        );
+        session.frames(2);
+        session.touch_end(1);
+        session.frames(4);
+
+        assert_eq!(
+            field.with(|c| c.scroll_controller().horizontal()),
+            0.0,
+            "predominantly vertical touch swipe over single-line field must lock vertically with 0px horizontal jitter"
+        );
+        assert!(
+            page.with(|c| c.child_position().y) < -40.0,
+            "vertical touch swipe over single-line field must scroll the parent vertical container"
+        );
+
+        session.frames(35);
+        page.with_mut(|c| c.set_scroll_position(PxPosition::ZERO));
+        session.frames(2);
+        let field_bounds = session.node("text_field").bounds();
+        let h_origin = PxPosition::from_f32_xy(
+            (field_bounds.x + field_bounds.width - Px(24)).to_f32(),
+            (field_bounds.y + field_bounds.height / 2).to_f32(),
+        );
+        session.advance(Duration::from_millis(400));
+        session.touch_start(2, h_origin);
+        session.frames(1);
+        for step in 1..=4 {
+            session.touch_move(
+                2,
+                PxPosition::from_f32_xy(h_origin.x - (step as f32) * 35.0, h_origin.y - 4.0),
+            );
+            session.frames(1);
+        }
+        session.touch_end(2);
+        session.frames(1);
+        let h_at_release = field.with(|c| c.scroll_controller().horizontal());
+        session.frames(10);
+        let h_after_coast = field.with(|c| c.scroll_controller().horizontal());
+        assert!(
+            h_at_release > 20.0 && h_after_coast > h_at_release + 15.0,
+            "horizontal touch swipe on single-line field must scroll and fling horizontally ({h_at_release} -> {h_after_coast})"
+        );
+    }
+
+    #[tessera]
+    fn nested_scroll_and_overscroll_fixture(
+        field_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        post_scroll_y: tessera_ui::testing::TestProbe<f32>,
+        post_fling_y: tessera_ui::testing::TestProbe<f32>,
+        attach_connection: bool,
+    ) {
+        let controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6");
+            c
+        });
+        field_probe.set(Some(controller));
+
+        let ps = post_scroll_y.clone();
+        let pf = post_fling_y.clone();
+        let connection = NestedScrollConnection::new()
+            .with_post_scroll_handler(CallbackWith::new(
+                move |input: crate::nested_scroll::PostScrollInput| {
+                    ps.with_mut(|acc| *acc += input.available.y);
+                    input.available
+                },
+            ))
+            .with_post_fling_handler(CallbackWith::new(
+                move |vel: crate::nested_scroll::ScrollVelocity| {
+                    pf.with_mut(|acc| *acc += vel.y);
+                    vel
+                },
+            ));
+
+        let root_mod = if attach_connection {
+            Modifier::new().fill_max_size().nested_scroll(connection)
+        } else {
+            Modifier::new().fill_max_size()
+        };
+
+        crate::md3::theme::material_theme().child(move || {
+            column().modifier(root_mod).children(move || {
+                text_field()
+                    .modifier(Modifier::new().width(Dp(240.0)))
+                    .line_limit(TextFieldLineLimit::MultiLine)
+                    .min_lines(3)
+                    .max_lines(3)
+                    .controller(controller);
+            });
+        });
+    }
+
+    #[test]
+    fn nested_scroll_handoff_and_boundary_overscroll_relaxation_work_for_touch_fields() {
+        let field_probe = tessera_ui::testing::TestProbe::default();
+        let post_scroll_y = tessera_ui::testing::TestProbe::default();
+        let post_fling_y = tessera_ui::testing::TestProbe::default();
+        let fp = field_probe.clone();
+        let ps = post_scroll_y.clone();
+        let pf = post_fling_y.clone();
+        let mut session = UiTest::new()
+            .viewport(320, 240)
+            .with_render_graph()
+            .content(move || {
+                nested_scroll_and_overscroll_fixture(fp.clone(), ps.clone(), pf.clone(), true)
+            });
+        session.frames(2);
+        let bounds = session.node("text_field").bounds();
+        let center = PxPosition::from_f32_xy(
+            (bounds.x + bounds.width / 2).to_f32(),
+            (bounds.y + bounds.height - Px(10)).to_f32(),
+        );
+
+        session.touch_start(1, center);
+        session.frames(1);
+        for step in 1..=5 {
+            session.touch_move(
+                1,
+                PxPosition::from_f32_xy(center.x, center.y - (step as f32) * 36.0),
+            );
+            session.frames(1);
+        }
+        session.touch_end(1);
+        session.frames(16);
+
+        assert!(
+            post_scroll_y.get() < -10.0,
+            "ancestor NestedScrollConnection must receive unconsumed post_scroll delta past editor bottom, got {}",
+            post_scroll_y.get()
+        );
+
+        let fp2 = tessera_ui::testing::TestProbe::default();
+        let ps2 = tessera_ui::testing::TestProbe::default();
+        let pf2 = tessera_ui::testing::TestProbe::default();
+        let fp2_c = fp2.clone();
+        let mut standalone = UiTest::new()
+            .viewport(320, 240)
+            .with_render_graph()
+            .content(move || {
+                nested_scroll_and_overscroll_fixture(fp2_c.clone(), ps2.clone(), pf2.clone(), false)
+            });
+        standalone.frames(2);
+        let standalone_ctrl = fp2.get().unwrap();
+        let s_bounds = standalone.node("text_field").bounds();
+        let s_center = PxPosition::from_f32_xy(
+            (s_bounds.x + s_bounds.width / 2).to_f32(),
+            (s_bounds.y + Px(20)).to_f32(),
+        );
+
+        standalone.touch_start(1, s_center);
+        standalone.frames(1);
+        standalone.touch_move(1, PxPosition::from_f32_xy(s_center.x, s_center.y + 50.0));
+        standalone.frames(2);
+        let pulled = standalone_ctrl.with(|c| c.overscroll_offset().1);
+        assert!(
+            pulled > 2.0,
+            "pulling down at top boundary of standalone text_field must produce rubber-band overscroll, got {pulled}"
+        );
+        standalone.touch_end(1);
+        standalone.frames(30);
+        assert_eq!(
+            standalone_ctrl.with(|c| c.overscroll_offset()),
+            (0.0, 0.0),
+            "released boundary overscroll must relax smoothly back to zero"
         );
     }
 }
