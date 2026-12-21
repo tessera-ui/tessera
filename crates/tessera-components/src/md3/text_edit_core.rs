@@ -144,7 +144,7 @@ impl TransformedText {
         }
     }
 
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 
@@ -614,6 +614,16 @@ impl TextScrollState {
         scroll.vertical = 0.0;
         Self { scroll }
     }
+}
+
+/// Caret line-break affinity at soft-wrapped line boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CursorAffinity {
+    /// Associates the offset with the trailing edge of the preceding visual line.
+    #[default]
+    Upstream,
+    /// Associates the offset with the leading edge of the following visual line.
+    Downstream,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -2423,6 +2433,7 @@ pub struct TextEditorController {
     scrollbar_metrics: EditorScrollbarMetrics,
     overscroll_offset: (f32, f32),
     scroll_generation: u64,
+    touch_scroll_epoch: u64,
     pending_outer_caret_reveal: Cell<bool>,
 }
 
@@ -2681,6 +2692,7 @@ impl TextEditorController {
             scrollbar_metrics: EditorScrollbarMetrics::default(),
             overscroll_offset: (0.0, 0.0),
             scroll_generation: 0,
+            touch_scroll_epoch: 0,
             pending_outer_caret_reveal: Cell::new(false),
         }
     }
@@ -2940,6 +2952,74 @@ impl TextEditorController {
 
     pub(crate) fn scroll_generation(&self) -> u64 {
         self.scroll_generation
+    }
+
+    pub(crate) fn note_touch_scroll_activity(&mut self) {
+        self.touch_scroll_epoch = self.touch_scroll_epoch.wrapping_add(1);
+        if self.touch_scroll_epoch == 0 {
+            self.touch_scroll_epoch = 1;
+        }
+    }
+
+    pub(crate) fn touch_scroll_epoch(&self) -> u64 {
+        self.touch_scroll_epoch
+    }
+
+    fn touch_scroll_indicator_rect(&self, viewport: ComputedData) -> Option<RectDef> {
+        let vw = viewport.width.to_f32();
+        let vh = viewport.height.to_f32();
+        let thickness = Dp(2.5).to_pixels_f32().max(2.0);
+        let edge_inset = Dp(2.0).to_pixels_f32().max(1.0);
+        let min_thumb = Dp(18.0).to_pixels_f32().max(6.0);
+        if self.single_line() {
+            let (total, offset) = self.edit_state.editor().with_buffer(|buffer| {
+                let total = buffer
+                    .layout_runs()
+                    .fold(0.0f32, |width, run| width.max(run.line_w));
+                (total, buffer.scroll().horizontal)
+            });
+            if vw <= edge_inset * 2.0 + 4.0 || vh <= thickness + edge_inset || total <= vw + 1.0 {
+                return None;
+            }
+            let track = (vw - edge_inset * 2.0).max(4.0);
+            let thumb_w = ((vw / total) * track).clamp(min_thumb.min(track), track);
+            let progress = (offset / (total - vw).max(1.0)).clamp(0.0, 1.0);
+            let x = edge_inset + progress * (track - thumb_w);
+            let y = (vh - thickness - edge_inset * 0.5).max(0.0);
+            Some(RectDef {
+                x: Px(x.round() as i32),
+                y: Px(y.round() as i32),
+                width: Px(thumb_w.round() as i32).max(Px(2)),
+                height: Px(thickness.round() as i32).max(Px(2)),
+            })
+        } else {
+            let total = *self.vertical_scroll_layout.tops.last()?;
+            let scroll = self
+                .edit_state
+                .editor()
+                .with_buffer(|buffer| buffer.scroll());
+            let offset = self
+                .vertical_scroll_layout
+                .tops
+                .get(scroll.line)
+                .copied()
+                .unwrap_or(total)
+                + scroll.vertical;
+            if vh <= edge_inset * 2.0 + 4.0 || vw <= thickness + edge_inset || total <= vh + 1.0 {
+                return None;
+            }
+            let track = (vh - edge_inset * 2.0).max(4.0);
+            let thumb_h = ((vh / total) * track).clamp(min_thumb.min(track), track);
+            let progress = (offset / (total - vh).max(1.0)).clamp(0.0, 1.0);
+            let x = (vw - thickness - edge_inset * 0.5).max(0.0);
+            let y = edge_inset + progress * (track - thumb_h);
+            Some(RectDef {
+                x: Px(x.round() as i32),
+                y: Px(y.round() as i32),
+                width: Px(thickness.round() as i32).max(Px(2)),
+                height: Px(thumb_h.round() as i32).max(Px(2)),
+            })
+        }
     }
 
     pub(crate) fn overscroll_offset(&self) -> (f32, f32) {
@@ -3305,6 +3385,14 @@ impl TextEditorController {
     }
 
     pub(crate) fn visual_cursor_for_offset(&self, raw_offset: usize) -> Option<RectDef> {
+        self.visual_cursor_for_offset_with_affinity(raw_offset, CursorAffinity::Upstream)
+    }
+
+    pub(crate) fn visual_cursor_for_offset_with_affinity(
+        &self,
+        raw_offset: usize,
+        affinity: CursorAffinity,
+    ) -> Option<RectDef> {
         let scroll_horizontal = Px(self.scroll_controller.horizontal().round() as i32);
         if let (Some(buffer), Some(transformed)) = (
             &self.layout_state.snapshot.buffer,
@@ -3312,11 +3400,16 @@ impl TextEditorController {
         ) {
             let display_offset = transformed.map_from_raw(raw_offset);
             let cursor = text_offset_to_cursor_in_buffer(buffer, display_offset);
-            return cursor_rect_in_buffer(buffer, cursor, scroll_horizontal);
+            return cursor_rect_in_buffer_with_affinity(
+                buffer,
+                cursor,
+                scroll_horizontal,
+                affinity,
+            );
         }
         self.edit_state.editor().with_buffer(|buffer| {
             let cursor = text_offset_to_cursor_in_buffer(buffer, raw_offset);
-            cursor_rect_in_buffer(buffer, cursor, scroll_horizontal)
+            cursor_rect_in_buffer_with_affinity(buffer, cursor, scroll_horizontal, affinity)
         })
     }
 
@@ -4538,12 +4631,13 @@ fn editor_cursor_offset(editor: &glyphon::Editor<'_>) -> usize {
     editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, editor.cursor()))
 }
 
-fn cursor_rect_in_buffer(
+fn cursor_rect_in_buffer_with_affinity(
     buffer: &glyphon::Buffer,
     cursor: Cursor,
     scroll_horizontal: Px,
+    affinity: CursorAffinity,
 ) -> Option<RectDef> {
-    buffer.layout_runs().find_map(|run| {
+    let mut matches = buffer.layout_runs().filter_map(|run| {
         let x = run.cursor_position(&cursor)?;
         Some(RectDef {
             x: Px(x.round() as i32) - scroll_horizontal,
@@ -4551,7 +4645,11 @@ fn cursor_rect_in_buffer(
             width: CURSOR_WIDTH.to_px(),
             height: Px(run.line_height as i32),
         })
-    })
+    });
+    match affinity {
+        CursorAffinity::Upstream => matches.next(),
+        CursorAffinity::Downstream => matches.last(),
+    }
 }
 
 fn hit_cursor_on_visible_runs(buffer: &glyphon::Buffer, x: f32, y: f32) -> Option<Cursor> {
@@ -5131,11 +5229,19 @@ async fn animate_caret_fade(
     }
 }
 
+const TOUCH_SCROLL_INDICATOR_HOLD_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(850);
+const TOUCH_SCROLL_INDICATOR_FADE_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(180);
+
 #[derive(Clone, PartialEq)]
 struct TextEditDraw {
     controller: State<TextEditorController>,
     presentation_focused: bool,
+    read_only: bool,
+    show_scrollbar: bool,
     blink: State<(u64, f32)>,
+    touch_indicator: State<(u64, f32)>,
 }
 
 impl tessera_ui::DrawModifierNode for TextEditDraw {
@@ -5146,6 +5252,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
     ) {
         let input = &mut *ctx.render_input;
         let mut metadata = input.metadata_mut();
+        let viewport = metadata.computed_data();
         metadata.set_clips_children(true);
         let focus = self.controller.with(|c| *c.focus_handler());
         let focused = focus.is_focused();
@@ -5156,12 +5263,17 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
             selection_color,
             composition_color,
             cursor_color,
+            text_color,
             cursor_opacity,
+            indicator_rect,
+            indicator_opacity,
             text_data,
             overscroll,
         ) = self.controller.with(|c| {
             let (blink_epoch, opacity) = self.blink.get();
-            let cursor_opacity = if focused {
+            let cursor_opacity = if self.read_only {
+                0.0
+            } else if focused {
                 if blink_epoch != c.blink_epoch() {
                     1.0
                 } else {
@@ -5172,6 +5284,19 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
             } else {
                 0.0
             };
+            let (ind_epoch, ind_alpha) = self.touch_indicator.get();
+            let indicator_opacity = if self.show_scrollbar || c.touch_scroll_epoch() == 0 {
+                0.0
+            } else if ind_epoch != c.touch_scroll_epoch() {
+                1.0
+            } else {
+                ind_alpha.clamp(0.0, 1.0)
+            };
+            let indicator_rect = if indicator_opacity > 0.0 {
+                viewport.and_then(|vp| c.touch_scroll_indicator_rect(vp))
+            } else {
+                None
+            };
             (
                 c.current_selection_rects().to_vec(),
                 c.current_composition_rects().to_vec(),
@@ -5179,7 +5304,10 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                 c.selection_color(),
                 c.cursor_color(),
                 c.cursor_color(),
+                c.text_color(),
                 cursor_opacity,
+                indicator_rect,
+                indicator_opacity,
                 c.current_text_data(),
                 c.overscroll_offset(),
             )
@@ -5219,8 +5347,109 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                 offset: PxPosition::new(ox, oy),
             });
         }
+        if indicator_opacity > 0.0
+            && let Some(indicator_rect) = indicator_rect
+        {
+            push_cursor_rect(
+                fragment,
+                &indicator_rect,
+                text_color.with_alpha(0.34 * indicator_opacity),
+            );
+        }
         content.draw(input);
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FixedSliceLayout {
+    size: tessera_ui::PxSize,
+}
+
+impl tessera_ui::LayoutPolicy for FixedSliceLayout {
+    fn measure(&self, _input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        Ok(LayoutResult::new(ComputedData {
+            width: self.size.width,
+            height: self.size.height,
+        }))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct TextMagnifierSliceDraw {
+    controller: State<TextEditorController>,
+    focal_local: PxPosition,
+    focal_caret: RectDef,
+    unscaled_size: tessera_ui::PxSize,
+    show_caret: bool,
+}
+
+impl tessera_ui::DrawModifierNode for TextMagnifierSliceDraw {
+    fn draw(
+        &self,
+        ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
+        content: &mut dyn tessera_ui::DrawModifierContent,
+    ) {
+        let input = &mut *ctx.render_input;
+        let mut metadata = input.metadata_mut();
+        metadata.set_clips_children(true);
+        let dx = Px((self.unscaled_size.width.to_f32() * 0.5 - self.focal_local.x).round() as i32);
+        let dy = Px((self.unscaled_size.height.to_f32() * 0.5 - self.focal_local.y).round() as i32);
+        let (mut selection_rects, mut composition_rects, selection_color, cursor_color, text_data) =
+            self.controller.with(|c| {
+                (
+                    c.current_selection_rects().to_vec(),
+                    c.current_composition_rects().to_vec(),
+                    c.selection_color(),
+                    c.cursor_color(),
+                    c.current_text_data(),
+                )
+            });
+        for rect in &mut selection_rects {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        for rect in &mut composition_rects {
+            rect.x += dx;
+            rect.y += dy;
+        }
+        let fragment = metadata.fragment_mut();
+        push_highlight_rects(fragment, &selection_rects, selection_color);
+        push_highlight_rects(fragment, &composition_rects, cursor_color);
+        if self.show_caret {
+            let mut caret = self.focal_caret.clone();
+            caret.x += dx;
+            caret.y += dy;
+            push_cursor_rect(fragment, &caret, cursor_color);
+        }
+        if let Some(text_data) = text_data {
+            fragment.push_draw_command(TextCommand {
+                data: text_data,
+                offset: PxPosition::new(dx, dy),
+            });
+        }
+        content.draw(input);
+    }
+}
+
+#[tessera]
+pub(crate) fn text_magnifier_slice(
+    controller: State<TextEditorController>,
+    focal_local: PxPosition,
+    focal_caret: RectDef,
+    unscaled_size: tessera_ui::PxSize,
+    show_caret: bool,
+) {
+    tessera_ui::layout::layout(FixedSliceLayout {
+        size: unscaled_size,
+    })
+    .draw(TextMagnifierSliceDraw {
+        controller,
+        focal_local,
+        focal_caret,
+        unscaled_size,
+        show_caret,
+    })
+    .child(|| {});
 }
 
 /// # text_edit_core
@@ -5236,33 +5465,82 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
 /// - `controller` — shared text, selection, and keyboard focus state.
 /// - `presentation_focused` — show a static caret without requesting focus;
 ///   actual keyboard focus continues to use its normal blinking caret.
+/// - `show_scrollbar` — whether an explicit overlay scrollbar is enabled.
+/// - `read_only` — whether editing and the insertion caret are suppressed.
 
 #[tessera]
 pub fn text_edit_core(
     controller: Option<State<TextEditorController>>,
     presentation_focused: Option<bool>,
     show_scrollbar: Option<bool>,
+    read_only: Option<bool>,
 ) {
     let controller = controller.expect("text_edit_core requires a controller");
     let layout_version = controller.with(|c| c.layout_version());
+    let show_scrollbar = show_scrollbar.unwrap_or(false);
+    let read_only = read_only.unwrap_or(false);
     let policy = TextEditLayout {
         controller,
         layout_version,
-        show_scrollbar: show_scrollbar.unwrap_or(false),
+        show_scrollbar,
     };
     let initial_blink = (controller.with(|c| c.blink_epoch()), 1.0_f32);
     let blink = remember(|| initial_blink);
+    let touch_indicator = remember(|| (0_u64, 0.0_f32));
     let draw = TextEditDraw {
         controller,
         presentation_focused: presentation_focused.unwrap_or(false),
+        read_only,
+        show_scrollbar,
         blink,
+        touch_indicator,
     };
     tessera_ui::layout::layout(policy)
         .draw(draw)
         .child(move || {
-            let (focused, blink_epoch) =
-                controller.with(|c| (c.focus_handler().is_focused(), c.blink_epoch()));
-            if focused {
+            let (focused, blink_epoch, touch_scroll_epoch) = controller.with(|c| {
+                (
+                    c.focus_handler().is_focused(),
+                    c.blink_epoch(),
+                    c.touch_scroll_epoch(),
+                )
+            });
+            if !show_scrollbar && touch_scroll_epoch != 0 {
+                tessera_ui::launch(touch_scroll_epoch, async move {
+                    touch_indicator.set_if_changed((touch_scroll_epoch, 1.0));
+                    tessera_ui::sleep(TOUCH_SCROLL_INDICATOR_HOLD_DURATION).await;
+                    let mut fade_start: Option<tessera_ui::time::Instant> = None;
+                    loop {
+                        let done = tessera_ui::with_frame_time(|now| {
+                            if !controller.is_alive()
+                                || controller.with(|c| c.touch_scroll_epoch()) != touch_scroll_epoch
+                            {
+                                return true;
+                            }
+                            let start = *fade_start.get_or_insert(now);
+                            let elapsed = now.saturating_duration_since(start);
+                            if elapsed >= TOUCH_SCROLL_INDICATOR_FADE_DURATION {
+                                touch_indicator.set_if_changed((touch_scroll_epoch, 0.0));
+                                true
+                            } else {
+                                let p = (elapsed.as_secs_f32()
+                                    / TOUCH_SCROLL_INDICATOR_FADE_DURATION.as_secs_f32())
+                                .clamp(0.0, 1.0);
+                                touch_indicator.set_if_changed((
+                                    touch_scroll_epoch,
+                                    1.0 - crate::animation::easing(p),
+                                ));
+                                false
+                            }
+                        })
+                        .await;
+                        if done {
+                            break;
+                        }
+                    }
+                });
+            }
+            if focused && !read_only {
                 tessera_ui::launch(blink_epoch, async move {
                     let _ = caret_cycle_opacity;
                     blink.set_if_changed((blink_epoch, 1.0));

@@ -168,6 +168,31 @@ impl Clipboard {
         }
     }
 
+    /// Returns whether the clipboard currently contains non-empty text without
+    /// reading the full payload on mobile platforms.
+    pub fn has_text(&mut self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            return objc2::MainThreadMarker::new().is_some_and(|_| {
+                // SAFETY: Pasteboard metadata queries run serially on the UI thread.
+                unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().hasStrings() }
+            });
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+        {
+            self.manager.get_text().is_ok_and(|text| !text.is_empty())
+        }
+        #[cfg(target_os = "android")]
+        {
+            let activity = activity(&self.android_app);
+            ClipboardPluginJni::hasText(&self.android_app, activity).unwrap_or(false)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            true
+        }
+    }
+
     /// Returns clipboard text when available synchronously.
     ///
     /// Browser paste text is delivered through clipboard input events instead.
@@ -293,6 +318,12 @@ pub fn with_clipboard_mut<R>(f: impl FnOnce(&mut Clipboard) -> R) -> Option<R> {
 /// Sets the clipboard text when clipboard access is available.
 pub fn set_text(text: &str) {
     let _ = with_clipboard_mut(|clipboard| clipboard.set_text(text));
+}
+
+/// Returns whether the clipboard currently holds non-empty text, or `None` when
+/// no platform clipboard plugin is active.
+pub fn has_text() -> Option<bool> {
+    with_clipboard_mut(|clipboard| clipboard.has_text())
 }
 
 /// Returns clipboard text when synchronous clipboard access is available.

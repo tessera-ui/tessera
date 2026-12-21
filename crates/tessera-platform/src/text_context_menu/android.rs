@@ -59,6 +59,7 @@ tessera_ui::android::jni_bind! {
             haptic: bool,
         ) -> ();
         fn hide(activity: ActivityRef) -> ();
+        fn performHaptic(activity: ActivityRef, kind: i32) -> ();
     }
 }
 
@@ -183,6 +184,15 @@ impl AndroidTextContextMenu {
         if let Err(err) = TextContextMenuPluginJni::hide(&self.android_app, act) {
             warn!("Failed to hide Android floating text context menu: {err}");
         }
+    }
+
+    pub(super) fn perform_haptic(&self, selection_tick: bool) {
+        let act = activity(&self.android_app);
+        let _ = TextContextMenuPluginJni::performHaptic(
+            &self.android_app,
+            act,
+            i32::from(selection_tick),
+        );
     }
 }
 

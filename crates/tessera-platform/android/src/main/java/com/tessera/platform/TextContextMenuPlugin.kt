@@ -171,6 +171,27 @@ object TextContextMenuPlugin {
         }
     }
 
+    @JvmStatic
+    fun performHaptic(activity: Activity, kind: Int) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) {
+                return@runOnUiThread
+            }
+            val decorView = activity.window?.decorView ?: return@runOnUiThread
+            val anchorView = findSurfaceView(decorView) ?: decorView
+            val code = if (kind == 1) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    HapticFeedbackConstants.TEXT_HANDLE_MOVE
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
+                }
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            }
+            anchorView.performHapticFeedback(code)
+        }
+    }
+
     private fun dismissCurrent(activity: Activity) {
         val session = sessions[activity] ?: return
         val mode = session.actionMode

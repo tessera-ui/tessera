@@ -3,13 +3,16 @@
 //! ## Usage
 //!
 //! Collect short-form inputs like names, passwords, or search queries.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use tessera_foundation::{
-    modifier::{InteractionVisualState, ModifierExt as _, Padding},
+    modifier::{InteractionVisualState, ModifierExt as _, Padding, SemanticsArgs},
     pointer_gestures::{TapGesture, TapGestureConfig, detect_tap_gestures},
 };
 use tessera_ui::{
@@ -20,7 +23,7 @@ use tessera_ui::{
     layout::{MeasureScope, PlacementResult, PlacementScope, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    provide_context, remember, tessera, use_context, winit,
+    provide_context, remember, scaled_box, tessera, use_context, winit,
 };
 
 use crate::{
@@ -32,7 +35,7 @@ use crate::{
         menus::{MenuAnchor, MenuController, MenuPlacement, menu_anchor, menu_item},
         surface::{SurfaceStyle, surface},
         text::text,
-        text_edit_core::{ClickType, DisplayTransform},
+        text_edit_core::{ClickType, CursorAffinity, DisplayTransform, text_magnifier_slice},
         text_input::{
             DISABLED_CONTENT_ALPHA, DisplayTransformText, EditorTouchScrollDriver,
             ResolvedEditorImeOptions, SubmitTrigger, TextInputController, TextInputKeyEvent,
@@ -435,18 +438,148 @@ impl Default for TextFieldProps {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextFieldMenuAction {
+pub(crate) enum TextFieldMenuAction {
     Cut,
     Copy,
     Paste,
     SelectAll,
 }
 
-fn obfuscate_text(value: &str, mask: char) -> String {
+const PASSWORD_BRIEF_REVEAL_DURATION: Duration = Duration::from_millis(1200);
+
+fn obfuscate_text_with_reveal(
+    value: &str,
+    mask: char,
+    revealed_char_index: Option<usize>,
+) -> String {
     value
         .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ch } else { mask })
+        .enumerate()
+        .map(|(idx, ch)| {
+            if ch == '\n' || ch == '\r' || revealed_char_index == Some(idx) {
+                ch
+            } else {
+                mask
+            }
+        })
         .collect()
+}
+
+fn single_inserted_char_index(prev: &str, next: &str) -> Option<usize> {
+    if prev == next {
+        return None;
+    }
+    let prev_chars: Vec<char> = prev.chars().collect();
+    let next_chars: Vec<char> = next.chars().collect();
+    if next_chars.len() != prev_chars.len() + 1 {
+        return None;
+    }
+    let prefix = prev_chars
+        .iter()
+        .zip(next_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix_matches = prev_chars[prefix..] == next_chars[prefix + 1..];
+    if !suffix_matches {
+        return None;
+    }
+    let inserted = next_chars[prefix];
+    (!matches!(inserted, '\n' | '\r')).then_some(prefix)
+}
+
+pub(crate) struct PasswordRevealState {
+    last_text: String,
+    revealed_char_index: Option<usize>,
+    last_applied: Option<(char, Option<usize>)>,
+    epoch: u64,
+}
+
+impl PasswordRevealState {
+    pub(crate) fn new(controller: State<TextInputController>) -> Self {
+        Self {
+            last_text: controller.with(|c| c.text()),
+            revealed_char_index: None,
+            last_applied: None,
+            epoch: 0,
+        }
+    }
+
+    pub(crate) fn sync(
+        reveal_state: State<Self>,
+        controller: State<TextInputController>,
+        mask: char,
+        enabled: bool,
+        read_only: bool,
+    ) -> Option<u64> {
+        let current_text = controller.with(|c| c.text());
+        let focused = enabled && !read_only && controller.with(|c| c.focus_handler().is_focused());
+        let (revealed_index, epoch, changed) = reveal_state.with_mut(|state| {
+            if !focused {
+                state.revealed_char_index = None;
+                state.last_text = current_text;
+            } else if state.last_text != current_text {
+                if let Some(inserted_idx) =
+                    single_inserted_char_index(&state.last_text, &current_text)
+                {
+                    state.revealed_char_index = Some(inserted_idx);
+                    state.epoch = state.epoch.wrapping_add(1);
+                    if state.epoch == 0 {
+                        state.epoch = 1;
+                    }
+                } else {
+                    state.revealed_char_index = None;
+                }
+                state.last_text = current_text;
+            }
+            let next = Some((mask, state.revealed_char_index));
+            let changed = if state.last_applied != next {
+                state.last_applied = next;
+                true
+            } else {
+                false
+            };
+            (state.revealed_char_index, state.epoch, changed)
+        });
+        if changed {
+            controller.with_mut(|c| c.invalidate_text_layout());
+        }
+        (revealed_index.is_some() && epoch != 0).then_some(epoch)
+    }
+
+    pub(crate) async fn run_hide_timer(
+        reveal_state: State<Self>,
+        controller: State<TextInputController>,
+        epoch: u64,
+    ) {
+        tessera_ui::sleep(PASSWORD_BRIEF_REVEAL_DURATION).await;
+        if !reveal_state.is_alive() {
+            return;
+        }
+        let cleared = reveal_state.with_mut(|state| {
+            if state.epoch == epoch && state.revealed_char_index.is_some() {
+                state.revealed_char_index = None;
+                true
+            } else {
+                false
+            }
+        });
+        if cleared && controller.is_alive() {
+            controller.with_mut(|c| c.invalidate_text_layout());
+        }
+    }
+
+    pub(crate) fn apply(
+        reveal_state: State<Self>,
+        mask: char,
+        value: String,
+    ) -> DisplayTransformText {
+        let idx = if reveal_state.is_alive() {
+            reveal_state.with(|s| s.revealed_char_index)
+        } else {
+            None
+        };
+        DisplayTransformText::from_strings(&value, obfuscate_text_with_reveal(&value, mask, idx))
+    }
 }
 
 fn filled_container_shape(shapes: &MaterialShapes) -> Shape {
@@ -519,6 +652,9 @@ fn build_editor_args(
         on_key_event: args.on_key_event,
         on_paste: args.on_paste,
         show_scrollbar: args.show_scrollbar,
+        context_menu: args.context_menu,
+        obfuscation_char: args.obfuscation_char,
+        field_geometry: None,
         input_transform,
         display_transform,
         controller: None,
@@ -617,7 +753,7 @@ fn resolve_border_width(args: &TextFieldProps, focused: bool) -> Dp {
     }
 }
 
-fn resolve_text_field_menu_policy(
+pub(crate) fn resolve_text_field_menu_policy(
     mut menu: TextFieldContextMenu,
     enabled: bool,
     read_only: bool,
@@ -636,9 +772,11 @@ fn resolve_text_field_menu_policy(
 }
 
 #[derive(Default)]
-struct FieldGeometry {
-    outer: Option<tessera_ui::LayoutCoordinates>,
-    editor: Option<tessera_ui::LayoutCoordinates>,
+pub(crate) struct FieldGeometry {
+    pub(crate) outer: Option<tessera_ui::LayoutCoordinates>,
+    pub(crate) editor: Option<tessera_ui::LayoutCoordinates>,
+    pub(crate) editor_visible_window: Option<tessera_ui::FloatRect>,
+    pub(crate) editor_visible_window_observed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -780,6 +918,23 @@ fn context_menu_keyboard_anchor(
     }
 }
 
+fn touch_fallback_menu_anchor(
+    geometry: State<FieldGeometry>,
+    controller: State<TextInputController>,
+    padding: Dp,
+    fallback_local: Option<PxPosition>,
+    has_handles: bool,
+) -> PxPosition {
+    let base = context_menu_keyboard_anchor(geometry, controller, padding);
+    let x = fallback_local.map_or(base.x, |pt| pt.x);
+    let handle_clearance = if has_handles {
+        TOUCH_HANDLE_TEARDROP_SIZE.to_pixels_f32() + 6.0
+    } else {
+        0.0
+    };
+    PxPosition::from_f32_xy(x, base.y + handle_clearance)
+}
+
 struct TextFieldContextMenuKeyboardNode {
     enabled: bool,
     padding: Dp,
@@ -806,9 +961,11 @@ impl KeyboardInputModifierNode for TextFieldContextMenuKeyboardNode {
         if triggered {
             if tessera_platform::text_context_menu::is_supported() {
                 self.touch_ui.with_mut(|ui| {
+                    ui.refresh_clipboard_state();
                     ui.menu_requested = true;
                 });
             } else {
+                self.touch_ui.with_mut(|ui| ui.refresh_clipboard_state());
                 let anchor =
                     context_menu_keyboard_anchor(self.geometry, self.controller, self.padding);
                 self.menu_controller
@@ -824,6 +981,13 @@ const TOUCH_HANDLE_TEARDROP_SIZE: Dp = Dp(22.0);
 const TOUCH_HANDLE_CURSOR_BALL_SIZE: Dp = Dp(20.0);
 const TOUCH_HANDLE_CURSOR_STEM_WIDTH: Dp = Dp(2.5);
 const TOUCH_HANDLE_CURSOR_STEM_HEIGHT: Dp = Dp(4.0);
+const TOUCH_HANDLE_ENTRANCE_DURATION: Duration = Duration::from_millis(140);
+const TOUCH_CURSOR_HANDLE_AUTO_HIDE_DURATION: Duration = Duration::from_millis(3500);
+const TOUCH_MAGNIFIER_WIDTH: Dp = Dp(116.0);
+const TOUCH_MAGNIFIER_HEIGHT: Dp = Dp(48.0);
+const TOUCH_MAGNIFIER_ZOOM: f32 = 1.35;
+const TOUCH_MAGNIFIER_VERTICAL_OFFSET: Dp = Dp(36.0);
+const TOUCH_MAGNIFIER_EDGE_MARGIN: Dp = Dp(8.0);
 const TOUCH_LONG_PRESS_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
 const TOUCH_SLOP_DP: Dp = Dp(8.0);
 const TOUCH_MULTI_TAP_SLOP_DP: Dp = Dp(12.0);
@@ -831,10 +995,16 @@ const TOUCH_CARET_TAP_SLOP_DP: Dp = Dp(14.0);
 const TOUCH_DOUBLE_TAP_MS: u128 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchHandleKind {
+pub(crate) enum TouchHandleKind {
     Start,
     End,
     Cursor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveHandleDrag {
+    pub(crate) slot: TouchHandleKind,
+    pub(crate) fixed_anchor_offset: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -855,10 +1025,6 @@ impl PartialEq for TouchMenuHapticFlag {
 impl Eq for TouchMenuHapticFlag {}
 
 impl TouchMenuHapticFlag {
-    fn arm(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
     fn take(&self) -> bool {
         self.0.swap(false, Ordering::Relaxed)
     }
@@ -904,8 +1070,9 @@ fn dispatch_native_context_menu_action(
             );
             controller.with_mut(|c| c.collapse_selection_to_end());
             touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
+                ui.set_handles_visible(false);
                 ui.menu_requested = false;
+                ui.clipboard_has_text = true;
             });
         }
         tessera_platform::TextContextMenuAction::Cut => {
@@ -920,8 +1087,9 @@ fn dispatch_native_context_menu_action(
             );
             let updated_text = controller.with(|c| c.text());
             touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
+                ui.set_handles_visible(false);
                 ui.menu_requested = false;
+                ui.clipboard_has_text = true;
                 ui.last_synced_text = Some(updated_text);
             });
         }
@@ -937,7 +1105,7 @@ fn dispatch_native_context_menu_action(
             );
             let updated_text = controller.with(|c| c.text());
             touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
+                ui.set_handles_visible(false);
                 ui.menu_requested = false;
                 ui.last_synced_text = Some(updated_text);
             });
@@ -953,7 +1121,8 @@ fn dispatch_native_context_menu_action(
                 env.read_only,
             );
             touch_ui.with_mut(|ui| {
-                ui.handles_visible = true;
+                ui.refresh_clipboard_state();
+                ui.set_handles_visible(true);
                 ui.menu_requested = true;
             });
         }
@@ -969,7 +1138,7 @@ fn dispatch_native_context_menu_action(
             }
             let updated_text = controller.with(|c| c.text());
             touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
+                ui.set_handles_visible(false);
                 ui.menu_requested = false;
                 ui.last_synced_text = Some(updated_text);
             });
@@ -977,26 +1146,33 @@ fn dispatch_native_context_menu_action(
         tessera_platform::TextContextMenuAction::Dismissed => {
             touch_ui.with_mut(|ui| {
                 ui.menu_requested = false;
+                ui.bump_cursor_handle_activity();
             });
         }
     }
 }
 
 #[derive(Clone, PartialEq)]
-struct TouchSelectionUiState {
-    session_id: tessera_platform::TextContextMenuSessionId,
-    handles_visible: bool,
-    menu_requested: bool,
-    touch_pressed: bool,
-    ime_visible_since_focus: bool,
-    ime_dismissed_by_system: bool,
-    active_handle_drag: Option<TouchHandleKind>,
-    active_touch_drag_pointer: Option<tessera_ui::PointerId>,
-    last_synced_text: Option<String>,
+pub(crate) struct TouchSelectionUiState {
+    pub(crate) session_id: tessera_platform::TextContextMenuSessionId,
+    pub(crate) handles_visible: bool,
+    pub(crate) menu_requested: bool,
+    pub(crate) touch_pressed: bool,
+    pub(crate) ime_visible_since_focus: bool,
+    pub(crate) ime_dismissed_by_system: bool,
+    pub(crate) active_handle_drag: Option<ActiveHandleDrag>,
+    pub(crate) active_touch_drag_pointer: Option<tessera_ui::PointerId>,
+    pub(crate) clipboard_has_text: bool,
+    pub(crate) cursor_handle_epoch: u64,
+    pub(crate) handle_entrance_epoch: u64,
+    pub(crate) last_synced_text: Option<String>,
 }
 
 impl TouchSelectionUiState {
-    fn new(session_id: tessera_platform::TextContextMenuSessionId, initial_text: String) -> Self {
+    pub(crate) fn new(
+        session_id: tessera_platform::TextContextMenuSessionId,
+        initial_text: String,
+    ) -> Self {
         Self {
             session_id,
             handles_visible: false,
@@ -1006,8 +1182,39 @@ impl TouchSelectionUiState {
             ime_dismissed_by_system: false,
             active_handle_drag: None,
             active_touch_drag_pointer: None,
+            clipboard_has_text: tessera_platform::clipboard::has_text().unwrap_or(true),
+            cursor_handle_epoch: 0,
+            handle_entrance_epoch: 0,
             last_synced_text: Some(initial_text),
         }
+    }
+
+    pub(crate) fn refresh_clipboard_state(&mut self) {
+        self.clipboard_has_text = tessera_platform::clipboard::has_text().unwrap_or(true);
+    }
+
+    pub(crate) fn bump_cursor_handle_activity(&mut self) {
+        self.cursor_handle_epoch = self.cursor_handle_epoch.wrapping_add(1);
+        if self.cursor_handle_epoch == 0 {
+            self.cursor_handle_epoch = 1;
+        }
+    }
+
+    pub(crate) fn set_handles_visible(&mut self, visible: bool) {
+        if visible {
+            if !self.handles_visible {
+                self.handle_entrance_epoch = self.handle_entrance_epoch.wrapping_add(1);
+                if self.handle_entrance_epoch == 0 {
+                    self.handle_entrance_epoch = 1;
+                }
+            }
+            self.bump_cursor_handle_activity();
+        }
+        self.handles_visible = visible;
+    }
+
+    pub(crate) fn is_magnifier_active(&self) -> bool {
+        self.active_handle_drag.is_some() || self.active_touch_drag_pointer.is_some()
     }
 }
 
@@ -1113,18 +1320,42 @@ impl DrawModifierNode for TextFieldSystemMenuSyncDraw {
         let top = win_tl.y.min(win_br.y);
         let right = win_tl.x.max(win_br.x).max(left + 2.0);
         let bottom = win_tl.y.max(win_br.y).max(top + 2.0);
+        let raw_window_rect = tessera_ui::FloatRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        };
+        let (visible_window, visible_observed) = self
+            .geometry
+            .with(|g| (g.editor_visible_window, g.editor_visible_window_observed));
+        let Some(clipped) = clip_editor_menu_window_rect(
+            raw_window_rect,
+            editor_coords.window_bounds(),
+            visible_window,
+            visible_observed,
+        ) else {
+            tessera_platform::text_context_menu::hide(self.session_id);
+            return;
+        };
 
+        let clipboard_has_text = self.touch_ui.with(|ui| ui.clipboard_has_text);
         let can_copy = self.menu_policy.allow_copy && has_selection && !self.is_secure;
         let can_cut =
             self.menu_policy.allow_cut && has_selection && !self.read_only && !self.is_secure;
-        let can_paste = self.menu_policy.allow_paste && !self.read_only;
+        let can_paste = self.menu_policy.allow_paste && !self.read_only && clipboard_has_text;
         let can_select_all = self.menu_policy.allow_select_all && text_len > 0 && !full_selected;
         let haptic_feedback = self.haptic_flag.take();
 
         tessera_platform::text_context_menu::show(
             self.session_id,
             tessera_platform::TextContextMenuRequest {
-                rect: tessera_platform::TextContextMenuRect::new(left, top, right, bottom),
+                rect: tessera_platform::TextContextMenuRect::new(
+                    clipped.x,
+                    clipped.y,
+                    (clipped.x + clipped.width).max(clipped.x + 2.0),
+                    (clipped.y + clipped.height).max(clipped.y + 2.0),
+                ),
                 selected_text,
                 can_cut,
                 can_copy,
@@ -1137,39 +1368,88 @@ impl DrawModifierNode for TextFieldSystemMenuSyncDraw {
     }
 }
 
-fn handle_endpoint_rect(
-    kind: TouchHandleKind,
+fn clip_editor_menu_window_rect(
+    raw_window_rect: tessera_ui::FloatRect,
+    editor_window_bounds: tessera_ui::FloatRect,
+    visible_window: Option<tessera_ui::FloatRect>,
+    visible_window_observed: bool,
+) -> Option<tessera_ui::FloatRect> {
+    let visible_clip = if visible_window_observed {
+        visible_window
+    } else {
+        Some(editor_window_bounds)
+    };
+    visible_clip.and_then(|clip| raw_window_rect.intersection(clip))
+}
+
+fn resolve_handle_slot_endpoint(
+    slot: TouchHandleKind,
     controller: State<TextInputController>,
-) -> Option<RectDef> {
-    controller.with(|c| match kind {
-        TouchHandleKind::Start => {
-            if !c.has_selection() {
-                return None;
-            }
-            c.visual_cursor_for_offset(c.selection_range().start)
-        }
-        TouchHandleKind::End => {
-            if !c.has_selection() {
-                return None;
-            }
-            c.visual_cursor_for_offset(c.selection_range().end)
-        }
-        TouchHandleKind::Cursor => {
+    active_drag: Option<ActiveHandleDrag>,
+) -> Option<(RectDef, TouchHandleKind)> {
+    controller.with(|c| {
+        if slot == TouchHandleKind::Cursor {
             if c.has_selection() {
                 return None;
             }
-            c.cursor_rect()
+            return c.cursor_rect().map(|rect| (rect, TouchHandleKind::Cursor));
+        }
+        if !c.has_selection() {
+            return None;
+        }
+        if let Some(ActiveHandleDrag {
+            slot: dragged_slot,
+            fixed_anchor_offset: Some(anchor),
+        }) = active_drag
+            && matches!(dragged_slot, TouchHandleKind::Start | TouchHandleKind::End)
+        {
+            let sel = c.selection();
+            let moving = if sel.start == anchor {
+                sel.end
+            } else {
+                sel.start
+            };
+            let (offset, visual_kind, affinity) = if slot == dragged_slot {
+                if moving <= anchor {
+                    (moving, TouchHandleKind::Start, CursorAffinity::Downstream)
+                } else {
+                    (moving, TouchHandleKind::End, CursorAffinity::Upstream)
+                }
+            } else if moving <= anchor {
+                (anchor, TouchHandleKind::End, CursorAffinity::Upstream)
+            } else {
+                (anchor, TouchHandleKind::Start, CursorAffinity::Downstream)
+            };
+            return c
+                .visual_cursor_for_offset_with_affinity(offset, affinity)
+                .map(|rect| (rect, visual_kind));
+        }
+        match slot {
+            TouchHandleKind::Start => c
+                .visual_cursor_for_offset_with_affinity(
+                    c.selection_range().start,
+                    CursorAffinity::Downstream,
+                )
+                .map(|rect| (rect, TouchHandleKind::Start)),
+            TouchHandleKind::End => c
+                .visual_cursor_for_offset_with_affinity(
+                    c.selection_range().end,
+                    CursorAffinity::Upstream,
+                )
+                .map(|rect| (rect, TouchHandleKind::End)),
+            TouchHandleKind::Cursor => None,
         }
     })
 }
 
 fn resolve_handle_tip_window(
-    kind: TouchHandleKind,
+    slot: TouchHandleKind,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
-) -> Option<(PxPosition, f32, bool)> {
+    active_drag: Option<ActiveHandleDrag>,
+) -> Option<(PxPosition, f32, bool, TouchHandleKind)> {
     let editor_coords = geometry.with(|g| g.editor)?;
-    let rect = handle_endpoint_rect(kind, controller)?;
+    let (rect, visual_kind) = resolve_handle_slot_endpoint(slot, controller, active_drag)?;
     let tip_local_x = rect.x.to_f32();
     let tip_local_y = (rect.y + rect.height).to_f32();
     let editor_w = editor_coords.local_size.width.to_f32();
@@ -1181,7 +1461,12 @@ fn resolve_handle_tip_window(
     let tip_window = editor_coords
         .local_to_window
         .map_point(PxPosition::from_f32_xy(tip_local_x, tip_local_y));
-    Some((tip_window, rect.height.to_f32().max(16.0), visible))
+    Some((
+        tip_window,
+        rect.height.to_f32().max(16.0),
+        visible,
+        visual_kind,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1189,24 +1474,29 @@ struct TouchHandlePopupPosition {
     kind: TouchHandleKind,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
+    active_drag: Option<ActiveHandleDrag>,
     layout_version: u64,
 }
 
 impl PopupPositionPolicy for TouchHandlePopupPosition {
     fn position(&self, input: &PopupPositionInput) -> PxPosition {
         let box_w = TOUCH_HANDLE_BOX_SIZE.to_pixels_f32();
-        let Some((tip_window, _, visible)) =
-            resolve_handle_tip_window(self.kind, self.controller, self.geometry)
+        let Some((tip_window, _, visible, visual_kind)) =
+            resolve_handle_tip_window(self.kind, self.controller, self.geometry, self.active_drag)
         else {
             return PxPosition::new(Px(-10_000), Px(-10_000));
         };
-        if let Some(visible_anchor) = input.visible_anchor
-            && !visible
-        {
-            let _ = visible_anchor;
+        let visible_clip = self.geometry.with(|g| {
+            if g.editor_visible_window_observed {
+                g.editor_visible_window
+            } else {
+                input.visible_anchor
+            }
+        });
+        if visible_clip.is_some() && !visible {
             return PxPosition::new(Px(-10_000), Px(-10_000));
         }
-        if let Some(visible_anchor) = input.visible_anchor {
+        if let Some(visible_anchor) = visible_clip {
             let tol = 4.0;
             if tip_window.x < visible_anchor.x - tol
                 || tip_window.x > visible_anchor.x + visible_anchor.width + tol
@@ -1215,8 +1505,10 @@ impl PopupPositionPolicy for TouchHandlePopupPosition {
             {
                 return PxPosition::new(Px(-10_000), Px(-10_000));
             }
+        } else {
+            return PxPosition::new(Px(-10_000), Px(-10_000));
         }
-        let x = match self.kind {
+        let x = match visual_kind {
             TouchHandleKind::Start => tip_window.x - box_w,
             TouchHandleKind::End => tip_window.x,
             TouchHandleKind::Cursor => tip_window.x - box_w * 0.5,
@@ -1225,11 +1517,170 @@ impl PopupPositionPolicy for TouchHandlePopupPosition {
     }
 }
 
+fn resolve_magnifier_target(
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    touch_ui: State<TouchSelectionUiState>,
+) -> Option<(PxPosition, PxPosition, RectDef)> {
+    let (active_handle_drag, active_touch_drag) =
+        touch_ui.with(|ui| (ui.active_handle_drag, ui.active_touch_drag_pointer));
+    if active_handle_drag.is_none() && active_touch_drag.is_none() {
+        return None;
+    }
+    let editor_coords = geometry.with(|g| g.editor)?;
+    let caret = if let Some(drag) = active_handle_drag {
+        resolve_handle_slot_endpoint(drag.slot, controller, Some(drag))?.0
+    } else {
+        controller.with(|c| {
+            c.visual_cursor_for_offset(c.cursor_offset())
+                .or_else(|| c.cursor_rect())
+        })?
+    };
+    let focal_local = PxPosition::from_f32_xy(
+        caret.x.to_f32(),
+        caret.y.to_f32() + caret.height.to_f32() * 0.5,
+    );
+    let focal_window = editor_coords.local_to_window.map_point(focal_local);
+    Some((focal_window, focal_local, caret))
+}
+
+pub(crate) fn compute_magnifier_popup_origin(
+    focal_window: PxPosition,
+    line_height: f32,
+    bounds: tessera_ui::FloatRect,
+    mag_size: (f32, f32),
+    vertical_offset: f32,
+    edge_margin: f32,
+) -> PxPosition {
+    let (mag_w, mag_h) = mag_size;
+    let min_x = bounds.x + edge_margin;
+    let max_x = (bounds.x + bounds.width - mag_w - edge_margin).max(min_x);
+    let x = (focal_window.x - mag_w * 0.5).clamp(min_x, max_x);
+
+    let min_y = bounds.y + edge_margin;
+    let max_y = (bounds.y + bounds.height - mag_h - edge_margin).max(min_y);
+    let above_y = focal_window.y - line_height * 0.5 - vertical_offset - mag_h;
+    let y = if above_y >= min_y {
+        above_y
+    } else {
+        (focal_window.y + line_height * 0.5 + vertical_offset).clamp(min_y, max_y)
+    };
+    PxPosition::from_f32_xy(x, y)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TouchMagnifierPopupPosition {
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    touch_ui: State<TouchSelectionUiState>,
+    layout_version: u64,
+}
+
+impl PopupPositionPolicy for TouchMagnifierPopupPosition {
+    fn position(&self, input: &PopupPositionInput) -> PxPosition {
+        let visible_clip = self.geometry.with(|g| {
+            if g.editor_visible_window_observed {
+                g.editor_visible_window
+            } else {
+                input.visible_anchor
+            }
+        });
+        if visible_clip.is_none() {
+            return PxPosition::new(Px(-10_000), Px(-10_000));
+        }
+        let Some((focal_window, _, caret)) =
+            resolve_magnifier_target(self.controller, self.geometry, self.touch_ui)
+        else {
+            return PxPosition::new(Px(-10_000), Px(-10_000));
+        };
+        compute_magnifier_popup_origin(
+            focal_window,
+            caret.height.to_f32().max(16.0),
+            input.bounds,
+            (
+                TOUCH_MAGNIFIER_WIDTH.to_pixels_f32(),
+                TOUCH_MAGNIFIER_HEIGHT.to_pixels_f32(),
+            ),
+            TOUCH_MAGNIFIER_VERTICAL_OFFSET.to_pixels_f32(),
+            TOUCH_MAGNIFIER_EDGE_MARGIN.to_pixels_f32(),
+        )
+    }
+}
+
+#[tessera]
+fn touch_magnifier_popup(
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    touch_ui: State<TouchSelectionUiState>,
+    read_only: bool,
+) {
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
+    let scheme = theme.color_scheme;
+    let layout_version = controller.with(|c| c.layout_version());
+    popup(TouchMagnifierPopupPosition {
+        controller,
+        geometry,
+        touch_ui,
+        layout_version,
+    })
+    .modal(false)
+    .dismiss_on_outside_press(false)
+    .dismiss_on_escape(false)
+    .dismiss_on_back(false)
+    .child(move || {
+        let Some((_, focal_local, caret)) =
+            resolve_magnifier_target(controller, geometry, touch_ui)
+        else {
+            return;
+        };
+        let mag_w = TOUCH_MAGNIFIER_WIDTH.to_pixels_f32();
+        let mag_h = TOUCH_MAGNIFIER_HEIGHT.to_pixels_f32();
+        let unscaled_size = PxSize::new(
+            Px((mag_w / TOUCH_MAGNIFIER_ZOOM).ceil() as i32).max(Px(1)),
+            Px((mag_h / TOUCH_MAGNIFIER_ZOOM).ceil() as i32).max(Px(1)),
+        );
+        let show_caret = !read_only || controller.with(|c| c.has_selection());
+        surface()
+            .modifier(
+                Modifier::new()
+                    .size(TOUCH_MAGNIFIER_WIDTH, TOUCH_MAGNIFIER_HEIGHT)
+                    .semantics(SemanticsArgs {
+                        hidden: true,
+                        ..Default::default()
+                    }),
+            )
+            .shape(Shape::CAPSULE)
+            .elevation(Dp(6.0))
+            .style(SurfaceStyle::FilledOutlined {
+                fill_color: scheme.surface_container_high,
+                border_color: scheme.outline_variant,
+                border_width: Dp(1.0),
+            })
+            .clip_content(true)
+            .block_input(false)
+            .child(move || {
+                let caret = caret.clone();
+                scaled_box(TOUCH_MAGNIFIER_ZOOM).child(move || {
+                    text_magnifier_slice(
+                        controller,
+                        focal_local,
+                        caret.clone(),
+                        unscaled_size,
+                        show_caret,
+                    );
+                });
+            });
+    });
+}
+
 async fn touch_handle_drag_detector(
     mut scope: tessera_ui::PointerInputScope,
     kind: TouchHandleKind,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
+    menu_controller: State<MenuController>,
     touch_ui: State<TouchSelectionUiState>,
     config: FieldPointerConfig,
 ) {
@@ -1242,7 +1693,10 @@ async fn touch_handle_drag_detector(
         fn drop(&mut self) {
             if self.active && self.touch_ui.is_alive() {
                 self.touch_ui.with_mut(|ui| {
-                    if ui.active_handle_drag == Some(self.kind) {
+                    if ui
+                        .active_handle_drag
+                        .is_some_and(|drag| drag.slot == self.kind)
+                    {
                         ui.active_handle_drag = None;
                     }
                 });
@@ -1302,9 +1756,11 @@ async fn touch_handle_drag_detector(
                         let editor_local = editor.local_to_window.inverse_point(target_win);
                         let (_, _, hit_pos) =
                             handle_drag_editor_target(editor_local, editor.local_size, controller);
-                        controller.with_mut(|c| {
-                            c.drag_handle_to_point(fixed_anchor_offset, hit_pos);
-                        });
+                        let changed = controller
+                            .with_mut(|c| c.drag_handle_to_point(fixed_anchor_offset, hit_pos));
+                        if changed {
+                            tessera_platform::text_context_menu::perform_selection_tick_haptic();
+                        }
                     }
                     continue;
                 }
@@ -1341,8 +1797,10 @@ async fn touch_handle_drag_detector(
                                 .local_to_window
                                 .map_point(cursor_pos.unwrap_or(PxPosition::ZERO))
                         });
-                    let (tip_win, line_h) = resolve_handle_tip_window(kind, controller, geometry)
-                        .map_or((press_win, 24.0), |(tip, lh, _)| (tip, lh));
+                    let current_drag = touch_ui.with(|ui| ui.active_handle_drag);
+                    let (tip_win, line_h) =
+                        resolve_handle_tip_window(kind, controller, geometry, current_drag)
+                            .map_or((press_win, 24.0), |(tip, lh, _, _)| (tip, lh));
                     let target_line_center =
                         PxPosition::from_f32_xy(tip_win.x, tip_win.y - line_h * 0.5);
                     grab_offset_window = PxPosition::from_f32_xy(
@@ -1366,7 +1824,11 @@ async fn touch_handle_drag_detector(
                     held_target_window = Some(target_line_center);
                     lease.active = true;
                     touch_ui.with_mut(|ui| {
-                        ui.active_handle_drag = Some(kind);
+                        ui.active_handle_drag = Some(ActiveHandleDrag {
+                            slot: kind,
+                            fixed_anchor_offset,
+                        });
+                        ui.bump_cursor_handle_activity();
                     });
                     change.consume();
                 }
@@ -1378,6 +1840,11 @@ async fn touch_handle_drag_detector(
                     if let Some(move_win) = move_win {
                         if press_start_window.distance_to(move_win) > TOUCH_SLOP_DP.to_pixels_f32()
                         {
+                            if !moved_past_slop
+                                && !tessera_platform::text_context_menu::is_supported()
+                            {
+                                menu_controller.with_mut(|m| m.close());
+                            }
                             moved_past_slop = true;
                         }
                         let target_win = PxPosition::from_f32_xy(
@@ -1392,8 +1859,13 @@ async fn touch_handle_drag_detector(
                                 editor.local_size,
                                 controller,
                             );
-                            selection_updated |= controller
+                            let changed = controller
                                 .with_mut(|c| c.drag_handle_to_point(fixed_anchor_offset, hit_pos));
+                            if changed {
+                                tessera_platform::text_context_menu::perform_selection_tick_haptic(
+                                );
+                            }
+                            selection_updated |= changed;
                         }
                         change.consume();
                     }
@@ -1406,16 +1878,36 @@ async fn touch_handle_drag_detector(
                     fixed_anchor_offset = None;
                     lease.active = false;
                     released = true;
-                    touch_ui.with_mut(|ui| {
+                    let next_menu = touch_ui.with_mut(|ui| {
                         ui.active_handle_drag = None;
+                        ui.bump_cursor_handle_activity();
                         if kind == TouchHandleKind::Cursor {
                             if !moved_past_slop && config.menu_enabled {
+                                ui.refresh_clipboard_state();
                                 ui.menu_requested = !ui.menu_requested;
+                            } else {
+                                ui.menu_requested = false;
                             }
                         } else if config.menu_enabled {
+                            ui.refresh_clipboard_state();
                             ui.menu_requested = true;
                         }
+                        ui.menu_requested
                     });
+                    if !tessera_platform::text_context_menu::is_supported() {
+                        if next_menu {
+                            let anchor = touch_fallback_menu_anchor(
+                                geometry,
+                                controller,
+                                TextFieldDefaults::CONTENT_PADDING,
+                                None,
+                                true,
+                            );
+                            menu_controller.with_mut(|m| m.open_at(MenuAnchor::at(anchor)));
+                        } else {
+                            menu_controller.with_mut(|m| m.close());
+                        }
+                    }
                     moved_past_slop = false;
                     change.consume();
                 }
@@ -1487,16 +1979,20 @@ fn handle_drag_editor_target(
 fn touch_selection_handle_popup(
     kind: TouchHandleKind,
     handle_color: Color,
+    entrance_progress: f32,
     controller: State<TextInputController>,
     geometry: State<FieldGeometry>,
+    menu_controller: State<MenuController>,
     touch_ui: State<TouchSelectionUiState>,
     pointer_config: FieldPointerConfig,
 ) {
     let layout_version = controller.with(|c| c.layout_version());
+    let active_drag = touch_ui.with(|ui| ui.active_handle_drag);
     popup(TouchHandlePopupPosition {
         kind,
         controller,
         geometry,
+        active_drag,
         layout_version,
     })
     .modal(false)
@@ -1504,10 +2000,17 @@ fn touch_selection_handle_popup(
     .dismiss_on_escape(false)
     .dismiss_on_back(false)
     .child(move || {
-        let visible =
-            resolve_handle_tip_window(kind, controller, geometry).is_some_and(|(_, _, vis)| vis);
-        let is_dragging_this = touch_ui.with(|ui| ui.active_handle_drag == Some(kind));
-        let base_modifier = Modifier::new().size(TOUCH_HANDLE_BOX_SIZE, TOUCH_HANDLE_BOX_SIZE);
+        let active_drag = touch_ui.with(|ui| ui.active_handle_drag);
+        let tip_info = resolve_handle_tip_window(kind, controller, geometry, active_drag);
+        let visible = tip_info.is_some_and(|(_, _, vis, _)| vis);
+        let visual_kind = tip_info.map_or(kind, |(_, _, _, vk)| vk);
+        let is_dragging_this = active_drag.is_some_and(|drag| drag.slot == kind);
+        let base_modifier = Modifier::new()
+            .size(TOUCH_HANDLE_BOX_SIZE, TOUCH_HANDLE_BOX_SIZE)
+            .semantics(SemanticsArgs {
+                hidden: true,
+                ..Default::default()
+            });
         let modifier = if visible || is_dragging_this {
             base_modifier.pointer_input((kind, controller, pointer_config), move |scope| {
                 touch_handle_drag_detector(
@@ -1515,6 +2018,7 @@ fn touch_selection_handle_popup(
                     kind,
                     controller,
                     geometry,
+                    menu_controller,
                     touch_ui,
                     pointer_config,
                 )
@@ -1522,11 +2026,14 @@ fn touch_selection_handle_popup(
         } else {
             base_modifier
         };
-        let alignment = match kind {
+        let alignment = match visual_kind {
             TouchHandleKind::Start => Alignment::TopEnd,
             TouchHandleKind::End => Alignment::TopStart,
             TouchHandleKind::Cursor => Alignment::TopCenter,
         };
+        let progress = entrance_progress.clamp(0.0, 1.0);
+        let visual_color = handle_color.with_alpha(handle_color.a * progress);
+        let scale_factor = (0.72 + 0.28 * progress).clamp(0.72, 1.0);
         boxed()
             .modifier(modifier)
             .alignment(alignment)
@@ -1534,13 +2041,13 @@ fn touch_selection_handle_popup(
                 if !visible {
                     return;
                 }
-                match kind {
+                match visual_kind {
                     TouchHandleKind::Start => {
                         surface()
-                            .modifier(
-                                Modifier::new()
-                                    .size(TOUCH_HANDLE_TEARDROP_SIZE, TOUCH_HANDLE_TEARDROP_SIZE),
-                            )
+                            .modifier(Modifier::new().size(
+                                Dp(TOUCH_HANDLE_TEARDROP_SIZE.0 * f64::from(scale_factor)),
+                                Dp(TOUCH_HANDLE_TEARDROP_SIZE.0 * f64::from(scale_factor)),
+                            ))
                             .shape(Shape::RoundedRectangle {
                                 top_left: RoundedCorner::Capsule,
                                 top_right: RoundedCorner::ZERO,
@@ -1548,17 +2055,17 @@ fn touch_selection_handle_popup(
                                 bottom_left: RoundedCorner::Capsule,
                             })
                             .style(SurfaceStyle::Filled {
-                                color: handle_color,
+                                color: visual_color,
                             })
                             .block_input(false)
                             .child(|| {});
                     }
                     TouchHandleKind::End => {
                         surface()
-                            .modifier(
-                                Modifier::new()
-                                    .size(TOUCH_HANDLE_TEARDROP_SIZE, TOUCH_HANDLE_TEARDROP_SIZE),
-                            )
+                            .modifier(Modifier::new().size(
+                                Dp(TOUCH_HANDLE_TEARDROP_SIZE.0 * f64::from(scale_factor)),
+                                Dp(TOUCH_HANDLE_TEARDROP_SIZE.0 * f64::from(scale_factor)),
+                            ))
                             .shape(Shape::RoundedRectangle {
                                 top_left: RoundedCorner::ZERO,
                                 top_right: RoundedCorner::Capsule,
@@ -1566,7 +2073,7 @@ fn touch_selection_handle_popup(
                                 bottom_left: RoundedCorner::Capsule,
                             })
                             .style(SurfaceStyle::Filled {
-                                color: handle_color,
+                                color: visual_color,
                             })
                             .block_input(false)
                             .child(|| {});
@@ -1578,22 +2085,25 @@ fn touch_selection_handle_popup(
                                 surface()
                                     .modifier(Modifier::new().size(
                                         TOUCH_HANDLE_CURSOR_STEM_WIDTH,
-                                        TOUCH_HANDLE_CURSOR_STEM_HEIGHT,
+                                        Dp(TOUCH_HANDLE_CURSOR_STEM_HEIGHT.0
+                                            * f64::from(scale_factor)),
                                     ))
                                     .shape(Shape::RECTANGLE)
                                     .style(SurfaceStyle::Filled {
-                                        color: handle_color,
+                                        color: visual_color,
                                     })
                                     .block_input(false)
                                     .child(|| {});
                                 surface()
                                     .modifier(Modifier::new().size(
-                                        TOUCH_HANDLE_CURSOR_BALL_SIZE,
-                                        TOUCH_HANDLE_CURSOR_BALL_SIZE,
+                                        Dp(TOUCH_HANDLE_CURSOR_BALL_SIZE.0
+                                            * f64::from(scale_factor)),
+                                        Dp(TOUCH_HANDLE_CURSOR_BALL_SIZE.0
+                                            * f64::from(scale_factor)),
                                     ))
                                     .shape(Shape::Ellipse)
                                     .style(SurfaceStyle::Filled {
-                                        color: handle_color,
+                                        color: visual_color,
                                     })
                                     .block_input(false)
                                     .child(|| {});
@@ -1605,11 +2115,11 @@ fn touch_selection_handle_popup(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FieldPointerConfig {
-    enabled: bool,
-    read_only: bool,
-    ime_options: ResolvedEditorImeOptions,
-    menu_enabled: bool,
+pub(crate) struct FieldPointerConfig {
+    pub(crate) enabled: bool,
+    pub(crate) read_only: bool,
+    pub(crate) ime_options: ResolvedEditorImeOptions,
+    pub(crate) menu_enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1716,7 +2226,8 @@ async fn text_field_pointer_detector(
                             {
                                 controller
                                     .with_mut(|c| c.select_word_or_place_caret_at_point(position));
-                                let drag_kind = if controller.with(|c| c.has_selection()) {
+                                let has_sel = controller.with(|c| c.has_selection());
+                                let drag_kind = if has_sel {
                                     ClickType::Double
                                 } else {
                                     ClickType::Single
@@ -1726,25 +2237,24 @@ async fn text_field_pointer_detector(
                                 active_pointer = Some(hold.pointer_id);
                                 held = Some(hold.start_local);
                                 post_long_press_origin = Some((hold.pointer_id, hold.start_window));
-                                haptic_flag.arm();
+                                tessera_platform::text_context_menu::perform_long_press_haptic();
+                                menu_controller.with_mut(|menu| menu.close());
                                 touch_ui.with_mut(|ui| {
-                                    ui.handles_visible = true;
-                                    ui.menu_requested = config.menu_enabled;
-                                    ui.active_touch_drag_pointer = None;
+                                    ui.set_handles_visible(has_sel || !config.read_only);
+                                    // Defer floating context menu presentation until finger release
+                                    // so post-long-press word/character dragging shows the magnifier
+                                    // cleanly without menu flicker or keyboard transition races.
+                                    ui.menu_requested = false;
+                                    ui.active_touch_drag_pointer = Some(hold.pointer_id);
                                 });
-                                if config.menu_enabled
-                                    && !tessera_platform::text_context_menu::is_supported()
-                                {
-                                    menu_controller.with_mut(|menu| {
-                                        menu.open_at(MenuAnchor::at(hold.start_local))
-                                    });
-                                }
                             }
                         } else if config.menu_enabled {
+                            let _ = &haptic_flag;
                             controller.with_mut(|c| c.stop_drag());
                             lease.owns_drag = false;
                             active_pointer = None;
                             held = None;
+                            touch_ui.with_mut(|ui| ui.refresh_clipboard_state());
                             if tessera_platform::text_context_menu::is_supported() {
                                 touch_ui.with_mut(|ui| {
                                     ui.menu_requested = true;
@@ -1781,9 +2291,13 @@ async fn text_field_pointer_detector(
                             field_drag_pointer_position(cursor, geometry, controller)
                             && controller.with(|c| c.would_drag_change_selection(updated.position))
                         {
-                            controller.with_mut(|c| {
-                                c.drag_to_point(updated.position);
-                            });
+                            let changed =
+                                controller.with_mut(|c| c.drag_to_point(updated.position));
+                            if changed && active_pointer.is_some_and(|pid| pid != MOUSE_POINTER_ID)
+                            {
+                                tessera_platform::text_context_menu::perform_selection_tick_haptic(
+                                );
+                            }
                         }
                     } else {
                         last_frame = None;
@@ -1876,7 +2390,7 @@ async fn text_field_pointer_detector(
                             outer_size: event.size,
                         });
                         touch_ui.with_mut(|ui| {
-                            ui.handles_visible = false;
+                            ui.set_handles_visible(false);
                             ui.menu_requested = false;
                         });
                         controller
@@ -1950,8 +2464,12 @@ async fn text_field_pointer_detector(
                                 && controller
                                     .with(|c| c.would_drag_change_selection(target.position))
                             {
-                                selection_updated |=
+                                let changed =
                                     controller.with_mut(|c| c.drag_to_point(target.position));
+                                if changed && is_touch {
+                                    tessera_platform::text_context_menu::perform_selection_tick_haptic();
+                                }
+                                selection_updated |= changed;
                             }
                             change.consume();
                         }
@@ -2007,7 +2525,10 @@ async fn text_field_pointer_detector(
                                     });
                                     let has_sel = controller.with(|c| c.has_selection());
                                     touch_ui.with_mut(|ui| {
-                                        ui.handles_visible = has_sel;
+                                        if has_sel && config.menu_enabled {
+                                            ui.refresh_clipboard_state();
+                                        }
+                                        ui.set_handles_visible(has_sel);
                                         ui.menu_requested = has_sel && config.menu_enabled;
                                         ui.active_touch_drag_pointer = None;
                                     });
@@ -2015,11 +2536,28 @@ async fn text_field_pointer_detector(
                                         && config.menu_enabled
                                         && !tessera_platform::text_context_menu::is_supported()
                                     {
+                                        let anchor = touch_fallback_menu_anchor(
+                                            geometry,
+                                            controller,
+                                            TextFieldDefaults::CONTENT_PADDING,
+                                            Some(release_local),
+                                            true,
+                                        );
                                         menu_controller
-                                            .with_mut(|m| m.open_at(MenuAnchor::at(release_local)));
+                                            .with_mut(|m| m.open_at(MenuAnchor::at(anchor)));
                                     } else {
                                         menu_controller.with_mut(|m| m.close());
                                     }
+                                } else if config.read_only {
+                                    controller.with_mut(|c| {
+                                        c.click_at_point(ClickType::Single, position);
+                                    });
+                                    touch_ui.with_mut(|ui| {
+                                        ui.set_handles_visible(false);
+                                        ui.menu_requested = false;
+                                        ui.active_touch_drag_pointer = None;
+                                    });
+                                    menu_controller.with_mut(|m| m.close());
                                 } else {
                                     let h_scroll =
                                         controller.with(|c| c.scroll_controller().horizontal());
@@ -2040,28 +2578,60 @@ async fn text_field_pointer_detector(
                                     controller.with_mut(|c| {
                                         c.click_at_point(ClickType::Single, position);
                                     });
+                                    let non_empty = controller.with(|c| !c.text().is_empty());
                                     let tapped_existing_caret = near_existing_caret
                                         && controller.with(|c| c.cursor_offset()) == prev_offset;
-                                    let non_empty = controller.with(|c| !c.text().is_empty());
-                                    if tapped_existing_caret && config.menu_enabled {
-                                        let next_menu = touch_ui.with(|ui| !ui.menu_requested);
-                                        touch_ui.with_mut(|ui| {
-                                            ui.handles_visible = true;
-                                            ui.menu_requested = next_menu;
-                                            ui.active_touch_drag_pointer = None;
-                                        });
-                                        if !tessera_platform::text_context_menu::is_supported() {
-                                            if next_menu {
-                                                menu_controller.with_mut(|m| {
-                                                    m.open_at(MenuAnchor::at(release_local))
-                                                });
-                                            } else {
-                                                menu_controller.with_mut(|m| m.close());
+                                    let empty_focused_tap = was_focused
+                                        && !reopening_dismissed_ime
+                                        && !had_selection
+                                        && !non_empty;
+                                    if (tapped_existing_caret || empty_focused_tap)
+                                        && config.menu_enabled
+                                    {
+                                        let can_open_on_empty = if empty_focused_tap {
+                                            touch_ui.with_mut(|ui| {
+                                                ui.refresh_clipboard_state();
+                                                ui.clipboard_has_text
+                                            })
+                                        } else {
+                                            touch_ui.with_mut(|ui| ui.refresh_clipboard_state());
+                                            true
+                                        };
+                                        if can_open_on_empty {
+                                            let next_menu = touch_ui.with(|ui| !ui.menu_requested);
+                                            touch_ui.with_mut(|ui| {
+                                                ui.set_handles_visible(non_empty);
+                                                ui.menu_requested = next_menu;
+                                                ui.active_touch_drag_pointer = None;
+                                            });
+                                            if !tessera_platform::text_context_menu::is_supported()
+                                            {
+                                                if next_menu {
+                                                    let anchor = touch_fallback_menu_anchor(
+                                                        geometry,
+                                                        controller,
+                                                        TextFieldDefaults::CONTENT_PADDING,
+                                                        Some(release_local),
+                                                        non_empty,
+                                                    );
+                                                    menu_controller.with_mut(|m| {
+                                                        m.open_at(MenuAnchor::at(anchor))
+                                                    });
+                                                } else {
+                                                    menu_controller.with_mut(|m| m.close());
+                                                }
                                             }
+                                        } else {
+                                            touch_ui.with_mut(|ui| {
+                                                ui.set_handles_visible(false);
+                                                ui.menu_requested = false;
+                                                ui.active_touch_drag_pointer = None;
+                                            });
+                                            menu_controller.with_mut(|m| m.close());
                                         }
                                     } else {
                                         touch_ui.with_mut(|ui| {
-                                            ui.handles_visible = non_empty && was_focused;
+                                            ui.set_handles_visible(non_empty && was_focused);
                                             ui.menu_requested = false;
                                             ui.active_touch_drag_pointer = None;
                                         });
@@ -2069,7 +2639,7 @@ async fn text_field_pointer_detector(
                                     }
                                 }
                                 let _ = hold.outer_size;
-                                show_ime_now = true;
+                                show_ime_now = !config.read_only;
                                 change.consume();
                             }
                         }
@@ -2081,14 +2651,34 @@ async fn text_field_pointer_detector(
                         held = None;
                         if is_touch {
                             let has_sel = controller.with(|c| c.has_selection());
+                            let non_empty = controller.with(|c| !c.text().is_empty());
+                            let can_show_handles = has_sel || (!config.read_only && non_empty);
+                            let can_show_menu = config.menu_enabled
+                                && (has_sel
+                                    || (!config.read_only
+                                        && (non_empty
+                                            || tessera_platform::clipboard::has_text()
+                                                .unwrap_or(true))));
                             touch_ui.with_mut(|ui| {
                                 ui.active_touch_drag_pointer = None;
-                                if has_sel && config.menu_enabled {
-                                    ui.handles_visible = true;
-                                    ui.menu_requested = true;
+                                if can_show_menu {
+                                    ui.refresh_clipboard_state();
                                 }
+                                ui.set_handles_visible(can_show_handles);
+                                ui.menu_requested = can_show_menu;
                             });
-                            show_ime_now = true;
+                            if can_show_menu && !tessera_platform::text_context_menu::is_supported()
+                            {
+                                let anchor = touch_fallback_menu_anchor(
+                                    geometry,
+                                    controller,
+                                    TextFieldDefaults::CONTENT_PADDING,
+                                    cursor_pos,
+                                    can_show_handles,
+                                );
+                                menu_controller.with_mut(|m| m.open_at(MenuAnchor::at(anchor)));
+                            }
+                            show_ime_now = !config.read_only;
                         }
                         change.consume();
                     }
@@ -2870,14 +3460,8 @@ fn text_field_body(
                                 empty,
                                 float_progress,
                             } = data.get();
-                            editor.modifier = Modifier::new()
-                                .fill_max_size()
-                                .on_layout_coordinates(move |bounds| {
-                                    if geometry.with(|geometry| geometry.editor) != Some(bounds) {
-                                        geometry
-                                            .with_mut(|geometry| geometry.editor = Some(bounds));
-                                    }
-                                });
+                            editor.field_geometry = Some(geometry);
+                            editor.modifier = Modifier::new().fill_max_size();
                             editor.padding = Dp::ZERO;
                             editor.border_width = Dp::ZERO;
                             editor.focus_border_width = Some(Dp::ZERO);
@@ -3066,6 +3650,181 @@ impl tessera_ui::LayoutPolicy for TextFieldWithSupportingLayout {
 
 #[allow(clippy::too_many_arguments)]
 #[tessera]
+pub(crate) fn editor_touch_portal(
+    enabled: bool,
+    read_only: bool,
+    handle_color: Color,
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    menu_controller: State<MenuController>,
+    menu_policy: TextFieldContextMenu,
+    touch_ui: State<TouchSelectionUiState>,
+    pointer_config: FieldPointerConfig,
+    on_change: CallbackWith<String, String>,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
+    input_transform: Option<CallbackWith<String, String>>,
+    content: RenderSlot,
+) {
+    if menu_policy.enabled {
+        menu_anchor()
+            .placement(MenuPlacement::BelowStart)
+            .offset([Dp(0.0), Dp(4.0)])
+            // Keep the editor as the active focus/IME client while its
+            // context menu is open. The menu dismisses on outside press.
+            .focus_on_open(false)
+            .controller(menu_controller)
+            .anchor_content_shared(content)
+            .menu_content(move |menu| {
+                text_field_menu_content(CallbackWith::new(move |action| {
+                    apply_editor_menu_action(
+                        action,
+                        controller,
+                        Some(touch_ui),
+                        on_paste,
+                        on_change,
+                        input_transform,
+                        enabled,
+                        read_only,
+                    );
+                }))
+                .scope(menu)
+                .controller(controller)
+                .touch_ui(touch_ui)
+                .menu(menu_policy);
+            });
+    } else {
+        content.render();
+    }
+
+    let is_focused = controller.with(|c| c.focus_handler().is_focused());
+    let (
+        handles_visible,
+        entrance_epoch,
+        cursor_epoch,
+        is_dragging_handle,
+        menu_requested,
+        mag_active,
+    ) = touch_ui.with(|ui| {
+        (
+            ui.handles_visible,
+            ui.handle_entrance_epoch,
+            ui.cursor_handle_epoch,
+            ui.active_handle_drag.is_some(),
+            ui.menu_requested,
+            ui.is_magnifier_active(),
+        )
+    });
+    let menu_open = menu_controller.with(MenuController::is_open);
+    let was_menu_open = remember(|| false);
+    let handle_layer_epoch = remember(|| 0_u64);
+    if menu_open != was_menu_open.get() {
+        was_menu_open.set(menu_open);
+        if menu_open && !is_dragging_handle {
+            handle_layer_epoch.with_mut(|e| *e = e.wrapping_add(1));
+        }
+    }
+    let show_handles = enabled && handles_visible && is_focused;
+    let entrance = remember(|| (0_u64, 1.0_f32));
+    if show_handles && entrance_epoch != 0 {
+        tessera_ui::launch(entrance_epoch, async move {
+            let mut start_time: Option<tessera_ui::time::Instant> = None;
+            loop {
+                let done = tessera_ui::with_frame_time(|now| {
+                    let start = *start_time.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(start);
+                    if elapsed >= TOUCH_HANDLE_ENTRANCE_DURATION {
+                        entrance.set_if_changed((entrance_epoch, 1.0));
+                        true
+                    } else {
+                        let p = (elapsed.as_secs_f32()
+                            / TOUCH_HANDLE_ENTRANCE_DURATION.as_secs_f32())
+                        .clamp(0.0, 1.0);
+                        entrance.set_if_changed((entrance_epoch, crate::animation::easing(p)));
+                        false
+                    }
+                })
+                .await;
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+    let entrance_progress = entrance.with(|&(ep, val)| {
+        if ep == entrance_epoch && entrance_epoch != 0 {
+            val
+        } else {
+            1.0
+        }
+    });
+
+    if show_handles {
+        let has_selection = controller.with(|c| c.has_selection());
+        if has_selection {
+            tessera_ui::key(handle_layer_epoch.get(), || {
+                touch_selection_handle_popup(
+                    TouchHandleKind::Start,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    menu_controller,
+                    touch_ui,
+                    pointer_config,
+                );
+                touch_selection_handle_popup(
+                    TouchHandleKind::End,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    menu_controller,
+                    touch_ui,
+                    pointer_config,
+                );
+            });
+        } else if !read_only {
+            if !is_dragging_handle && !menu_requested && cursor_epoch != 0 {
+                tessera_ui::launch(cursor_epoch, async move {
+                    tessera_ui::sleep(TOUCH_CURSOR_HANDLE_AUTO_HIDE_DURATION).await;
+                    if !touch_ui.is_alive() || !controller.is_alive() {
+                        return;
+                    }
+                    let has_sel_now = controller.with(|c| c.has_selection());
+                    if !has_sel_now {
+                        touch_ui.with_mut(|ui| {
+                            if ui.cursor_handle_epoch == cursor_epoch
+                                && ui.active_handle_drag.is_none()
+                                && !ui.menu_requested
+                            {
+                                ui.handles_visible = false;
+                            }
+                        });
+                    }
+                });
+            }
+            tessera_ui::key(handle_layer_epoch.get(), || {
+                touch_selection_handle_popup(
+                    TouchHandleKind::Cursor,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    menu_controller,
+                    touch_ui,
+                    pointer_config,
+                );
+            });
+        }
+    }
+
+    if enabled && is_focused && mag_active {
+        touch_magnifier_popup(controller, geometry, touch_ui, read_only);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
 fn text_field_inner_body(
     menu_policy: TextFieldContextMenu,
     menu_controller: State<MenuController>,
@@ -3081,83 +3840,29 @@ fn text_field_inner_body(
     enabled: bool,
     read_only: bool,
 ) {
-    if menu_policy.enabled {
-        let on_paste = render_args.on_paste;
-        let render_args = render_args.clone();
-        let editor_args = editor_args.clone();
-        menu_anchor()
-            .placement(MenuPlacement::BelowStart)
-            .offset([Dp(0.0), Dp(4.0)])
-            // Keep the editor as the active focus/IME client while its
-            // context menu is open. The menu dismisses on outside press.
-            .focus_on_open(false)
-            .controller(menu_controller)
-            .anchor_content(move || {
-                text_field_content()
-                    .args(render_args.clone())
-                    .controller(controller)
-                    .editor(editor_args.clone())
-                    .geometry(geometry)
-                    .touch_ui(touch_ui);
-            })
-            .menu_content(move |menu| {
-                text_field_menu_content(CallbackWith::new(move |action| {
-                    apply_menu_action(
-                        action,
-                        controller,
-                        on_paste,
-                        on_change,
-                        input_transform,
-                        enabled,
-                        read_only,
-                    );
-                }))
-                .scope(menu)
+    let on_paste = render_args.on_paste;
+    editor_touch_portal(
+        enabled,
+        read_only,
+        handle_color,
+        controller,
+        geometry,
+        menu_controller,
+        menu_policy,
+        touch_ui,
+        pointer_config,
+        on_change,
+        move || {
+            text_field_content()
+                .args(render_args.clone())
                 .controller(controller)
-                .menu(menu_policy);
-            });
-    } else {
-        text_field_content()
-            .args(render_args)
-            .controller(controller)
-            .editor(editor_args)
-            .geometry(geometry)
-            .touch_ui(touch_ui);
-    }
-
-    let show_handles = enabled
-        && touch_ui.with(|ui| ui.handles_visible)
-        && controller.with(|c| c.focus_handler().is_focused());
-    if show_handles {
-        let has_selection = controller.with(|c| c.has_selection());
-        if has_selection {
-            touch_selection_handle_popup(
-                TouchHandleKind::Start,
-                handle_color,
-                controller,
-                geometry,
-                touch_ui,
-                pointer_config,
-            );
-            touch_selection_handle_popup(
-                TouchHandleKind::End,
-                handle_color,
-                controller,
-                geometry,
-                touch_ui,
-                pointer_config,
-            );
-        } else {
-            touch_selection_handle_popup(
-                TouchHandleKind::Cursor,
-                handle_color,
-                controller,
-                geometry,
-                touch_ui,
-                pointer_config,
-            );
-        }
-    }
+                .editor(editor_args.clone())
+                .geometry(geometry)
+                .touch_ui(touch_ui);
+        },
+    )
+    .on_paste_optional(on_paste)
+    .input_transform_optional(input_transform);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3282,10 +3987,37 @@ fn apply_menu_action(
     }
 }
 
+pub(crate) fn apply_editor_menu_action(
+    action: TextFieldMenuAction,
+    controller: State<TextInputController>,
+    touch_ui: Option<State<TouchSelectionUiState>>,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
+    on_change: CallbackWith<String, String>,
+    input_transform: Option<CallbackWith<String, String>>,
+    enabled: bool,
+    read_only: bool,
+) {
+    apply_menu_action(
+        action,
+        controller,
+        on_paste,
+        on_change,
+        input_transform,
+        enabled,
+        read_only,
+    );
+    if matches!(action, TextFieldMenuAction::Copy | TextFieldMenuAction::Cut)
+        && let Some(touch_ui) = touch_ui
+    {
+        touch_ui.with_mut(|ui| ui.clipboard_has_text = true);
+    }
+}
+
 #[tessera]
-fn text_field_menu_content(
+pub(crate) fn text_field_menu_content(
     scope: Option<crate::md3::menus::MenuScope>,
     controller: Option<State<TextInputController>>,
+    touch_ui: Option<State<TouchSelectionUiState>>,
     menu: Option<TextFieldContextMenu>,
     on_action: CallbackWith<TextFieldMenuAction>,
 ) {
@@ -3297,6 +4029,10 @@ fn text_field_menu_content(
     }
 
     let selection_available = controller.with(|c| c.has_selection());
+    let can_paste = touch_ui.map_or_else(
+        || tessera_platform::clipboard::has_text().unwrap_or(true),
+        |ui| ui.with(|s| s.clipboard_has_text),
+    );
 
     if menu.allow_cut {
         menu_item()
@@ -3320,7 +4056,7 @@ fn text_field_menu_content(
         menu_item()
             .menu(scope)
             .label(I18N.text("md3-paste"))
-            .enabled(true)
+            .enabled(can_paste)
             .on_click(move || {
                 on_action.call(TextFieldMenuAction::Paste);
             });
@@ -3333,6 +4069,253 @@ fn text_field_menu_content(
             .on_click(move || {
                 on_action.call(TextFieldMenuAction::SelectAll);
             });
+    }
+}
+
+pub(crate) struct EditorTouchMemory {
+    _lease: SystemMenuLease,
+    haptic_flag: TouchMenuHapticFlag,
+    native_env: Option<NativeMenuActionEnv>,
+}
+
+impl EditorTouchMemory {
+    pub(crate) fn new(session_id: tessera_platform::TextContextMenuSessionId) -> Self {
+        Self {
+            _lease: SystemMenuLease(session_id),
+            haptic_flag: TouchMenuHapticFlag::default(),
+            native_env: None,
+        }
+    }
+
+    pub(crate) async fn listen_native_actions(
+        memory: State<Self>,
+        controller: State<TextInputController>,
+        touch_ui: State<TouchSelectionUiState>,
+        session_id: tessera_platform::TextContextMenuSessionId,
+    ) {
+        loop {
+            let actions = tessera_platform::text_context_menu::recv_actions(session_id).await;
+            if !memory.is_alive() {
+                return;
+            }
+            let Some(env) = memory.with(|m| m.native_env) else {
+                continue;
+            };
+            for native_action in actions {
+                dispatch_native_context_menu_action(native_action, controller, touch_ui, env);
+            }
+        }
+    }
+}
+
+pub(crate) struct EditorTouchSession {
+    pub(crate) menu_policy: TextFieldContextMenu,
+    pub(crate) pointer_config: FieldPointerConfig,
+    pub(crate) modifier: Modifier,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_editor_touch_session(
+    touch_memory: State<EditorTouchMemory>,
+    touch_ui: State<TouchSelectionUiState>,
+    menu_controller: State<MenuController>,
+    controller: State<TextInputController>,
+    geometry: State<FieldGeometry>,
+    context_menu: TextFieldContextMenu,
+    ime_options: ResolvedEditorImeOptions,
+    padding: Dp,
+    enabled: bool,
+    read_only: bool,
+    is_secure: bool,
+    on_paste: Option<CallbackWith<PasteContent, bool>>,
+    on_change: CallbackWith<String, String>,
+    input_transform: Option<CallbackWith<String, String>>,
+) -> EditorTouchSession {
+    let menu_policy = resolve_text_field_menu_policy(context_menu, enabled, read_only);
+    let session_id = touch_ui.with(|ui| ui.session_id);
+    let native_action_env = NativeMenuActionEnv {
+        on_paste,
+        on_change,
+        input_transform,
+        enabled,
+        read_only,
+    };
+    let haptic_flag = touch_memory.with_mut(|m| {
+        if m.native_env != Some(native_action_env) {
+            m.native_env = Some(native_action_env);
+        }
+        m.haptic_flag.clone()
+    });
+
+    for native_action in tessera_platform::text_context_menu::take_actions(session_id) {
+        dispatch_native_context_menu_action(native_action, controller, touch_ui, native_action_env);
+    }
+
+    let is_focused = controller.with(|c| c.focus_handler().is_focused());
+    let current_text = controller.with(|c| c.text());
+    if !enabled || !is_focused {
+        if touch_ui.with(|ui| {
+            ui.handles_visible
+                || ui.menu_requested
+                || ui.touch_pressed
+                || ui.ime_visible_since_focus
+                || ui.ime_dismissed_by_system
+                || ui.active_handle_drag.is_some()
+                || ui.active_touch_drag_pointer.is_some()
+        }) {
+            touch_ui.with_mut(|ui| {
+                ui.set_handles_visible(false);
+                ui.menu_requested = false;
+                ui.touch_pressed = false;
+                ui.ime_visible_since_focus = false;
+                ui.ime_dismissed_by_system = false;
+                ui.active_handle_drag = None;
+                ui.active_touch_drag_pointer = None;
+                ui.last_synced_text = Some(current_text);
+            });
+            tessera_platform::text_context_menu::hide(session_id);
+        } else if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str()))
+        {
+            touch_ui.with_mut(|ui| {
+                ui.last_synced_text = Some(current_text);
+            });
+        }
+        if !enabled && menu_controller.with(MenuController::is_open) {
+            menu_controller.with_mut(|m| m.close());
+        }
+    } else {
+        let ime_open = tessera_ui::WindowInsets::Ime.get().bottom > Dp::ZERO;
+        if ime_open {
+            if touch_ui.with(|ui| !ui.ime_visible_since_focus || ui.ime_dismissed_by_system) {
+                touch_ui.with_mut(|ui| {
+                    ui.ime_visible_since_focus = true;
+                    ui.ime_dismissed_by_system = false;
+                });
+            }
+        } else if touch_ui.with(|ui| ui.ime_visible_since_focus && !ui.ime_dismissed_by_system) {
+            let hide_collapsed_handle = !controller.with(|c| c.has_selection())
+                && touch_ui.with(|ui| ui.handles_visible && !ui.menu_requested);
+            touch_ui.with_mut(|ui| {
+                ui.ime_dismissed_by_system = true;
+                if hide_collapsed_handle {
+                    ui.set_handles_visible(false);
+                }
+            });
+        }
+        if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str())) {
+            let had_ui = touch_ui.with(|ui| ui.handles_visible || ui.menu_requested);
+            touch_ui.with_mut(|ui| {
+                ui.set_handles_visible(false);
+                ui.menu_requested = false;
+                ui.last_synced_text = Some(current_text);
+            });
+            if had_ui {
+                tessera_platform::text_context_menu::hide(session_id);
+            }
+            if menu_controller.with(MenuController::is_open) {
+                menu_controller.with_mut(|m| m.close());
+            }
+        }
+    }
+
+    let modifier_base = if enabled {
+        Modifier::new().hover_cursor_icon(winit::window::CursorIcon::Text)
+    } else {
+        Modifier::new()
+    };
+    let modifier_base = modifier_base
+        .on_layout_coordinates(move |bounds| {
+            if geometry.with(|geometry| geometry.outer) != Some(bounds) {
+                geometry.with_mut(|geometry| geometry.outer = Some(bounds));
+            }
+        })
+        .push_draw(TextFieldSystemMenuSyncDraw {
+            session_id,
+            touch_ui,
+            haptic_flag: haptic_flag.clone(),
+            menu_policy,
+            geometry,
+            controller,
+            read_only,
+            is_secure,
+        });
+    let pointer_config = FieldPointerConfig {
+        enabled,
+        read_only,
+        ime_options,
+        menu_enabled: menu_policy.enabled,
+    };
+    let modifier_base = if menu_policy.enabled {
+        modifier_base
+            .push_keyboard_input(TextFieldContextMenuKeyboardNode {
+                enabled: menu_policy.enabled,
+                padding,
+                menu_controller,
+                touch_ui,
+                geometry,
+                controller,
+            })
+            .pointer_input(
+                (menu_policy, menu_controller, controller, enabled),
+                move |mut scope| async move {
+                    detect_tap_gestures(
+                        &mut scope,
+                        TapGestureConfig {
+                            pass: PointerEventPass::Initial,
+                            button: PressKeyEventType::Right,
+                            slop_px: Dp(8.0).to_pixels_f32(),
+                            consume_down: true,
+                            consume_up: true,
+                            ..Default::default()
+                        },
+                        |gesture| {
+                            if let TapGesture::Tapped(down, up) = gesture
+                                && let Some(anchor) = up
+                                    .position()
+                                    .map(|point| down.local_to_window.inverse_point(point))
+                                    .or(down.local_position)
+                            {
+                                touch_ui.with_mut(|ui| {
+                                    ui.set_handles_visible(false);
+                                    ui.menu_requested = false;
+                                    ui.refresh_clipboard_state();
+                                });
+                                prepare_context_menu_at_point(
+                                    anchor, geometry, controller, enabled,
+                                );
+                                menu_controller
+                                    .with_mut(|menu| menu.open_at(MenuAnchor::at(anchor)));
+                            }
+                        },
+                    )
+                    .await;
+                },
+            )
+    } else {
+        modifier_base
+    };
+    let nested_scroll = NestedScrollConnection::nearest();
+    let haptic_for_detector = haptic_flag.clone();
+    let modifier = modifier_base.pointer_input(
+        (controller, pointer_config, nested_scroll.clone()),
+        move |scope| {
+            text_field_pointer_detector(
+                scope,
+                controller,
+                geometry,
+                menu_controller,
+                touch_ui,
+                haptic_for_detector.clone(),
+                pointer_config,
+                nested_scroll.clone(),
+            )
+        },
+    );
+
+    EditorTouchSession {
+        menu_policy,
+        pointer_config,
+        modifier,
     }
 }
 
@@ -3595,7 +4578,6 @@ pub fn text_field(
 
     let enabled = args.enabled;
     let read_only = args.read_only;
-    let menu_controller = remember(MenuController::new);
     let input_transform = match (args.line_limit, args.input_transform) {
         (TextFieldLineLimit::SingleLine, None) => Some(CallbackWith::new(apply_single_line)),
         (TextFieldLineLimit::SingleLine, Some(transform)) => {
@@ -3605,19 +4587,38 @@ pub fn text_field(
         }
         (TextFieldLineLimit::MultiLine, transform) => transform,
     };
+    let password_reveal = remember(|| PasswordRevealState::new(controller));
     let display_transform = if let Some(mask) = args.obfuscation_char {
+        if let Some(epoch) =
+            PasswordRevealState::sync(password_reveal, controller, mask, enabled, read_only)
+        {
+            tessera_ui::launch(
+                epoch,
+                PasswordRevealState::run_hide_timer(password_reveal, controller, epoch),
+            );
+        }
         Some(CallbackWith::new(move |value: String| {
-            DisplayTransformText::from_strings(&value, obfuscate_text(&value, mask))
-        }) as DisplayTransform)
+            PasswordRevealState::apply(password_reveal, mask, value)
+        }))
     } else {
         args.display_transform
     };
     let mut editor_args = build_editor_args(&args, input_transform, display_transform);
     let field_modifier = editor_args.modifier.clone();
     editor_args.modifier = Modifier::new();
-    let menu_policy = resolve_text_field_menu_policy(args.context_menu, enabled, read_only);
     let on_change = args.on_change;
     let render_args = args.clone();
+    let handle_color = cursor_color.unwrap_or(scheme.primary);
+    let ime_options = resolve_editor_ime_options(
+        args.obfuscation_char.is_some(),
+        matches!(args.line_limit, TextFieldLineLimit::SingleLine),
+        args.submit_trigger,
+        args.keyboard_type,
+        args.ime_action,
+        args.capitalization,
+        args.auto_correct,
+    );
+    let menu_controller = remember(MenuController::new);
     let touch_ui = remember(|| {
         TouchSelectionUiState::new(
             tessera_platform::text_context_menu::next_session_id(),
@@ -3625,194 +4626,37 @@ pub fn text_field(
         )
     });
     let session_id = touch_ui.with(|ui| ui.session_id);
-    let _system_menu_lease = remember(|| SystemMenuLease(session_id));
-    let haptic_flag = remember(TouchMenuHapticFlag::default).get();
-
-    let native_action_env = NativeMenuActionEnv {
-        on_paste: args.on_paste,
+    let touch_memory = remember(|| EditorTouchMemory::new(session_id));
+    if tessera_platform::text_context_menu::is_supported() {
+        tessera_ui::launch(
+            session_id,
+            EditorTouchMemory::listen_native_actions(
+                touch_memory,
+                controller,
+                touch_ui,
+                session_id,
+            ),
+        );
+    }
+    let EditorTouchSession {
+        menu_policy,
+        pointer_config,
+        modifier,
+    } = prepare_editor_touch_session(
+        touch_memory,
+        touch_ui,
+        menu_controller,
+        controller,
+        geometry,
+        args.context_menu,
+        ime_options,
+        args.padding,
+        enabled,
+        read_only,
+        args.obfuscation_char.is_some(),
+        args.on_paste,
         on_change,
         input_transform,
-        enabled,
-        read_only,
-    };
-    let native_env_state = remember(|| native_action_env);
-    native_env_state.set_if_changed(native_action_env);
-
-    for native_action in tessera_platform::text_context_menu::take_actions(session_id) {
-        dispatch_native_context_menu_action(native_action, controller, touch_ui, native_action_env);
-    }
-
-    if tessera_platform::text_context_menu::is_supported() {
-        tessera_ui::launch(session_id, async move {
-            loop {
-                let actions = tessera_platform::text_context_menu::recv_actions(session_id).await;
-                let env = native_env_state.get();
-                for native_action in actions {
-                    dispatch_native_context_menu_action(native_action, controller, touch_ui, env);
-                }
-            }
-        });
-    }
-
-    let is_focused = controller.with(|c| c.focus_handler().is_focused());
-    let current_text = controller.with(|c| c.text());
-    if !enabled || !is_focused {
-        if touch_ui.with(|ui| {
-            ui.handles_visible
-                || ui.menu_requested
-                || ui.touch_pressed
-                || ui.ime_visible_since_focus
-                || ui.ime_dismissed_by_system
-        }) {
-            touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
-                ui.menu_requested = false;
-                ui.touch_pressed = false;
-                ui.ime_visible_since_focus = false;
-                ui.ime_dismissed_by_system = false;
-                ui.active_handle_drag = None;
-                ui.active_touch_drag_pointer = None;
-                ui.last_synced_text = Some(current_text);
-            });
-            tessera_platform::text_context_menu::hide(session_id);
-        } else if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str()))
-        {
-            touch_ui.with_mut(|ui| {
-                ui.last_synced_text = Some(current_text);
-            });
-        }
-    } else {
-        let ime_open = tessera_ui::WindowInsets::Ime.get().bottom > Dp::ZERO;
-        if ime_open {
-            if touch_ui.with(|ui| !ui.ime_visible_since_focus || ui.ime_dismissed_by_system) {
-                touch_ui.with_mut(|ui| {
-                    ui.ime_visible_since_focus = true;
-                    ui.ime_dismissed_by_system = false;
-                });
-            }
-        } else if touch_ui.with(|ui| ui.ime_visible_since_focus && !ui.ime_dismissed_by_system) {
-            let hide_collapsed_handle = !controller.with(|c| c.has_selection())
-                && touch_ui.with(|ui| ui.handles_visible && !ui.menu_requested);
-            touch_ui.with_mut(|ui| {
-                ui.ime_dismissed_by_system = true;
-                if hide_collapsed_handle {
-                    ui.handles_visible = false;
-                }
-            });
-        }
-        if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str())) {
-            let had_ui = touch_ui.with(|ui| ui.handles_visible || ui.menu_requested);
-            touch_ui.with_mut(|ui| {
-                ui.handles_visible = false;
-                ui.menu_requested = false;
-                ui.last_synced_text = Some(current_text);
-            });
-            if had_ui {
-                tessera_platform::text_context_menu::hide(session_id);
-            }
-        }
-    }
-
-    let handle_color = cursor_color.unwrap_or(scheme.primary);
-    let modifier_base = if enabled {
-        Modifier::new().hover_cursor_icon(winit::window::CursorIcon::Text)
-    } else {
-        Modifier::new()
-    };
-    let modifier_base = modifier_base
-        .on_layout_coordinates(move |bounds| {
-            if geometry.with(|geometry| geometry.outer) != Some(bounds) {
-                geometry.with_mut(|geometry| geometry.outer = Some(bounds));
-            }
-        })
-        .push_draw(TextFieldSystemMenuSyncDraw {
-            session_id,
-            touch_ui,
-            haptic_flag: haptic_flag.clone(),
-            menu_policy,
-            geometry,
-            controller,
-            read_only,
-            is_secure: args.obfuscation_char.is_some(),
-        });
-    let pointer_config = FieldPointerConfig {
-        enabled,
-        read_only,
-        ime_options: resolve_editor_ime_options(
-            args.obfuscation_char.is_some(),
-            matches!(args.line_limit, TextFieldLineLimit::SingleLine),
-            args.submit_trigger,
-            args.keyboard_type,
-            args.ime_action,
-            args.capitalization,
-            args.auto_correct,
-        ),
-        menu_enabled: menu_policy.enabled,
-    };
-    let modifier_base = if menu_policy.enabled {
-        modifier_base
-            .push_keyboard_input(TextFieldContextMenuKeyboardNode {
-                enabled: menu_policy.enabled,
-                padding: args.padding,
-                menu_controller,
-                touch_ui,
-                geometry,
-                controller,
-            })
-            .pointer_input(
-                (menu_policy, menu_controller, controller, enabled),
-                move |mut scope| async move {
-                    detect_tap_gestures(
-                        &mut scope,
-                        TapGestureConfig {
-                            pass: PointerEventPass::Initial,
-                            button: PressKeyEventType::Right,
-                            slop_px: Dp(8.0).to_pixels_f32(),
-                            consume_down: true,
-                            consume_up: true,
-                            ..Default::default()
-                        },
-                        |gesture| {
-                            if let TapGesture::Tapped(down, up) = gesture
-                                && let Some(anchor) = up
-                                    .position()
-                                    .map(|point| down.local_to_window.inverse_point(point))
-                                    .or(down.local_position)
-                            {
-                                touch_ui.with_mut(|ui| {
-                                    ui.handles_visible = false;
-                                    ui.menu_requested = false;
-                                });
-                                prepare_context_menu_at_point(
-                                    anchor, geometry, controller, enabled,
-                                );
-                                menu_controller
-                                    .with_mut(|menu| menu.open_at(MenuAnchor::at(anchor)));
-                            }
-                        },
-                    )
-                    .await;
-                },
-            )
-    } else {
-        modifier_base
-    };
-    let nested_scroll = NestedScrollConnection::nearest();
-    let haptic_for_detector = haptic_flag.clone();
-    let modifier = modifier_base.pointer_input(
-        (controller, pointer_config, nested_scroll.clone()),
-        move |scope| {
-            text_field_pointer_detector(
-                scope,
-                controller,
-                geometry,
-                menu_controller,
-                touch_ui,
-                haptic_for_detector.clone(),
-                pointer_config,
-                nested_scroll.clone(),
-            )
-        },
     );
 
     let show_counter_resolved = args.show_counter.unwrap_or(args.max_length.is_some());
@@ -6843,5 +7687,558 @@ mod presentation_behavior_tests {
         session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Previous));
         session.frames(2);
         assert!(pin.with(|c| c.focus_handler().is_focused()));
+    }
+
+    #[test]
+    fn touch_long_press_defers_menu_until_release_while_showing_magnifier_and_flipping_at_top_edge()
+    {
+        let viewport_bounds = tessera_ui::FloatRect {
+            x: 0.0,
+            y: 0.0,
+            width: 360.0,
+            height: 240.0,
+        };
+        let top_origin = compute_magnifier_popup_origin(
+            PxPosition::from_f32_xy(10.0, 20.0),
+            24.0,
+            viewport_bounds,
+            (116.0, 48.0),
+            36.0,
+            8.0,
+        );
+        assert_eq!(
+            top_origin.x, 8.0,
+            "magnifier near left screen edge must clamp horizontally to 8dp margin"
+        );
+        assert!(
+            top_origin.y > 20.0,
+            "magnifier on a top-edge line must flip below the caret instead of clipping off-screen, got y={}",
+            top_origin.y
+        );
+        let lower_origin = compute_magnifier_popup_origin(
+            PxPosition::from_f32_xy(355.0, 140.0),
+            24.0,
+            viewport_bounds,
+            (116.0, 48.0),
+            36.0,
+            8.0,
+        );
+        assert_eq!(
+            lower_origin.x,
+            360.0 - 116.0 - 8.0,
+            "magnifier near right screen edge must clamp horizontally to 8dp margin"
+        );
+        assert!(
+            lower_origin.y < 140.0,
+            "magnifier with sufficient headroom must float above the active line, got y={}",
+            lower_origin.y
+        );
+
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(360, 220)
+            .with_render_graph()
+            .content(move || {
+                single_line_drag_ux_fixture("alpha beta gamma".to_string(), probe.clone())
+            });
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        let editor_bounds = session.node("text_edit_core").bounds();
+        let alpha_rect = controller
+            .with(|c| c.visual_cursor_for_offset(2))
+            .expect("caret inside 'alpha'");
+        let alpha_pt = PxPosition::from_f32_xy(
+            editor_bounds.x.to_f32() + alpha_rect.x.to_f32(),
+            editor_bounds.y.to_f32() + alpha_rect.y.to_f32() + alpha_rect.height.to_f32() * 0.5,
+        );
+        let beta_rect = controller
+            .with(|c| c.visual_cursor_for_offset(8))
+            .expect("caret inside 'beta'");
+        let beta_pt =
+            PxPosition::from_f32_xy(editor_bounds.x.to_f32() + beta_rect.x.to_f32(), alpha_pt.y);
+
+        let has_open_menu = |s: &UiTest| {
+            s.accessibility_snapshot()
+                .expect("accessibility tree")
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == tessera_ui::accesskit::Role::MenuItem)
+        };
+        let has_placed_node = |s: &UiTest, name: &str| {
+            s.inspect_components()
+                .nodes()
+                .iter()
+                .any(|n| n.name() == name && n.layout_coordinates().is_some())
+        };
+
+        // Hold finger down for 510ms without releasing: word is selected and magnifier popup builds,
+        // while the context menu stays deferred until finger release.
+        session.touch_start(1, alpha_pt);
+        session.frames(2);
+        session.advance(Duration::from_millis(510));
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("alpha".to_string())
+        );
+        assert!(
+            has_placed_node(&session, "touch_magnifier_popup"),
+            "touch magnifier popup must be active during post-long-press drag"
+        );
+        if !tessera_platform::text_context_menu::is_supported() {
+            assert!(
+                !has_open_menu(&session),
+                "floating context menu must remain deferred while finger is still held down after long-press"
+            );
+        }
+
+        // Drag rightward across "beta" while finger stays down: selection extends smoothly without menu flicker.
+        session.touch_move(1, beta_pt);
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("alpha beta".to_string())
+        );
+        assert!(has_placed_node(&session, "touch_magnifier_popup"));
+        if !tessera_platform::text_context_menu::is_supported() {
+            assert!(!has_open_menu(&session));
+        }
+
+        // Releasing the finger dismisses the magnifier and presents the context menu once at the final bounds.
+        session.touch_end(1);
+        session.frames(2);
+        assert!(
+            !has_placed_node(&session, "touch_magnifier_popup"),
+            "releasing finger must dismiss the touch magnifier"
+        );
+        if !tessera_platform::text_context_menu::is_supported() {
+            assert!(
+                has_open_menu(&session),
+                "releasing finger after touch long-press selection must present the context menu"
+            );
+        }
+    }
+
+    #[test]
+    fn touch_handle_cross_over_and_soft_wrap_affinity_place_handles_accurately() {
+        use glyphon::Edit as _;
+
+        // 1) Soft-wrap boundary affinity: Upstream stays at end of line 0 while Downstream lands at x=0 on line 1.
+        #[tessera]
+        fn narrow_wrap_fixture(
+            probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        ) {
+            let controller = remember(|| {
+                let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+                c.set_text("0123456789abcdefghij0123456789");
+                c
+            });
+            probe.set(Some(controller));
+            crate::md3::theme::material_theme().child(move || {
+                text_field()
+                    .line_limit(TextFieldLineLimit::MultiLine)
+                    .min_lines(3)
+                    .controller(controller)
+                    .modifier(Modifier::new().width(Dp(130.0)))
+                    .on_change(|v| v);
+            });
+        }
+
+        let wrap_probe = tessera_ui::testing::TestProbe::default();
+        let wp = wrap_probe.clone();
+        let mut wrap_session = UiTest::new()
+            .viewport(220, 200)
+            .content(move || narrow_wrap_fixture(wp.clone()));
+        wrap_session.frames(2);
+        let wrap_ctrl = wrap_probe.get().expect("wrap controller");
+        let wrap_offset = wrap_ctrl
+            .with(|c| {
+                c.editor().with_buffer(|buf| {
+                    buf.layout_runs()
+                        .nth(1)
+                        .and_then(|run| run.glyphs.first().map(|g| g.start))
+                })
+            })
+            .expect("second soft-wrapped visual run");
+        let upstream = wrap_ctrl
+            .with(|c| {
+                c.visual_cursor_for_offset_with_affinity(wrap_offset, CursorAffinity::Upstream)
+            })
+            .expect("upstream soft-wrap cursor");
+        let downstream = wrap_ctrl
+            .with(|c| {
+                c.visual_cursor_for_offset_with_affinity(wrap_offset, CursorAffinity::Downstream)
+            })
+            .expect("downstream soft-wrap cursor");
+        assert!(
+            upstream.y < downstream.y && upstream.x > downstream.x && downstream.x == Px::ZERO,
+            "soft-wrap boundary must resolve Upstream to end of upper line and Downstream to x=0 of lower line: upstream={upstream:?}, downstream={downstream:?}"
+        );
+
+        // 2) Start teardrop handle cross-over past End handle and back without losing handle ownership.
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(360, 220)
+            .with_render_graph()
+            .content(move || {
+                single_line_drag_ux_fixture("alpha beta gamma".to_string(), probe.clone())
+            });
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        let editor_bounds = session.node("text_edit_core").bounds();
+        let beta_mid = controller
+            .with(|c| c.visual_cursor_for_offset(8))
+            .expect("caret inside 'beta'");
+        let beta_pt = PxPosition::from_f32_xy(
+            editor_bounds.x.to_f32() + beta_mid.x.to_f32(),
+            editor_bounds.y.to_f32() + beta_mid.y.to_f32() + beta_mid.height.to_f32() * 0.5,
+        );
+
+        // Touch double-tap "beta" to select 6..10 and show Start + End handles.
+        session.touch_start(1, beta_pt);
+        session.frames(1);
+        session.touch_end(1);
+        session.advance(Duration::from_millis(120));
+        session.touch_start(2, beta_pt);
+        session.frames(1);
+        session.touch_end(2);
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("beta".to_string())
+        );
+
+        let start_rect = controller
+            .with(|c| {
+                c.visual_cursor_for_offset_with_affinity(
+                    c.selection_range().start,
+                    CursorAffinity::Downstream,
+                )
+            })
+            .expect("start handle rect");
+        let gamma_end_rect = controller
+            .with(|c| c.visual_cursor_for_offset("alpha beta gamma".len()))
+            .expect("gamma end rect");
+        let alpha_start_rect = controller
+            .with(|c| c.visual_cursor_for_offset(0))
+            .expect("alpha start rect");
+
+        // Start handle popup spans [tip_x - 44 .. tip_x, tip_y .. tip_y + 44].
+        let start_tip_x = editor_bounds.x.to_f32() + start_rect.x.to_f32();
+        let start_tip_y = editor_bounds.y.to_f32() + (start_rect.y + start_rect.height).to_f32();
+        let start_grab = PxPosition::from_f32_xy(start_tip_x - 8.0, start_tip_y + 8.0);
+        let drag_delta_right = (editor_bounds.x.to_f32() + gamma_end_rect.x.to_f32()) - start_tip_x;
+        let drag_delta_left =
+            (editor_bounds.x.to_f32() + alpha_start_rect.x.to_f32()) - start_tip_x;
+
+        session.touch_start(3, start_grab);
+        session.frames(1);
+        assert!(
+            session
+                .inspect_components()
+                .nodes()
+                .iter()
+                .any(|n| n.name() == "touch_magnifier_popup" && n.layout_coordinates().is_some()),
+            "grabbing a selection handle must activate the touch magnifier"
+        );
+        session.touch_move(
+            3,
+            PxPosition::from_f32_xy(start_grab.x + drag_delta_right, start_grab.y),
+        );
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some(" gamma".to_string()),
+            "dragging Start handle past End anchor must smoothly cross over to select from 'beta'.end to 'gamma'.end"
+        );
+
+        // Drag the same held pointer back left of "beta" to cross back smoothly.
+        session.touch_move(
+            3,
+            PxPosition::from_f32_xy(start_grab.x + drag_delta_left, start_grab.y),
+        );
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("alpha beta".to_string()),
+            "dragging the crossed-over handle back left must restore forward selection ending at 'beta'.end"
+        );
+        session.touch_end(3);
+        session.frames(2);
+    }
+
+    #[test]
+    fn cursor_handle_auto_hides_after_idle_while_range_handles_persist_and_empty_tap_opens_paste() {
+        let controller_probe = tessera_ui::testing::TestProbe::default();
+        let probe = controller_probe.clone();
+        let mut session = UiTest::new()
+            .viewport(360, 220)
+            .with_render_graph()
+            .content(move || single_line_drag_ux_fixture(String::new(), probe.clone()));
+        session.frames(2);
+        let controller = controller_probe.get().expect("controller");
+        let field_bounds = session.node("text_field").bounds();
+        // Tap far to the right inside the empty field (x = 180, nowhere near caret x = 0).
+        let far_inside_empty = PxPosition::from_f32_xy(
+            field_bounds.x.to_f32() + 180.0,
+            field_bounds.y.to_f32() + 28.0,
+        );
+
+        let has_open_menu = |s: &UiTest| {
+            s.accessibility_snapshot()
+                .expect("accessibility tree")
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == tessera_ui::accesskit::Role::MenuItem)
+        };
+        let has_handle_popup = |s: &UiTest| {
+            s.inspect_components().nodes().iter().any(|n| {
+                n.name() == "touch_selection_handle_popup" && n.layout_coordinates().is_some()
+            })
+        };
+
+        // First tap focuses the empty field without opening the menu.
+        session.touch_start(1, far_inside_empty);
+        session.frames(1);
+        session.touch_end(1);
+        session.frames(2);
+        assert!(controller.with(|c| c.is_focused()));
+        if !tessera_platform::text_context_menu::is_supported() {
+            assert!(!has_open_menu(&session));
+        }
+
+        // Second tap (after double-tap window) anywhere inside the already-focused empty field opens Paste menu.
+        session.advance(Duration::from_millis(450));
+        session.touch_start(2, far_inside_empty);
+        session.frames(1);
+        session.touch_end(2);
+        session.frames(2);
+        if !tessera_platform::text_context_menu::is_supported()
+            && tessera_platform::clipboard::has_text().unwrap_or(true)
+        {
+            assert!(
+                has_open_menu(&session),
+                "second tap anywhere inside an already-focused empty field must open Paste menu"
+            );
+        }
+
+        // Populate text and tap while already focused to show collapsed TouchHandleKind::Cursor.
+        session.run(|| {
+            controller.with_mut(|c| {
+                c.set_text("hello world");
+                c.set_cursor_offset(5);
+            });
+        });
+        session.frames(2);
+        let editor_bounds = session.node("text_edit_core").bounds();
+        let end_of_world = PxPosition::from_f32_xy(
+            editor_bounds.x.to_f32() + 140.0,
+            editor_bounds.y.to_f32() + 12.0,
+        );
+        session.advance(Duration::from_millis(450));
+        session.touch_start(3, end_of_world);
+        session.frames(1);
+        session.touch_end(3);
+        session.frames(2);
+        assert!(
+            has_handle_popup(&session),
+            "repositioning caret in a focused non-empty field must show collapsed cursor handle"
+        );
+
+        // After 3.6s of inactivity (> 3.5s threshold), collapsed cursor handle auto-hides.
+        session.advance(Duration::from_millis(3600));
+        session.frames(2);
+        assert!(
+            !has_handle_popup(&session),
+            "idle collapsed cursor handle must auto-hide after 3.5s"
+        );
+
+        // Double-tap "hello" to create a range selection: Start + End handles must persist past 4s.
+        let hello_rect = controller
+            .with(|c| c.visual_cursor_for_offset(2))
+            .expect("caret inside 'hello'");
+        let hello_pt = PxPosition::from_f32_xy(
+            editor_bounds.x.to_f32() + hello_rect.x.to_f32(),
+            editor_bounds.y.to_f32() + hello_rect.y.to_f32() + hello_rect.height.to_f32() * 0.5,
+        );
+        session.advance(Duration::from_millis(450));
+        session.touch_start(4, hello_pt);
+        session.frames(1);
+        session.touch_end(4);
+        session.advance(Duration::from_millis(120));
+        session.touch_start(5, hello_pt);
+        session.frames(1);
+        session.touch_end(5);
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("hello".to_string())
+        );
+        assert!(has_handle_popup(&session));
+        session.advance(Duration::from_millis(4000));
+        session.frames(2);
+        assert!(
+            has_handle_popup(&session),
+            "active range selection handles (Start/End) must not auto-hide while text stays selected"
+        );
+    }
+
+    #[test]
+    fn secure_password_brief_reveal_read_only_touch_selection_and_clipped_menu_rect_work() {
+        // 1) Viewport-clipped native menu rect calculation (#22).
+        let raw = tessera_ui::FloatRect {
+            x: 40.0,
+            y: 90.0,
+            width: 80.0,
+            height: 24.0,
+        };
+        let editor_win = tessera_ui::FloatRect {
+            x: 20.0,
+            y: 80.0,
+            width: 200.0,
+            height: 48.0,
+        };
+        let partial_clip = tessera_ui::FloatRect {
+            x: 0.0,
+            y: 100.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let clipped = clip_editor_menu_window_rect(raw, editor_win, Some(partial_clip), true)
+            .expect("clipped");
+        assert_eq!(clipped.y, 100.0);
+        assert_eq!(clipped.height, 14.0);
+        assert!(
+            clip_editor_menu_window_rect(raw, editor_win, None, true).is_none(),
+            "fully clipped-out editor inside outer scrollable (visible_window = None) must hide native menu"
+        );
+
+        // 2) Secure field brief last-character reveal (#27) and read-only touch selection (#28).
+        #[derive(Clone, Default, PartialEq)]
+        struct SecureReadOnlyProbe {
+            secure: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            readonly: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        }
+
+        #[tessera]
+        fn secure_readonly_fixture(probe: SecureReadOnlyProbe) {
+            let secure = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+            let readonly = remember(|| {
+                let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+                c.set_text("copyable token");
+                c
+            });
+            probe.secure.set(Some(secure));
+            probe.readonly.set(Some(readonly));
+            crate::md3::theme::material_theme().child(move || {
+                column().children(move || {
+                    text_field().secure().controller(secure).on_change(|v| v);
+                    text_field()
+                        .read_only(true)
+                        .controller(readonly)
+                        .on_change(|v| v);
+                });
+            });
+        }
+
+        let probe = SecureReadOnlyProbe::default();
+        let fp = probe.clone();
+        let mut session = UiTest::new()
+            .viewport(360, 220)
+            .content(move || secure_readonly_fixture(fp.clone()));
+        session.frames(2);
+        let secure = probe.secure.get().expect("secure controller");
+        let readonly = probe.readonly.get().expect("readonly controller");
+        let rendered_display = |ctrl: State<TextInputController>| {
+            ctrl.with(|c| {
+                let raw = c.text();
+                c.display_transform()
+                    .map_or(raw.clone(), |t| t.call(raw).text().to_string())
+            })
+        };
+
+        session.run(|| secure.with(|c| c.request_focus()));
+        session.frames(2);
+        session.inject_ime_event(winit::event::Ime::Commit("a".into()));
+        session.frames(2);
+        assert_eq!(
+            rendered_display(secure),
+            "a",
+            "newly typed single character in secure field must briefly reveal"
+        );
+
+        session.advance(Duration::from_millis(200));
+        session.inject_ime_event(winit::event::Ime::Commit("b".into()));
+        session.frames(2);
+        assert_eq!(
+            rendered_display(secure),
+            "•b",
+            "typing next character must immediately mask the previous character and reveal the newest one"
+        );
+
+        session.advance(Duration::from_millis(1300));
+        session.frames(2);
+        assert_eq!(
+            rendered_display(secure),
+            "••",
+            "revealed password character must automatically mask after 1.2s"
+        );
+
+        session.inject_ime_event(winit::event::Ime::Commit("xyz".into()));
+        session.frames(2);
+        assert_eq!(
+            rendered_display(secure),
+            "•••••",
+            "multi-character paste/commit must mask immediately without revealing pasted characters"
+        );
+
+        let has_handle_popup = |s: &UiTest| {
+            s.inspect_components().nodes().iter().any(|n| {
+                n.name() == "touch_selection_handle_popup" && n.layout_coordinates().is_some()
+            })
+        };
+
+        // Read-only touch single tap: focuses without IME request or collapsed cursor handle.
+        let ro_rect = readonly
+            .with(|c| c.visual_cursor_for_offset(10))
+            .expect("caret inside 'token'");
+        let ro_pt = PxPosition::from_f32_xy(
+            16.0 + ro_rect.x.to_f32(),
+            56.0 + 16.0 + ro_rect.y.to_f32() + ro_rect.height.to_f32() * 0.5,
+        );
+        session.touch_start(1, ro_pt);
+        session.frames(1);
+        session.touch_end(1);
+        session.frames(2);
+        assert!(readonly.with(|c| c.is_focused()));
+        assert!(
+            session.ime_request().is_none(),
+            "read-only field must not request soft keyboard IME on touch tap"
+        );
+        assert!(
+            !has_handle_popup(&session),
+            "read-only field must suppress collapsed insertion cursor handle"
+        );
+
+        // Read-only touch double-tap: still selects word and shows Start/End selection handles for copying.
+        session.advance(Duration::from_millis(450));
+        session.touch_start(2, ro_pt);
+        session.frames(1);
+        session.touch_end(2);
+        session.advance(Duration::from_millis(120));
+        session.touch_start(3, ro_pt);
+        session.frames(1);
+        session.touch_end(3);
+        session.frames(2);
+        assert_eq!(
+            readonly.with(|c| c.selected_text()),
+            Some("token".to_string())
+        );
+        assert!(
+            has_handle_popup(&session),
+            "read-only field must still display Start/End handles for range selection"
+        );
     }
 }
