@@ -18,7 +18,8 @@ use crate::{
     layout_flex::px_mul,
     lazy_shared::{
         LazyAxis, LazyItemsPlan as LazySlotPlan, LazyItemsSlot as LazySlot, MeasuredMain,
-        ZeroLayout, clamp_reported_main, hash_key,
+        ZeroLayout, clamp_reported_main, default_auto_estimated_main_px, hash_key,
+        resolve_explicit_estimated_px, running_mean_px, should_update_auto_estimate,
     },
     md3::{
         lazy_grid::{GridCells, GridSlots, compute_cell_offset, resolve_grid_slots},
@@ -151,7 +152,6 @@ pub fn lazy_vertical_staggered_grid(
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
     let overscan = overscan.unwrap_or(0);
-    let estimated_item_size = estimated_item_size.unwrap_or(Dp(0.0));
     let content_padding = content_padding.unwrap_or(Dp(0.0));
     let content = content.unwrap_or_default();
     let controller = match controller {
@@ -200,7 +200,7 @@ struct LazyStaggeredGridSlotsArgs {
     cross_axis_alignment: MainAxisAlignment,
     item_alignment: CrossAxisAlignment,
     overscan: usize,
-    estimated_item_size: Dp,
+    estimated_item_size: Option<Dp>,
     content_padding: Dp,
     max_viewport_main: Option<Px>,
     controller: State<LazyStaggeredGridController>,
@@ -213,7 +213,7 @@ fn lazy_staggered_grid_slots(args: LazyStaggeredGridSlotsArgs, axis: LazyAxis) {
     let scroll_controller = args.scroll_controller;
     let main_axis_spacing = Px::from(args.main_axis_spacing).max(Px::ZERO);
     let cross_axis_spacing = Px::from(args.cross_axis_spacing).max(Px::ZERO);
-    let estimated_item_main = ensure_positive_px(Px::from(args.estimated_item_size));
+    let estimated_item_main = resolve_explicit_estimated_px(args.estimated_item_size);
     let padding_main = Px::from(args.content_padding).max(Px::ZERO);
     let padding_cross = Px::from(args.content_padding).max(Px::ZERO);
     scrollable()
@@ -236,7 +236,7 @@ fn lazy_staggered_grid_slots(args: LazyStaggeredGridSlotsArgs, axis: LazyAxis) {
                 .cross_axis_spacing(cross_axis_spacing)
                 .cross_axis_alignment(args.cross_axis_alignment)
                 .item_alignment(args.item_alignment)
-                .estimated_item_main(estimated_item_main)
+                .estimated_item_main_optional(estimated_item_main)
                 .overscan(args.overscan)
                 .padding_main(padding_main)
                 .padding_cross(padding_cross)
@@ -332,7 +332,6 @@ pub fn lazy_horizontal_staggered_grid(
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
     let overscan = overscan.unwrap_or(0);
-    let estimated_item_size = estimated_item_size.unwrap_or(Dp(0.0));
     let content_padding = content_padding.unwrap_or(Dp(0.0));
     let content = content.unwrap_or_default();
     let controller = match controller {
@@ -381,6 +380,7 @@ struct VisibleStaggeredLayoutItem {
 struct LazyStaggeredGridLayout {
     axis: LazyAxis,
     item_alignment: CrossAxisAlignment,
+    explicit_estimated_item_main: Option<Px>,
     estimated_item_main: Px,
     main_spacing: Px,
     max_viewport_main: Option<Px>,
@@ -411,15 +411,29 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
             ));
         }
 
-        let (placements, total_main) = self.controller.with_mut(|c| {
-            c.cache.prepare(
+        let mut scroll_offset = self.axis.scroll_offset(
+            self.scroll_controller
+                .with(|controller| controller.child_position()),
+        );
+        let (placements, total_main, anchor_delta) = self.controller.with_mut(|c| {
+            c.cache.prepare_estimated(
                 self.total_count,
                 self.slots.len(),
-                self.estimated_item_main,
+                self.explicit_estimated_item_main,
                 self.main_spacing,
             );
 
-            let mut placements = Vec::with_capacity(self.visible_items.len());
+            let anchor_item = self
+                .visible_items
+                .iter()
+                .map(|v| v.item_index)
+                .find(|&idx| c.cache.item_start(idx) + self.padding_main >= scroll_offset)
+                .or_else(|| self.visible_items.first().map(|v| v.item_index));
+            let anchor_was_measured =
+                anchor_item.is_some_and(|idx| c.cache.item_main(idx).is_some());
+            let prev_anchor_start = anchor_item.map(|idx| c.cache.item_start(idx));
+
+            let mut measured_children = Vec::with_capacity(self.visible_items.len());
             for (visible, child) in self.visible_items.iter().zip(children.iter()) {
                 let index = visible.item_index;
                 if index >= c.cache.built_len() {
@@ -437,14 +451,26 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
                 let child_size = child_size.size();
                 let item_main = self.axis.main(&child_size);
                 c.cache.record_measurement_deferred(index, item_main);
-                if index >= c.cache.built_len() {
-                    c.cache.ensure_built(index + 1);
+                measured_children.push((index, *child, child_size));
+            }
+            let auto_rebased = c.cache.refresh_auto_estimate();
+            c.cache.ensure_built(self.total_count);
+
+            let anchor_delta = match (anchor_item, prev_anchor_start) {
+                (Some(idx), Some(prev)) if idx > 0 && (anchor_was_measured || auto_rebased) => {
+                    c.cache.item_start(idx) - prev
                 }
+                _ => Px::ZERO,
+            };
+            let effective_scroll = scroll_offset + anchor_delta;
+
+            let mut placements = Vec::with_capacity(measured_children.len());
+            for (index, child, child_size) in measured_children {
                 let Some(lane) = c.cache.lane_of(index) else {
                     continue;
                 };
+                let lane_cross = self.slots.sizes.get(lane).copied().unwrap_or(Px::ZERO);
                 let item_start = c.cache.item_start(index);
-
                 let cell_offset = compute_cell_offset(
                     lane_cross,
                     self.axis.cross(&child_size),
@@ -454,16 +480,22 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
                     + self.slots.positions.get(lane).copied().unwrap_or(Px::ZERO)
                     + cell_offset;
                 let position = self.axis.position(
-                    item_start + self.padding_main - self.scroll_offset,
+                    item_start + self.padding_main - effective_scroll,
                     cross_offset,
                 );
-                placements.push((*child, position));
+                placements.push((child, position));
             }
-            c.cache.ensure_built(self.total_count);
 
             let total_main = c.cache.total_main();
-            Ok::<_, MeasurementError>((placements, total_main))
+            Ok::<_, MeasurementError>((placements, total_main, anchor_delta))
         })?;
+        if anchor_delta != Px::ZERO {
+            self.scroll_controller.with_mut(|controller| {
+                controller.translate_scroll_position(self.axis.scroll_position(anchor_delta));
+            });
+            scroll_offset += anchor_delta;
+        }
+        let _ = scroll_offset;
 
         let total_main_with_padding = total_main + self.padding_main + self.padding_main;
         let cross_with_padding = self.slots.cross_size + self.padding_cross + self.padding_cross;
@@ -490,6 +522,7 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
     fn measure_eq(&self, other: &Self) -> bool {
         self.axis == other.axis
             && self.item_alignment == other.item_alignment
+            && self.explicit_estimated_item_main == other.explicit_estimated_item_main
             && self.estimated_item_main == other.estimated_item_main
             && self.main_spacing == other.main_spacing
             && self.max_viewport_main == other.max_viewport_main
@@ -515,6 +548,10 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
             return None;
         }
 
+        let scroll_offset = self.axis.scroll_offset(
+            self.scroll_controller
+                .with(|controller| controller.child_position()),
+        );
         let mut result = LayoutResult::default();
         let child_sizes: Vec<_> = children.iter().map(|child| child.size()).collect();
         let positions = self.controller.with(|c| {
@@ -527,7 +564,7 @@ impl tessera_ui::LayoutPolicy for LazyStaggeredGridLayout {
                 padding_cross: self.padding_cross,
                 visible_items: &self.visible_items,
                 child_sizes: &child_sizes,
-                scroll_offset: self.scroll_offset,
+                scroll_offset,
             })
         });
         if positions.len() != children.len() {
@@ -565,7 +602,7 @@ fn lazy_staggered_grid_view(
     let cross_axis_spacing = cross_axis_spacing.unwrap_or(Px::ZERO);
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
-    let estimated_item_main = estimated_item_main.unwrap_or(Px::ZERO);
+    let explicit_estimated_item_main = estimated_item_main.filter(|px| *px > Px::ZERO);
     let overscan = overscan.unwrap_or(0);
     let padding_main = padding_main.unwrap_or(Px::ZERO);
     let padding_cross = padding_cross.unwrap_or(Px::ZERO);
@@ -589,13 +626,14 @@ fn lazy_staggered_grid_view(
     let lane_count = grid_slots.len();
 
     controller.with_mut(|c| {
-        c.cache.prepare(
+        c.cache.prepare_estimated(
             total_count,
             lane_count,
-            estimated_item_main,
+            explicit_estimated_item_main,
             main_axis_spacing,
         );
     });
+    let estimated_item_main = controller.with(|c| c.cache.effective_estimated_main());
     let total_main = controller.with(|c| c.cache.total_main());
     let total_main_with_padding = total_main + padding_main + padding_main;
     let cross_with_padding = grid_slots.cross_size + padding_cross + padding_cross;
@@ -653,6 +691,7 @@ fn lazy_staggered_grid_view(
     tessera_ui::layout::layout(LazyStaggeredGridLayout {
         axis,
         item_alignment,
+        explicit_estimated_item_main,
         estimated_item_main,
         main_spacing: main_axis_spacing,
         max_viewport_main,
@@ -855,6 +894,10 @@ fn lazy_staggered_grid_focus_beyond_bounds(
 struct StaggeredGridCache {
     /// Measured main-axis sizes. `None` still uses the estimated size.
     item_main: Vec<Option<MeasuredMain>>,
+    measured_sum: i64,
+    measured_count: usize,
+    explicit_estimated_main: Option<Px>,
+    has_auto_measurement: bool,
     density: f64,
     /// Lane assignment for each built item, parallel to the item prefix.
     lane_of: Vec<usize>,
@@ -871,6 +914,10 @@ impl Default for StaggeredGridCache {
     fn default() -> Self {
         Self {
             item_main: Vec::new(),
+            measured_sum: 0,
+            measured_count: 0,
+            explicit_estimated_main: None,
+            has_auto_measurement: false,
             density: 0.0,
             lane_of: Vec::new(),
             lane_ends: Vec::new(),
@@ -883,35 +930,86 @@ impl Default for StaggeredGridCache {
 }
 
 impl StaggeredGridCache {
+    #[cfg(test)]
+    fn prepare(&mut self, count: usize, lane_count: usize, estimated_item_main: Px, spacing: Px) {
+        self.prepare_estimated(count, lane_count, Some(estimated_item_main), spacing);
+    }
+
+    fn effective_estimated_main(&self) -> Px {
+        if let Some(explicit) = self.explicit_estimated_main {
+            explicit
+        } else if self.estimated_item_main > Px::ZERO {
+            self.estimated_item_main
+        } else {
+            default_auto_estimated_main_px()
+        }
+    }
+
     /// Keep `item_main` aligned with `count` and refresh lane geometry.
     ///
     /// A longer list only appends. A shorter list truncates. Changing lane
     /// count, spacing, or estimated size drops the lane tables. Inserts and
     /// reorders cannot be told apart from length, so they invalidate the whole
     /// table instead of pretending keys stayed stable.
-    fn prepare(&mut self, count: usize, lane_count: usize, estimated_item_main: Px, spacing: Px) {
+    fn prepare_estimated(
+        &mut self,
+        count: usize,
+        lane_count: usize,
+        explicit_estimated_main: Option<Px>,
+        spacing: Px,
+    ) {
         let density = tessera_ui::dp::scale_factor();
-        if self.density != density {
+        let density_changed = self.density != density;
+        if density_changed {
+            self.measured_sum = 0;
+            self.measured_count = 0;
             for measurement in self.item_main.iter_mut().flatten() {
                 measurement.rebase(density);
+                self.measured_sum += i64::from(measurement.pixels().0);
+                self.measured_count += 1;
             }
             self.density = density;
             self.invalidate_geometry();
         }
+        let explicit_changed = self.explicit_estimated_main != explicit_estimated_main;
+        self.explicit_estimated_main = explicit_estimated_main;
+
+        if self.item_main.len() > count {
+            for removed in self.item_main[count..].iter().flatten() {
+                self.measured_sum -= i64::from(removed.pixels().0);
+                self.measured_count = self.measured_count.saturating_sub(1);
+            }
+            self.item_main.truncate(count);
+        } else if self.item_main.len() < count {
+            self.item_main.resize(count, None);
+        }
+
+        let target_estimated = if let Some(explicit) = explicit_estimated_main {
+            explicit
+        } else if let Some(mean) = running_mean_px(self.measured_sum, self.measured_count) {
+            self.has_auto_measurement = true;
+            if density_changed
+                || explicit_changed
+                || self.estimated_item_main <= Px::ZERO
+                || should_update_auto_estimate(self.estimated_item_main, mean, true)
+            {
+                mean
+            } else {
+                self.estimated_item_main
+            }
+        } else {
+            self.has_auto_measurement = false;
+            default_auto_estimated_main_px()
+        };
+
         if self.lane_count != lane_count
             || self.spacing != spacing
-            || self.estimated_item_main != estimated_item_main
+            || self.estimated_item_main != target_estimated
         {
             self.invalidate_geometry();
             self.lane_count = lane_count;
             self.spacing = spacing;
-            self.estimated_item_main = estimated_item_main;
-        }
-
-        if self.item_main.len() > count {
-            self.item_main.truncate(count);
-        } else if self.item_main.len() < count {
-            self.item_main.resize(count, None);
+            self.estimated_item_main = target_estimated;
         }
 
         if self.lane_of.len() > self.item_main.len() {
@@ -933,11 +1031,41 @@ impl StaggeredGridCache {
         if index >= self.item_main.len() {
             return;
         }
-        if self.item_main(index) == Some(actual) {
+        let previous = self.item_main(index);
+        if previous == Some(actual) {
             return;
+        }
+        if let Some(prev) = previous {
+            self.measured_sum += i64::from(actual.0) - i64::from(prev.0);
+        } else {
+            self.measured_count += 1;
+            self.measured_sum += i64::from(actual.0);
         }
         self.item_main[index] = Some(MeasuredMain::new(actual, self.density));
         self.truncate_geometry(index);
+    }
+
+    fn refresh_auto_estimate(&mut self) -> bool {
+        if self.explicit_estimated_main.is_some() {
+            return false;
+        }
+        let Some(mean) = running_mean_px(self.measured_sum, self.measured_count) else {
+            return false;
+        };
+        if should_update_auto_estimate(self.estimated_item_main, mean, self.has_auto_measurement) {
+            self.has_auto_measurement = true;
+            if self.estimated_item_main != mean {
+                self.estimated_item_main = mean;
+                let first_unmeasured = self
+                    .item_main
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or(self.item_main.len());
+                self.truncate_geometry(first_unmeasured);
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -1080,10 +1208,6 @@ fn shortest_lane_index(lane_ends: &[Vec<Px>]) -> usize {
         }
     }
     index
-}
-
-fn ensure_positive_px(px: Px) -> Px {
-    if px <= Px::ZERO { Px(1) } else { px }
 }
 
 struct ComputeStaggeredLayoutPositionsArgs<'a> {
@@ -1548,5 +1672,24 @@ mod tests {
         assert_eq!(&lanes_after[..3], &lanes_before[..3]);
         assert_eq!(starts_after, starts_before);
         assert_ne!(&lanes_after[3..], &lanes_before[3..]);
+    }
+
+    #[test]
+    fn staggered_cache_auto_estimate_learns_running_mean_from_measured_tiles() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        tessera_ui::dp::set_scale_factor(1.0);
+        let mut cache = super::StaggeredGridCache::default();
+        cache.prepare_estimated(100, 2, None, Px::ZERO);
+        assert_eq!(cache.effective_estimated_main(), Px(48));
+        assert_eq!(cache.total_main(), Px(2400));
+
+        for index in 0..6 {
+            cache.record_measurement_deferred(index, Px(120));
+        }
+        assert!(cache.refresh_auto_estimate());
+        cache.ensure_built(100);
+        assert_eq!(cache.effective_estimated_main(), Px(120));
+        assert_eq!(cache.total_main(), Px(6000));
     }
 }
