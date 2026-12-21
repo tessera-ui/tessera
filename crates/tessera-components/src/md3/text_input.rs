@@ -2524,11 +2524,6 @@ fn is_context_menu_shortcut(
             && *logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::F10))
 }
 
-#[cfg(test)]
-fn should_submit_on_ime_newline(single_line: bool, submit_trigger: SubmitTrigger) -> bool {
-    should_submit_on_ime_newline_for_action(single_line, submit_trigger, ImeAction::Default)
-}
-
 fn should_submit_on_ime_newline_for_action(
     single_line: bool,
     submit_trigger: SubmitTrigger,

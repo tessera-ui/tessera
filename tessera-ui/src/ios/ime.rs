@@ -1,7 +1,7 @@
 use objc2::{
     ClassType,
     ffi::objc_msgSend,
-    runtime::{Bool, Sel},
+    runtime::{Bool, NSObjectProtocol, Sel},
     sel,
 };
 use objc2_ui_kit::{UITextView, UIView};
