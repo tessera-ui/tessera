@@ -262,6 +262,26 @@ impl IosTextContextMenu {
         }
         *self.delegate.ivars().borrow_mut() = None;
     }
+
+    pub(super) fn perform_haptic(&self, selection_tick: bool) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let generator = UIImpactFeedbackGenerator::new(mtm);
+        if selection_tick && objc2::available!(ios = 13.0) {
+            // SAFETY: `impactOccurredWithIntensity:` is available on iOS 13+ with a `CGFloat` argument.
+            unsafe {
+                let send: unsafe extern "C-unwind" fn(
+                    &UIImpactFeedbackGenerator,
+                    objc2::runtime::Sel,
+                    f64,
+                ) = std::mem::transmute(objc2::ffi::objc_msgSend as *const ());
+                send(&generator, objc2::sel!(impactOccurredWithIntensity:), 0.35);
+            }
+        } else {
+            generator.impactOccurred();
+        }
+    }
 }
 
 impl Drop for IosTextContextMenu {

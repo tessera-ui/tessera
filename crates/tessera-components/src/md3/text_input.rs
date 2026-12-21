@@ -14,11 +14,10 @@ use tessera_foundation::{
 };
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
-    ComputedData, Constraint, CursorEventContent, Dp, GestureState, ImeInput, ImeInputModifierNode,
-    ImeRequest, KeyboardInput, KeyboardInputModifierNode, LayoutResult, LocalToWindow,
-    MOUSE_POINTER_ID, MeasurementError, Modifier, PointerChange, PointerEventPass, PointerId,
-    PointerWait, PressKeyEventType, Px, PxPosition, PxSize, ScrollDeltaUnit, ScrollEventContent,
-    ScrollEventSource, SemanticsModifierNode, State,
+    ComputedData, Constraint, CursorEventContent, Dp, ImeInput, ImeInputModifierNode, ImeRequest,
+    KeyboardInput, KeyboardInputModifierNode, LayoutResult, LocalToWindow, MeasurementError,
+    Modifier, PointerChange, PointerId, Px, PxPosition, PxSize, ScrollDeltaUnit,
+    ScrollEventContent, ScrollEventSource, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
     layout::{MeasureScope, Stack, layout},
@@ -36,21 +35,29 @@ pub use tessera_ui::{ImeAction, KeyboardCapitalization, KeyboardType};
 use crate::{
     animation::Animatable,
     md3::{
+        menus::MenuController,
         scrollable::scrollbar::editor_scrollbar,
         surface::{SurfaceStyle, surface},
-        text_edit_core::{ClickType, PlannedImeEvent, text_edit_core},
+        text_edit_core::{PlannedImeEvent, text_edit_core},
+        text_field::{
+            EditorTouchMemory, EditorTouchSession, FieldGeometry, PasswordRevealState,
+            TouchSelectionUiState, editor_touch_portal, prepare_editor_touch_session,
+        },
         theme::{
-            MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors, TextStyle,
+            MaterialAlpha, MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors,
+            TextStyle,
         },
     },
     nested_scroll::{NestedScrollConnection, ScrollDelta, ScrollVelocity},
-    pos_misc::is_position_inside_bounds,
     shape_def::{RoundedCorner, Shape},
 };
 
-pub use crate::md3::text_edit_core::{
-    DisplayTransform, PasteContent, RectDef, TextEditorController as TextInputController,
-    TransformedText as DisplayTransformText,
+pub use crate::md3::{
+    text_edit_core::{
+        DisplayTransform, PasteContent, RectDef, TextEditorController as TextInputController,
+        TransformedText as DisplayTransformText,
+    },
+    text_field::TextFieldContextMenu as TextInputContextMenu,
 };
 
 /// Keyboard trigger policy for invoking a text input's submit callback.
@@ -203,14 +210,13 @@ fn apply_text_input_input_modifiers(
     base: Modifier,
     args: TextInputProps,
     controller: State<TextInputController>,
-    nested_scroll: Option<NestedScrollConnection>,
 ) -> Modifier {
     let modifier = if args.enabled {
         base.hover_cursor_icon(winit::window::CursorIcon::Text)
     } else {
         base
     };
-    let modifier = modifier
+    modifier
         .on_focus_changed(move |focus: tessera_ui::FocusState| {
             if !focus.is_focused()
                 && controller.is_alive()
@@ -222,16 +228,7 @@ fn apply_text_input_input_modifiers(
         .push_semantics(TextInputSemanticsModifierNode {
             args: args.clone(),
             controller,
-        });
-    let modifier = if args.external_pointer_handler {
-        modifier
-    } else {
-        modifier.pointer_input((controller, args.clone(), nested_scroll.clone()), {
-            let args = args.clone();
-            move |scope| async_text_input(scope, args.clone(), controller, nested_scroll.clone())
         })
-    };
-    modifier
         .push_keyboard_input(TextInputKeyboardModifierNode {
             args: args.clone(),
             controller,
@@ -316,6 +313,9 @@ pub(crate) struct TextInputProps {
     /// content; returning `true` consumes the paste.
     pub on_paste: Option<CallbackWith<PasteContent, bool>>,
     pub show_scrollbar: bool,
+    pub context_menu: TextInputContextMenu,
+    pub obfuscation_char: Option<char>,
+    pub(crate) field_geometry: Option<State<FieldGeometry>>,
     /// Optional transform applied to text changes before on_change.
     pub input_transform: Option<CallbackWith<String, String>>,
     /// Optional transform applied only for display.
@@ -325,6 +325,15 @@ pub(crate) struct TextInputProps {
     /// When this is `None`, `text_input` creates and owns an internal
     /// controller.
     pub controller: Option<State<TextInputController>>,
+}
+
+impl PartialEq for FieldGeometry {
+    fn eq(&self, other: &Self) -> bool {
+        self.outer == other.outer
+            && self.editor == other.editor
+            && self.editor_visible_window == other.editor_visible_window
+            && self.editor_visible_window_observed == other.editor_visible_window_observed
+    }
 }
 
 impl Default for TextInputProps {
@@ -371,6 +380,9 @@ impl Default for TextInputProps {
             on_key_event: None,
             on_paste: None,
             show_scrollbar: false,
+            context_menu: TextInputContextMenu::default(),
+            obfuscation_char: None,
+            field_geometry: None,
             input_transform: None,
             display_transform: None,
             controller: None,
@@ -468,6 +480,10 @@ impl TextInputBuilder {
 ///   selection state.
 /// - `show_scrollbar` — display a draggable overlay scrollbar when content
 ///   overflows: horizontal for single-line input, vertical otherwise.
+/// - `context_menu` — context menu policy for selection, clipboard, and native
+///   floating toolbars.
+/// - `obfuscation_char` — optional masking character for password fields with
+///   brief last-character reveal.
 ///
 /// ## Examples
 /// ```rust
@@ -522,6 +538,8 @@ pub fn text_input(
     on_key_event: Option<CallbackWith<TextInputKeyEvent, bool>>,
     on_paste: Option<CallbackWith<PasteContent, bool>>,
     show_scrollbar: Option<bool>,
+    context_menu: Option<TextInputContextMenu>,
+    obfuscation_char: Option<char>,
     input_transform: Option<CallbackWith<String, String>>,
     #[prop(skip_setter)] display_transform: Option<DisplayTransform>,
     controller: Option<State<TextInputController>>,
@@ -566,8 +584,8 @@ pub fn text_input(
         presentation_state,
         read_only,
         is_error,
-        is_secure: false,
-        external_pointer_handler: false,
+        is_secure: obfuscation_char.is_some(),
+        external_pointer_handler: true,
         modifier,
         on_change: on_change.unwrap_or_else(CallbackWith::default_value),
         on_submit: on_submit.unwrap_or_else(Callback::noop),
@@ -607,6 +625,15 @@ pub fn text_input(
         on_key_event,
         on_paste,
         show_scrollbar: show_scrollbar.unwrap_or(false),
+        context_menu: context_menu.unwrap_or_else(|| {
+            if obfuscation_char.is_some() {
+                TextInputContextMenu::secure_default()
+            } else {
+                TextInputContextMenu::default()
+            }
+        }),
+        obfuscation_char,
+        field_geometry: None,
         input_transform,
         display_transform,
         controller,
@@ -622,16 +649,90 @@ pub fn text_input(
             c
         })
     };
+    let geometry = remember(FieldGeometry::default);
+    let password_reveal = remember(|| PasswordRevealState::new(controller));
+    let resolved_display_transform = if let Some(mask) = args.obfuscation_char {
+        if let Some(epoch) = PasswordRevealState::sync(
+            password_reveal,
+            controller,
+            mask,
+            args.enabled,
+            args.read_only,
+        ) {
+            tessera_ui::launch(
+                epoch,
+                PasswordRevealState::run_hide_timer(password_reveal, controller, epoch),
+            );
+        }
+        Some(CallbackWith::new(move |value: String| {
+            PasswordRevealState::apply(password_reveal, mask, value)
+        }))
+    } else {
+        args.display_transform
+    };
     let mut editor_args = args.clone();
     let input_modifier = editor_args.modifier.clone();
     editor_args.modifier = Modifier::new();
     editor_args.controller = Some(controller);
+    editor_args.display_transform = resolved_display_transform;
+    editor_args.field_geometry = Some(geometry);
 
     if !editor_args.enabled {
         controller.with(|c| *c.focus_handler()).clear_focus();
     }
     sync_text_input_controller(&controller, &editor_args);
-    let nested_scroll = NestedScrollConnection::nearest();
+
+    let handle_color = editor_args.cursor_color.unwrap_or(scheme.primary);
+    let ime_options = resolve_editor_ime_options(
+        editor_args.is_secure,
+        editor_args.single_line,
+        editor_args.submit_trigger,
+        editor_args.keyboard_type,
+        editor_args.ime_action,
+        editor_args.capitalization,
+        editor_args.auto_correct,
+    );
+    let menu_controller = remember(MenuController::new);
+    let touch_ui = remember(|| {
+        TouchSelectionUiState::new(
+            tessera_platform::text_context_menu::next_session_id(),
+            controller.with(|c| c.text()),
+        )
+    });
+    let session_id = touch_ui.with(|ui| ui.session_id);
+    let touch_memory = remember(|| EditorTouchMemory::new(session_id));
+    if tessera_platform::text_context_menu::is_supported() {
+        tessera_ui::launch(
+            session_id,
+            EditorTouchMemory::listen_native_actions(
+                touch_memory,
+                controller,
+                touch_ui,
+                session_id,
+            ),
+        );
+    }
+    let EditorTouchSession {
+        menu_policy,
+        pointer_config,
+        modifier: touch_modifier,
+    } = prepare_editor_touch_session(
+        touch_memory,
+        touch_ui,
+        menu_controller,
+        controller,
+        geometry,
+        editor_args.context_menu,
+        ime_options,
+        editor_args.padding,
+        editor_args.enabled,
+        editor_args.read_only,
+        editor_args.is_secure,
+        editor_args.on_paste,
+        editor_args.on_change,
+        editor_args.input_transform,
+    );
+
     let focus = controller.with(|c| *c.focus_handler());
     let modifier = apply_text_input_input_modifiers(
         Modifier::new()
@@ -644,9 +745,13 @@ pub fn text_input(
             ),
         editor_args.clone(),
         controller,
-        nested_scroll,
     );
 
+    let enabled = editor_args.enabled;
+    let read_only = editor_args.read_only;
+    let on_paste_cb = editor_args.on_paste;
+    let on_change_cb = editor_args.on_change;
+    let input_transform_cb = editor_args.input_transform;
     let current = editor_args;
     let (min_lines, max_lines) =
         resolve_multiline_line_bounds(current.single_line, current.min_lines, current.max_lines);
@@ -664,21 +769,76 @@ pub fn text_input(
         min_height: min_surface_height,
         max_height: max_surface_height,
     })
-    .modifier(modifier.then(input_modifier))
+    .modifier(modifier.then(input_modifier).then(touch_modifier))
     .child(move || {
-        let args = editor_args.get();
-        let text_input_surface = create_surface_args(&args, &controller, &scheme);
-        surface()
-            .style(text_input_surface.style)
-            .shape(text_input_surface.shape)
-            .block_input(text_input_surface.block_input)
-            .modifier(text_input_surface.modifier)
-            .child(move || {
-                text_input_padded_content()
-                    .props(editor_args)
-                    .controller(controller);
-            });
+        editor_touch_portal(
+            enabled,
+            read_only,
+            handle_color,
+            controller,
+            geometry,
+            menu_controller,
+            menu_policy,
+            touch_ui,
+            pointer_config,
+            on_change_cb,
+            move || {
+                standalone_text_input_surface(editor_args, controller, touch_ui, scheme);
+            },
+        )
+        .on_paste_optional(on_paste_cb)
+        .input_transform_optional(input_transform_cb);
     });
+}
+
+#[tessera]
+fn standalone_text_input_surface(
+    editor_args: State<TextInputProps>,
+    controller: State<TextInputController>,
+    touch_ui: State<crate::md3::text_field::TouchSelectionUiState>,
+    scheme: MaterialColorScheme,
+) {
+    let args = editor_args.get();
+    let mut text_input_surface = create_surface_args(&args, &controller, &scheme);
+    if args.enabled && touch_ui.with(|ui| ui.touch_pressed) {
+        let overlay = scheme.on_surface.with_alpha(MaterialAlpha::PRESSED);
+        let apply_press = |base: Color| {
+            if base.a <= 0.0 {
+                overlay
+            } else {
+                base.blend_over(overlay, 1.0)
+            }
+        };
+        text_input_surface.style = match text_input_surface.style {
+            SurfaceStyle::FilledOutlined {
+                fill_color,
+                border_color,
+                border_width,
+            } => SurfaceStyle::FilledOutlined {
+                fill_color: apply_press(fill_color),
+                border_color,
+                border_width,
+            },
+            SurfaceStyle::Outlined { color, width } => SurfaceStyle::FilledOutlined {
+                fill_color: overlay,
+                border_color: color,
+                border_width: width,
+            },
+            SurfaceStyle::Filled { color } => SurfaceStyle::Filled {
+                color: apply_press(color),
+            },
+        };
+    }
+    surface()
+        .style(text_input_surface.style)
+        .shape(text_input_surface.shape)
+        .block_input(text_input_surface.block_input)
+        .modifier(text_input_surface.modifier)
+        .child(move || {
+            text_input_padded_content()
+                .props(editor_args)
+                .controller(controller);
+        });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -710,9 +870,20 @@ impl tessera_ui::LayoutPolicy for StandaloneInputLayout {
                 AxisConstraint::exact(parent.height.clamp(target))
             }
         };
+        let extras: Vec<_> = input.children()[1..].to_vec();
         let measured = child.measure(input, &Constraint::new(parent.width, height_constraint))?;
         let mut result = LayoutResult::new(measured.size());
         result.place_child(child, PxPosition::ZERO);
+        if !input.is_intrinsic() && !extras.is_empty() {
+            let extra_constraint = Constraint::new(
+                AxisConstraint::exact(measured.width),
+                AxisConstraint::exact(measured.height),
+            );
+            for extra in extras {
+                extra.measure(input, &extra_constraint)?;
+                result.place_child(extra, PxPosition::ZERO);
+            }
+        }
         Ok(result)
     }
 }
@@ -728,11 +899,6 @@ fn text_input_editor(props: TextInputProps) {
         controller.with(|c| *c.focus_handler()).clear_focus();
     }
     sync_text_input_controller(&controller, &editor_args);
-    let nested_scroll = if editor_args.external_pointer_handler {
-        None
-    } else {
-        NestedScrollConnection::nearest()
-    };
     let focus = controller.with(|c| *c.focus_handler());
     let modifier = apply_text_input_input_modifiers(
         editor_args.modifier.clone().then(
@@ -747,7 +913,6 @@ fn text_input_editor(props: TextInputProps) {
         ),
         editor_args.clone(),
         controller,
-        nested_scroll,
     );
 
     let show_scrollbar = editor_args.show_scrollbar && editor_args.enabled;
@@ -866,11 +1031,34 @@ fn editor_surface(
     modifier: Modifier,
     show_scrollbar: bool,
 ) {
+    let field_geometry = props.with(|p| p.field_geometry);
+    let modifier = if let Some(geometry) = field_geometry {
+        modifier
+            .on_layout_coordinates(move |bounds| {
+                if geometry.with(|g| g.editor) != Some(bounds) {
+                    geometry.with_mut(|g| g.editor = Some(bounds));
+                }
+            })
+            .on_visible_window_bounds(move |visible| {
+                if geometry.with(|g| (g.editor_visible_window, g.editor_visible_window_observed))
+                    != (visible, true)
+                {
+                    geometry.with_mut(|g| {
+                        g.editor_visible_window = visible;
+                        g.editor_visible_window_observed = true;
+                    });
+                }
+            })
+    } else {
+        modifier
+    };
     layout(Stack).modifier(modifier).child(move || {
+        let p = props.get();
         text_edit_core()
             .controller(controller)
             .show_scrollbar(show_scrollbar)
-            .presentation_focused(visual_focus(&props.get(), controller));
+            .read_only(p.read_only)
+            .presentation_focused(visual_focus(&p, controller));
     });
 }
 
@@ -938,7 +1126,6 @@ const EDITOR_SCROLL_VELOCITY_IDLE_CUTOFF: Duration = Duration::from_millis(65);
 const EDITOR_MAX_OVERSCROLL_DP: Dp = Dp(16.0);
 const EDITOR_OVERSCROLL_STIFFNESS: f32 = 28.0;
 const EDITOR_OVERSCROLL_DAMPING: f32 = 0.9;
-const EDITOR_TOUCH_SLOP_DP: Dp = Dp(8.0);
 const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1141,6 +1328,9 @@ impl EditorTouchScrollDriver {
                 let child = if after_pre.x.abs() > f32::EPSILON && has_h_overflow {
                     let consumed =
                         controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                    if consumed.abs() > f32::EPSILON {
+                        controller.with_mut(|c| c.note_touch_scroll_activity());
+                    }
                     ScrollDelta::new(-consumed, 0.0)
                 } else {
                     ScrollDelta::ZERO
@@ -1189,6 +1379,9 @@ impl EditorTouchScrollDriver {
                 let child = if after_pre.x.abs() > f32::EPSILON && has_h_overflow {
                     let consumed =
                         controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                    if consumed.abs() > f32::EPSILON {
+                        controller.with_mut(|c| c.note_touch_scroll_activity());
+                    }
                     ScrollDelta::new(-consumed, 0.0)
                 } else {
                     ScrollDelta::ZERO
@@ -1226,6 +1419,9 @@ impl EditorTouchScrollDriver {
             let after_pre = available - pre;
             let child = if after_pre.y.abs() > f32::EPSILON && has_v_overflow {
                 let consumed = controller.with_mut(|c| c.scroll_vertical_consumed(-after_pre.y));
+                if scroll.source == ScrollEventSource::Touch && consumed.abs() > f32::EPSILON {
+                    controller.with_mut(|c| c.note_touch_scroll_activity());
+                }
                 ScrollDelta::new(0.0, -consumed)
             } else {
                 ScrollDelta::ZERO
@@ -1424,6 +1620,9 @@ impl EditorTouchScrollDriver {
                     {
                         let consumed =
                             controller.with_mut(|c| c.scroll_horizontal_consumed(-after_pre.x));
+                        if consumed.abs() > f32::EPSILON {
+                            controller.with_mut(|c| c.note_touch_scroll_activity());
+                        }
                         ScrollDelta::new(-consumed, 0.0)
                     } else {
                         ScrollDelta::ZERO
@@ -1433,6 +1632,9 @@ impl EditorTouchScrollDriver {
                 {
                     let consumed =
                         controller.with_mut(|c| c.scroll_vertical_consumed(-after_pre.y));
+                    if consumed.abs() > f32::EPSILON {
+                        controller.with_mut(|c| c.note_touch_scroll_activity());
+                    }
                     ScrollDelta::new(0.0, -consumed)
                 } else {
                     ScrollDelta::ZERO
@@ -1539,300 +1741,6 @@ impl EditorTouchScrollDriver {
     }
 }
 
-async fn async_text_input(
-    mut scope: tessera_ui::PointerInputScope,
-    args: TextInputProps,
-    controller: State<TextInputController>,
-    nested_scroll: Option<NestedScrollConnection>,
-) {
-    struct SelectionLease(State<TextInputController>);
-    impl Drop for SelectionLease {
-        fn drop(&mut self) {
-            if self.0.is_alive() {
-                self.0.with_mut(|controller| {
-                    controller.stop_drag();
-                    controller.set_overscroll_offset(0.0, 0.0);
-                });
-            }
-        }
-    }
-    let _lease = SelectionLease(controller);
-    let mut active: Option<(PointerId, PxPosition, ClickType, bool)> = None;
-    let mut pending_touch_tap: Option<(PointerId, PxPosition, PxPosition)> = None;
-    let mut scroll_driver = EditorTouchScrollDriver::new();
-    let mut held: Option<(PxPosition, ComputedData)> = None;
-    let mut last_frame: Option<Instant> = None;
-    loop {
-        let edge = held.filter(|&(cursor, size)| {
-            active.is_some() && drag_overflows(cursor, &args, &controller, size)
-        });
-        let needs_frame = edge.is_some() || scroll_driver.needs_frame_clock();
-        let event = if needs_frame {
-            match scope
-                .await_pointer_event_or_frame(PointerEventPass::Main)
-                .await
-            {
-                PointerWait::Event(event) => event,
-                PointerWait::Frame(now) => {
-                    if let Some((cursor, size)) = edge {
-                        let elapsed = last_frame
-                            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
-                        last_frame = Some(now);
-                        auto_scroll_drag_selection(cursor, &args, &controller, size, elapsed);
-                        drag_selection_to(cursor, &args, &controller, size);
-                    } else {
-                        last_frame = None;
-                    }
-                    scroll_driver.on_frame(now, nested_scroll.as_ref(), controller);
-                    continue;
-                }
-            }
-        } else {
-            last_frame = None;
-            scope.await_pointer_event(PointerEventPass::Main).await
-        };
-        if event.is_cancelled() {
-            return;
-        }
-        let cursor = event.cursor_position;
-        let mut pressed = false;
-        let inside = cursor.is_some_and(|position| {
-            is_position_inside_bounds(
-                ComputedData {
-                    width: event.size.width,
-                    height: event.size.height,
-                },
-                position,
-            )
-        });
-        let touch_slop_px = EDITOR_TOUCH_SLOP_DP.to_pixels_f32();
-        let mut pending_overscroll_samples: Vec<(PointerId, bool)> = Vec::new();
-        for mut change in event.changes.iter().cloned() {
-            let is_touch = change.pointer_id != MOUSE_POINTER_ID;
-            match change.content {
-                CursorEventContent::Pressed(PressKeyEventType::Left)
-                    if args.enabled && inside && !change.is_consumed() =>
-                {
-                    let Some(cursor) = cursor else { continue };
-                    let window = change
-                        .position()
-                        .unwrap_or_else(|| event.local_to_window.map_point(cursor));
-                    if is_touch {
-                        if !change.claim_tap_press() {
-                            continue;
-                        }
-                        pending_touch_tap = Some((change.pointer_id, cursor, window));
-                        scroll_driver.on_touch_press(
-                            change.pointer_id,
-                            change.timestamp,
-                            event.local_to_window,
-                        );
-                    } else {
-                        if !change.claim_tap_press() {
-                            continue;
-                        }
-                        if !controller.with(|s| s.focus_handler().is_focused()) {
-                            controller.with(|s| *s.focus_handler()).request_focus();
-                        }
-                        let position = click_selection_pointer_position(
-                            cursor,
-                            &args,
-                            &controller,
-                            ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            },
-                        );
-                        let kind = controller
-                            .with_mut(|s| s.handle_click(position, window, change.timestamp));
-                        if kind == ClickType::Single && event.key_modifiers.shift_key() {
-                            controller.with_mut(|s| {
-                                s.extend_selection_to_point(position);
-                            });
-                        } else {
-                            controller.with_mut(|s| {
-                                s.click_at_point(kind, position);
-                            });
-                        }
-                        controller.with_mut(|s| s.start_drag(kind));
-                        pressed = true;
-                        active = Some((change.pointer_id, position, kind, true));
-                        change.consume();
-                    }
-                }
-                CursorEventContent::Moved(_) => {
-                    if let Some((tap_id, _, start_win)) = pending_touch_tap
-                        && tap_id == change.pointer_id
-                    {
-                        let move_win = change
-                            .position()
-                            .or(event.window_cursor_position)
-                            .or_else(|| cursor.map(|pt| event.local_to_window.map_point(pt)));
-                        if move_win.is_some_and(|pt| start_win.distance_to(pt) > touch_slop_px) {
-                            pending_touch_tap = None;
-                        }
-                    }
-                    if controller.with(|s| s.is_dragging()) {
-                        let drag_cursor = cursor.or_else(|| {
-                            change
-                                .position()
-                                .or(event.window_cursor_position)
-                                .map(|point| event.local_to_window.inverse_point(point))
-                        });
-                        if let (Some(drag_cursor), Some((pointer, _, _, _))) = (drag_cursor, active)
-                            && pointer == change.pointer_id
-                        {
-                            let size = ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            };
-                            held = Some((drag_cursor, size));
-                            drag_selection_to(drag_cursor, &args, &controller, size);
-                            change.consume();
-                        }
-                    }
-                }
-                CursorEventContent::Released(_) => {
-                    if let Some((tap_id, start_local, _)) = pending_touch_tap
-                        && tap_id == change.pointer_id
-                    {
-                        pending_touch_tap = None;
-                        if change.gesture_state == GestureState::TapCandidate {
-                            if !controller.with(|s| s.focus_handler().is_focused()) {
-                                controller.with(|s| *s.focus_handler()).request_focus();
-                            }
-                            let release_local = cursor.unwrap_or(start_local);
-                            let position = click_selection_pointer_position(
-                                release_local,
-                                &args,
-                                &controller,
-                                ComputedData {
-                                    width: event.size.width,
-                                    height: event.size.height,
-                                },
-                            );
-                            controller.with_mut(|s| {
-                                s.click_at_point(ClickType::Single, position);
-                            });
-                            pressed = true;
-                            change.consume();
-                        }
-                    }
-                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) {
-                        controller.with_mut(|s| s.stop_drag());
-                        active = None;
-                        held = None;
-                        change.consume();
-                    }
-                    if is_touch {
-                        scroll_driver.on_touch_release(
-                            change.pointer_id,
-                            change.timestamp,
-                            event.local_to_window,
-                            nested_scroll.as_ref(),
-                            controller,
-                        );
-                    }
-                }
-                CursorEventContent::Cancelled(_) => {
-                    if pending_touch_tap.is_some_and(|(tap_id, _, _)| tap_id == change.pointer_id) {
-                        pending_touch_tap = None;
-                    }
-                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) {
-                        controller.with_mut(|s| s.stop_drag());
-                        active = None;
-                        held = None;
-                        change.consume();
-                    }
-                    if is_touch {
-                        scroll_driver.on_touch_cancel(
-                            change.pointer_id,
-                            event.local_to_window,
-                            nested_scroll.as_ref(),
-                        );
-                    }
-                }
-                CursorEventContent::Scroll(ref scroll)
-                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) =>
-                {
-                    let mut consumed_scroll = scroll.clone();
-                    consumed_scroll.delta_x = 0.0;
-                    consumed_scroll.delta_y = 0.0;
-                    event.set_scroll_remainder(change.pointer_id, consumed_scroll);
-                    change.consume();
-                }
-                CursorEventContent::Scroll(ref scroll)
-                    if scroll_driver.can_handle_scroll(
-                        args.enabled,
-                        inside,
-                        change.pointer_id,
-                        scroll.source,
-                    ) =>
-                {
-                    if pending_touch_tap.is_some_and(|(tap_id, _, _)| tap_id == change.pointer_id) {
-                        pending_touch_tap = None;
-                    }
-                    let (remainder, overscroll_sample) = scroll_driver.on_scroll_sample(
-                        change.pointer_id,
-                        change.timestamp,
-                        scroll,
-                        event.local_to_window,
-                        nested_scroll.as_ref(),
-                        controller,
-                    );
-                    if let Some(sample) = overscroll_sample {
-                        pending_overscroll_samples.push(sample);
-                    }
-                    event.set_scroll_remainder(change.pointer_id, remainder);
-                }
-                _ => {}
-            }
-        }
-        let focused = controller.with(|s| s.focus_handler().is_focused());
-        if focused && inside {
-            event.block_cursor();
-        }
-        if args.enabled && !args.read_only && focused {
-            let request = current_ime_request(
-                &args,
-                &controller,
-                ComputedData {
-                    width: event.size.width,
-                    height: event.size.height,
-                },
-            );
-            if pressed {
-                event.show_ime(request);
-            } else {
-                event.update_ime(request);
-            }
-        }
-        if !pending_overscroll_samples.is_empty() {
-            let final_event = scope.await_pointer_event(PointerEventPass::Final).await;
-            if final_event.is_cancelled() {
-                return;
-            }
-            for (pid, single_line) in pending_overscroll_samples {
-                scroll_driver.apply_unconsumed_final_overscroll(
-                    pid,
-                    single_line,
-                    &final_event.changes,
-                    controller,
-                );
-            }
-        }
-    }
-}
-
-fn click_selection_pointer_position(
-    cursor_pos: PxPosition,
-    args: &TextInputProps,
-    controller: &State<TextInputController>,
-    size: ComputedData,
-) -> PxPosition {
-    drag_selection_pointer_position(cursor_pos, args, controller, size).position
-}
-
 fn text_content_origin(args: &TextInputProps) -> PxPosition {
     let padding_px: Px = args.padding.into();
     let border_width_px = Px(args.border_width.to_pixels_u32() as i32);
@@ -1843,6 +1751,7 @@ fn text_content_origin_from_values(padding_px: Px, border_width_px: Px) -> PxPos
     PxPosition::new(padding_px + border_width_px, padding_px + border_width_px)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DragSelectionPointerPosition {
     position: PxPosition,
@@ -1850,24 +1759,7 @@ struct DragSelectionPointerPosition {
     overflow_y: Px,
 }
 
-fn drag_selection_pointer_position(
-    cursor_pos: PxPosition,
-    args: &TextInputProps,
-    controller: &State<TextInputController>,
-    size: ComputedData,
-) -> DragSelectionPointerPosition {
-    let horizontal_scroll =
-        controller.with(|s| Px(s.scroll_controller().horizontal().round() as i32));
-    let text_origin = text_content_origin(args);
-    let viewport_size = text_viewport_size_from_origin(size, text_origin);
-    drag_selection_pointer_position_with_scroll(
-        cursor_pos,
-        viewport_size,
-        text_origin,
-        horizontal_scroll,
-    )
-}
-
+#[cfg(test)]
 fn drag_selection_pointer_position_with_scroll(
     cursor_pos: PxPosition,
     viewport_size: ComputedData,
@@ -1906,41 +1798,13 @@ fn drag_selection_pointer_position_with_scroll(
     }
 }
 
+#[cfg(test)]
 fn text_viewport_size_from_origin(size: ComputedData, text_origin: PxPosition) -> ComputedData {
     let width = (size.width.0 as f32 - text_origin.x * 2.0).round() as i32;
     let height = (size.height.0 as f32 - text_origin.y * 2.0).round() as i32;
     ComputedData {
         width: Px(width).max(Px::ZERO),
         height: Px(height).max(Px::ZERO),
-    }
-}
-
-fn drag_selection_to(
-    cursor: PxPosition,
-    args: &TextInputProps,
-    controller: &State<TextInputController>,
-    size: ComputedData,
-) {
-    let target = drag_selection_pointer_position(cursor, args, controller, size);
-    if controller.with(|s| s.would_drag_change_selection(target.position)) {
-        controller.with_mut(|s| {
-            s.drag_to_point(target.position);
-        });
-    }
-}
-
-/// Whether the drag pointer lies past the edge along the field's scroll axis.
-fn drag_overflows(
-    cursor: PxPosition,
-    args: &TextInputProps,
-    controller: &State<TextInputController>,
-    size: ComputedData,
-) -> bool {
-    let target = drag_selection_pointer_position(cursor, args, controller, size);
-    if controller.with(|s| s.single_line()) {
-        target.overflow_x != Px::ZERO
-    } else {
-        target.overflow_y != Px::ZERO
     }
 }
 
@@ -1953,26 +1817,6 @@ pub(crate) fn auto_scroll_speed(overflow: Px) -> f32 {
     const MAX_DISTANCE: f32 = 240.0;
     let distance = overflow.to_f32().abs().min(MAX_DISTANCE);
     (BASE + distance * PER_PX) * overflow.to_f32().signum()
-}
-
-fn auto_scroll_drag_selection(
-    cursor: PxPosition,
-    args: &TextInputProps,
-    controller: &State<TextInputController>,
-    size: ComputedData,
-    elapsed: std::time::Duration,
-) {
-    let target = drag_selection_pointer_position(cursor, args, controller, size);
-    let seconds = elapsed.as_secs_f32().min(0.05);
-    controller.with_mut(|s| {
-        if s.single_line() {
-            if target.overflow_x != Px::ZERO {
-                s.scroll_horizontal_by(auto_scroll_speed(target.overflow_x) * seconds);
-            }
-        } else if target.overflow_y != Px::ZERO {
-            s.scroll_vertical_by(auto_scroll_speed(target.overflow_y) * seconds);
-        }
-    });
 }
 
 fn handle_editor_escape(
@@ -4635,6 +4479,102 @@ mod tests {
             session.inject_ime_event(Ime::Action(winit::event::ImeAction::Submit));
             session.frames(2);
             assert_eq!(probe.submits.get(), 1);
+        }
+
+        #[test]
+        fn standalone_text_input_supports_unified_touch_long_press_magnifier_and_handles() {
+            use std::time::Duration;
+
+            use tessera_foundation::modifier::ModifierExt as _;
+            use tessera_ui::{Modifier, PxPosition};
+
+            use crate::md3::{text_edit_core::CursorAffinity, theme::MaterialTheme};
+
+            #[tessera]
+            fn standalone_touch_fixture(
+                probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+            ) {
+                material_theme()
+                    .theme(MaterialTheme::default)
+                    .child(move || {
+                        let ctrl = remember(|| {
+                            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+                            c.set_text("alpha beta gamma");
+                            c
+                        });
+                        probe.set(Some(ctrl));
+                        text_input()
+                            .controller(ctrl)
+                            .single_line(true)
+                            .modifier(Modifier::new().width(Dp(260.0)))
+                            .on_change(|v| v);
+                    });
+            }
+
+            let probe = tessera_ui::testing::TestProbe::default();
+            let fp = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(320, 180)
+                .with_render_graph()
+                .content(move || standalone_touch_fixture(fp.clone()));
+            session.frames(2);
+            let ctrl = probe.get().expect("standalone text_input controller");
+            let editor_bounds = session.node("text_edit_core").bounds();
+            let beta_rect = ctrl
+                .with(|c| c.visual_cursor_for_offset(8))
+                .expect("caret inside 'beta'");
+            let beta_pt = PxPosition::from_f32_xy(
+                editor_bounds.x.to_f32() + beta_rect.x.to_f32(),
+                editor_bounds.y.to_f32() + beta_rect.y.to_f32() + beta_rect.height.to_f32() * 0.5,
+            );
+            let has_placed_node = |s: &UiTest, name: &str| {
+                s.inspect_components()
+                    .nodes()
+                    .iter()
+                    .any(|n| n.name() == name && n.layout_coordinates().is_some())
+            };
+
+            // Long-press on standalone text_input selects word and shows magnifier while finger is held.
+            session.touch_start(1, beta_pt);
+            session.frames(2);
+            session.advance(Duration::from_millis(510));
+            session.frames(2);
+            assert_eq!(ctrl.with(|c| c.selected_text()), Some("beta".to_string()));
+            assert!(
+                has_placed_node(&session, "touch_magnifier_popup"),
+                "standalone text_input must display touch magnifier during long-press drag"
+            );
+            session.touch_end(1);
+            session.frames(2);
+            assert!(
+                has_placed_node(&session, "touch_selection_handle_popup"),
+                "standalone text_input must render teardrop touch selection handles"
+            );
+
+            // Drag the End handle rightward on standalone text_input into "gamma".
+            let end_rect = ctrl
+                .with(|c| {
+                    c.visual_cursor_for_offset_with_affinity(
+                        c.selection_range().end,
+                        CursorAffinity::Upstream,
+                    )
+                })
+                .expect("end handle rect");
+            let end_grab = PxPosition::from_f32_xy(
+                editor_bounds.x.to_f32() + end_rect.x.to_f32() + 8.0,
+                editor_bounds.y.to_f32() + (end_rect.y + end_rect.height).to_f32() + 8.0,
+            );
+            session.touch_start(2, end_grab);
+            session.frames(1);
+            session.touch_move(2, PxPosition::from_f32_xy(end_grab.x + 48.0, end_grab.y));
+            session.frames(2);
+            session.touch_end(2);
+            session.frames(2);
+            let extended = ctrl.with(|c| c.selected_text()).unwrap_or_default();
+            assert!(
+                extended.starts_with("beta ") && extended.len() > "beta ".len(),
+                "standalone text_input End handle drag must extend selection into 'gamma', got {extended:?}"
+            );
         }
     }
 }

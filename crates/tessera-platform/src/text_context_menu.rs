@@ -227,6 +227,17 @@ impl TextContextMenuPlugin {
         }
     }
 
+    fn perform_haptic(&self, _selection_tick: bool) {
+        #[cfg(target_os = "android")]
+        if let Some(backend) = &self.backend {
+            backend.perform_haptic(_selection_tick);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(backend) = &self.backend {
+            backend.perform_haptic(_selection_tick);
+        }
+    }
+
     fn show(
         &mut self,
         session_id: TextContextMenuSessionId,
@@ -428,6 +439,16 @@ pub async fn recv_actions(session_id: TextContextMenuSessionId) -> Vec<TextConte
         }
     })
     .await
+}
+
+/// Emits a platform long-press haptic pulse when supported.
+pub fn perform_long_press_haptic() {
+    let _ = with_plugin::<TextContextMenuPlugin, _>(|plugin| plugin.perform_haptic(false));
+}
+
+/// Emits a lightweight platform selection-step haptic tick when supported.
+pub fn perform_selection_tick_haptic() {
+    let _ = with_plugin::<TextContextMenuPlugin, _>(|plugin| plugin.perform_haptic(true));
 }
 
 #[cfg(test)]
