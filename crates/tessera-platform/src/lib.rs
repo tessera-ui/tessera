@@ -2,7 +2,8 @@
 //!
 //! ## Usage
 //!
-//! Register platform services like the clipboard at app startup.
+//! Register platform services like the clipboard and system text context menus
+//! at app startup.
 #![deny(
     missing_docs,
     clippy::unwrap_used,
@@ -12,11 +13,16 @@
 )]
 
 pub mod clipboard;
+pub mod text_context_menu;
 pub mod window;
 
 use tessera_ui::{EntryRegistry, TesseraPackage};
 
 pub use clipboard::{Clipboard, ClipboardImage, ClipboardPlugin};
+pub use text_context_menu::{
+    TextContextMenuAction, TextContextMenuPlugin, TextContextMenuRect, TextContextMenuRequest,
+    TextContextMenuSessionId,
+};
 
 /// Package that registers platform plugins.
 #[derive(Clone, Debug, Default)]
@@ -32,5 +38,6 @@ impl PlatformPackage {
 impl TesseraPackage for PlatformPackage {
     fn register(self, registry: &mut EntryRegistry) {
         registry.register_plugin(ClipboardPlugin::new());
+        registry.register_plugin(TextContextMenuPlugin::new());
     }
 }

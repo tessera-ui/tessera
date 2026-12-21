@@ -3168,6 +3168,91 @@ impl TextEditorController {
         self.apply_pointer_outcome(outcome)
     }
 
+    pub(crate) fn visual_cursor_for_offset(&self, raw_offset: usize) -> Option<RectDef> {
+        let scroll_horizontal = Px(self.scroll_controller.horizontal().round() as i32);
+        if let (Some(buffer), Some(transformed)) = (
+            &self.layout_state.snapshot.buffer,
+            &self.layout_state.snapshot.transformed_text,
+        ) {
+            let display_offset = transformed.map_from_raw(raw_offset);
+            let cursor = text_offset_to_cursor_in_buffer(buffer, display_offset);
+            return cursor_rect_in_buffer(buffer, cursor, scroll_horizontal);
+        }
+        self.edit_state.editor().with_buffer(|buffer| {
+            let cursor = text_offset_to_cursor_in_buffer(buffer, raw_offset);
+            cursor_rect_in_buffer(buffer, cursor, scroll_horizontal)
+        })
+    }
+
+    pub(crate) fn select_word_or_place_caret_at_point(&mut self, position: PxPosition) {
+        if self.has_selection() {
+            let range = self.selection_range();
+            if self
+                .hit_offset_at_point(position)
+                .is_some_and(|hit| range.contains(&hit))
+            {
+                return;
+            }
+        }
+        self.click_at_point(ClickType::Double, position);
+        if !self.has_selection() {
+            self.click_at_point(ClickType::Single, position);
+        }
+    }
+
+    pub(crate) fn drag_handle_to_point(
+        &mut self,
+        fixed_anchor_offset: Option<usize>,
+        position: PxPosition,
+    ) -> bool {
+        self.undo_history.break_coalescing();
+        self.edit_state.clear_preferred_cursor_x();
+        let Some(mut hit_offset) = self.hit_offset_at_point(position) else {
+            return false;
+        };
+        let Some(anchor) = fixed_anchor_offset else {
+            return self.apply_pointer_cursor_and_selection_offsets(hit_offset, None);
+        };
+        if hit_offset == anchor {
+            let text = self.text();
+            let current = self.selection();
+            let prev_moving = if current.start == anchor {
+                current.end
+            } else {
+                current.start
+            };
+            if prev_moving < anchor && anchor > 0 {
+                hit_offset = text[..anchor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(idx, _)| idx);
+            } else if anchor < text.len() {
+                hit_offset = text[anchor..]
+                    .chars()
+                    .next()
+                    .map_or(text.len(), |ch| anchor + ch.len_utf8());
+            } else if anchor > 0 {
+                hit_offset = text[..anchor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(idx, _)| idx);
+            }
+        }
+        let selection = TextSelection {
+            start: anchor,
+            end: hit_offset,
+        };
+        self.apply_pointer_cursor_and_selection_offsets(
+            hit_offset,
+            (!selection.is_collapsed()).then_some(selection),
+        )
+    }
+
+    pub(crate) fn collapse_selection_to_end(&mut self) {
+        let end = self.selection_range().end;
+        self.apply_pointer_cursor_and_selection_offsets(end, None);
+    }
+
     fn apply_pointer_outcome(&mut self, outcome: PointerActionOutcome) -> bool {
         match outcome {
             PointerActionOutcome::Selection(selection) => {
@@ -4308,6 +4393,22 @@ fn compute_selection_rects(editor: &glyphon::Editor) -> Vec<RectDef> {
 
 fn editor_cursor_offset(editor: &glyphon::Editor<'_>) -> usize {
     editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, editor.cursor()))
+}
+
+fn cursor_rect_in_buffer(
+    buffer: &glyphon::Buffer,
+    cursor: Cursor,
+    scroll_horizontal: Px,
+) -> Option<RectDef> {
+    buffer.layout_runs().find_map(|run| {
+        let x = run.cursor_position(&cursor)?;
+        Some(RectDef {
+            x: Px(x.round() as i32) - scroll_horizontal,
+            y: Px(run.line_top as i32),
+            width: CURSOR_WIDTH.to_px(),
+            height: Px(run.line_height as i32),
+        })
+    })
 }
 
 fn hit_cursor_on_visible_runs(buffer: &glyphon::Buffer, x: f32, y: f32) -> Option<Cursor> {
