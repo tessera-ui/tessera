@@ -2342,6 +2342,8 @@ pub struct TextEditorController {
     intrinsic_size_cache: Option<(TextLayoutCacheKey, ComputedData)>,
     vertical_scroll_layout: VerticalScrollLayout,
     scrollbar_metrics: EditorScrollbarMetrics,
+    overscroll_offset: (f32, f32),
+    scroll_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2584,6 +2586,8 @@ impl TextEditorController {
             intrinsic_size_cache: None,
             vertical_scroll_layout: VerticalScrollLayout::default(),
             scrollbar_metrics: EditorScrollbarMetrics::default(),
+            overscroll_offset: (0.0, 0.0),
+            scroll_generation: 0,
         }
     }
 
@@ -2796,6 +2800,7 @@ impl TextEditorController {
         if !self.edit_state.set_single_line(single_line) {
             return;
         }
+        self.overscroll_offset = (0.0, 0.0);
         let wrap = self.wrap_mode();
         self.edit_state.set_wrap(wrap);
         if single_line {
@@ -2822,6 +2827,7 @@ impl TextEditorController {
     pub(crate) fn scroll_horizontal_by(&mut self, delta: f32) {
         let changed = self.edit_state.scroll_horizontal_by(delta);
         if changed {
+            self.scroll_generation = self.scroll_generation.wrapping_add(1);
             self.sync_scroll_state_from_editor();
             self.sync_layout_snapshot_scroll();
             self.invalidate_layout_geometry();
@@ -2836,6 +2842,40 @@ impl TextEditorController {
         let before = self.scroll_controller().horizontal();
         self.scroll_horizontal_by(delta);
         self.scroll_controller().horizontal() - before
+    }
+
+    pub(crate) fn scroll_generation(&self) -> u64 {
+        self.scroll_generation
+    }
+
+    pub(crate) fn overscroll_offset(&self) -> (f32, f32) {
+        self.overscroll_offset
+    }
+
+    pub(crate) fn set_overscroll_offset(&mut self, x: f32, y: f32) -> bool {
+        let next_x = if x.is_finite() && x.abs() >= 0.05 {
+            x
+        } else {
+            0.0
+        };
+        let next_y = if y.is_finite() && y.abs() >= 0.05 {
+            y
+        } else {
+            0.0
+        };
+        if (self.overscroll_offset.0 - next_x).abs() < 0.05
+            && (self.overscroll_offset.1 - next_y).abs() < 0.05
+        {
+            if (next_x == 0.0 && self.overscroll_offset.0 != 0.0)
+                || (next_y == 0.0 && self.overscroll_offset.1 != 0.0)
+            {
+                self.overscroll_offset = (next_x, next_y);
+                return true;
+            }
+            return false;
+        }
+        self.overscroll_offset = (next_x, next_y);
+        true
     }
 
     fn clamp_scroll_to_extents(&mut self) {
@@ -2900,6 +2940,7 @@ impl TextEditorController {
             buffer.set_scroll(scroll);
             buffer.shape_until_scroll(&mut shaping_fonts(), false);
         });
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.sync_scroll_state_from_editor();
         self.sync_layout_snapshot_scroll();
         self.invalidate_layout_geometry();
@@ -3024,6 +3065,7 @@ impl TextEditorController {
     }
 
     fn ensure_cursor_visible(&mut self) {
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
         let mut scroll_after = self.edit_state.shape_until_cursor();
         if self.single_line() && (scroll_after.line != 0 || scroll_after.vertical != 0.0) {
             // Typography can change before layout publishes the larger
@@ -5007,14 +5049,15 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
         let focus = self.controller.with(|c| *c.focus_handler());
         let focused = focus.is_focused();
         let (
-            selection_rects,
-            composition_rects,
-            cursor_rect,
+            mut selection_rects,
+            mut composition_rects,
+            mut cursor_rect,
             selection_color,
             composition_color,
             cursor_color,
             cursor_opacity,
             text_data,
+            overscroll,
         ) = self.controller.with(|c| {
             let (blink_epoch, opacity) = self.blink.get();
             let cursor_opacity = if focused {
@@ -5037,8 +5080,25 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                 c.cursor_color(),
                 cursor_opacity,
                 c.current_text_data(),
+                c.overscroll_offset(),
             )
         });
+        let ox = Px(overscroll.0.round() as i32);
+        let oy = Px(overscroll.1.round() as i32);
+        if ox != Px::ZERO || oy != Px::ZERO {
+            for rect in &mut selection_rects {
+                rect.x += ox;
+                rect.y += oy;
+            }
+            for rect in &mut composition_rects {
+                rect.x += ox;
+                rect.y += oy;
+            }
+            if let Some(ref mut rect) = cursor_rect {
+                rect.x += ox;
+                rect.y += oy;
+            }
+        }
         let fragment = metadata.fragment_mut();
         push_highlight_rects(fragment, &selection_rects, selection_color);
         push_highlight_rects(fragment, &composition_rects, composition_color);
@@ -5055,7 +5115,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
         if let Some(text_data) = text_data {
             fragment.push_draw_command(TextCommand {
                 data: text_data,
-                offset: PxPosition::ZERO,
+                offset: PxPosition::new(ox, oy),
             });
         }
         content.draw(input);
