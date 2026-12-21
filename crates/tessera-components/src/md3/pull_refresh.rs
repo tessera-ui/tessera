@@ -504,7 +504,7 @@ pub fn pull_refresh(
                     on_refresh.call();
                 }
 
-                ScrollVelocity::new(0.0, input.available.y.max(0.0))
+                ScrollVelocity::new(0.0, input.available.y)
             }
         }))
         .with_post_fling_handler(CallbackWith::new(move |_| {

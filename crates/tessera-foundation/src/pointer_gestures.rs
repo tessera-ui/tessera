@@ -6,8 +6,8 @@ mod tests;
 use std::time::Duration;
 
 use tessera_ui::{
-    CursorEventContent, DownRequirement, GestureEnd, LongPressResult, PointerChange, PointerDown,
-    PointerEvent, PointerEventPass, PointerInputScope, PressKeyEventType, PxPosition,
+    CursorEventContent, DownRequirement, Dp, GestureEnd, LongPressResult, PointerChange,
+    PointerDown, PointerEvent, PointerEventPass, PointerInputScope, PressKeyEventType, PxPosition,
     ScrollEventContent,
 };
 
@@ -34,7 +34,7 @@ impl Default for TapGestureConfig {
         Self {
             pass: PointerEventPass::Main,
             button: PressKeyEventType::Left,
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             consume_down: false,
             consume_up: false,
             long_press: None,
@@ -212,7 +212,7 @@ impl Default for LongPressGestureConfig {
             down_requirement: DownRequirement::Unconsumed,
             button: PressKeyEventType::Left,
             threshold: Duration::from_millis(500),
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             consume_trigger: false,
         }
     }
@@ -276,7 +276,7 @@ pub enum DragAxis {
 impl Default for DragGestureConfig {
     fn default() -> Self {
         Self {
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             axis: None,
             consume: true,
         }

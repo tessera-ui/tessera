@@ -374,13 +374,21 @@ impl<'a> UiTest<'a> {
     /// Starts a touch contact.
     pub fn touch_start(&mut self, touch: u64, position: PxPosition) {
         let _session = self.session.enter();
-        self.cursor.handle_touch_start(touch, position);
+        let now = self.frame_origin + self.time;
+        TesseraRuntime::with_mut(|runtime| {
+            runtime
+                .component_tree
+                .focus_owner_mut()
+                .record_pointer_press(now);
+        });
+        self.cursor.handle_touch_start_at(touch, position, now);
     }
 
     /// Moves a touch contact, scrolling after touch slop is crossed.
     pub fn touch_move(&mut self, touch: u64, position: PxPosition) {
         let _session = self.session.enter();
-        if let Some(scroll) = self.cursor.handle_touch_move(touch, position) {
+        let now = self.frame_origin + self.time;
+        if let Some(scroll) = self.cursor.handle_touch_move_at(touch, position, now) {
             self.cursor.push_event(scroll);
         }
     }
@@ -388,13 +396,15 @@ impl<'a> UiTest<'a> {
     /// Ends a touch contact.
     pub fn touch_end(&mut self, touch: u64) {
         let _session = self.session.enter();
-        self.cursor.handle_touch_end(touch);
+        let now = self.frame_origin + self.time;
+        self.cursor.handle_touch_end_at(touch, now);
     }
 
     /// Cancels a touch contact without producing a tap or fling.
     pub fn touch_cancel(&mut self, touch: u64) {
         let _session = self.session.enter();
-        self.cursor.handle_touch_cancel(touch);
+        let now = self.frame_origin + self.time;
+        self.cursor.handle_touch_cancel_at(touch, now);
     }
 
     /// Queues an owned or native keyboard sample.

@@ -42,8 +42,8 @@ use crate::{
             resolve_multiline_line_bounds, text_input_core, visual_focus,
         },
         theme::{
-            ContentColor, MaterialColorScheme, MaterialShapes, MaterialTheme, TextSelectionColors,
-            TextStyle,
+            ContentColor, MaterialAlpha, MaterialColorScheme, MaterialShapes, MaterialTheme,
+            TextSelectionColors, TextStyle,
         },
     },
     res::I18N,
@@ -820,9 +820,9 @@ const TOUCH_HANDLE_CURSOR_STEM_WIDTH: Dp = Dp(2.5);
 const TOUCH_HANDLE_CURSOR_STEM_HEIGHT: Dp = Dp(4.0);
 const TOUCH_LONG_PRESS_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
 const TOUCH_SLOP_DP: Dp = Dp(8.0);
-const TOUCH_MULTI_TAP_SLOP_DP: Dp = Dp(24.0);
-const TOUCH_CARET_TAP_SLOP_DP: Dp = Dp(24.0);
-const TOUCH_DOUBLE_TAP_MS: u128 = 500;
+const TOUCH_MULTI_TAP_SLOP_DP: Dp = Dp(12.0);
+const TOUCH_CARET_TAP_SLOP_DP: Dp = Dp(14.0);
+const TOUCH_DOUBLE_TAP_MS: u128 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TouchHandleKind {
@@ -981,6 +981,9 @@ struct TouchSelectionUiState {
     session_id: tessera_platform::TextContextMenuSessionId,
     handles_visible: bool,
     menu_requested: bool,
+    touch_pressed: bool,
+    ime_visible_since_focus: bool,
+    ime_dismissed_by_system: bool,
     active_handle_drag: Option<TouchHandleKind>,
     active_touch_drag_pointer: Option<tessera_ui::PointerId>,
     last_synced_text: Option<String>,
@@ -992,6 +995,9 @@ impl TouchSelectionUiState {
             session_id,
             handles_visible: false,
             menu_requested: false,
+            touch_pressed: false,
+            ime_visible_since_focus: false,
+            ime_dismissed_by_system: false,
             active_handle_drag: None,
             active_touch_drag_pointer: None,
             last_synced_text: Some(initial_text),
@@ -1604,6 +1610,7 @@ struct FieldPointerConfig {
 struct PendingHoldGesture {
     pointer_id: tessera_ui::PointerId,
     is_touch: bool,
+    tap_count: u32,
     start_local: PxPosition,
     start_window: PxPosition,
     start_time: tessera_ui::time::Instant,
@@ -1634,6 +1641,7 @@ async fn text_field_pointer_detector(
             if self.touch_ui.is_alive() {
                 self.touch_ui.with_mut(|ui| {
                     ui.active_touch_drag_pointer = None;
+                    ui.touch_pressed = false;
                 });
             }
         }
@@ -1681,6 +1689,9 @@ async fn text_field_pointer_detector(
                     {
                         pending_hold = None;
                         if hold.is_touch {
+                            touch_ui.with_mut(|ui| {
+                                ui.touch_pressed = false;
+                            });
                             controller
                                 .with(|controller| *controller.focus_handler())
                                 .request_focus();
@@ -1800,70 +1811,41 @@ async fn text_field_pointer_detector(
                         .position()
                         .unwrap_or_else(|| event.local_to_window.map_point(cursor));
                     if is_touch {
-                        let multi_tap_kind =
-                            last_touch_tap.and_then(|(prev_time, prev_win, count)| {
+                        let next_count = last_touch_tap
+                            .and_then(|(prev_time, prev_win, count)| {
                                 let dt = change
                                     .timestamp
                                     .saturating_duration_since(prev_time)
                                     .as_millis();
                                 let dist = prev_win.distance_to(window);
-                                if dt <= TOUCH_DOUBLE_TAP_MS && dist <= multi_tap_slop_px {
-                                    let next_count = (count + 1).min(3);
-                                    Some((
-                                        next_count,
-                                        if next_count == 2 {
-                                            ClickType::Double
-                                        } else {
-                                            ClickType::Triple
-                                        },
-                                    ))
-                                } else {
-                                    None
-                                }
-                            });
+                                (dt <= TOUCH_DOUBLE_TAP_MS && dist <= multi_tap_slop_px)
+                                    .then(|| (count + 1).min(3))
+                            })
+                            .unwrap_or(1);
 
-                        if let Some((next_count, kind)) = multi_tap_kind {
-                            last_touch_tap = Some((change.timestamp, window, next_count));
-                            pending_hold = None;
-                            controller
-                                .with(|controller| *controller.focus_handler())
-                                .request_focus();
-                            if let Some(position) =
-                                field_click_pointer_position(cursor, geometry, controller)
-                            {
-                                controller.with_mut(|c| {
-                                    c.click_at_point(kind, position);
-                                    c.start_drag(kind);
-                                });
-                                lease.owns_drag = true;
-                                active_pointer = Some(change.pointer_id);
-                                held = Some(cursor);
-                                show_ime_now = true;
-                                touch_ui.with_mut(|ui| {
-                                    ui.handles_visible = true;
-                                    ui.menu_requested = false;
-                                    ui.active_touch_drag_pointer = Some(change.pointer_id);
-                                });
-                                change.consume();
+                        // Defer touch single and multi-taps until release so a tap followed
+                        // immediately by a scroll flick never hijacks scrolling into word selection.
+                        pending_hold = Some(PendingHoldGesture {
+                            pointer_id: change.pointer_id,
+                            is_touch: true,
+                            tap_count: next_count,
+                            start_local: cursor,
+                            start_window: window,
+                            start_time: change.timestamp,
+                            frame_anchor: None,
+                            outer_size: event.size,
+                        });
+                        post_long_press_origin = None;
+                        touch_ui.with_mut(|ui| {
+                            if !ui.touch_pressed {
+                                ui.touch_pressed = true;
                             }
-                        } else {
-                            // Defer single-finger touch tap until release so swipes scroll cleanly
-                            // without jumping the caret or drag-selecting text.
-                            pending_hold = Some(PendingHoldGesture {
-                                pointer_id: change.pointer_id,
-                                is_touch: true,
-                                start_local: cursor,
-                                start_window: window,
-                                start_time: change.timestamp,
-                                frame_anchor: None,
-                                outer_size: event.size,
-                            });
-                            post_long_press_origin = None;
-                        }
+                        });
                     } else {
                         pending_hold = config.menu_enabled.then_some(PendingHoldGesture {
                             pointer_id: change.pointer_id,
                             is_touch: false,
+                            tap_count: 1,
                             start_local: cursor,
                             start_window: window,
                             start_time: change.timestamp,
@@ -1911,6 +1893,13 @@ async fn text_field_pointer_detector(
                             .is_some_and(|pt| hold.start_window.distance_to(pt) > touch_slop_px)
                     {
                         pending_hold = None;
+                        if hold.is_touch {
+                            touch_ui.with_mut(|ui| {
+                                if ui.touch_pressed {
+                                    ui.touch_pressed = false;
+                                }
+                            });
+                        }
                     }
                     if let Some((lp_id, lp_win)) = post_long_press_origin
                         && lp_id == change.pointer_id
@@ -1951,16 +1940,32 @@ async fn text_field_pointer_detector(
                         && hold.pointer_id == change.pointer_id
                     {
                         pending_hold = None;
+                        if hold.is_touch {
+                            touch_ui.with_mut(|ui| {
+                                if ui.touch_pressed {
+                                    ui.touch_pressed = false;
+                                }
+                            });
+                        }
                         if hold.is_touch
                             && change.gesture_state == tessera_ui::GestureState::TapCandidate
                         {
                             let release_local = cursor_pos.unwrap_or(hold.start_local);
                             let release_win = change.position().unwrap_or(hold.start_window);
-                            last_touch_tap = Some((change.timestamp, release_win, 1));
+                            last_touch_tap = Some((change.timestamp, release_win, hold.tap_count));
 
                             let was_focused = controller.with(|c| c.focus_handler().is_focused());
                             let had_selection = controller.with(|c| c.has_selection());
+                            let prev_offset = controller.with(|c| c.cursor_offset());
                             let prev_caret = controller.with(|c| c.cursor_rect());
+                            let reopening_dismissed_ime =
+                                touch_ui.with(|ui| ui.ime_dismissed_by_system);
+                            if reopening_dismissed_ime {
+                                touch_ui.with_mut(|ui| {
+                                    ui.ime_dismissed_by_system = false;
+                                    ui.ime_visible_since_focus = false;
+                                });
+                            }
 
                             controller
                                 .with(|controller| *controller.focus_handler())
@@ -1968,48 +1973,77 @@ async fn text_field_pointer_detector(
                             if let Some(position) =
                                 field_click_pointer_position(release_local, geometry, controller)
                             {
-                                let h_scroll =
-                                    controller.with(|c| c.scroll_controller().horizontal());
-                                let local_tap_x = position.x - h_scroll;
-                                let local_tap_y = position.y;
-                                let tapped_existing_caret = was_focused
-                                    && !had_selection
-                                    && prev_caret.is_some_and(|caret| {
-                                        let cx = caret.x.to_f32();
-                                        let cy = caret.y.to_f32();
-                                        let ch = caret.height.to_f32();
-                                        (local_tap_x - cx).abs() <= caret_tap_slop_px
-                                            && local_tap_y >= cy - caret_tap_slop_px * 0.5
-                                            && local_tap_y <= cy + ch + caret_tap_slop_px * 0.5
+                                if hold.tap_count >= 2 {
+                                    let kind = if hold.tap_count == 2 {
+                                        ClickType::Double
+                                    } else {
+                                        ClickType::Triple
+                                    };
+                                    controller.with_mut(|c| {
+                                        c.click_at_point(kind, position);
                                     });
-
-                                controller.with_mut(|c| {
-                                    c.click_at_point(ClickType::Single, position);
-                                });
-                                let non_empty = controller.with(|c| !c.text().is_empty());
-                                if tapped_existing_caret && config.menu_enabled {
-                                    let next_menu = touch_ui.with(|ui| !ui.menu_requested);
+                                    let has_sel = controller.with(|c| c.has_selection());
                                     touch_ui.with_mut(|ui| {
-                                        ui.handles_visible = true;
-                                        ui.menu_requested = next_menu;
+                                        ui.handles_visible = has_sel;
+                                        ui.menu_requested = has_sel && config.menu_enabled;
                                         ui.active_touch_drag_pointer = None;
                                     });
-                                    if !tessera_platform::text_context_menu::is_supported() {
-                                        if next_menu {
-                                            menu_controller.with_mut(|m| {
-                                                m.open_at(MenuAnchor::at(release_local))
-                                            });
-                                        } else {
-                                            menu_controller.with_mut(|m| m.close());
-                                        }
+                                    if has_sel
+                                        && config.menu_enabled
+                                        && !tessera_platform::text_context_menu::is_supported()
+                                    {
+                                        menu_controller
+                                            .with_mut(|m| m.open_at(MenuAnchor::at(release_local)));
+                                    } else {
+                                        menu_controller.with_mut(|m| m.close());
                                     }
                                 } else {
-                                    touch_ui.with_mut(|ui| {
-                                        ui.handles_visible = non_empty && was_focused;
-                                        ui.menu_requested = false;
-                                        ui.active_touch_drag_pointer = None;
+                                    let h_scroll =
+                                        controller.with(|c| c.scroll_controller().horizontal());
+                                    let local_tap_x = position.x - h_scroll;
+                                    let local_tap_y = position.y;
+                                    let near_existing_caret = was_focused
+                                        && !reopening_dismissed_ime
+                                        && !had_selection
+                                        && prev_caret.is_some_and(|caret| {
+                                            let cx = caret.x.to_f32();
+                                            let cy = caret.y.to_f32();
+                                            let ch = caret.height.to_f32();
+                                            (local_tap_x - cx).abs() <= caret_tap_slop_px
+                                                && local_tap_y >= cy - caret_tap_slop_px * 0.5
+                                                && local_tap_y <= cy + ch + caret_tap_slop_px * 0.5
+                                        });
+
+                                    controller.with_mut(|c| {
+                                        c.click_at_point(ClickType::Single, position);
                                     });
-                                    menu_controller.with_mut(|m| m.close());
+                                    let tapped_existing_caret = near_existing_caret
+                                        && controller.with(|c| c.cursor_offset()) == prev_offset;
+                                    let non_empty = controller.with(|c| !c.text().is_empty());
+                                    if tapped_existing_caret && config.menu_enabled {
+                                        let next_menu = touch_ui.with(|ui| !ui.menu_requested);
+                                        touch_ui.with_mut(|ui| {
+                                            ui.handles_visible = true;
+                                            ui.menu_requested = next_menu;
+                                            ui.active_touch_drag_pointer = None;
+                                        });
+                                        if !tessera_platform::text_context_menu::is_supported() {
+                                            if next_menu {
+                                                menu_controller.with_mut(|m| {
+                                                    m.open_at(MenuAnchor::at(release_local))
+                                                });
+                                            } else {
+                                                menu_controller.with_mut(|m| m.close());
+                                            }
+                                        }
+                                    } else {
+                                        touch_ui.with_mut(|ui| {
+                                            ui.handles_visible = non_empty && was_focused;
+                                            ui.menu_requested = false;
+                                            ui.active_touch_drag_pointer = None;
+                                        });
+                                        menu_controller.with_mut(|m| m.close());
+                                    }
                                 }
                                 let _ = hold.outer_size;
                                 show_ime_now = true;
@@ -2038,8 +2072,17 @@ async fn text_field_pointer_detector(
                 }
                 CursorEventContent::Cancelled(_) => {
                     post_long_press_origin = None;
-                    if pending_hold.is_some_and(|h| h.pointer_id == change.pointer_id) {
+                    if let Some(hold) = pending_hold
+                        && hold.pointer_id == change.pointer_id
+                    {
                         pending_hold = None;
+                        if hold.is_touch {
+                            touch_ui.with_mut(|ui| {
+                                if ui.touch_pressed {
+                                    ui.touch_pressed = false;
+                                }
+                            });
+                        }
                     }
                     if active_pointer == Some(change.pointer_id) {
                         controller.with_mut(|c| c.stop_drag());
@@ -2064,8 +2107,17 @@ async fn text_field_pointer_detector(
                     change.consume();
                 }
                 CursorEventContent::Scroll(ref scroll) if config.enabled && inside => {
-                    if pending_hold.is_some_and(|h| h.pointer_id == change.pointer_id) {
+                    if let Some(hold) = pending_hold
+                        && hold.pointer_id == change.pointer_id
+                    {
                         pending_hold = None;
+                        if hold.is_touch {
+                            touch_ui.with_mut(|ui| {
+                                if ui.touch_pressed {
+                                    ui.touch_pressed = false;
+                                }
+                            });
+                        }
                     }
                     let mut remainder = scroll.clone();
                     let (dx, dy) = normalize_platform_scroll_delta(
@@ -2485,12 +2537,30 @@ fn field_decoration(content: String, color: Color, style: TextStyle, single_line
     });
 }
 
+fn blend_touch_press_overlay(base: Color, overlay: Color, alpha: f32) -> Color {
+    let src_a = (overlay.a * alpha).clamp(0.0, 1.0);
+    if src_a <= 0.0 {
+        return base;
+    }
+    let out_a = src_a + base.a * (1.0 - src_a);
+    if out_a <= f32::EPSILON {
+        return Color::TRANSPARENT;
+    }
+    Color::new(
+        (overlay.r * src_a + base.r * base.a * (1.0 - src_a)) / out_a,
+        (overlay.g * src_a + base.g * base.a * (1.0 - src_a)) / out_a,
+        (overlay.b * src_a + base.b * base.a * (1.0 - src_a)) / out_a,
+        out_a,
+    )
+}
+
 #[tessera]
 fn text_field_content(
     args: Option<TextFieldProps>,
     controller: Option<State<TextInputController>>,
     editor: Option<TextInputProps>,
     geometry: Option<State<FieldGeometry>>,
+    touch_ui: Option<State<TouchSelectionUiState>>,
 ) {
     let args = args.expect("text_field_content requires args");
     let controller = controller.expect("text_field_content requires controller");
@@ -2511,14 +2581,26 @@ fn text_field_content(
         SurfaceStyle::Outlined { color, width } => Some((color, width)),
         _ => None,
     };
-    let surface_style = match surface_args.style {
-        SurfaceStyle::FilledOutlined { fill_color, .. } => {
-            SurfaceStyle::Filled { color: fill_color }
+    let touch_pressed = args.enabled
+        && args.presentation_state.is_none()
+        && touch_ui.is_some_and(|ui| ui.with(|state| state.touch_pressed));
+    let apply_press = |fill: Color| {
+        if touch_pressed {
+            blend_touch_press_overlay(fill, theme.color_scheme.on_surface, MaterialAlpha::PRESSED)
+        } else {
+            fill
         }
-        SurfaceStyle::Outlined { .. } => SurfaceStyle::Filled {
-            color: Color::TRANSPARENT,
+    };
+    let surface_style = match surface_args.style {
+        SurfaceStyle::FilledOutlined { fill_color, .. } => SurfaceStyle::Filled {
+            color: apply_press(fill_color),
         },
-        ref style => style.clone(),
+        SurfaceStyle::Outlined { .. } => SurfaceStyle::Filled {
+            color: apply_press(Color::TRANSPARENT),
+        },
+        SurfaceStyle::Filled { color } => SurfaceStyle::Filled {
+            color: apply_press(color),
+        },
     };
     let color = args.text_color.unwrap_or(if args.enabled {
         theme.color_scheme.on_surface
@@ -2977,7 +3059,8 @@ fn text_field_inner_body(
                     .args(render_args.clone())
                     .controller(controller)
                     .editor(editor_args.clone())
-                    .geometry(geometry);
+                    .geometry(geometry)
+                    .touch_ui(touch_ui);
             })
             .menu_content(move |menu| {
                 text_field_menu_content(CallbackWith::new(move |action| {
@@ -3000,7 +3083,8 @@ fn text_field_inner_body(
             .args(render_args)
             .controller(controller)
             .editor(editor_args)
-            .geometry(geometry);
+            .geometry(geometry)
+            .touch_ui(touch_ui);
     }
 
     let show_handles = enabled
@@ -3522,10 +3606,19 @@ pub fn text_field(
     let is_focused = controller.with(|c| c.focus_handler().is_focused());
     let current_text = controller.with(|c| c.text());
     if !enabled || !is_focused {
-        if touch_ui.with(|ui| ui.handles_visible || ui.menu_requested) {
+        if touch_ui.with(|ui| {
+            ui.handles_visible
+                || ui.menu_requested
+                || ui.touch_pressed
+                || ui.ime_visible_since_focus
+                || ui.ime_dismissed_by_system
+        }) {
             touch_ui.with_mut(|ui| {
                 ui.handles_visible = false;
                 ui.menu_requested = false;
+                ui.touch_pressed = false;
+                ui.ime_visible_since_focus = false;
+                ui.ime_dismissed_by_system = false;
                 ui.active_handle_drag = None;
                 ui.active_touch_drag_pointer = None;
                 ui.last_synced_text = Some(current_text);
@@ -3537,15 +3630,35 @@ pub fn text_field(
                 ui.last_synced_text = Some(current_text);
             });
         }
-    } else if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str())) {
-        let had_ui = touch_ui.with(|ui| ui.handles_visible || ui.menu_requested);
-        touch_ui.with_mut(|ui| {
-            ui.handles_visible = false;
-            ui.menu_requested = false;
-            ui.last_synced_text = Some(current_text);
-        });
-        if had_ui {
-            tessera_platform::text_context_menu::hide(session_id);
+    } else {
+        let ime_open = tessera_ui::WindowInsets::Ime.get().bottom > Dp::ZERO;
+        if ime_open {
+            if touch_ui.with(|ui| !ui.ime_visible_since_focus || ui.ime_dismissed_by_system) {
+                touch_ui.with_mut(|ui| {
+                    ui.ime_visible_since_focus = true;
+                    ui.ime_dismissed_by_system = false;
+                });
+            }
+        } else if touch_ui.with(|ui| ui.ime_visible_since_focus && !ui.ime_dismissed_by_system) {
+            let hide_collapsed_handle = !controller.with(|c| c.has_selection())
+                && touch_ui.with(|ui| ui.handles_visible && !ui.menu_requested);
+            touch_ui.with_mut(|ui| {
+                ui.ime_dismissed_by_system = true;
+                if hide_collapsed_handle {
+                    ui.handles_visible = false;
+                }
+            });
+        }
+        if touch_ui.with(|ui| ui.last_synced_text.as_deref() != Some(current_text.as_str())) {
+            let had_ui = touch_ui.with(|ui| ui.handles_visible || ui.menu_requested);
+            touch_ui.with_mut(|ui| {
+                ui.handles_visible = false;
+                ui.menu_requested = false;
+                ui.last_synced_text = Some(current_text);
+            });
+            if had_ui {
+                tessera_platform::text_context_menu::hide(session_id);
+            }
         }
     }
 
@@ -5836,6 +5949,169 @@ mod presentation_behavior_tests {
         assert!(
             extended.starts_with("alpha ") && extended.len() > "alpha ".len(),
             "dragging the End teardrop handle rightward must extend the selection into 'beta', got {extended:?}"
+        );
+    }
+
+    #[tessera]
+    fn high_dpi_touch_lifecycle_fixture(
+        field_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        let controller = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text(
+                "Line 1 alpha beta gamma delta\nLine 2 epsilon zeta eta theta\nLine 3 iota kappa lambda mu\nLine 4 nu xi omicron pi\nLine 5 rho sigma tau upsilon\nLine 6 phi chi psi omega",
+            );
+            c
+        });
+        field_probe.set(Some(controller));
+
+        crate::md3::theme::material_theme().child(move || {
+            column()
+                .modifier(Modifier::new().fill_max_size().padding_all(Dp(16.0)))
+                .children(move || {
+                    boxed().modifier(Modifier::new().fill_max_width().height(Dp(60.0)));
+                    crate::md3::button::button()
+                        .on_click(move || {
+                            controller.with_mut(|c| c.set_text("cleared by helper"));
+                        })
+                        .child(|| {
+                            text("ClearHelper");
+                        });
+                    spacer().modifier(Modifier::new().height(Dp(16.0)));
+                    text_field()
+                        .modifier(Modifier::new().fill_max_width())
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .min_lines(3)
+                        .max_lines(3)
+                        .controller(controller);
+                });
+        });
+    }
+
+    #[test]
+    fn high_dpi_touch_tap_slop_quick_scroll_and_focus_lifecycle_behave_cleanly() {
+        use glyphon::Edit as _;
+
+        let field_probe = tessera_ui::testing::TestProbe::default();
+        let probe = field_probe.clone();
+        let mut session = UiTest::new()
+            .scale_factor(3.5)
+            .viewport(1440, 2400)
+            .with_render_graph()
+            .content(move || high_dpi_touch_lifecycle_fixture(probe.clone()));
+        session.frames(2);
+        let controller = field_probe.get().unwrap();
+        let editor_bounds = session.node("text_edit_core").bounds();
+        let button_bounds = session.node("ClearHelper").bounds();
+
+        let field_pt = PxPosition::from_f32_xy(
+            (editor_bounds.x + editor_bounds.width / 2).to_f32(),
+            (editor_bounds.y + editor_bounds.height / 2).to_f32(),
+        );
+        session.touch_start(1, field_pt);
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(field_pt.x + 21.0, field_pt.y));
+        session.frames(1);
+        session.touch_end(1);
+        session.frames(2);
+        assert!(
+            controller.with(|c| c.is_focused()),
+            "6.0dp thumb roll at 3.5x density must still register as a valid touch tap"
+        );
+
+        session.advance(Duration::from_millis(100));
+        session.touch_start(2, field_pt);
+        session.frames(1);
+        session.touch_move(2, PxPosition::from_f32_xy(field_pt.x, field_pt.y - 100.0));
+        session.frames(2);
+        session.touch_end(2);
+        session.frames(2);
+        assert!(
+            !controller.with(|c| c.has_selection()),
+            "tapping then swiping within 300ms must scroll rather than drag-selecting words"
+        );
+        let scrolled = controller.with(|c| {
+            c.editor()
+                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
+        });
+        assert!(
+            scrolled.0 > 0 || scrolled.1 > 0.0,
+            "tap-then-swipe must advance vertical scroll, got {scrolled:?}"
+        );
+
+        controller.with_mut(|c| {
+            c.scroll_vertical_by(-10_000.0);
+            c.set_cursor_offset(0);
+        });
+        session.frames(2);
+        let alpha_rect = controller
+            .with(|c| c.visual_cursor_for_offset("Line 1 al".len()))
+            .expect("visual cursor inside 'alpha'");
+        let tap_a = PxPosition::from_f32_xy(
+            editor_bounds.x.to_f32() + alpha_rect.x.to_f32(),
+            editor_bounds.y.to_f32() + alpha_rect.y.to_f32() + alpha_rect.height.to_f32() * 0.5,
+        );
+        let tap_b = PxPosition::from_f32_xy(tap_a.x + 63.0, tap_a.y);
+
+        session.advance(Duration::from_millis(400));
+        session.touch_start(3, tap_a);
+        session.frames(1);
+        session.touch_end(3);
+        session.advance(Duration::from_millis(150));
+        session.touch_start(4, tap_b);
+        session.frames(1);
+        session.touch_end(4);
+        session.frames(2);
+        assert!(
+            !controller.with(|c| c.has_selection()),
+            "tapping 18dp away within 150ms to adjust caret placement must not select the whole word"
+        );
+
+        session.advance(Duration::from_millis(400));
+        session.touch_start(5, tap_a);
+        session.frames(1);
+        session.touch_end(5);
+        session.advance(Duration::from_millis(150));
+        session.touch_start(6, PxPosition::from_f32_xy(tap_a.x + 14.0, tap_a.y));
+        session.frames(1);
+        session.touch_end(6);
+        session.frames(2);
+        assert_eq!(
+            controller.with(|c| c.selected_text()),
+            Some("alpha".to_string()),
+            "stationary touch double-tap within 12dp must select the word"
+        );
+
+        // Dismiss the desktop fallback popup menu before testing direct touch routing to siblings.
+        if !tessera_platform::text_context_menu::is_supported() {
+            session.touch_start(7, PxPosition::from_f32_xy(400.0, 140.0));
+            session.frames(1);
+            session.touch_end(7);
+            session.frames(2);
+        }
+
+        let button_center = PxPosition::from_f32_xy(
+            (button_bounds.x + button_bounds.width / 2).to_f32(),
+            (button_bounds.y + button_bounds.height / 2).to_f32(),
+        );
+        session.advance(Duration::from_millis(400));
+        session.touch_start(8, button_center);
+        session.frames(1);
+        session.touch_end(8);
+        session.frames(2);
+        assert_eq!(controller.with(|c| c.text()), "cleared by helper");
+        assert!(
+            controller.with(|c| c.is_focused()),
+            "touching a helper button must preserve text_field focus and keep IME active"
+        );
+
+        session.touch_start(9, PxPosition::from_f32_xy(400.0, 140.0));
+        session.frames(1);
+        session.touch_end(9);
+        session.frames(2);
+        assert!(
+            !controller.with(|c| c.is_focused()),
+            "touching unclaimed blank background space must clear text_field focus"
         );
     }
 }
