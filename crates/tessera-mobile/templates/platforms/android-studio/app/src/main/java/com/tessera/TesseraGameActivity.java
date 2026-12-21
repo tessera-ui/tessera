@@ -53,7 +53,11 @@ import java.util.concurrent.Executors;
 import androidx.activity.BackEventCompat;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.Keep;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.google.androidgamesdk.GameActivity;
 
@@ -96,6 +100,8 @@ public class TesseraGameActivity extends GameActivity {
     private Image[] pendingStagedImages;
     private long backHandler;
     private long gestureHandler;
+    private volatile long windowInsetsHandler;
+    private volatile WindowInsetsCompat latestWindowInsets;
 
     private final OnBackPressedCallback backCallback = new OnBackPressedCallback(false) {
         @Override
@@ -128,6 +134,57 @@ public class TesseraGameActivity extends GameActivity {
         mSurfaceView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         mSurfaceView.setZOrderOnTop(Build.VERSION.SDK_INT >= 35);
         getOnBackPressedDispatcher().addCallback(this, backCallback);
+        installTesseraWindowInsetsCallbacks();
+    }
+
+    private void installTesseraWindowInsetsCallbacks() {
+        Window window = getWindow();
+        if (window == null) return;
+        View decor = window.getDecorView();
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (view, insets) -> {
+            latestWindowInsets = insets;
+            WindowInsetsCompat applied = ViewCompat.onApplyWindowInsets(view, insets);
+            notifyTesseraWindowInsetsChanged();
+            return applied;
+        });
+        ViewCompat.setWindowInsetsAnimationCallback(
+                decor,
+                new WindowInsetsAnimationCompat.Callback(
+                        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    @Override
+                    public WindowInsetsCompat onProgress(
+                            WindowInsetsCompat insets,
+                            List<WindowInsetsAnimationCompat> runningAnimations) {
+                        latestWindowInsets = insets;
+                        notifyTesseraWindowInsetsChanged();
+                        return insets;
+                    }
+
+                    @Override
+                    public void onEnd(WindowInsetsAnimationCompat animation) {
+                        WindowInsetsCompat root = ViewCompat.getRootWindowInsets(decor);
+                        if (root != null) {
+                            latestWindowInsets = root;
+                        }
+                        notifyTesseraWindowInsetsChanged();
+                    }
+                });
+    }
+
+    private void notifyTesseraWindowInsetsChanged() {
+        long handler = windowInsetsHandler;
+        if (handler != 0) {
+            dispatchTesseraWindowInsetsChanged(handler);
+        }
+    }
+
+    @Override
+    public Insets getWindowInsets(int type) {
+        WindowInsetsCompat insets = latestWindowInsets;
+        if (insets != null) {
+            return insets.getInsets(type);
+        }
+        return super.getWindowInsets(type);
     }
 
     @Keep
@@ -1476,5 +1533,25 @@ public class TesseraGameActivity extends GameActivity {
     }
 
     @Keep
+    public void setTesseraWindowInsetsHandler(long handler) {
+        runOnUiThread(() -> {
+            windowInsetsHandler = handler;
+            if (handler != 0) {
+                Window window = getWindow();
+                if (window != null) {
+                    WindowInsetsCompat root = ViewCompat.getRootWindowInsets(window.getDecorView());
+                    if (root != null) {
+                        latestWindowInsets = root;
+                    }
+                }
+                notifyTesseraWindowInsetsChanged();
+            }
+        });
+    }
+
+    @Keep
     private native void dispatchTesseraBack(long handler, int phase, float progress, int edge);
+
+    @Keep
+    private native void dispatchTesseraWindowInsetsChanged(long handler);
 }

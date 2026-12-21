@@ -1062,6 +1062,11 @@ impl ImeRequest {
         self.options = options;
         self
     }
+
+    /// Returns the source cause associated with this published IME state update.
+    pub fn change_cause(&self) -> winit::event::ImeChangeCause {
+        self.change_cause
+    }
 }
 
 fn apply_layout_placements(

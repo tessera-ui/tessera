@@ -6510,4 +6510,198 @@ mod presentation_behavior_tests {
             "released boundary overscroll must relax smoothly back to zero"
         );
     }
+
+    #[tessera]
+    fn ime_avoidance_and_growing_editor_fixture(
+        scroll_probe: tessera_ui::testing::TestProbe<
+            Option<State<crate::md3::scrollable::ScrollableController>>,
+        >,
+        growing_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        bottom_probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    ) {
+        use crate::md3::modifier::ModifierExt as _;
+
+        let scroll = remember(crate::md3::scrollable::ScrollableController::new);
+        let growing = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        let bottom = remember(|| {
+            let mut c = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
+            c.set_text("Bottom field");
+            c
+        });
+        scroll_probe.set(Some(scroll));
+        growing_probe.set(Some(growing));
+        bottom_probe.set(Some(bottom));
+
+        crate::md3::theme::material_theme().child(move || {
+            crate::column::column()
+                .modifier(Modifier::new().fill_max_size().vertical_scroll(scroll))
+                .children(move || {
+                    spacer().modifier(Modifier::new().height(Dp(140.0)));
+                    text_field()
+                        .line_limit(TextFieldLineLimit::MultiLine)
+                        .min_lines(2)
+                        .controller(growing)
+                        .modifier(Modifier::new().width(Dp(260.0)));
+                    spacer().modifier(Modifier::new().height(Dp(160.0)));
+                    text_field()
+                        .line_limit(TextFieldLineLimit::SingleLine)
+                        .controller(bottom)
+                        .modifier(Modifier::new().width(Dp(260.0)));
+                    spacer().modifier(Modifier::new().height(Dp(400.0)));
+                });
+        });
+    }
+
+    #[test]
+    fn ime_insets_growth_reveals_focused_bottom_field_and_multiline_typing_keeps_caret_above_ime() {
+        let scroll_probe = tessera_ui::testing::TestProbe::default();
+        let growing_probe = tessera_ui::testing::TestProbe::default();
+        let bottom_probe = tessera_ui::testing::TestProbe::default();
+        let sp = scroll_probe.clone();
+        let gp = growing_probe.clone();
+        let bp = bottom_probe.clone();
+        let mut session = UiTest::new().viewport(360, 480).content(move || {
+            ime_avoidance_and_growing_editor_fixture(sp.clone(), gp.clone(), bp.clone());
+        });
+        session.frames(3);
+        let scroll = scroll_probe.get().unwrap();
+        let growing = growing_probe.get().unwrap();
+        let bottom = bottom_probe.get().unwrap();
+
+        // Initially at y ~350..406 inside a 480px window (no IME open yet), focusing needs no scroll.
+        session.run(|| bottom.with(|c| c.request_focus()));
+        session.frames(2);
+        assert!(bottom.with(|c| c.focus_handler().is_focused()));
+        assert_eq!(scroll.with(|s| s.child_position().y), 0.0);
+
+        // When the soft keyboard rises by 220dp (leaving 0..260px unoccluded), the active bottom field
+        // automatically scrolls above the keyboard without any new tap!
+        session.run(|| {
+            tessera_ui::WindowInsetsController::current().set(
+                tessera_ui::Insets::default(),
+                tessera_ui::Insets::bottom(Dp(220.0)),
+            );
+        });
+        session.frames(4);
+        let scrolled_for_ime = scroll.with(|s| s.child_position().y);
+        assert!(
+            scrolled_for_ime < -120.0,
+            "rising WindowInsets::Ime must reveal the focused bottom field above the keyboard, got child_position.y = {scrolled_for_ime}"
+        );
+
+        // Reset scroll to top and focus the auto-growing multiline editor (max_lines unset) while IME=220dp.
+        session.run(|| {
+            scroll.with_mut(|s| s.set_scroll_position(PxPosition::ZERO));
+            growing.with(|c| c.request_focus());
+        });
+        session.frames(3);
+        let base_scroll = scroll.with(|s| s.child_position().y);
+
+        // Typing 8 newlines grows the multiline editor downward past the 260px unoccluded IME ceiling;
+        // caret sub-rect BringIntoView must scroll the outer page to keep the caret above the keyboard.
+        for idx in 1..=8 {
+            session.inject_text(&format!("Line {idx}\n"));
+            session.frames(2);
+        }
+        let after_typing_scroll = scroll.with(|s| s.child_position().y);
+        assert!(
+            after_typing_scroll < base_scroll - 100.0,
+            "typing newlines in an auto-growing multiline editor must advance outer scroll above IME: before={base_scroll}, after={after_typing_scroll}"
+        );
+    }
+
+    #[tessera]
+    fn ime_sync_and_undo_fixture(
+        probe: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        clear_on_submit: bool,
+    ) {
+        let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+        probe.set(Some(controller));
+        crate::md3::theme::material_theme().child(move || {
+            text_field()
+                .line_limit(TextFieldLineLimit::SingleLine)
+                .controller(controller)
+                .on_submit(move || {
+                    if clear_on_submit {
+                        controller.with_mut(|c| c.set_text(""));
+                    }
+                });
+        });
+    }
+
+    #[test]
+    fn external_set_text_and_submit_clear_sync_ime_request_and_text_state_coalesces_word_undo() {
+        let probe = tessera_ui::testing::TestProbe::default();
+        let p = probe.clone();
+        let mut session = UiTest::new().viewport(320, 160).content(move || {
+            ime_sync_and_undo_fixture(p.clone(), true);
+        });
+        session.frames(2);
+        let controller = probe.get().unwrap();
+        session.run(|| controller.with(|c| c.request_focus()));
+        session.frames(2);
+
+        // 1) Rapid Android Ime::TextState typing of "hello" without composition coalesces into 1 word Undo.
+        for prefix in ["h", "he", "hel", "hell", "hello"] {
+            session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+                text: prefix.into(),
+                selection: prefix.len()..prefix.len(),
+                composition: None,
+            }));
+            session.frames(1);
+        }
+        assert_eq!(controller.with(|c| c.text()), "hello");
+        assert!(session.run(|| controller.with_mut(|c| c.undo())));
+        assert_eq!(
+            controller.with(|c| c.text()),
+            "",
+            "rapid Ime::TextState typing of 'hello' must coalesce into a single word-level undo step"
+        );
+        assert!(session.run(|| controller.with_mut(|c| c.redo())));
+        assert_eq!(controller.with(|c| c.text()), "hello");
+
+        // 2) Active composition + programmatic controller.set_text("") on an idle frame publishes
+        // empty text_state with composition=None and ImeChangeCause::Other.
+        session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+            text: "draft".into(),
+            selection: 5..5,
+            composition: Some(0..5),
+        }));
+        session.frames(1);
+        assert_eq!(
+            session.ime_request().map(|r| r.text_state.text.as_str()),
+            Some("draft")
+        );
+        session.run(|| controller.with_mut(|c| c.set_text("")));
+        session.frames(1);
+        let published = session
+            .ime_request()
+            .expect("focused editor publishes ImeRequest");
+        assert_eq!(published.text_state.text, "");
+        assert_eq!(published.text_state.selection, 0..0);
+        assert_eq!(published.text_state.composition, None);
+        assert_eq!(
+            published.change_cause(),
+            winit::event::ImeChangeCause::Other
+        );
+
+        // 3) Gboard Submit action whose on_submit clears controller.set_text("") also publishes Other.
+        session.inject_ime_event(winit::event::Ime::TextState(winit::event::ImeTextState {
+            text: "send me".into(),
+            selection: 7..7,
+            composition: Some(0..7),
+        }));
+        session.frames(1);
+        session.inject_ime_event(winit::event::Ime::Action(winit::event::ImeAction::Submit));
+        session.frames(2);
+        let after_submit = session
+            .ime_request()
+            .expect("focused editor stays active after submit");
+        assert_eq!(after_submit.text_state.text, "");
+        assert_eq!(after_submit.text_state.composition, None);
+        assert_eq!(
+            after_submit.change_cause(),
+            winit::event::ImeChangeCause::Other
+        );
+    }
 }

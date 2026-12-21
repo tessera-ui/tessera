@@ -112,6 +112,8 @@ use winit::platform::android::{
 enum RendererUserEvent {
     AccessKit(AccessKitEvent),
     RuntimeRedrawWake,
+    #[cfg(target_os = "android")]
+    AndroidInsetsChanged,
     #[cfg(not(target_family = "wasm"))]
     RetryInitialReveal,
     #[cfg(target_family = "wasm")]
@@ -352,7 +354,11 @@ pub struct Renderer<F> {
     accessibility_active: bool,
     event_loop_proxy: Option<winit::event_loop::EventLoopProxy<RendererUserEvent>>,
     #[cfg(target_os = "android")]
+    android_app: AndroidApp,
+    #[cfg(target_os = "android")]
     android_back: Option<crate::android::system_back::BackBridge>,
+    #[cfg(target_os = "android")]
+    _android_insets: Option<crate::android::insets::InsetsBridge>,
     #[cfg(target_os = "android")]
     android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
     #[cfg(target_os = "ios")]
@@ -572,6 +578,13 @@ where
             &android_app,
             session.run(crate::dispatcher::register_current),
         );
+        let insets_proxy = event_loop_proxy.clone();
+        let android_insets = crate::android::insets::InsetsBridge::new(
+            &android_app,
+            Arc::new(move || {
+                let _ = insets_proxy.send_event(RendererUserEvent::AndroidInsetsChanged);
+            }),
+        );
         let android_platform_view_host =
             crate::android::platform_views::PlatformViewHost::new(&android_app);
         let app = None;
@@ -594,7 +607,9 @@ where
             accessibility_adapter: None,
             accessibility_active: false,
             event_loop_proxy: Some(event_loop_proxy),
+            android_app,
             android_back,
+            _android_insets: android_insets,
             android_platform_view_host,
             pending_desktop_window_action: Rc::default(),
             frame_index: 0,
@@ -638,6 +653,8 @@ struct RenderFrameOutcome {
     request_window_drag: Option<WindowDragRequest>,
     runtime_pending_work: RuntimePendingWork,
     render_outcome: RenderSurfaceOutcome,
+    #[cfg(target_os = "android")]
+    restart_ime_input: bool,
     #[cfg(feature = "profiling")]
     frame_meta: FrameMeta,
     #[cfg(feature = "debug-dirty-overlay")]
@@ -648,6 +665,7 @@ struct RenderFrameOutcome {
 struct RendererImeBridgeState {
     current_request: Option<ImeRequest>,
     wayland_client: Option<u64>,
+    received_native_text_state: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -658,11 +676,12 @@ struct RendererImeBridgeUpdate {
     options: Option<winit::window::ImeOptions>,
     warn_missing_position: bool,
     show_keyboard: bool,
+    restart_ime_input: bool,
     change_cause: winit::event::ImeChangeCause,
 }
 
 impl RendererImeBridgeState {
-    fn sync_app(&mut self, app: &RenderCore, request: Option<ImeRequest>) {
+    fn sync_app(&mut self, app: &RenderCore, request: Option<ImeRequest>) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(host) = app.linux_platform_views() {
             if TesseraRuntime::with(|runtime| {
@@ -676,12 +695,11 @@ impl RendererImeBridgeState {
             } else {
                 let native = host.borrow().focused_ime_request();
                 if let Some((client, request)) = native {
-                    self.sync_window(app.window(), Some(client), request);
-                    return;
+                    return self.sync_window(app.window(), Some(client), request);
                 }
             }
         }
-        self.sync_window(app.window(), None, request);
+        self.sync_window(app.window(), None, request)
     }
 
     fn sync_window(
@@ -689,7 +707,7 @@ impl RendererImeBridgeState {
         window: &Window,
         wayland_client: Option<u64>,
         request: Option<ImeRequest>,
-    ) {
+    ) -> bool {
         let ime_was_allowed = self.current_request.is_some();
         let ime_bridge_update = self.update_request(wayland_client, request);
         if ime_was_allowed && ime_bridge_update.allowed == Some(true) {
@@ -712,6 +730,7 @@ impl RendererImeBridgeState {
         } else if ime_bridge_update.warn_missing_position {
             warn!("IME request missing position; skipping IME cursor area update");
         }
+        ime_bridge_update.restart_ime_input
     }
 
     #[cfg(test)]
@@ -732,6 +751,7 @@ impl RendererImeBridgeState {
         if let winit::event::Ime::TextState(state) = event {
             // Echoing native edits can restart the input connection and end composition.
             request.text_state.clone_from(state);
+            self.received_native_text_state = true;
         }
         Some(client)
     }
@@ -741,7 +761,8 @@ impl RendererImeBridgeState {
         wayland_client: Option<u64>,
         mut request: Option<ImeRequest>,
     ) -> RendererImeBridgeUpdate {
-        let change_cause = request
+        let received_native_text_state = std::mem::take(&mut self.received_native_text_state);
+        let mut change_cause = request
             .as_mut()
             .map_or(winit::event::ImeChangeCause::Other, |request| {
                 std::mem::take(&mut request.change_cause)
@@ -765,12 +786,29 @@ impl RendererImeBridgeState {
                 .then_some(area)
                 .flatten()
         });
+        if !context_changed
+            && received_native_text_state
+            && request
+                .as_ref()
+                .zip(previous)
+                .is_some_and(|(next, old)| old.text_state != next.text_state)
+        {
+            change_cause = winit::event::ImeChangeCause::Other;
+        }
+        let text_or_composition_changed =
+            request.as_ref().zip(previous).is_some_and(|(next, old)| {
+                old.text_state.text != next.text_state.text
+                    || old.text_state.composition != next.text_state.composition
+            });
         let text_state = request
             .as_ref()
             .filter(|next| {
                 context_changed || previous.is_none_or(|old| old.text_state != next.text_state)
             })
             .map(|next| next.text_state.clone());
+        let restart_ime_input = !context_changed
+            && text_or_composition_changed
+            && change_cause == winit::event::ImeChangeCause::Other;
         let options = request
             .as_ref()
             .filter(|_| context_changed)
@@ -789,6 +827,7 @@ impl RendererImeBridgeState {
             options,
             warn_missing_position,
             show_keyboard: show_keyboard && allowed != Some(true),
+            restart_ime_input,
         }
     }
 }
@@ -1358,8 +1397,11 @@ where
             .request_window_drag
             .filter(|_| desktop_window_controls_available());
 
-        args.ime_bridge_state
+        let restart_ime_input = args
+            .ime_bridge_state
             .sync_app(args.app, window_requests.ime_request);
+        #[cfg(not(target_os = "android"))]
+        let _ = restart_ime_input;
 
         // End of frame cleanup
         args.cursor_state.frame_cleanup();
@@ -1373,6 +1415,8 @@ where
             request_window_drag,
             runtime_pending_work,
             render_outcome,
+            #[cfg(target_os = "android")]
+            restart_ime_input,
             #[cfg(feature = "profiling")]
             frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -2017,10 +2061,20 @@ where
             })
         });
         // The next native event must see edits made by this event, before the next frame.
-        self.ime_bridge_state.sync_app(
+        let restart_ime_input = self.ime_bridge_state.sync_app(
             self.app.as_ref().expect("IME requests follow app creation"),
             request,
         );
+        #[cfg(target_os = "android")]
+        if restart_ime_input {
+            crate::android::insets::restart_ime_input(&self.android_app);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = restart_ime_input;
+        #[cfg(target_os = "android")]
+        if restart_ime_input {
+            crate::android::insets::restart_ime_input(&self.android_app);
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.send_platform_view_focus();
     }
@@ -2139,6 +2193,8 @@ where
             request_window_drag,
             runtime_pending_work,
             render_outcome,
+            #[cfg(target_os = "android")]
+            restart_ime_input,
             #[cfg(feature = "profiling")]
             mut frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -2194,6 +2250,10 @@ where
             crate::focus::clear_focus(true);
             self.sync_wayland_ime();
             self.request_redraw_now();
+        }
+        #[cfg(target_os = "android")]
+        if restart_ime_input {
+            crate::android::insets::restart_ime_input(&self.android_app);
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.send_platform_view_focus();
@@ -2940,6 +3000,10 @@ where
                 #[cfg(not(feature = "profiling"))]
                 self.request_redraw_now();
             }
+            #[cfg(target_os = "android")]
+            RendererUserEvent::AndroidInsetsChanged => {
+                self.request_redraw_now();
+            }
             #[cfg(target_family = "wasm")]
             RendererUserEvent::WebInitReady(epoch) => {
                 self.finish_web_initialization(event_loop, epoch);
@@ -3247,7 +3311,13 @@ mod tests {
         TesseraRuntime::with_mut(|runtime| {
             let (tree, metadatas, focus_owner) =
                 runtime.component_tree.accessibility_dispatch_context();
-            dispatch_pending_focus_reveal_request(tree, metadatas, focus_owner, false);
+            dispatch_pending_focus_reveal_request(
+                tree,
+                metadatas,
+                focus_owner,
+                false,
+                PxSize::ZERO,
+            );
         });
     }
 
@@ -3656,5 +3726,63 @@ mod tests {
 
         assert_eq!(bridge.update_request(Some(2), None).allowed, Some(false));
         assert_eq!(bridge.update_request(None, None).allowed, None);
+    }
+
+    #[test]
+    fn ime_bridge_flags_restart_input_on_external_or_transformed_text_change() {
+        let mut initial = positioned_request(
+            PxPosition::new(Px(10), Px(16)),
+            PxSize::new(Px(4), Px(20)),
+            0..5,
+            Some(0..5),
+        );
+        initial.text_state.text = "hello".into();
+        initial.client_id = Some(7);
+
+        let mut bridge = RendererImeBridgeState::default();
+        let first = bridge.update_request(None, Some(initial.clone()));
+        assert_eq!(first.allowed, Some(true));
+        assert!(!first.restart_ime_input);
+
+        // Selection-only move with unchanged text and no composition change does not restart IME.
+        let mut selection_only = initial.clone();
+        selection_only.text_state.selection = 2..2;
+        let sel_update = bridge.update_request(None, Some(selection_only.clone()));
+        assert!(!sel_update.restart_ime_input);
+
+        // Programmatic clear (e.g. controller.set_text("") after chat send) requests restart.
+        let mut cleared = selection_only.clone();
+        cleared.text_state.text.clear();
+        cleared.text_state.selection = 0..0;
+        cleared.text_state.composition = None;
+        cleared.change_cause = winit::event::ImeChangeCause::Other;
+        let clear_update = bridge.update_request(None, Some(cleared.clone()));
+        assert_eq!(
+            clear_update.change_cause,
+            winit::event::ImeChangeCause::Other
+        );
+        assert!(clear_update.restart_ime_input);
+
+        // Native Ime::TextState overridden by an app input_transform promotes cause to Other and restarts.
+        let native_incoming = winit::event::ImeTextState {
+            text: "abc".into(),
+            selection: 3..3,
+            composition: Some(0..3),
+        };
+        assert_eq!(
+            bridge.receive_event(&winit::event::Ime::TextState(native_incoming)),
+            Some(7)
+        );
+        let mut transformed = cleared;
+        transformed.text_state.text = "ABC".into();
+        transformed.text_state.selection = 3..3;
+        transformed.text_state.composition = Some(0..3);
+        transformed.change_cause = winit::event::ImeChangeCause::InputMethod;
+        let transform_update = bridge.update_request(None, Some(transformed));
+        assert_eq!(
+            transform_update.change_cause,
+            winit::event::ImeChangeCause::Other
+        );
+        assert!(transform_update.restart_ime_input);
     }
 }

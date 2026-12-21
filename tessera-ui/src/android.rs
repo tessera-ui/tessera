@@ -1,6 +1,8 @@
 //! Android platform helpers for Tessera apps.
 
 #[cfg(target_os = "android")]
+pub(crate) mod insets;
+#[cfg(target_os = "android")]
 pub mod jni;
 #[cfg(target_os = "android")]
 /// Native Android view factories and compositor host integration.

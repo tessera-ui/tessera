@@ -4,7 +4,7 @@
 //!
 //! Build custom editors for short-form input, documents, and text selection.
 
-use std::{collections::VecDeque, ops::Range, time::Duration};
+use std::{cell::Cell, collections::VecDeque, ops::Range, time::Duration};
 
 use glyphon::{
     Cursor, Edit,
@@ -2301,6 +2301,85 @@ fn can_coalesce_edit(
     }
 }
 
+fn coalesce_kind_for_text_diff(
+    before_text: &str,
+    before_selection: &TextSelection,
+    after_text: &str,
+    after_selection: &TextSelection,
+) -> EditCoalesceKind {
+    if !before_selection.is_collapsed() || !after_selection.is_collapsed() {
+        return EditCoalesceKind::Discrete;
+    }
+    let max_prefix = before_selection
+        .end
+        .min(after_selection.end)
+        .min(before_text.len())
+        .min(after_text.len());
+    let mut prefix_len = 0usize;
+    for ((b_idx, b_ch), (_, a_ch)) in before_text[..max_prefix]
+        .char_indices()
+        .zip(after_text[..max_prefix].char_indices())
+    {
+        if b_ch != a_ch {
+            break;
+        }
+        prefix_len = b_idx + b_ch.len_utf8();
+    }
+
+    let max_after_suffix = after_text.len().saturating_sub(after_selection.end);
+    let max_before_suffix = before_text.len().saturating_sub(prefix_len);
+    let max_suffix = max_after_suffix.min(max_before_suffix);
+    let mut suffix_len = 0usize;
+    for (b_ch, a_ch) in before_text[prefix_len..]
+        .chars()
+        .rev()
+        .zip(after_text[prefix_len..].chars().rev())
+    {
+        if b_ch != a_ch || suffix_len + b_ch.len_utf8() > max_suffix {
+            break;
+        }
+        suffix_len += b_ch.len_utf8();
+    }
+
+    let deleted = &before_text[prefix_len..before_text.len() - suffix_len];
+    let inserted = &after_text[prefix_len..after_text.len() - suffix_len];
+
+    if deleted.is_empty()
+        && !inserted.is_empty()
+        && after_selection.end == prefix_len + inserted.len()
+    {
+        if inserted.chars().any(|ch| ch == '\n' || ch == '\r') {
+            return EditCoalesceKind::Discrete;
+        }
+        if inserted.chars().all(char::is_whitespace) {
+            return EditCoalesceKind::InsertWhitespace {
+                end_offset: after_selection.end,
+            };
+        }
+        if !inserted.chars().any(char::is_whitespace) {
+            return EditCoalesceKind::InsertWord {
+                end_offset: after_selection.end,
+            };
+        }
+        return EditCoalesceKind::Discrete;
+    }
+
+    if inserted.is_empty() && !deleted.is_empty() && after_selection.end == prefix_len {
+        if before_selection.end == prefix_len + deleted.len() {
+            return EditCoalesceKind::DeleteBackward {
+                end_offset: prefix_len,
+            };
+        }
+        if before_selection.end == prefix_len {
+            return EditCoalesceKind::DeleteForward {
+                end_offset: prefix_len,
+            };
+        }
+    }
+
+    EditCoalesceKind::Discrete
+}
+
 fn coalesce_kind_for_action(
     action: glyphon::Action,
     before_selection: &TextSelection,
@@ -2344,6 +2423,7 @@ pub struct TextEditorController {
     scrollbar_metrics: EditorScrollbarMetrics,
     overscroll_offset: (f32, f32),
     scroll_generation: u64,
+    pending_outer_caret_reveal: Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2454,6 +2534,19 @@ impl TextEditorController {
 
     pub(crate) fn current_ime_rect(&self) -> Option<RectDef> {
         self.layout_state.ime_rect()
+    }
+
+    pub(crate) fn request_outer_caret_reveal(&self) {
+        self.pending_outer_caret_reveal.set(true);
+    }
+
+    pub(crate) fn take_pending_outer_caret_reveal_rect(&self) -> Option<RectDef> {
+        if !self.pending_outer_caret_reveal.get() {
+            return None;
+        }
+        let rect = self.cursor_rect().or_else(|| self.current_ime_rect())?;
+        self.pending_outer_caret_reveal.set(false);
+        Some(rect)
     }
 
     pub(crate) fn current_text_data(&self) -> Option<TextData> {
@@ -2588,6 +2681,7 @@ impl TextEditorController {
             scrollbar_metrics: EditorScrollbarMetrics::default(),
             overscroll_offset: (0.0, 0.0),
             scroll_generation: 0,
+            pending_outer_caret_reveal: Cell::new(false),
         }
     }
 
@@ -4095,8 +4189,15 @@ impl TextEditorController {
                 self.undo_history
                     .finalize_ime_composition(&after, Instant::now());
             } else if self.text() != before.text {
-                self.undo_history
-                    .record_edit(before, EditCoalesceKind::Discrete, Instant::now());
+                let after_text = self.text();
+                let after_selection = self.selection();
+                let kind = coalesce_kind_for_text_diff(
+                    &before.text,
+                    &before.selection,
+                    &after_text,
+                    &after_selection,
+                );
+                self.undo_history.record_edit(before, kind, Instant::now());
             }
         }
         result

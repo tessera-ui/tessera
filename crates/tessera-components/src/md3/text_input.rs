@@ -913,6 +913,7 @@ const EDITOR_MAX_OVERSCROLL_DP: Dp = Dp(16.0);
 const EDITOR_OVERSCROLL_STIFFNESS: f32 = 28.0;
 const EDITOR_OVERSCROLL_DAMPING: f32 = 0.9;
 const EDITOR_TOUCH_SLOP_DP: Dp = Dp(8.0);
+const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TouchScrollAxisLock {
@@ -1974,6 +1975,14 @@ fn handle_text_input_keyboard(
         return;
     }
 
+    let before_edit = controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        )
+    });
+
     let is_macos = cfg!(target_os = "macos");
     let is_ctrl = if is_macos {
         input.key_modifiers.super_key()
@@ -2168,8 +2177,19 @@ fn handle_text_input_keyboard(
         }
     }
 
+    let computed_data = input.computed_data;
+    if controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        ) != before_edit
+    }) {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     if !args.read_only && controller.with(|s| s.focus_handler().is_focused()) {
-        let computed_data = input.computed_data;
         input
             .ime_session()
             .update(current_ime_request(args, controller, computed_data));
@@ -2190,10 +2210,23 @@ fn handle_text_input_ime(
     if !args.enabled || !controller.with(|s| s.focus_handler().is_focused()) {
         return;
     }
+    let computed_data = input.computed_data;
     if args.read_only {
+        maybe_request_outer_caret_reveal(args, controller, computed_data);
         input.block_ime();
         return;
     }
+
+    let had_events = !input.ime_events.is_empty();
+    let before_edit = had_events.then(|| {
+        controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            )
+        })
+    });
 
     for event in input.ime_events.drain(..) {
         if !controller.with(|controller| controller.focus_handler().is_focused()) {
@@ -2231,11 +2264,53 @@ fn handle_text_input_ime(
         }
     }
 
-    let computed_data = input.computed_data;
+    if let Some(before) = before_edit
+        && controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            ) != before
+        })
+    {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     input
         .ime_session()
         .update(current_ime_request(args, controller, computed_data));
     input.block_ime();
+}
+
+fn maybe_request_outer_caret_reveal(
+    args: &TextInputProps,
+    controller: &State<TextInputController>,
+    computed_data: ComputedData,
+) {
+    let (focus, caret_rect) =
+        controller.with(|c| (*c.focus_handler(), c.take_pending_outer_caret_reveal_rect()));
+    if !focus.is_focused() {
+        return;
+    }
+    let Some(caret_rect) = caret_rect else {
+        return;
+    };
+    let origin = text_content_origin(args);
+    let origin_x = Px::saturating_from_f32(origin.x);
+    let origin_y = Px::saturating_from_f32(origin.y);
+    let margin = OUTER_CARET_REVEAL_MARGIN_DP.to_px();
+    let raw_x = origin_x + caret_rect.x;
+    let raw_w = caret_rect.width.max(Px(2));
+    let clamped_left = raw_x.max(Px::ZERO).min(computed_data.width);
+    let clamped_right = (raw_x + raw_w).max(clamped_left).min(computed_data.width);
+    let reveal_rect = tessera_ui::PxRect::new(
+        clamped_left,
+        origin_y + caret_rect.y - margin,
+        (clamped_right - clamped_left).max(Px(1)),
+        (caret_rect.height + margin * 2).max(Px(1)),
+    );
+    focus.request_reveal_rect(reveal_rect);
 }
 
 fn current_ime_request(
