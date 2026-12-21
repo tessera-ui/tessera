@@ -85,7 +85,9 @@ async fn sheet_pointer_detector(
                                     .x
                             })
                             .unwrap_or(0.0);
-                        if controller.with_mut(|c| c.complete_drag(velocity, position.get())) {
+                        if controller.with_mut(|c| {
+                            c.complete_drag(velocity, position.get(), Some(change.timestamp))
+                        }) {
                             on_close.call();
                         }
                     }

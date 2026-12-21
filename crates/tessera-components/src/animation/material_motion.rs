@@ -31,6 +31,8 @@ impl Spec {
     }
 }
 
+const DEFAULT_SETTLING_TOLERANCE: f64 = 0.01;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Scalar {
     pub value: f64,
@@ -38,6 +40,7 @@ pub(crate) struct Scalar {
     target: f64,
     origin: f64,
     origin_velocity: f64,
+    tolerance: f64,
     start: Option<Instant>,
     sampled: Option<Instant>,
     pub(crate) duration: Duration,
@@ -51,16 +54,27 @@ struct Request {
     target: f64,
     spec: Spec,
     restart: bool,
+    at: Option<Instant>,
 }
 
 impl Scalar {
     pub fn new(value: f64) -> Self {
+        Self::with_tolerance(value, DEFAULT_SETTLING_TOLERANCE)
+    }
+
+    pub fn with_tolerance(value: f64, tolerance: f64) -> Self {
+        let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
+            tolerance
+        } else {
+            DEFAULT_SETTLING_TOLERANCE
+        };
         Self {
             value,
             velocity: 0.0,
             target: value,
             origin: value,
             origin_velocity: 0.0,
+            tolerance,
             start: None,
             sampled: None,
             duration: Duration::ZERO,
@@ -71,27 +85,36 @@ impl Scalar {
     }
 
     pub fn snap(&mut self, value: f64) {
-        *self = Self::new(value);
+        let tolerance = self.tolerance;
+        *self = Self::with_tolerance(value, tolerance);
     }
 
     /// Retargets the motion at the next [`Self::advance`].
     ///
     /// Use it where no frame time is available, such as in input handlers.
     pub fn request_retarget(&mut self, target: f64, spec: Spec) {
+        self.request_retarget_at(target, spec, None);
+    }
+
+    /// Retargets the motion from `at` (or the next [`Self::advance`] instant
+    /// when `None`).
+    pub fn request_retarget_at(&mut self, target: f64, spec: Spec, at: Option<Instant>) {
         self.request = Some(Request {
             target,
             spec,
             restart: false,
+            at,
         });
     }
 
-    /// Starts toward `target` from the current value and velocity at the next
-    /// [`Self::advance`].
-    pub fn request_start(&mut self, target: f64, spec: Spec) {
+    /// Starts toward `target` from the current value and velocity anchored at
+    /// `at` (or the next [`Self::advance`] instant when `None`).
+    pub fn request_start_at(&mut self, target: f64, spec: Spec, at: Option<Instant>) {
         self.request = Some(Request {
             target,
             spec,
             restart: true,
+            at,
         });
     }
 
@@ -126,6 +149,7 @@ impl Scalar {
         if self.spec == Spec::Removal {
             return Duration::from_millis(100);
         }
+        let tolerance = self.tolerance.max(1.0e-6);
         let displacement = self.origin - self.target;
         let (stiffness, damping) = self.spec.spring();
         let omega = stiffness.sqrt();
@@ -133,7 +157,7 @@ impl Scalar {
             let decay = omega * damping;
             let frequency = omega * (1.0 - damping * damping).sqrt();
             let coefficient = (self.origin_velocity + decay * displacement) / frequency;
-            ((displacement.hypot(coefficient) / 0.01).ln() / decay).max(0.0)
+            ((displacement.hypot(coefficient) / tolerance).ln() / decay).max(0.0)
         } else {
             let coefficient = self.origin_velocity + omega * displacement;
             let value = |time: f64| (displacement + coefficient * time) * (-omega * time).exp();
@@ -142,8 +166,12 @@ impl Scalar {
             } else {
                 0.0
             };
-            let mut left = if value(peak).abs() > 0.01 { peak } else { 0.0 };
-            if value(left).abs() <= 0.01 {
+            let mut left = if value(peak).abs() > tolerance {
+                peak
+            } else {
+                0.0
+            };
+            if value(left).abs() <= tolerance {
                 return Duration::ZERO;
             }
             let zero = -displacement / coefficient;
@@ -153,14 +181,14 @@ impl Scalar {
                 left + 1.0 / omega
             };
             for _ in 0..64 {
-                if value(right).abs() <= 0.01 {
+                if value(right).abs() <= tolerance {
                     break;
                 }
                 right = right * 2.0 + 1.0 / omega;
             }
             for _ in 0..48 {
                 let middle = (left + right) * 0.5;
-                if value(middle).abs() > 0.01 {
+                if value(middle).abs() > tolerance {
                     left = middle;
                 } else {
                     right = middle;
@@ -173,10 +201,11 @@ impl Scalar {
 
     pub fn advance(&mut self, now: Instant) {
         if let Some(request) = self.request.take() {
+            let origin_time = request.at.map_or(now, |at| at.min(now));
             if request.restart {
-                self.start_to(request.target, request.spec, now);
+                self.start_to(request.target, request.spec, origin_time);
             } else {
-                self.retarget(request.target, request.spec, now);
+                self.retarget(request.target, request.spec, origin_time);
             }
         }
         if !self.active {
