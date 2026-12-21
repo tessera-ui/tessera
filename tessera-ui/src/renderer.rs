@@ -674,6 +674,10 @@ struct RendererImeBridgeUpdate {
     cursor_area: Option<(PxPosition, PxSize)>,
     text_state: Option<winit::event::ImeTextState>,
     options: Option<winit::window::ImeOptions>,
+    #[cfg(any(target_os = "android", test))]
+    android_editor_info: Option<(i32, i32, i32)>,
+    #[cfg(any(target_os = "ios", test))]
+    ios_traits: Option<crate::component_tree::IosImeTraits>,
     warn_missing_position: bool,
     show_keyboard: bool,
     restart_ime_input: bool,
@@ -713,8 +717,18 @@ impl RendererImeBridgeState {
         if ime_was_allowed && ime_bridge_update.allowed == Some(true) {
             window.set_ime_allowed(false);
         }
+        #[cfg(target_os = "android")]
+        if let Some((input_type, action_id, ime_options)) = ime_bridge_update.android_editor_info {
+            crate::android::insets::set_ime_input_options(true, input_type, action_id, ime_options);
+        } else if ime_bridge_update.allowed == Some(false) {
+            crate::android::insets::set_ime_input_options(false, 0, 0, 0);
+        }
         if let Some(options) = ime_bridge_update.options {
             window.set_ime_options(options);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(traits) = ime_bridge_update.ios_traits {
+            crate::ios::ime::sync_ime_traits(window, traits);
         }
         if let Some(state) = ime_bridge_update.text_state {
             let _ = window.set_ime_text_state(state, ime_bridge_update.change_cause);
@@ -727,6 +741,8 @@ impl RendererImeBridgeState {
         }
         if let Some((position, size)) = ime_bridge_update.cursor_area {
             window.set_ime_cursor_area::<PxPosition, PxSize>(position, size);
+            #[cfg(target_os = "android")]
+            crate::android::insets::set_ime_cursor_area(position, size);
         } else if ime_bridge_update.warn_missing_position {
             warn!("IME request missing position; skipping IME cursor area update");
         }
@@ -772,11 +788,10 @@ impl RendererImeBridgeState {
             .as_mut()
             .is_some_and(|request| std::mem::take(&mut request.show_keyboard));
         let previous = self.current_request.as_ref();
-        let context_changed = previous
-            .map(|request| (self.wayland_client, request.client_id, request.options))
+        let context_changed = previous.map(|request| (self.wayland_client, request.context_key()))
             != request
                 .as_ref()
-                .map(|request| (wayland_client, request.client_id, request.options));
+                .map(|request| (wayland_client, request.context_key()));
         let allowed = context_changed.then_some(request.is_some());
         let cursor_area = request.as_ref().and_then(|next| {
             let old_area =
@@ -813,7 +828,17 @@ impl RendererImeBridgeState {
             .as_ref()
             .filter(|_| context_changed)
             .map(|next| next.options);
-        let warn_missing_position = self.current_request != request
+        #[cfg(any(target_os = "android", test))]
+        let android_editor_info = request
+            .as_ref()
+            .filter(|_| context_changed)
+            .map(crate::component_tree::encode_android_ime_editor_info);
+        #[cfg(any(target_os = "ios", test))]
+        let ios_traits = request
+            .as_ref()
+            .filter(|_| context_changed)
+            .map(crate::component_tree::encode_ios_ime_traits);
+        let warn_missing_position = self.current_request != request.clone()
             && request
                 .as_ref()
                 .is_some_and(|request| request.position.is_none());
@@ -825,6 +850,10 @@ impl RendererImeBridgeState {
             cursor_area,
             text_state,
             options,
+            #[cfg(any(target_os = "android", test))]
+            android_editor_info,
+            #[cfg(any(target_os = "ios", test))]
+            ios_traits,
             warn_missing_position,
             show_keyboard: show_keyboard && allowed != Some(true),
             restart_ime_input,
@@ -2071,10 +2100,6 @@ where
         }
         #[cfg(not(target_os = "android"))]
         let _ = restart_ime_input;
-        #[cfg(target_os = "android")]
-        if restart_ime_input {
-            crate::android::insets::restart_ime_input(&self.android_app);
-        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.send_platform_view_focus();
     }
@@ -3571,6 +3596,10 @@ mod tests {
                 cursor_area: Some((PxPosition::new(Px(12), Px(18)), PxSize::new(Px(7), Px(13)))),
                 text_state: Some(request.text_state.clone()),
                 options: Some(request.options),
+                android_editor_info: Some(crate::component_tree::encode_android_ime_editor_info(
+                    &request,
+                )),
+                ios_traits: Some(crate::component_tree::encode_ios_ime_traits(&request)),
                 ..Default::default()
             }
         );
@@ -3784,5 +3813,72 @@ mod tests {
             winit::event::ImeChangeCause::Other
         );
         assert!(transform_update.restart_ime_input);
+    }
+
+    #[test]
+    fn ime_bridge_encodes_mobile_keyboard_options_and_restarts_on_option_changes() {
+        use crate::{ImeAction, KeyboardCapitalization, KeyboardType};
+
+        let mut email = positioned_request(
+            PxPosition::new(Px(8), Px(12)),
+            PxSize::new(Px(2), Px(18)),
+            0..0,
+            None,
+        )
+        .with_keyboard_type(KeyboardType::Email)
+        .with_ime_action(ImeAction::Search)
+        .with_auto_correct(false);
+        email.client_id = Some(42);
+
+        let mut bridge = RendererImeBridgeState::default();
+        let first = bridge.update_request(None, Some(email.clone()));
+        assert_eq!(first.allowed, Some(true));
+        // TYPE_CLASS_TEXT (0x1) | TYPE_TEXT_VARIATION_EMAIL_ADDRESS (0x20) | TYPE_TEXT_FLAG_NO_SUGGESTIONS (0x80000)
+        assert_eq!(
+            first.android_editor_info,
+            Some((0x0008_0021, 0x0000_0003, 0x0200_0003))
+        );
+        let ios = first.ios_traits.expect("ios traits populated");
+        assert_eq!(ios.keyboard_type, 7);
+        assert_eq!(ios.return_key_type, 6);
+        assert_eq!(ios.autocapitalization_type, 0);
+        assert_eq!(ios.autocorrection_type, 1);
+        assert!(!ios.secure_text_entry);
+
+        // Unchanged options do not re-emit context updates.
+        let steady = bridge.update_request(None, Some(email.clone()));
+        assert_eq!(steady.allowed, None);
+        assert_eq!(steady.android_editor_info, None);
+        assert_eq!(steady.ios_traits, None);
+
+        // Changing KeyboardType or Capitalization on the same client triggers context refresh.
+        let prose = email
+            .with_keyboard_type(KeyboardType::Text)
+            .with_ime_action(ImeAction::Send)
+            .with_capitalization(KeyboardCapitalization::Sentences)
+            .with_auto_correct(true)
+            .with_multiline(true);
+        let updated = bridge.update_request(None, Some(prose));
+        assert_eq!(updated.allowed, Some(true));
+        // TYPE_CLASS_TEXT (0x1) | CAP_SENTENCES (0x4000) | AUTO_CORRECT (0x8000) | MULTI_LINE (0x20000)
+        assert_eq!(
+            updated.android_editor_info,
+            Some((0x0002_c001, 0x0000_0004, 0x0200_0004))
+        );
+        let ios_prose = updated.ios_traits.expect("ios traits refreshed");
+        assert_eq!(ios_prose.keyboard_type, 0);
+        assert_eq!(ios_prose.return_key_type, 7);
+        assert_eq!(ios_prose.autocapitalization_type, 2);
+        assert_eq!(ios_prose.autocorrection_type, 0);
+
+        // Numeric and Decimal classes never mix TYPE_TEXT_FLAG_* bits into TYPE_CLASS_NUMBER.
+        let decimal = ImeRequest::new(PxSize::new(Px(2), Px(18)))
+            .with_keyboard_type(KeyboardType::Decimal)
+            .with_capitalization(KeyboardCapitalization::Words)
+            .with_auto_correct(true)
+            .with_multiline(true);
+        let (dec_type, _, _) = crate::component_tree::encode_android_ime_editor_info(&decimal);
+        // TYPE_CLASS_NUMBER (0x2) | TYPE_NUMBER_FLAG_SIGNED (0x1000) | TYPE_NUMBER_FLAG_DECIMAL (0x2000)
+        assert_eq!(dec_type, 0x0000_3002);
     }
 }

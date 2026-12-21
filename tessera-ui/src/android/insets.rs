@@ -121,3 +121,70 @@ pub(crate) fn restart_ime_input(app: &AndroidApp) {
         }
     }
 }
+
+pub(crate) fn set_ime_input_options(
+    active: bool,
+    input_type: i32,
+    action_id: i32,
+    ime_options: i32,
+) {
+    let ctx = crate::ndk_context::android_context();
+    if ctx.vm().is_null() || ctx.context().is_null() {
+        return;
+    }
+    // SAFETY: Android owns the VM and keeps the Activity reference alive for the session.
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    if env
+        .call_method(
+            &activity,
+            "setTesseraImeInputOptions",
+            "(ZIII)V",
+            &[
+                JValue::Bool(u8::from(active)),
+                JValue::Int(input_type),
+                JValue::Int(action_id),
+                JValue::Int(ime_options),
+            ],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+    }
+}
+
+pub(crate) fn set_ime_cursor_area(position: crate::PxPosition, size: crate::PxSize) {
+    let ctx = crate::ndk_context::android_context();
+    if ctx.vm().is_null() || ctx.context().is_null() {
+        return;
+    }
+    // SAFETY: Android owns the VM and keeps the Activity reference alive for the session.
+    let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    if env
+        .call_method(
+            &activity,
+            "setTesseraImeCursorArea",
+            "(FFFF)V",
+            &[
+                JValue::Float(position.x),
+                JValue::Float(position.y),
+                JValue::Float(size.width.to_f32()),
+                JValue::Float(size.height.to_f32()),
+            ],
+        )
+        .is_err()
+    {
+        let _ = env.exception_clear();
+    }
+}

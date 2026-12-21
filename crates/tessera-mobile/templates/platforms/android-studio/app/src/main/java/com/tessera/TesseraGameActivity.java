@@ -2,8 +2,10 @@ package com.tessera;
 
 import android.os.Bundle;
 import android.os.Build;
+import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.DataSpace;
 import android.hardware.HardwareBuffer;
@@ -33,6 +35,8 @@ import android.view.ViewTreeObserver;
 import android.view.MotionEvent;
 import android.view.autofill.AutofillManager;
 import android.view.autofill.AutofillValue;
+import android.view.inputmethod.CursorAnchorInfo;
+import android.view.inputmethod.EditorBoundsInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -102,6 +106,10 @@ public class TesseraGameActivity extends GameActivity {
     private long gestureHandler;
     private volatile long windowInsetsHandler;
     private volatile WindowInsetsCompat latestWindowInsets;
+    private volatile boolean tesseraImeOptionsActive;
+    private volatile int tesseraImeInputType;
+    private volatile int tesseraImeActionId;
+    private volatile int tesseraImeOptions;
 
     private final OnBackPressedCallback backCallback = new OnBackPressedCallback(false) {
         @Override
@@ -185,6 +193,61 @@ public class TesseraGameActivity extends GameActivity {
             return insets.getInsets(type);
         }
         return super.getWindowInsets(type);
+    }
+
+    @Override
+    public void setImeEditorInfoFields(int inputType, int actionId, int imeOptions) {
+        if (tesseraImeOptionsActive) {
+            super.setImeEditorInfoFields(
+                    tesseraImeInputType, tesseraImeActionId, tesseraImeOptions);
+        } else {
+            super.setImeEditorInfoFields(inputType, actionId, imeOptions);
+        }
+    }
+
+    @Keep
+    public void setTesseraImeInputOptions(
+            boolean active, int inputType, int actionId, int imeOptions) {
+        tesseraImeOptionsActive = active;
+        tesseraImeInputType = inputType;
+        tesseraImeActionId = actionId;
+        tesseraImeOptions = imeOptions;
+        if (active) {
+            runOnUiThread(() -> {
+                if (isDestroyed() || !tesseraImeOptionsActive || mSurfaceView == null) return;
+                super.setImeEditorInfoFields(
+                        tesseraImeInputType, tesseraImeActionId, tesseraImeOptions);
+            });
+        }
+    }
+
+    @Keep
+    public void setTesseraImeCursorArea(float x, float y, float width, float height) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || mSurfaceView == null) return;
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm == null || !imm.isActive(mSurfaceView)) return;
+            int[] surfaceLoc = new int[2];
+            mSurfaceView.getLocationOnScreen(surfaceLoc);
+            Matrix matrix = new Matrix();
+            matrix.setTranslate(surfaceLoc[0], surfaceLoc[1]);
+            float clampedWidth = Math.max(0.0f, width);
+            float clampedHeight = Math.max(1.0f, height);
+            float bottom = y + clampedHeight;
+            CursorAnchorInfo.Builder builder = new CursorAnchorInfo.Builder();
+            builder.setMatrix(matrix);
+            builder.setInsertionMarkerLocation(
+                    x, y, bottom, bottom, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                RectF bounds = new RectF(x, y, x + clampedWidth, bottom);
+                builder.setEditorBoundsInfo(
+                        new EditorBoundsInfo.Builder()
+                                .setEditorBounds(bounds)
+                                .setHandwritingBounds(bounds)
+                                .build());
+            }
+            imm.updateCursorAnchorInfo(mSurfaceView, builder.build());
+        });
     }
 
     @Keep
