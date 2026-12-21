@@ -4,14 +4,52 @@ use std::{
 };
 
 use tessera_ui::{
-    AxisConstraint, CallbackWith, ComputedData, Constraint, FocusDirection, ParentConstraint, Px,
-    PxPosition, RenderSlotWith,
+    AxisConstraint, CallbackWith, ComputedData, Constraint, Dp, FocusDirection, ParentConstraint,
+    Px, PxPosition, RenderSlotWith,
 };
 
 use crate::{
     alignment::CrossAxisAlignment,
     layout_flex::{cross_axis_child_constraint, px_from_i64},
 };
+
+pub(crate) const DEFAULT_AUTO_ESTIMATED_MAIN_DP: Dp = Dp(48.0);
+
+pub(crate) fn ensure_positive_px(px: Px) -> Px {
+    if px <= Px::ZERO { Px(1) } else { px }
+}
+
+pub(crate) fn default_auto_estimated_main_px() -> Px {
+    ensure_positive_px(Px::from(DEFAULT_AUTO_ESTIMATED_MAIN_DP))
+}
+
+pub(crate) fn resolve_explicit_estimated_px(estimated: Option<Dp>) -> Option<Px> {
+    estimated
+        .filter(|dp| dp.0.is_finite() && *dp > Dp::ZERO)
+        .map(|dp| ensure_positive_px(Px::from(dp)))
+}
+
+pub(crate) fn running_mean_px(sum: i64, count: usize) -> Option<Px> {
+    if count == 0 {
+        return None;
+    }
+    let count_i64 = count as i64;
+    let clamped_sum = sum.max(0);
+    let rounded = (clamped_sum + count_i64 / 2) / count_i64;
+    Some(Px(rounded.clamp(1, i64::from(i32::MAX)) as i32))
+}
+
+pub(crate) fn should_update_auto_estimate(
+    current: Px,
+    candidate: Px,
+    has_measurement: bool,
+) -> bool {
+    if !has_measurement {
+        return true;
+    }
+    let threshold = (current.0 / 32).max(2);
+    (candidate.0 - current.0).abs() >= threshold
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum LazyAxis {
@@ -355,37 +393,101 @@ impl tessera_ui::LayoutPolicy for ZeroLayout {
 
 #[derive(Default, Clone, PartialEq)]
 pub(crate) struct FenwickTree {
-    data: Vec<i64>,
+    sums: Vec<i64>,
+    counts: Vec<usize>,
+    total_sum: i64,
+    total_count: usize,
 }
 
 impl FenwickTree {
     pub(crate) fn resize(&mut self, len: usize) {
-        self.data.clear();
-        self.data.resize(len + 1, 0);
+        self.sums.clear();
+        self.sums.resize(len + 1, 0);
+        self.counts.clear();
+        self.counts.resize(len + 1, 0);
+        self.total_sum = 0;
+        self.total_count = 0;
     }
 
-    pub(crate) fn update(&mut self, index: usize, delta: Px) {
-        if self.data.is_empty() {
+    pub(crate) fn set_measurement(&mut self, index: usize, previous: Option<Px>, actual: Px) {
+        let prev_px = previous.map_or(0_i64, |px| i64::from(px.0));
+        let next_px = i64::from(actual.0);
+        let delta_sum = next_px - prev_px;
+        let was_measured = previous.is_some();
+        self.total_sum = self.total_sum.saturating_add(delta_sum);
+        if !was_measured {
+            self.total_count += 1;
+        }
+        if self.sums.is_empty() {
             return;
         }
         let mut i = index + 1;
-        let delta_i64 = delta.0 as i64;
-        while i < self.data.len() {
-            self.data[i] = self.data[i].saturating_add(delta_i64);
+        while i < self.sums.len() {
+            self.sums[i] = self.sums[i].saturating_add(delta_sum);
+            if !was_measured {
+                self.counts[i] += 1;
+            }
             i += i & (!i + 1);
         }
     }
 
-    pub(crate) fn prefix_sum(&self, count: usize) -> Px {
-        if self.data.is_empty() {
-            return Px::ZERO;
+    pub(crate) fn prefix(&self, count: usize) -> (i64, usize) {
+        if self.sums.is_empty() || count == 0 {
+            return (0, 0);
+        }
+        let max_len = self.sums.len().saturating_sub(1);
+        if count >= max_len {
+            return (self.total_sum, self.total_count);
         }
         let mut idx = count;
-        let mut sum = 0i64;
+        let mut sum = 0_i64;
+        let mut measured = 0_usize;
         while idx > 0 {
-            sum = sum.saturating_add(self.data[idx]);
+            sum = sum.saturating_add(self.sums[idx]);
+            measured += self.counts[idx];
             idx &= idx - 1;
         }
-        px_from_i64(sum)
+        (sum, measured)
+    }
+
+    pub(crate) fn running_mean_px(&self) -> Option<Px> {
+        running_mean_px(self.total_sum, self.total_count)
+    }
+
+    pub(crate) fn prefix_main_offset(
+        &self,
+        index: usize,
+        total_len: usize,
+        estimated: Px,
+        spacing: Px,
+    ) -> Px {
+        if total_len == 0 {
+            return Px::ZERO;
+        }
+        let clamped = index.min(total_len);
+        let (measured_sum, measured_count) = self.prefix(clamped);
+        let unmeasured = clamped.saturating_sub(measured_count) as i64;
+        let spacing_contrib = i64::from(spacing.0).saturating_mul(clamped as i64);
+        let estimated_contrib = i64::from(estimated.0).saturating_mul(unmeasured);
+        px_from_i64(
+            spacing_contrib
+                .saturating_add(measured_sum)
+                .saturating_add(estimated_contrib),
+        )
+    }
+
+    pub(crate) fn total_main_size(&self, total_len: usize, estimated: Px, spacing: Px) -> Px {
+        if total_len == 0 {
+            return Px::ZERO;
+        }
+        let unmeasured = total_len.saturating_sub(self.total_count) as i64;
+        let spacing_contrib =
+            i64::from(spacing.0).saturating_mul(total_len.saturating_sub(1) as i64);
+        let estimated_contrib = i64::from(estimated.0).saturating_mul(unmeasured);
+        px_from_i64(
+            spacing_contrib
+                .saturating_add(self.total_sum)
+                .saturating_add(estimated_contrib),
+        )
     }
 }
