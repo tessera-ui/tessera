@@ -110,11 +110,9 @@ impl AppBarScrollController {
         self.last_frame = None;
     }
 
-    /// Returns whether motion or a wheel-settling frame is still pending.
+    /// Returns whether motion or a settling frame is still pending.
     pub fn is_animating(&self) -> bool {
-        !self.collapse.is_idle()
-            || !self.color.is_idle()
-            || (self.pending_snap && !self.touch_active)
+        !self.collapse.is_idle() || !self.color.is_idle() || self.pending_snap
     }
 
     pub(super) fn configure_height(&mut self, expanded: Dp, compact: Dp) {
@@ -247,9 +245,13 @@ impl AppBarScrollController {
             self.last_input = Some(now);
         }
         if self.pending_snap
-            && !self.touch_active
             && self.last_input.is_some_and(|last| {
-                now.saturating_duration_since(last) >= Duration::from_millis(150)
+                let timeout = if self.touch_active {
+                    Duration::from_millis(600)
+                } else {
+                    Duration::from_millis(150)
+                };
+                now.saturating_duration_since(last) >= timeout
             })
         {
             self.finish();

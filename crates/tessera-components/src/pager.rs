@@ -11,11 +11,12 @@ use tessera_foundation::{
         DragAxis, DragGestureConfig, ScrollGestureConfig, detect_drag_gestures,
         detect_scroll_gestures,
     },
+    scroll_physics::ScrollVelocityTracker,
 };
 use tessera_ui::{
-    AxisConstraint, CallbackWith, ComputedData, Constraint, Dp, FocusProperties, KeyboardInput,
+    AxisConstraint, ComputedData, Constraint, Dp, FocusProperties, KeyboardInput,
     KeyboardInputModifierNode, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
-    ScrollDeltaUnit, ScrollEventSource, State, key, launch_once,
+    RenderSlotWith, ScrollDeltaUnit, ScrollEventSource, State, key, launch_once,
     layout::{MeasureScope, PlacementResult, PlacementScope},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember,
@@ -27,13 +28,15 @@ use tessera_ui::{
 
 use crate::{
     alignment::CrossAxisAlignment,
-    animation::{Delay, run_frames},
+    animation::{Animatable, Delay, run_frames},
     layout_flex::{cross_axis_child_constraint, px_mul},
 };
 
 const DEFAULT_SNAP_THRESHOLD: f32 = 0.5;
 const DEFAULT_SCROLL_SMOOTHING: f32 = 0.12;
 const SNAP_IDLE_TIME: Duration = Duration::from_millis(120);
+const PAGER_FLING_VELOCITY_DP_PER_SEC: f64 = 350.0;
+const PAGER_SNAP_BASE_OMEGA: f32 = 22.0;
 
 /// Describes how a pager page is sized along the scroll axis.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -70,8 +73,8 @@ struct PagerConfig {
     pub snap_threshold: f32,
     /// Smoothing factor for snapping animations.
     pub scroll_smoothing: f32,
-    /// Optional page-rendering callback.
-    pub page_content: CallbackWith<usize>,
+    /// Optional page-rendering slot.
+    pub page_content: Option<RenderSlotWith<usize>>,
     /// Optional external pager controller.
     ///
     /// When this is `None`, the pager creates and owns an internal controller.
@@ -106,7 +109,7 @@ impl Default for PagerConfig {
             user_scroll_enabled: true,
             snap_threshold: DEFAULT_SNAP_THRESHOLD,
             scroll_smoothing: DEFAULT_SCROLL_SMOOTHING,
-            page_content: CallbackWith::default_value(),
+            page_content: None,
             controller: None,
         }
     }
@@ -124,7 +127,7 @@ struct PagerParams {
     user_scroll_enabled: bool,
     snap_threshold: Option<f32>,
     scroll_smoothing: Option<f32>,
-    page_content: Option<CallbackWith<usize>>,
+    page_content: Option<RenderSlotWith<usize>>,
     controller: Option<State<PagerController>>,
 }
 
@@ -142,11 +145,18 @@ fn pager_config_from_params(params: PagerParams) -> PagerConfig {
         user_scroll_enabled: params.user_scroll_enabled,
         snap_threshold: params.snap_threshold.unwrap_or(defaults.snap_threshold),
         scroll_smoothing: params.scroll_smoothing.unwrap_or(defaults.scroll_smoothing),
-        page_content: params
-            .page_content
-            .unwrap_or_else(CallbackWith::default_value),
+        page_content: params.page_content,
         controller: params.controller,
     }
+}
+
+fn pager_snap_omega(scroll_smoothing: f32) -> f32 {
+    let smoothing = scroll_smoothing.clamp(0.0, 0.99);
+    (PAGER_SNAP_BASE_OMEGA * (1.0 - smoothing) / (1.0 - DEFAULT_SCROLL_SMOOTHING)).clamp(6.0, 60.0)
+}
+
+fn resting_pager_spring(offset: f32, scroll_smoothing: f32) -> Animatable {
+    Animatable::spring(offset, pager_snap_omega(scroll_smoothing), 1.0)
 }
 
 /// Controller for pager components.
@@ -159,6 +169,8 @@ pub struct PagerController {
     page_spacing: Px,
     scroll_offset: f32,
     target_offset: f32,
+    motion: Animatable,
+    snap_target_locked: bool,
     last_frame: Option<Instant>,
     snap_delay: Option<Delay>,
     is_dragging: bool,
@@ -176,6 +188,8 @@ impl PagerController {
             page_spacing: Px::ZERO,
             scroll_offset: 0.0,
             target_offset: 0.0,
+            motion: resting_pager_spring(0.0, DEFAULT_SCROLL_SMOOTHING),
+            snap_target_locked: false,
             last_frame: None,
             snap_delay: None,
             is_dragging: false,
@@ -200,14 +214,23 @@ impl PagerController {
         let offset = self.offset_for_page(page);
         self.scroll_offset = offset;
         self.target_offset = offset;
+        self.motion = resting_pager_spring(offset, DEFAULT_SCROLL_SMOOTHING);
+        self.snap_target_locked = true;
         self.snap_delay = None;
+        self.last_frame = None;
         self.update_current_page_from_offset();
     }
 
     /// Scrolls toward the requested page using snap smoothing.
     pub fn scroll_to_page(&mut self, page: usize) {
         let page = self.clamp_page(page);
-        self.target_offset = self.offset_for_page(page);
+        let target = self.offset_for_page(page);
+        self.target_offset = target;
+        let velocity = self.motion.velocity();
+        self.motion = resting_pager_spring(self.scroll_offset, DEFAULT_SCROLL_SMOOTHING)
+            .with_velocity(velocity);
+        self.motion.set_target(target);
+        self.snap_target_locked = true;
         self.snap_delay = None;
     }
 
@@ -217,6 +240,8 @@ impl PagerController {
             self.current_page = 0;
             self.scroll_offset = 0.0;
             self.target_offset = 0.0;
+            self.motion = resting_pager_spring(0.0, DEFAULT_SCROLL_SMOOTHING);
+            self.snap_target_locked = false;
             self.current_page_offset_fraction = 0.0;
             return;
         }
@@ -235,6 +260,8 @@ impl PagerController {
         if page_count == 0 {
             self.scroll_offset = 0.0;
             self.target_offset = 0.0;
+            self.motion = resting_pager_spring(0.0, DEFAULT_SCROLL_SMOOTHING);
+            self.snap_target_locked = false;
             self.current_page_offset_fraction = 0.0;
             return;
         }
@@ -243,11 +270,13 @@ impl PagerController {
             let offset = self.offset_for_page(self.current_page);
             self.scroll_offset = offset;
             self.target_offset = offset;
+            self.motion = resting_pager_spring(offset, DEFAULT_SCROLL_SMOOTHING);
             self.initialized = true;
         } else if size_changed && page_size > Px::ZERO {
             let offset = self.offset_for_page(self.current_page);
             self.scroll_offset = offset;
             self.target_offset = offset;
+            self.motion = resting_pager_spring(offset, DEFAULT_SCROLL_SMOOTHING);
         }
 
         self.scroll_offset = self.clamp_offset(self.scroll_offset);
@@ -267,18 +296,27 @@ impl PagerController {
             .snap_delay
             .as_mut()
             .is_none_or(|delay| delay.elapsed(now));
-        if idle {
+        if idle && self.snap_delay.is_some() {
             self.snap_delay = None;
+            self.snap_target_locked = false;
         }
 
-        if idle && !self.is_dragging {
+        if idle && !self.is_dragging && !self.snap_target_locked {
             let target_page = self.snap_target_page(snap_threshold);
-            self.target_offset = self.offset_for_page(target_page);
+            let target = self.offset_for_page(target_page);
+            self.target_offset = target;
+            let velocity = self.motion.velocity();
+            self.motion =
+                resting_pager_spring(self.scroll_offset, scroll_smoothing).with_velocity(velocity);
+            self.motion.set_target(target);
+            self.snap_target_locked = true;
         }
 
-        self.update_scroll_offset(now, scroll_smoothing);
-        self.scroll_offset = self.clamp_offset(self.scroll_offset);
-        self.update_current_page_from_offset();
+        if !self.is_dragging {
+            self.update_scroll_offset(now, scroll_smoothing);
+            self.scroll_offset = self.clamp_offset(self.scroll_offset);
+            self.update_current_page_from_offset();
+        }
         let pending = self.has_pending_animation_frame();
         if !pending {
             self.last_frame = None;
@@ -292,33 +330,100 @@ impl PagerController {
         }
 
         if self.is_dragging {
-            return true;
+            return false;
         }
 
-        if (self.target_offset - self.scroll_offset).abs() > f32::EPSILON {
+        if (self.target_offset - self.scroll_offset).abs() > 0.25 || !self.motion.is_idle() {
             return true;
         }
 
         self.snap_delay.is_some()
     }
 
-    fn apply_scroll_delta(&mut self, delta: f32, at: Option<Instant>) {
+    fn apply_drag_delta(&mut self, delta: f32) -> f32 {
         if self.page_distance() <= f32::EPSILON || self.page_count == 0 {
-            return;
+            return 0.0;
         }
+        let previous = self.scroll_offset;
         self.scroll_offset = self.clamp_offset(self.scroll_offset + delta);
         self.target_offset = self.scroll_offset;
-        self.snap_delay = Some(Delay::new(at, SNAP_IDLE_TIME));
+        self.motion = resting_pager_spring(self.scroll_offset, DEFAULT_SCROLL_SMOOTHING);
+        self.snap_target_locked = false;
+        self.snap_delay = None;
         self.update_current_page_from_offset();
+        self.scroll_offset - previous
     }
 
-    fn start_drag(&mut self, at: Option<Instant>) {
+    fn apply_wheel_delta(&mut self, delta: f32, at: Option<Instant>) -> bool {
+        if self.page_distance() <= f32::EPSILON || self.page_count == 0 {
+            return false;
+        }
+        let previous = self.scroll_offset;
+        self.scroll_offset = self.clamp_offset(self.scroll_offset + delta);
+        let moved = (self.scroll_offset - previous).abs() > f32::EPSILON;
+        if moved {
+            self.target_offset = self.scroll_offset;
+            self.motion = resting_pager_spring(self.scroll_offset, DEFAULT_SCROLL_SMOOTHING);
+            self.snap_target_locked = false;
+            self.snap_delay = Some(Delay::new(at, SNAP_IDLE_TIME));
+            self.update_current_page_from_offset();
+        }
+        moved
+    }
+
+    fn start_drag(&mut self) {
         self.is_dragging = true;
-        self.snap_delay = Some(Delay::new(at, SNAP_IDLE_TIME));
+        self.snap_delay = None;
+        self.snap_target_locked = false;
+        self.last_frame = None;
+        self.motion = resting_pager_spring(self.scroll_offset, DEFAULT_SCROLL_SMOOTHING);
     }
 
-    fn end_drag(&mut self) {
+    fn end_drag(&mut self, velocity_px_per_sec: f32, snap_threshold: f32, scroll_smoothing: f32) {
         self.is_dragging = false;
+        self.snap_delay = None;
+        self.last_frame = None;
+        let distance = self.page_distance();
+        if distance <= f32::EPSILON || self.page_count == 0 {
+            return;
+        }
+        let max_idx = self.page_count.saturating_sub(1);
+        let page_float = (-self.scroll_offset / distance).clamp(0.0, max_idx as f32);
+        let low_page = page_float.floor() as usize;
+        let high_page = page_float.ceil() as usize;
+        let fling_threshold = Dp(PAGER_FLING_VELOCITY_DP_PER_SEC).to_pixels_f32();
+        let velocity = if velocity_px_per_sec.is_finite() {
+            velocity_px_per_sec
+        } else {
+            0.0
+        };
+        let target_page = if velocity <= -fling_threshold {
+            if high_page > low_page {
+                high_page
+            } else {
+                (low_page + 1).min(max_idx)
+            }
+        } else if velocity >= fling_threshold {
+            if high_page > low_page {
+                low_page
+            } else {
+                low_page.saturating_sub(1)
+            }
+        } else {
+            self.snap_target_page(snap_threshold.clamp(0.0, 1.0))
+        };
+        let target = self.offset_for_page(target_page);
+        self.target_offset = target;
+        self.snap_target_locked = true;
+        if scroll_smoothing <= 0.001 {
+            self.scroll_offset = target;
+            self.motion = resting_pager_spring(target, scroll_smoothing);
+        } else {
+            self.motion =
+                resting_pager_spring(self.scroll_offset, scroll_smoothing).with_velocity(velocity);
+            self.motion.set_target(target);
+        }
+        self.update_current_page_from_offset();
     }
 
     fn is_dragging(&self) -> bool {
@@ -404,18 +509,27 @@ impl PagerController {
         };
         self.last_frame = Some(now);
 
-        let diff = self.target_offset - self.scroll_offset;
-        if diff.abs() < 0.5 {
+        if smoothing <= 0.001 {
             self.scroll_offset = self.target_offset;
+            self.motion = resting_pager_spring(self.target_offset, smoothing);
             return;
         }
 
-        let mut movement_factor = (1.0 - smoothing) * delta_time * 60.0;
-        if movement_factor > 1.0 {
-            movement_factor = 1.0;
+        if (self.motion.target() - self.target_offset).abs() > f32::EPSILON {
+            let velocity = self.motion.velocity();
+            self.motion =
+                resting_pager_spring(self.scroll_offset, smoothing).with_velocity(velocity);
+            self.motion.set_target(self.target_offset);
         }
 
-        self.scroll_offset += diff * movement_factor;
+        let next_offset = self.motion.tick(delta_time);
+        self.scroll_offset = self.clamp_offset(next_offset);
+        if (self.target_offset - self.scroll_offset).abs() < 0.25
+            && self.motion.velocity().abs() < 2.0
+        {
+            self.scroll_offset = self.target_offset;
+            self.motion = resting_pager_spring(self.target_offset, smoothing);
+        }
     }
 }
 
@@ -459,22 +573,23 @@ impl PagerAxis {
         }
     }
 
-    fn scroll_delta(self, delta_x: f32, delta_y: f32) -> f32 {
+    fn drag_delta(self, delta_x: f32, delta_y: f32) -> f32 {
+        match self {
+            Self::Horizontal => delta_x,
+            Self::Vertical => delta_y,
+        }
+    }
+
+    fn wheel_delta(self, delta_x: f32, delta_y: f32) -> (f32, bool) {
         match self {
             Self::Horizontal => {
                 if delta_x.abs() >= 0.01 {
-                    delta_x
+                    (delta_x, true)
                 } else {
-                    delta_y
+                    (delta_y, false)
                 }
             }
-            Self::Vertical => {
-                if delta_y.abs() >= 0.01 {
-                    delta_y
-                } else {
-                    delta_x
-                }
-            }
+            Self::Vertical => (delta_y, false),
         }
     }
 }
@@ -749,10 +864,13 @@ async fn pager_pointer_detector(
     controller: State<PagerController>,
     axis: PagerAxis,
     enabled: bool,
+    snap_threshold: f32,
+    scroll_smoothing: f32,
 ) {
     if !enabled {
         return;
     }
+    let velocity_tracker = std::cell::RefCell::new(None::<ScrollVelocityTracker>);
     detect_drag_gestures(
         &mut scope,
         DragGestureConfig {
@@ -762,17 +880,52 @@ async fn pager_pointer_detector(
             }),
             ..Default::default()
         },
-        |down| controller.with_mut(|controller| controller.start_drag(Some(down.change.timestamp))),
-        |_, change, delta| {
-            controller.with_mut(|controller| {
-                controller
-                    .apply_scroll_delta(axis.scroll_delta(delta.x, delta.y), Some(change.timestamp))
-            })
+        |down| {
+            *velocity_tracker.borrow_mut() = Some(ScrollVelocityTracker::new(
+                down.change.timestamp,
+                Duration::from_millis(90),
+                Duration::from_millis(45),
+            ));
+            controller.with_mut(PagerController::start_drag);
         },
-        |_, _| controller.with_mut(PagerController::end_drag),
+        |event, change, delta| {
+            let main_delta = axis.drag_delta(delta.x, delta.y);
+            let consumed =
+                controller.with_mut(|controller| controller.apply_drag_delta(main_delta));
+            let window_vec = match axis {
+                PagerAxis::Horizontal => event
+                    .local_to_window
+                    .map_vector(PxPosition::from_f32_xy(consumed, 0.0)),
+                PagerAxis::Vertical => event
+                    .local_to_window
+                    .map_vector(PxPosition::from_f32_xy(0.0, consumed)),
+            };
+            if let Some(tracker) = velocity_tracker.borrow_mut().as_mut() {
+                tracker.push_delta(change.timestamp, window_vec.x, window_vec.y);
+            }
+        },
+        |event, change| {
+            let velocity = velocity_tracker
+                .borrow_mut()
+                .take()
+                .and_then(|mut tracker| tracker.resolve(change.timestamp))
+                .map(|v| {
+                    let local = event
+                        .local_to_window
+                        .inverse_vector(PxPosition::from_f32_xy(v.x, v.y));
+                    axis.drag_delta(local.x, local.y)
+                })
+                .unwrap_or(0.0);
+            controller.with_mut(|controller| {
+                controller.end_drag(velocity, snap_threshold, scroll_smoothing);
+            });
+        },
         || {
+            *velocity_tracker.borrow_mut() = None;
             if controller.is_alive() && controller.with(PagerController::is_dragging) {
-                controller.with_mut(PagerController::end_drag);
+                controller.with_mut(|controller| {
+                    controller.end_drag(0.0, snap_threshold, scroll_smoothing);
+                });
             }
         },
     )
@@ -784,15 +937,33 @@ fn apply_pager_input_modifiers(
     controller: State<PagerController>,
     axis: PagerAxis,
     user_scroll_enabled: bool,
+    snap_threshold: f32,
+    scroll_smoothing: f32,
 ) -> Modifier {
     base.push_keyboard_input(PagerKeyboardModifierNode {
         controller,
         axis,
         user_scroll_enabled,
     })
-    .pointer_input((controller, axis, user_scroll_enabled), move |scope| {
-        pager_pointer_detector(scope, controller, axis, user_scroll_enabled)
-    })
+    .pointer_input(
+        (
+            controller,
+            axis,
+            user_scroll_enabled,
+            snap_threshold.to_bits(),
+            scroll_smoothing.to_bits(),
+        ),
+        move |scope| {
+            pager_pointer_detector(
+                scope,
+                controller,
+                axis,
+                user_scroll_enabled,
+                snap_threshold,
+                scroll_smoothing,
+            )
+        },
+    )
     .pointer_input(
         (controller, axis, user_scroll_enabled),
         move |mut scope| async move {
@@ -803,7 +974,7 @@ fn apply_pager_input_modifiers(
                 &mut scope,
                 ScrollGestureConfig::default(),
                 |event, change, scroll| {
-                    if !event.is_pointer_inside() {
+                    if !event.is_pointer_inside() || scroll.source != ScrollEventSource::Wheel {
                         return;
                     }
                     let (dx, dy) = normalize_pager_scroll_delta(
@@ -812,14 +983,18 @@ fn apply_pager_input_modifiers(
                         Some(scroll.unit),
                         Some(scroll.source),
                     );
-                    let delta = axis.scroll_delta(dx, dy);
+                    let (delta, used_x) = axis.wheel_delta(dx, dy);
                     if delta.abs() >= 0.01 {
-                        controller.with_mut(|controller| {
-                            controller.apply_scroll_delta(delta, Some(change.timestamp));
-                            controller.end_drag();
+                        let moved = controller.with_mut(|controller| {
+                            controller.apply_wheel_delta(delta, Some(change.timestamp))
                         });
-                        scroll.delta_x = 0.0;
-                        scroll.delta_y = 0.0;
+                        if moved {
+                            if used_x {
+                                scroll.delta_x = 0.0;
+                            } else {
+                                scroll.delta_y = 0.0;
+                            }
+                        }
                     }
                 },
             )
@@ -878,7 +1053,7 @@ pub fn horizontal_pager(
     user_scroll_enabled: Option<bool>,
     snap_threshold: Option<f32>,
     scroll_smoothing: Option<f32>,
-    page_content: Option<CallbackWith<usize>>,
+    page_content: Option<RenderSlotWith<usize>>,
     controller: Option<State<PagerController>>,
 ) {
     let page_count = page_count.unwrap_or(PagerConfig::default().page_count);
@@ -968,7 +1143,7 @@ pub fn vertical_pager(
     user_scroll_enabled: Option<bool>,
     snap_threshold: Option<f32>,
     scroll_smoothing: Option<f32>,
-    page_content: Option<CallbackWith<usize>>,
+    page_content: Option<RenderSlotWith<usize>>,
     controller: Option<State<PagerController>>,
 ) {
     let page_count = page_count.unwrap_or(PagerConfig::default().page_count);
@@ -1044,6 +1219,8 @@ fn pager_render(args: PagerConfig, controller: State<PagerController>, axis: Pag
         controller,
         axis,
         args.user_scroll_enabled,
+        args.snap_threshold,
+        args.scroll_smoothing,
     );
 
     let policy = PagerLayout {
@@ -1063,7 +1240,11 @@ fn pager_render(args: PagerConfig, controller: State<PagerController>, axis: Pag
         .child(move || {
             for page_index in visible_pages.iter().copied() {
                 key(page_index, || {
-                    page_content.call(page_index);
+                    if let Some(page_content) = page_content {
+                        page_content.render(page_index);
+                    } else {
+                        tessera_ui::layout::layout(ZeroLayout);
+                    }
                 });
             }
         });
@@ -1144,4 +1325,140 @@ fn run_pager_keyboard_command(
         controller.scroll_to_page(target);
         true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+    use tessera_ui::{Dp, Modifier, Px, PxPosition, State, remember, tessera, testing::UiTest};
+
+    use crate::{
+        boxed::boxed,
+        column::column,
+        md3::{
+            modifier::ModifierExt as _, scrollable::ScrollableController, text::text,
+            theme::material_theme,
+        },
+        spacer::spacer,
+    };
+
+    use super::{PagerController, horizontal_pager};
+
+    #[derive(Clone, Copy, Default)]
+    struct PagerHandles {
+        pager: Option<State<PagerController>>,
+        outer_scroll: Option<State<ScrollableController>>,
+    }
+
+    #[tessera]
+    fn pager_page_card(page: usize) {
+        boxed()
+            .modifier(Modifier::new().fill_max_size().semantics(SemanticsArgs {
+                test_tag: Some(format!("pager_page_{page}")),
+                ..Default::default()
+            }))
+            .children(move || {
+                text(format!("Page {page}"));
+            });
+    }
+
+    #[tessera]
+    fn nested_pager_fixture(probe: tessera_ui::testing::TestProbe<PagerHandles>) {
+        let pager = remember(|| PagerController::new(0));
+        let outer_scroll = remember(ScrollableController::new);
+        probe.with_mut(|handles| {
+            handles.pager = Some(pager);
+            handles.outer_scroll = Some(outer_scroll);
+        });
+        material_theme().child(move || {
+            column()
+                .modifier(
+                    Modifier::new()
+                        .fill_max_size()
+                        .vertical_scroll(outer_scroll),
+                )
+                .children(move || {
+                    horizontal_pager()
+                        .modifier(Modifier::new().size(Dp(300.0), Dp(200.0)))
+                        .controller(pager)
+                        .page_count(4)
+                        .page_content(|page| {
+                            pager_page_card(page);
+                        });
+                    spacer().modifier(Modifier::new().size(Dp(300.0), Dp(600.0)));
+                });
+        });
+    }
+
+    #[test]
+    fn horizontal_pager_tracks_touch_1_to_1_and_allows_outer_vertical_scroll() {
+        let probe = tessera_ui::testing::TestProbe::default();
+        let mut session = UiTest::new()
+            .viewport(300, 400)
+            .scale_factor(1.0)
+            .content(|| nested_pager_fixture(probe.clone()));
+        session.frames(2);
+        let handles = probe.get();
+        let pager = handles.pager.expect("pager controller");
+        let outer = handles.outer_scroll.expect("outer scroll controller");
+
+        session.touch_start(1, PxPosition::from_f32_xy(200.0, 100.0));
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(180.0, 100.0));
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(140.0, 100.0));
+        let snapshot = session.frames(1);
+        let page0_x = snapshot.node("pager_page_0").bounds().x;
+        assert!(
+            page0_x <= Px(-40) && page0_x >= Px(-65),
+            "touch drag must move 1:1 without 2x double-application: page0_x={page0_x:?}"
+        );
+        session.frames(6);
+        session.touch_end(1);
+        let next_snapshot = session.frames(2);
+        assert!(
+            next_snapshot.node("pager_page_0").bounds().x > page0_x,
+            "pager must begin snapping immediately upon touch release without a 120ms stall"
+        );
+        session.frames(30);
+        assert_eq!(pager.with(PagerController::current_page), 0);
+
+        session.touch_start(2, PxPosition::from_f32_xy(150.0, 150.0));
+        session.frames(1);
+        session.touch_move(2, PxPosition::from_f32_xy(150.0, 50.0));
+        session.frames(2);
+        session.touch_end(2);
+        session.frames(2);
+        assert!(
+            outer.with(|s| s.child_position().y) < -50.0,
+            "vertical touch swipe over horizontal_pager must scroll enclosing vertical container"
+        );
+    }
+
+    #[test]
+    fn fast_short_flick_advances_pager_via_release_velocity() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        tessera_ui::dp::set_scale_factor(1.0);
+        let mut controller = PagerController::new(0);
+        controller.update_layout(Px(300), Px::ZERO, 3);
+        controller.start_drag();
+        controller.apply_drag_delta(-60.0);
+        controller.end_drag(-900.0, 0.5, 0.12);
+
+        let origin = crate::animation::test_instant(0);
+        controller.tick(origin + Duration::from_millis(16), 0.5, 0.12);
+        assert!(
+            controller.scroll_offset < -65.0,
+            "spring snap must inherit release velocity on frame 1: {}",
+            controller.scroll_offset
+        );
+        for frame in 2..=60 {
+            controller.tick(origin + Duration::from_millis(frame * 16), 0.5, 0.12);
+        }
+        assert_eq!(controller.current_page(), 1);
+        assert_eq!(controller.scroll_offset_px(), Px(-300));
+    }
 }

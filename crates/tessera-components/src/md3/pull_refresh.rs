@@ -181,10 +181,13 @@ impl PullRefreshController {
             return false;
         }
 
-        let mut movement_factor = (1.0 - smoothing).mul_add(delta_time * 60.0, 0.0);
-        if movement_factor > 1.0 {
-            movement_factor = 1.0;
-        }
+        let dt = delta_time.clamp(0.0, 0.25);
+        let smoothing = smoothing.clamp(0.0, 0.9999);
+        let movement_factor = if smoothing <= f32::EPSILON {
+            1.0
+        } else {
+            1.0 - smoothing.powf(dt * 60.0)
+        };
 
         let old_position = self.position;
         self.position += diff * movement_factor;
