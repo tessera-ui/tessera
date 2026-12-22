@@ -67,6 +67,7 @@ env_logger = "0.11"
 etagere = "0.3"
 fluent-bundle = "0.16"
 fluent-templates = { version = "0.15", default-features = false }
+fontique = { version = "0.14", default-features = false }
 futures-util = "0.3"
 futures-channel = "0.3"
 glow = "0.17"

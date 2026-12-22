@@ -15,6 +15,7 @@ previous-names = ["tessera-ui-basic-components"]
 bytemuck.workspace = true
 encase.workspace = true
 etagere.workspace = true
+fontique = { workspace = true, features = ["fontconfig-dlopen"] }
 glam = { workspace = true, features = ["encase-013"] }
 icu_segmenter = { workspace = true, features = ["compiled_data", "auto"] }
 image = { workspace = true, features = ["png", "jpeg"] }

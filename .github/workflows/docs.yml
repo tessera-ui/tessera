@@ -38,7 +38,7 @@ jobs:
           cache-save: false
       - name: Build Documentation
         run: |
-          cargo doc --workspace --exclude tessera-cosmic-text --no-deps
+          cargo doc --workspace --no-deps
       - name: Build Web Example
         run: |
           cargo +stable tessera web build --release -p example

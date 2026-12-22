@@ -6,13 +6,13 @@ use std::{
     },
 };
 
+use fontique::{Blob, Language};
 use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
 use parking_lot::{ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, GenericFamily, Layout,
     LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty,
-    fontique::{Blob, Language},
 };
 use tessera_ui::{
     Color, Dp, PxPosition,

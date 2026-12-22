@@ -28,7 +28,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
       - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
@@ -46,7 +45,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: tessera-ui/setup-tessera@v1.1.0
         with:
@@ -113,7 +111,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
       - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
@@ -129,7 +126,7 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc
       - name: Build documentation
-        run: cargo doc --workspace --exclude tessera-cosmic-text --no-deps
+        run: cargo doc --workspace --no-deps
 
   check_minimal_versions:
     name: Check minimal dependency versions
