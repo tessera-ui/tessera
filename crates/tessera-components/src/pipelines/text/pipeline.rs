@@ -107,34 +107,37 @@ pub(crate) fn preload_system_fonts() {
 }
 
 fn system_fonts() -> glyphon::FontSystem {
-    use glyphon::cosmic_text::{Fallback, PlatformFallback};
-
-    let mut fonts = glyphon::FontSystem::new();
-    let db = fonts.db_mut();
-    #[cfg(target_family = "wasm")]
-    db.load_font_source(fontdb::Source::Binary(Arc::new(
-        &include_bytes!("../../../assets/Roboto-Regular.ttf")[..],
-    )));
-    let fallback = PlatformFallback.common_fallback().first().copied();
     #[cfg(target_os = "android")]
-    db.load_fonts_dir("/system/fonts");
-    #[cfg(target_os = "android")]
-    let fallback = fallback.or(Some("Roboto"));
-    #[cfg(target_os = "ios")]
-    let fallback = [".SF UI", ".SF NS", "Helvetica Neue", "Helvetica", "Arial"]
-        .into_iter()
-        .find(|name| {
-            db.query(&fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                ..Default::default()
-            })
-            .is_some()
-        })
-        .or(fallback);
-    if let Some(family) = fallback {
-        db.set_sans_serif_family(family);
+    {
+        super::android::system_fonts()
     }
-    fonts
+    #[cfg(not(target_os = "android"))]
+    {
+        use glyphon::cosmic_text::{Fallback, PlatformFallback};
+
+        let mut fonts = glyphon::FontSystem::new();
+        let db = fonts.db_mut();
+        #[cfg(target_family = "wasm")]
+        db.load_font_source(fontdb::Source::Binary(Arc::new(
+            &include_bytes!("../../../assets/Roboto-Regular.ttf")[..],
+        )));
+        let fallback = PlatformFallback.common_fallback().first().copied();
+        #[cfg(target_os = "ios")]
+        let fallback = [".SF UI", ".SF NS", "Helvetica Neue", "Helvetica", "Arial"]
+            .into_iter()
+            .find(|name| {
+                db.query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(name)],
+                    ..Default::default()
+                })
+                .is_some()
+            })
+            .or(fallback);
+        if let Some(family) = fallback {
+            db.set_sans_serif_family(family);
+        }
+        fonts
+    }
 }
 
 impl Default for TextResources {
