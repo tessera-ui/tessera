@@ -479,6 +479,7 @@ pub(crate) enum FocusRegistrationKind {
 pub(crate) struct FocusRegistration {
     pub(crate) id: FocusHandleId,
     pub(crate) kind: FocusRegistrationKind,
+    pub(crate) implicit: bool,
     pub(crate) properties: FocusProperties,
     #[cfg(any(target_os = "android", target_os = "ios", test))]
     pub(crate) platform_view: Option<crate::PlatformViewId>,
@@ -489,6 +490,7 @@ impl FocusRegistration {
         Self {
             id: node.id,
             kind: FocusRegistrationKind::Target,
+            implicit: false,
             properties: FocusProperties::default(),
             #[cfg(any(target_os = "android", target_os = "ios", test))]
             platform_view: None,
@@ -499,6 +501,7 @@ impl FocusRegistration {
         Self {
             id: scope.id,
             kind: FocusRegistrationKind::Scope,
+            implicit: false,
             properties: FocusProperties::default().can_focus(false),
             #[cfg(any(target_os = "android", target_os = "ios", test))]
             platform_view: None,
@@ -509,6 +512,20 @@ impl FocusRegistration {
         Self {
             id: group.id,
             kind: FocusRegistrationKind::Group,
+            implicit: false,
+            properties: FocusProperties::default()
+                .can_focus(false)
+                .can_request_focus(false),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
+        }
+    }
+
+    pub(crate) fn implicit_group(group: FocusGroupNode) -> Self {
+        Self {
+            id: group.id,
+            kind: FocusRegistrationKind::Group,
+            implicit: true,
             properties: FocusProperties::default()
                 .can_focus(false)
                 .can_request_focus(false),
@@ -903,6 +920,7 @@ impl FocusAttachment {
 #[derive(Clone, Copy, Debug)]
 struct FocusTreeNode {
     kind: FocusRegistrationKind,
+    implicit: bool,
     attachment: Option<FocusAttachment>,
     last_parent: FocusHandleId,
     last_scope_parent: FocusHandleId,
@@ -919,6 +937,7 @@ impl FocusTreeNode {
     fn new_root_scope() -> Self {
         Self {
             kind: FocusRegistrationKind::Scope,
+            implicit: false,
             attachment: Some(FocusAttachment::root_scope()),
             last_parent: ROOT_SCOPE_ID,
             last_scope_parent: ROOT_SCOPE_ID,
@@ -938,6 +957,7 @@ impl FocusTreeNode {
     fn new(kind: FocusRegistrationKind) -> Self {
         Self {
             kind,
+            implicit: false,
             attachment: None,
             last_parent: ROOT_SCOPE_ID,
             last_scope_parent: ROOT_SCOPE_ID,
@@ -993,6 +1013,7 @@ pub(crate) struct FocusNotification {
 #[derive(Clone, Copy, Debug)]
 enum FocusCommand {
     Request(FocusHandleId),
+    RequestRequester(FocusRequesterId),
     Clear(FocusHandleId),
     Capture(FocusHandleId),
     Free(FocusHandleId),
@@ -1193,9 +1214,18 @@ impl FocusOwner {
         if !self.owner_focused {
             return;
         }
-        let Some(handle_id) = self.requester_bindings.get(&id).copied() else {
+        let Some(mut handle_id) = self.requester_bindings.get(&id).copied() else {
             return;
         };
+        if self
+            .nodes
+            .get(&handle_id)
+            .is_some_and(|node| node.is_attached() && node.implicit)
+            && let Some(active) = self.active
+            && self.is_ancestor(handle_id, active)
+        {
+            handle_id = active;
+        }
         if self.active != Some(handle_id) {
             return;
         }
@@ -1227,7 +1257,9 @@ impl FocusOwner {
         for pending in &mut self.pending {
             if matches!(
                 pending.command,
-                FocusCommand::Request(_) | FocusCommand::Restore(_)
+                FocusCommand::Request(_)
+                    | FocusCommand::RequestRequester(_)
+                    | FocusCommand::Restore(_)
             ) {
                 pending.reveal = false;
             }
@@ -1291,6 +1323,13 @@ impl FocusOwner {
                 }
             }
         }
+        let mut implicit_requesters = Vec::new();
+        self.collect_implicit_ancestor_requesters(active, &mut implicit_requesters);
+        for requester in implicit_requesters {
+            for reader in focus_requester_read_subscribers(requester) {
+                record_replay_boundary_invalidation_for_instance_key(reader);
+            }
+        }
     }
 
     pub(crate) fn is_requester_focus_visible(&self, id: FocusRequesterId) -> bool {
@@ -1298,17 +1337,23 @@ impl FocusOwner {
     }
 
     pub(crate) fn state_of_requester(&self, id: FocusRequesterId) -> FocusState {
-        self.requester_bindings
-            .get(&id)
-            .copied()
-            .map(|handle_id| self.state_of(handle_id))
-            .unwrap_or(FocusState::Inactive)
+        let Some(handle_id) = self.requester_bindings.get(&id).copied() else {
+            return FocusState::Inactive;
+        };
+        if self
+            .nodes
+            .get(&handle_id)
+            .is_some_and(|node| node.is_attached() && node.implicit)
+            && let Some(active) = self.active
+            && self.is_ancestor(handle_id, active)
+        {
+            return self.state_of(active);
+        }
+        self.state_of(handle_id)
     }
 
     pub(crate) fn request_focus_by_requester(&mut self, id: FocusRequesterId) {
-        if let Some(handle_id) = self.requester_bindings.get(&id).copied() {
-            self.request_focus(handle_id);
-        }
+        self.execute_or_defer(FocusCommand::RequestRequester(id));
     }
 
     pub(crate) fn clear_focus_by_requester(&mut self, id: FocusRequesterId) {
@@ -1448,6 +1493,7 @@ impl FocusOwner {
                 .entry(registration.id)
                 .or_insert_with(|| FocusTreeNode::new(registration.kind));
             entry.kind = registration.kind;
+            entry.implicit = registration.implicit;
             #[cfg(any(target_os = "android", target_os = "ios", test))]
             {
                 entry.platform_view = registration.platform_view;
@@ -1487,7 +1533,7 @@ impl FocusOwner {
                 .or_default()
                 .insert((order, registration.id), registration.id);
             self.children_by_parent.entry(registration.id).or_default();
-            if let Some(requester) = interaction.focus_requester_binding {
+            for &requester in &interaction.focus_requester_bindings {
                 let requester = requester.requester_id();
                 let previous = self.requester_bindings.insert(requester, registration.id);
                 requesters.entry(requester).or_insert(previous);
@@ -1861,6 +1907,15 @@ impl FocusOwner {
 
         let previous_states = self.snapshot_live_states();
         let mut previous_requester_bindings = HashMap::default();
+        if !removed_requesters.is_empty() {
+            self.pending.retain(|pending| {
+                !matches!(
+                    pending.command,
+                    FocusCommand::RequestRequester(requester_id)
+                        if removed_requesters.contains(&requester_id)
+                )
+            });
+        }
         for requester_id in removed_requesters {
             if let Some(handle) = self.requester_bindings.remove(requester_id) {
                 previous_requester_bindings.insert(*requester_id, handle);
@@ -1928,7 +1983,10 @@ impl FocusOwner {
 
     fn execute_or_defer(&mut self, command: FocusCommand) {
         self.pending_navigation = None;
-        if matches!(command, FocusCommand::Request(_) | FocusCommand::Restore(_)) {
+        if matches!(
+            command,
+            FocusCommand::Request(_) | FocusCommand::RequestRequester(_) | FocusCommand::Restore(_)
+        ) {
             self.discard_pending_focus_requests();
         }
         if !self.apply_command(command) && self.should_defer_command(command) {
@@ -1936,6 +1994,7 @@ impl FocusOwner {
                 command,
                 reveal: true,
             });
+            schedule_runtime_redraw();
         }
     }
 
@@ -1943,13 +2002,21 @@ impl FocusOwner {
         self.pending.retain(|pending| {
             !matches!(
                 pending.command,
-                FocusCommand::Request(_) | FocusCommand::Restore(_)
+                FocusCommand::Request(_)
+                    | FocusCommand::RequestRequester(_)
+                    | FocusCommand::Restore(_)
             )
         });
     }
 
     fn should_defer_command(&self, command: FocusCommand) -> bool {
         let id = match command {
+            FocusCommand::RequestRequester(requester_id) => {
+                let Some(handle_id) = self.requester_bindings.get(&requester_id).copied() else {
+                    return true;
+                };
+                handle_id
+            }
             FocusCommand::Request(id)
             | FocusCommand::Clear(id)
             | FocusCommand::Capture(id)
@@ -1970,31 +2037,53 @@ impl FocusOwner {
         applied
     }
 
+    fn apply_request_focus(&mut self, id: FocusHandleId) -> bool {
+        if !self.owner_focused {
+            self.suspended = Some(id);
+            return true;
+        }
+        let Some(target) = self.resolve_request_target(id) else {
+            return false;
+        };
+        self.set_active(target)
+    }
+
     fn apply_command_inner(&mut self, command: FocusCommand) -> bool {
         match command {
-            FocusCommand::Request(id) => {
-                if !self.owner_focused {
-                    self.suspended = Some(id);
-                    return true;
-                }
-                let Some(target) = self.resolve_request_target(id) else {
+            FocusCommand::Request(id) => self.apply_request_focus(id),
+            FocusCommand::RequestRequester(requester_id) => {
+                let Some(id) = self.requester_bindings.get(&requester_id).copied() else {
                     return false;
                 };
-                self.set_active(target)
+                self.apply_request_focus(id)
             }
             FocusCommand::Clear(id) => self.clear_active_for(id),
             FocusCommand::Capture(id) => {
-                if self.active == Some(id)
-                    && self.nodes.get(&id).is_some_and(|node| node.is_attached())
+                let is_implicit_ancestor = |owner: &Self, active: FocusHandleId| {
+                    owner.nodes.get(&id).is_some_and(|node| node.implicit)
+                        && owner.is_ancestor(id, active)
+                };
+                if let Some(active) = self.active
+                    && (active == id || is_implicit_ancestor(self, active))
+                    && self
+                        .nodes
+                        .get(&active)
+                        .is_some_and(|node| node.is_attached())
                 {
-                    self.captured = Some(id);
+                    self.captured = Some(active);
                     true
                 } else {
                     false
                 }
             }
             FocusCommand::Free(id) => {
-                if self.captured == Some(id) {
+                let is_implicit_ancestor = |owner: &Self, captured: FocusHandleId| {
+                    owner.nodes.get(&id).is_some_and(|node| node.implicit)
+                        && owner.is_ancestor(id, captured)
+                };
+                if let Some(captured) = self.captured
+                    && (captured == id || is_implicit_ancestor(self, captured))
+                {
                     self.captured = None;
                     true
                 } else {
@@ -2597,6 +2686,9 @@ impl FocusOwner {
             if let Some(requesters) = self.requesters_by_handle.get(&id) {
                 changed_requesters.extend(requesters.iter().copied());
             }
+            let mut implicit_requesters = Vec::new();
+            self.collect_implicit_ancestor_requesters(id, &mut implicit_requesters);
+            changed_requesters.extend(implicit_requesters);
         }
 
         for id in events {
@@ -2762,6 +2854,32 @@ impl FocusOwner {
                 .map(|attachment| attachment.parent);
         }
         false
+    }
+
+    fn collect_implicit_ancestor_requesters(
+        &self,
+        descendant: FocusHandleId,
+        out: &mut Vec<FocusRequesterId>,
+    ) {
+        let mut current = self
+            .nodes
+            .get(&descendant)
+            .and_then(|node| node.attachment)
+            .map(|attachment| attachment.parent);
+        while let Some(id) = current {
+            if id == ROOT_SCOPE_ID {
+                break;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.implicit
+                && let Some(requesters) = self.requesters_by_handle.get(&id)
+            {
+                out.extend(requesters.iter().copied());
+            }
+            current = node.attachment.map(|attachment| attachment.parent);
+        }
     }
 }
 
