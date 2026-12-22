@@ -9,14 +9,14 @@ mod web;
 
 use std::{borrow::Cow, cell::RefCell, io, rc::Rc, sync::Arc};
 
-use glyphon::fontdb::{self, Database, FaceInfo};
+use skrifa::FontRef;
 use tessera_ui::{
     Asset, Dispatcher, EntryRegistry, LoadState, Resource, TesseraPackage, asset::Bytes, on,
 };
 
 pub use tessera_ui::FontAsset as Font;
 
-use crate::pipelines::text::pipeline::write_font_system;
+use crate::pipelines::text::pipeline::register_font_bytes;
 
 #[cfg(target_family = "wasm")]
 use web::fetch;
@@ -90,7 +90,7 @@ enum FontOrigin {
 }
 
 impl FontOrigin {
-    fn load(&self) -> Resource<Arc<[FaceInfo]>> {
+    fn load(&self) -> Resource<Arc<Vec<u8>>> {
         match self {
             Self::Asset(asset) => Resource::load(*asset, parse_font),
             Self::Url(url) => {
@@ -125,7 +125,7 @@ impl From<Font> for FontSource {
 
 struct FontRequest {
     font: FontSource,
-    faces: Resource<Arc<[FaceInfo]>>,
+    faces: Resource<Arc<Vec<u8>>>,
     /// Revision that installed the font; zero when it failed to load.
     installed: Option<u64>,
 }
@@ -212,30 +212,13 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
                     pending = true;
                     continue;
                 }
-                LoadState::Ready(faces) => {
-                    let replace = !requests.iter().any(|request| {
-                        request.installed.is_some_and(|installed| installed > 0)
-                            && request.font.family == font.family
-                    });
-                    let mut fonts = write_font_system();
-                    let db = fonts.db_mut();
-                    if replace {
-                        let existing = db
-                            .faces()
-                            .filter(|face| {
-                                face.families.iter().any(|(name, _)| *name == font.family)
-                            })
-                            .map(|face| face.id)
-                            .collect::<Vec<_>>();
-                        for id in existing {
-                            db.remove_face(id);
-                        }
+                LoadState::Ready(bytes) => {
+                    if register_font_bytes(&font.family, Arc::clone(&bytes)) {
+                        *revision += 1;
+                        *revision
+                    } else {
+                        0
                     }
-                    for face in faces.iter() {
-                        db.push_face_info(face.clone());
-                    }
-                    *revision += 1;
-                    *revision
                 }
                 LoadState::Failed(_) => 0,
             },
@@ -260,21 +243,16 @@ fn needed(font: &FontSource, family: Option<&str>, text: &str) -> bool {
         })
 }
 
-fn parse_font(bytes: Bytes) -> io::Result<Arc<[FaceInfo]>> {
+fn parse_font(bytes: Bytes) -> io::Result<Arc<Vec<u8>>> {
     let bytes = if bytes.starts_with(b"wOF2") {
-        wuff::decompress_woff2(&bytes)
-            .map_err(|error| io::Error::other(format!("{error:?}")))?
-            .into()
+        wuff::decompress_woff2(&bytes).map_err(|error| io::Error::other(format!("{error:?}")))?
     } else {
-        bytes
+        bytes.to_vec()
     };
-    let mut db = Database::new();
-    db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
-    let faces = db.faces().cloned().collect::<Arc<[_]>>();
-    if faces.is_empty() {
+    if FontRef::from_index(&bytes, 0).is_err() {
         return Err(io::Error::other("font contains no supported faces"));
     }
-    Ok(faces)
+    Ok(Arc::new(bytes))
 }
 
 #[cfg(not(target_family = "wasm"))]

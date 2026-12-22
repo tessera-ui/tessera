@@ -6479,7 +6479,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn auto_growing_wrapped_multiline_field_clamps_stale_scroll_and_keeps_first_line_visible() {
-        use glyphon::Edit as _;
         use tessera_ui::winit::event::Ime;
 
         let controller_probe = tessera_ui::testing::TestProbe::default();
@@ -6499,22 +6498,16 @@ mod presentation_behavior_tests {
         }
         session.frames(2);
 
-        let (scroll_line, scroll_vertical, first_run_text) = controller.with(|c| {
-            c.editor().with_buffer(|buf| {
-                let s = buf.scroll();
-                let first = buf
-                    .layout_runs()
-                    .next()
-                    .map(|r| {
-                        let start = r.glyphs.first().map_or(0, |g| g.start);
-                        let end = r.glyphs.last().map_or(0, |g| g.end);
-                        r.text[start..end].to_string()
-                    })
-                    .unwrap_or_default();
-                (s.line, s.vertical, first)
-            })
+        let (scroll_vertical, first_run_text) = controller.with_mut(|c| {
+            let vertical = c.scroll_controller().vertical();
+            let first = c
+                .buffer_mut()
+                .visual_line_texts()
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            (vertical, first)
         });
-        assert_eq!(scroll_line, 0);
         assert!(
             scroll_vertical.abs() <= f32::EPSILON,
             "growing to fit wrapped lines must clamp stale vertical scroll to 0, got {scroll_vertical}"
@@ -6527,7 +6520,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn drag_selection_outside_clipped_surface_auto_scrolls_and_reaches_final_line() {
-        use glyphon::Edit as _;
         use tessera_ui::MOUSE_POINTER_ID;
 
         let controller_probe = tessera_ui::testing::TestProbe::default();
@@ -6549,20 +6541,14 @@ mod presentation_behavior_tests {
         let center = PxPosition::from_f32_xy(80.0, 60.0);
         session.pointer_scroll(MOUSE_POINTER_ID, center, 0.0, -12.0);
         session.frames(2);
-        let scroll_before_press = controller.with(|c| {
-            c.editor()
-                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
-        });
-        assert_eq!(scroll_before_press, (0, 12.0));
+        let scroll_before_press = controller.with(|c| c.scroll_controller().vertical());
+        assert_eq!(scroll_before_press, 12.0);
 
         let start = PxPosition::from_f32_xy(48.0, 46.0);
         session.pointer_move(MOUSE_POINTER_ID, start);
         session.pointer_press(MOUSE_POINTER_ID, start, PressKeyEventType::Left);
         session.frames(1);
-        let scroll_on_press = controller.with(|c| {
-            c.editor()
-                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
-        });
+        let scroll_on_press = controller.with(|c| c.scroll_controller().vertical());
         assert_eq!(
             scroll_on_press, scroll_before_press,
             "pressing on partially visible text must not jump scroll under the pointer"
@@ -6612,7 +6598,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn dragging_left_in_bottom_padding_or_wiggling_near_edge_never_teleports_or_runaway_scrolls() {
-        use glyphon::Edit as _;
         use tessera_ui::{MOUSE_POINTER_ID, testing::WorkPhase};
 
         let text = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -6663,7 +6648,7 @@ mod presentation_behavior_tests {
         // 3. Scroll to end, then click & wiggle in-bounds near the left padding without runaway peek-margin scrolling.
         controller.with_mut(|c| c.set_cursor_offset(text.len()));
         session.frames(2);
-        let scroll_before = controller.with(|c| c.editor().with_buffer(|b| b.scroll().horizontal));
+        let scroll_before = controller.with(|c| c.scroll_controller().horizontal());
         assert!(scroll_before > 100.0);
 
         let near_left = PxPosition::from_f32_xy(22.0, 28.0);
@@ -6675,7 +6660,7 @@ mod presentation_behavior_tests {
             session.pointer_move(MOUSE_POINTER_ID, pt);
             session.frames(1);
         }
-        let scroll_after = controller.with(|c| c.editor().with_buffer(|b| b.scroll().horizontal));
+        let scroll_after = controller.with(|c| c.scroll_controller().horizontal());
         session.pointer_release(MOUSE_POINTER_ID, near_left, PressKeyEventType::Left);
         session.frames(1);
         assert!(
@@ -6771,8 +6756,6 @@ mod presentation_behavior_tests {
     fn touch_swipe_scrolls_without_selecting_and_long_press_selects_word_with_draggable_handles() {
         use std::time::Duration;
 
-        use glyphon::Edit as _;
-
         let controller_probe = tessera_ui::testing::TestProbe::default();
         let probe = controller_probe.clone();
         let mut session = UiTest::new()
@@ -6800,12 +6783,9 @@ mod presentation_behavior_tests {
             !controller.with(|c| c.has_selection()),
             "single-finger touch swipe must scroll without selecting text"
         );
-        let scrolled = controller.with(|c| {
-            c.editor()
-                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
-        });
+        let scrolled = controller.with(|c| c.scroll_controller().vertical());
         assert!(
-            scrolled.0 > 0 || scrolled.1 > 0.0,
+            scrolled > 0.0,
             "single-finger touch swipe must advance vertical scroll, got {scrolled:?}"
         );
 
@@ -6900,8 +6880,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn high_dpi_touch_tap_slop_quick_scroll_and_focus_lifecycle_behave_cleanly() {
-        use glyphon::Edit as _;
-
         let field_probe = tessera_ui::testing::TestProbe::default();
         let probe = field_probe.clone();
         let mut session = UiTest::new()
@@ -6940,12 +6918,9 @@ mod presentation_behavior_tests {
             !controller.with(|c| c.has_selection()),
             "tapping then swiping within 300ms must scroll rather than drag-selecting words"
         );
-        let scrolled = controller.with(|c| {
-            c.editor()
-                .with_buffer(|b| (b.scroll().line, b.scroll().vertical))
-        });
+        let scrolled = controller.with(|c| c.scroll_controller().vertical());
         assert!(
-            scrolled.0 > 0 || scrolled.1 > 0.0,
+            scrolled > 0.0,
             "tap-then-swipe must advance vertical scroll, got {scrolled:?}"
         );
 
@@ -7071,8 +7046,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn touch_fling_momentum_and_pointer_capture_outside_bounds_scroll_cleanly() {
-        use glyphon::Edit as _;
-
         let field_probe = tessera_ui::testing::TestProbe::default();
         let input_probe = tessera_ui::testing::TestProbe::default();
         let fp = field_probe.clone();
@@ -7087,12 +7060,8 @@ mod presentation_behavior_tests {
         let input_controller = input_probe.get().unwrap();
         let field_bounds = session.node("text_field").bounds();
         let input_bounds = session.node("text_input").bounds();
-        let scroll_px = |ctrl: State<TextInputController>| {
-            ctrl.with(|c| {
-                let s = c.editor().with_buffer(|b| b.scroll());
-                s.line as f32 * 24.0 + s.vertical
-            })
-        };
+        let scroll_px =
+            |ctrl: State<TextInputController>| ctrl.with(|c| c.scroll_controller().vertical());
 
         let start = PxPosition::from_f32_xy(
             (field_bounds.x + field_bounds.width / 2).to_f32(),
@@ -7822,8 +7791,6 @@ mod presentation_behavior_tests {
 
     #[test]
     fn touch_handle_cross_over_and_soft_wrap_affinity_place_handles_accurately() {
-        use glyphon::Edit as _;
-
         // 1) Soft-wrap boundary affinity: Upstream stays at end of line 0 while Downstream lands at x=0 on line 1.
         #[tessera]
         fn narrow_wrap_fixture(
@@ -7853,13 +7820,7 @@ mod presentation_behavior_tests {
         wrap_session.frames(2);
         let wrap_ctrl = wrap_probe.get().expect("wrap controller");
         let wrap_offset = wrap_ctrl
-            .with(|c| {
-                c.editor().with_buffer(|buf| {
-                    buf.layout_runs()
-                        .nth(1)
-                        .and_then(|run| run.glyphs.first().map(|g| g.start))
-                })
-            })
+            .with_mut(|c| c.buffer_mut().second_line_start_offset())
             .expect("second soft-wrapped visual run");
         let upstream = wrap_ctrl
             .with(|c| {

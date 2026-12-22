@@ -20,8 +20,6 @@ use crate::{
     },
 };
 
-pub use crate::pipelines::text::pipeline::{read_font_system, write_font_system};
-
 /// Shared string content accepted by [`text`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextContent(Arc<str>);
@@ -124,8 +122,9 @@ pub fn text(
 
     // A draw-only rebuild can reuse measurement and its glyph buffer.
     let shaped = remember(|| Arc::new(Mutex::new(None))).get();
+    let font_family = resolved_style.font_family;
     tessera_ui::layout::layout(TextLayout {
-        text: content,
+        text: content.clone(),
         single_line: single_line.unwrap_or(false),
         style: TextStyle {
             font_size: size,
@@ -134,7 +133,12 @@ pub fn text(
         },
         shaped: shaped.clone(),
     })
-    .draw(TextDraw { color, shaped })
+    .draw(TextDraw {
+        color,
+        text: content,
+        font_family,
+        shaped,
+    })
     .modifier(modifier.push_semantics(semantics));
 }
 
@@ -256,12 +260,17 @@ impl tessera_ui::LayoutPolicy for TextLayout {
 #[derive(Clone)]
 struct TextDraw {
     color: Color,
+    text: Arc<str>,
+    font_family: Option<&'static str>,
     shaped: Arc<Mutex<Option<CachedText>>>,
 }
 
 impl PartialEq for TextDraw {
     fn eq(&self, other: &Self) -> bool {
-        self.color == other.color && Arc::ptr_eq(&self.shaped, &other.shaped)
+        self.color == other.color
+            && self.font_family == other.font_family
+            && self.text == other.text
+            && Arc::ptr_eq(&self.shaped, &other.shaped)
     }
 }
 
@@ -279,6 +288,7 @@ impl tessera_ui::DrawModifierNode for TextDraw {
             .filter(|cached| cached.fonts.is_some())
             .map(|cached| cached.data.clone())
         else {
+            let _ = crate::fonts::prepare(&self.text, self.font_family);
             return;
         };
         text_data.set_color(self.color);

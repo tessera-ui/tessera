@@ -8,7 +8,7 @@ use crate::pipelines::{
     overscroll_stretch::pipeline::OverscrollStretchPipeline,
     path_stroke::pipeline::PathStrokePipeline, progress_arc::pipeline::ProgressArcPipeline,
     shape::pipeline::ShapePipeline, simple_rect::pipeline::SimpleRectPipeline,
-    text::pipeline::GlyphonTextRender,
+    text::pipeline::TextPipeline,
 };
 
 pub(super) fn register(context: &mut PipelineContext<'_>) {
@@ -58,7 +58,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
     });
 
     context.register_draw_pipeline_factory(|resources| {
-        GlyphonTextRender::new(
+        TextPipeline::new(
             resources.device,
             resources.queue,
             resources.surface_config,

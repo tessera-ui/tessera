@@ -544,14 +544,7 @@ fn time_number(state: State<TimePickerController>, field: TimePickerSelection, i
             let controller = remember(|| {
                 let mut controller = TextInputController::new(Dp(45.0), Some(Dp(52.0)));
                 controller.set_text(&format_two_digit(value));
-                controller.with_editor_mut(|editor| {
-                    use glyphon::Edit;
-                    editor.with_buffer_mut(|buffer| {
-                        for line in &mut buffer.lines {
-                            line.set_align(Some(glyphon::cosmic_text::Align::Center));
-                        }
-                    });
-                });
+                controller.set_alignment(crate::pipelines::text::editor::TextAlign::Center);
                 controller
             });
             let previous = remember(|| format_two_digit(value));
