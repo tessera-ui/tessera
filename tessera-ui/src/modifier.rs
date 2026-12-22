@@ -1438,6 +1438,7 @@ impl Modifier {
                 _ => {}
             });
             session.runtime_globals().with_runtime_mut(|runtime| {
+                runtime.ensure_implicit_focus_group_if_needed(instance);
                 runtime.set_current_accessibility(
                     has_semantics.then_some(accessibility),
                     action_handler,

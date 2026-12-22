@@ -8241,4 +8241,148 @@ mod presentation_behavior_tests {
             "read-only field must still display Start/End handles for range selection"
         );
     }
+
+    #[test]
+    fn text_field_and_text_input_support_focus_requester_modifier_button_click_and_startup_autofocus()
+     {
+        #[derive(Clone, Default, PartialEq)]
+        struct FocusRequesterProbe {
+            requester: tessera_ui::testing::TestProbe<Option<tessera_ui::FocusRequester>>,
+            query: tessera_ui::testing::TestProbe<Option<State<String>>>,
+            input_controller: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+        }
+
+        #[tessera]
+        fn button_focus_fixture(probe: FocusRequesterProbe) {
+            let requester = remember(tessera_ui::FocusRequester::new).get();
+            let query = remember(String::new);
+            probe.requester.set(Some(requester));
+            probe.query.set(Some(query));
+            crate::md3::theme::material_theme().child(move || {
+                column().children(move || {
+                    text_field()
+                        .modifier(Modifier::new().focus_requester(requester))
+                        .label("Search")
+                        .supporting_text("Type to search")
+                        .on_change(move |value: String| {
+                            query.set(value.clone());
+                            value
+                        });
+                    crate::md3::button::button()
+                        .on_click(move || requester.request_focus())
+                        .child(|| text("Focus preview"));
+                });
+            });
+        }
+
+        let probe = FocusRequesterProbe::default();
+        let fp = probe.clone();
+        let mut session = UiTest::new()
+            .viewport(360, 220)
+            .content(move || button_focus_fixture(fp.clone()));
+        session.frames(2);
+
+        let requester = probe.requester.get().expect("requester");
+        let query = probe.query.get().expect("query");
+        assert!(!session.run(|| requester.is_focused()));
+        assert!(session.ime_request().is_none());
+
+        session.node("Focus preview").click();
+        session.frames(2);
+
+        assert!(
+            session.run(|| requester.is_focused() && requester.has_focus()),
+            "clicking button calling requester.request_focus() on text_field().modifier(focus_requester) must focus the field"
+        );
+        assert!(
+            session.ime_request().is_some(),
+            "programmatically focused text_field must publish an active ImeRequest"
+        );
+
+        session.inject_ime_event(winit::event::Ime::Commit("hello".into()));
+        session.frames(2);
+        assert_eq!(session.run(|| query.get()), "hello");
+
+        // Startup auto-focus during initial `remember` (before first `sync_changes`)
+        // and via `launch_once`, plus standalone `text_input().modifier(focus_requester)`.
+        #[tessera]
+        fn startup_autofocus_fixture(
+            use_launch_once: bool,
+            standalone_input: bool,
+            probe: FocusRequesterProbe,
+        ) {
+            let requester = remember(move || {
+                let r = tessera_ui::FocusRequester::new();
+                if !use_launch_once {
+                    r.request_focus();
+                }
+                r
+            })
+            .get();
+            if use_launch_once {
+                tessera_ui::launch_once(async move {
+                    requester.request_focus();
+                });
+            }
+            let query = remember(String::new);
+            let input_ctrl = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+            probe.requester.set(Some(requester));
+            probe.query.set(Some(query));
+            probe.input_controller.set(Some(input_ctrl));
+
+            crate::md3::theme::material_theme().child(move || {
+                if standalone_input {
+                    crate::md3::text_input::text_input()
+                        .controller(input_ctrl)
+                        .modifier(Modifier::new().focus_requester(requester))
+                        .on_change(move |value: String| {
+                            query.set(value.clone());
+                            value
+                        });
+                } else {
+                    text_field()
+                        .modifier(Modifier::new().focus_requester(requester))
+                        .label("Auto focus")
+                        .on_change(move |value: String| {
+                            query.set(value.clone());
+                            value
+                        });
+                }
+            });
+        }
+
+        for (use_launch_once, standalone_input) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let probe = FocusRequesterProbe::default();
+            let fp = probe.clone();
+            let mut session = UiTest::new().viewport(360, 220).content(move || {
+                startup_autofocus_fixture(use_launch_once, standalone_input, fp.clone())
+            });
+            session.frames(2);
+
+            let requester = probe.requester.get().expect("startup requester");
+            let query = probe.query.get().expect("startup query");
+            let input_ctrl = probe.input_controller.get().expect("input controller");
+
+            assert!(
+                session.run(|| requester.is_focused()),
+                "startup auto-focus (launch_once={use_launch_once}, standalone={standalone_input}) must focus immediately"
+            );
+            if standalone_input {
+                assert!(
+                    session.run(|| input_ctrl.with(|c| c.is_focused())),
+                    "standalone text_input must keep both user FocusRequester and internal controller FocusRequester bound"
+                );
+            }
+            assert!(
+                session.ime_request().is_some(),
+                "startup auto-focus (launch_once={use_launch_once}, standalone={standalone_input}) must activate ImeRequest"
+            );
+
+            session.inject_ime_event(winit::event::Ime::Commit("ready".into()));
+            session.frames(2);
+            assert_eq!(session.run(|| query.get()), "ready");
+        }
+    }
 }

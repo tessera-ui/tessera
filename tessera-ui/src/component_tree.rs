@@ -7805,7 +7805,10 @@ mod tests {
         let mut target = node("survivor", 4, 4);
         target.interaction_mut().focus_registration =
             Some(FocusRegistration::target(FocusNode::new()));
-        target.interaction_mut().focus_requester_binding = Some(fallback);
+        target
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(fallback);
         let survivor = tree.add_node(target);
         tree.pop_node();
         tree.pop_node();
@@ -7819,6 +7822,107 @@ mod tests {
         tree.focus_owner
             .remove_handles(&[removed.id].into_iter().collect(), &HashSet::default());
         assert_eq!(tree.focus_owner.active_component_node_id(), Some(survivor));
+    }
+
+    #[test]
+    fn focus_requester_supports_multiple_bindings_implicit_wrapper_groups_and_pre_sync_requests() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        use crate::focus::{FocusGroupNode, FocusNode, FocusRegistration, FocusRequester};
+
+        let mut tree = ComponentTree::new();
+        let outer_requester = FocusRequester::new();
+        let primary_requester = FocusRequester::new();
+        let secondary_requester = FocusRequester::new();
+
+        // Request focus before the requester has been bound by `sync_changes`
+        // (simulating startup auto-focus during initial build / setup).
+        outer_requester.request_focus();
+        tree.focus_owner
+            .request_focus_by_requester(outer_requester.requester_id());
+
+        let root = tree.add_node(node("root", 1, 1));
+        let mut wrapper = node("wrapper", 2, 2);
+        wrapper.interaction_mut().focus_registration =
+            Some(FocusRegistration::implicit_group(FocusGroupNode::new()));
+        wrapper
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(outer_requester);
+        tree.add_node(wrapper);
+
+        let mut inner = node("inner_target", 3, 3);
+        inner.interaction_mut().focus_registration =
+            Some(FocusRegistration::target(FocusNode::new()));
+        inner
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(primary_requester);
+        inner
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(secondary_requester);
+        let inner_node = tree.add_node(inner);
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        tree.focus_owner.sync_from_component_tree(root, &tree.tree);
+        tree.focus_owner.commit_pending();
+
+        assert_eq!(
+            tree.focus_owner.active_component_node_id(),
+            Some(inner_node),
+            "startup pre-sync request on an implicit wrapper group must focus its descendant target"
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_focused()
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(primary_requester.requester_id())
+                .is_focused()
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(secondary_requester.requester_id())
+                .is_focused()
+        );
+
+        tree.focus_owner
+            .capture_focus_by_requester(outer_requester.requester_id());
+        assert!(
+            tree.focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_captured()
+        );
+        tree.focus_owner
+            .free_focus_by_requester(outer_requester.requester_id());
+        assert!(
+            !tree
+                .focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_captured()
+        );
+
+        tree.focus_owner
+            .clear_focus_by_requester(outer_requester.requester_id());
+        assert_eq!(tree.focus_owner.active_component_node_id(), None);
+        assert!(
+            !tree
+                .focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .has_focus()
+        );
+
+        tree.focus_owner
+            .request_focus_by_requester(secondary_requester.requester_id());
+        assert_eq!(
+            tree.focus_owner.active_component_node_id(),
+            Some(inner_node)
+        );
     }
 
     #[test]

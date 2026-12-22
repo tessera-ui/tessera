@@ -1890,7 +1890,8 @@ mod tests {
         tree[target]
             .get_mut()
             .interaction_mut()
-            .focus_requester_binding = Some(requester);
+            .focus_requester_bindings
+            .push(requester);
         tree[target].get_mut().interaction_mut().focus_registration =
             Some(FocusRegistration::target(FocusNode::new()));
         metadatas

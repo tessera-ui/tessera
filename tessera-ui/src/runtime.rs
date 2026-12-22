@@ -2840,7 +2840,10 @@ impl TesseraRuntime {
 
     pub(crate) fn bind_current_focus_requester(&mut self, requester: FocusRequester) {
         if let Some(current) = self.component_tree.current_node_mut() {
-            current.interaction_mut().focus_requester_binding = Some(requester);
+            let bindings = &mut current.interaction_mut().focus_requester_bindings;
+            if !bindings.contains(&requester) {
+                bindings.push(requester);
+            }
         } else {
             debug_assert!(
                 false,
@@ -2849,9 +2852,36 @@ impl TesseraRuntime {
         }
     }
 
+    pub(crate) fn ensure_implicit_focus_group_if_needed(&mut self, node_instance_logic_id: u64) {
+        let needs_implicit_group = self
+            .component_tree
+            .current_node()
+            .and_then(|node| node.interaction_opt())
+            .is_some_and(|interaction| {
+                interaction.focus_registration.is_none()
+                    && (!interaction.focus_requester_bindings.is_empty()
+                        || interaction.focus_changed_handler.is_some()
+                        || interaction.focus_event_handler.is_some())
+            });
+        if needs_implicit_group {
+            let group = persistent_focus_group_for_current_instance((
+                "__tessera_implicit_focus_group",
+                node_instance_logic_id,
+            ));
+            if let Some(current) = self.component_tree.current_node_mut() {
+                current.interaction_mut().focus_registration =
+                    Some(FocusRegistration::implicit_group(group));
+            }
+        }
+    }
+
     pub(crate) fn ensure_current_focus_target(&mut self, node: FocusNode) {
         if let Some(current) = self.component_tree.current_node_mut() {
-            if current.interaction().focus_registration.is_none() {
+            if current
+                .interaction()
+                .focus_registration
+                .is_none_or(|registration| registration.implicit)
+            {
                 current.interaction_mut().focus_registration =
                     Some(FocusRegistration::target(node));
             }
@@ -2865,7 +2895,11 @@ impl TesseraRuntime {
 
     pub(crate) fn ensure_current_focus_scope(&mut self, scope: FocusScopeNode) {
         if let Some(current) = self.component_tree.current_node_mut() {
-            if current.interaction().focus_registration.is_none() {
+            if current
+                .interaction()
+                .focus_registration
+                .is_none_or(|registration| registration.implicit)
+            {
                 current.interaction_mut().focus_registration =
                     Some(FocusRegistration::scope(scope));
             }
@@ -2894,7 +2928,11 @@ impl TesseraRuntime {
 
     pub(crate) fn ensure_current_focus_group(&mut self, group: FocusGroupNode) {
         if let Some(current) = self.component_tree.current_node_mut() {
-            if current.interaction().focus_registration.is_none() {
+            if current
+                .interaction()
+                .focus_registration
+                .is_none_or(|registration| registration.implicit)
+            {
                 current.interaction_mut().focus_registration =
                     Some(FocusRegistration::group(group));
             }
@@ -2932,7 +2970,7 @@ impl TesseraRuntime {
             .current_node()?
             .interaction()
             .focus_registration?;
-        (registration.kind == FocusRegistrationKind::Group)
+        (registration.kind == FocusRegistrationKind::Group && !registration.implicit)
             .then(|| FocusGroupNode::from_handle_id(registration.id))
     }
 
