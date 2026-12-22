@@ -1,11 +1,3 @@
-[submodule "tessera-glyphon"]
-	path = crates/tessera-glyphon
-	url = https://github.com/tessera-ui/tessera-glyphon
-	branch = main
-[submodule "tessera-cosmic-text"]
-	path = crates/tessera-cosmic-text
-	url = https://github.com/tessera-ui/tessera-cosmic-text
-	branch = main
 [submodule "tessera-winit"]
 	path = crates/tessera-winit
 	url = https://github.com/tessera-ui/tessera-winit.git

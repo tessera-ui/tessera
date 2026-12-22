@@ -6,10 +6,6 @@
 
 use std::{cell::Cell, collections::VecDeque, ops::Range, time::Duration};
 
-use glyphon::{
-    Cursor, Edit,
-    cosmic_text::{self, Selection},
-};
 use tessera_platform::clipboard::{self, ClipboardImage};
 use tessera_ui::{
     CallbackWith, Color, ComputedData, Dp, FocusRequester, LayoutResult, MeasurementError, Px,
@@ -23,7 +19,10 @@ use crate::{
         shape::command::ShapeCommand,
         text::{
             command::{TextCommand, TextConstraint},
-            pipeline::{TextData, color_to_glyphon, shaping_fonts},
+            editor::{
+                TextAlign, TextEditAction, TextEditBuffer, TextEditMotion, TextScroll, TextWrapMode,
+            },
+            pipeline::{TextData, TextFormat},
         },
     },
 };
@@ -188,7 +187,7 @@ struct DerivedGeometryInput {
     cursor_offset: usize,
     selection: Option<TextSelection>,
     composition_range: Option<Range<usize>>,
-    raw_composition: Option<(Cursor, Cursor)>,
+    raw_composition: Option<Range<usize>>,
 }
 
 #[cfg(test)]
@@ -198,7 +197,7 @@ struct PointerActionContext<'a> {
     selection: Option<TextSelection>,
     drag_selection_mode: DragSelectionMode,
     drag_origin_selection: Option<Range<usize>>,
-    action: glyphon::Action,
+    action: TextEditAction,
 }
 
 fn char_boundary_offsets(text: &str) -> Vec<usize> {
@@ -587,15 +586,15 @@ enum DragSelectionMode {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TextScrollState {
-    scroll: glyphon::cosmic_text::Scroll,
+    scroll: TextScroll,
 }
 
 impl TextScrollState {
-    fn from_scroll(scroll: glyphon::cosmic_text::Scroll) -> Self {
+    fn from_scroll(scroll: TextScroll) -> Self {
         Self { scroll }
     }
 
-    fn as_scroll(self) -> glyphon::cosmic_text::Scroll {
+    fn as_scroll(self) -> TextScroll {
         self.scroll
     }
 
@@ -609,10 +608,12 @@ impl TextScrollState {
     }
 
     fn reset_vertical(self) -> Self {
-        let mut scroll = self.scroll;
-        scroll.line = 0;
-        scroll.vertical = 0.0;
-        Self { scroll }
+        Self {
+            scroll: TextScroll {
+                horizontal: self.scroll.horizontal,
+                vertical: 0.0,
+            },
+        }
     }
 }
 
@@ -647,7 +648,7 @@ struct TextLayoutSnapshot {
     geometry_cache_key: Option<TextLayoutCacheKey>,
     includes_scrollbar_metrics: bool,
     text_data: Option<TextData>,
-    buffer: Option<glyphon::Buffer>,
+    buffer: Option<TextEditBuffer>,
     transformed_text: Option<TransformedText>,
     selection_rects: Vec<RectDef>,
     composition_rects: Vec<RectDef>,
@@ -691,38 +692,36 @@ impl TextLayoutCacheKey {
 }
 
 struct TextEditState {
-    editor: glyphon::Editor<'static>,
+    editor: TextEditBuffer,
     display_transform: Option<DisplayTransform>,
     text_color: Color,
     cursor_color: Color,
     style: TextStyle,
     single_line: bool,
     max_length: Option<usize>,
-    preferred_cursor_x: Option<i32>,
+    preferred_cursor_x: Option<f32>,
     pending_preview: Option<PendingPreview>,
 }
 
 struct PendingPreview {
-    action: glyphon::Action,
-    editor: glyphon::Editor<'static>,
+    action: TextEditAction,
+    editor: TextEditBuffer,
     text: String,
     selection: TextSelection,
 }
 
 impl TextEditState {
-    fn editor(&self) -> &glyphon::Editor<'static> {
+    fn editor(&self) -> &TextEditBuffer {
         &self.editor
     }
 
-    fn with_editor_mut<F, R>(&mut self, f: F) -> R
-    where
-        F: FnOnce(&mut glyphon::Editor<'static>) -> R,
-    {
-        f(&mut self.editor)
+    #[cfg(test)]
+    fn editor_mut(&mut self) -> &mut TextEditBuffer {
+        &mut self.editor
     }
 
     fn text(&self) -> String {
-        editor_content(&self.editor)
+        self.editor.text().to_owned()
     }
 
     fn text_color(&self) -> Color {
@@ -734,6 +733,7 @@ impl TextEditState {
             return false;
         }
         self.text_color = color;
+        self.editor.set_text_color(color);
         true
     }
 
@@ -789,23 +789,22 @@ impl TextEditState {
         true
     }
 
-    fn cursor(&self) -> Cursor {
-        self.editor.cursor()
-    }
-
     fn cursor_offset(&self) -> usize {
-        self.cursor_to_text_offset(self.cursor())
+        self.editor.cursor_offset()
     }
 
     fn selection(&self) -> TextSelection {
-        match self.editor.selection() {
-            Selection::None => TextSelection::collapsed(self.cursor_offset()),
-            Selection::Normal(anchor) | Selection::Line(anchor) | Selection::Word(anchor) => {
-                TextSelection {
-                    start: self
-                        .editor
-                        .with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, anchor)),
-                    end: self.cursor_offset(),
+        match self.editor.selection_bounds() {
+            None => TextSelection::collapsed(self.cursor_offset()),
+            Some((start, end)) => {
+                let cursor = self.cursor_offset();
+                if cursor == start {
+                    TextSelection {
+                        start: end,
+                        end: start,
+                    }
+                } else {
+                    TextSelection { start, end }
                 }
             }
         }
@@ -820,25 +819,7 @@ impl TextEditState {
         Some(text[selection].to_string())
     }
 
-    fn clone_owned_editor(&self) -> glyphon::Editor<'static> {
-        let mut new_editor = self.editor.clone();
-        let mut new_buffer = None;
-        match new_editor.buffer_ref_mut() {
-            glyphon::cosmic_text::BufferRef::Owned(_) => {}
-            glyphon::cosmic_text::BufferRef::Borrowed(buffer) => {
-                new_buffer = Some(buffer.clone());
-            }
-            glyphon::cosmic_text::BufferRef::Arc(buffer) => {
-                new_buffer = Some((**buffer).clone());
-            }
-        }
-        if let Some(buffer) = new_buffer {
-            *new_editor.buffer_ref_mut() = glyphon::cosmic_text::BufferRef::Owned(buffer);
-        }
-        new_editor
-    }
-
-    fn preview_action_result(&mut self, action: glyphon::Action) -> PreviewEditResult {
+    fn preview_action_result(&mut self, action: TextEditAction) -> PreviewEditResult {
         if let Some(preview) = self.pending_preview.as_ref()
             && preview.action == action
         {
@@ -848,11 +829,11 @@ impl TextEditState {
             };
         }
 
-        let mut editor = self.clone_owned_editor();
-        editor.action(&mut shaping_fonts(), action);
+        let mut editor = self.editor.clone();
+        editor.apply_action(action);
         let preview = PreviewEditResult {
-            text: editor_content(&editor),
-            selection: editor_selection(&editor),
+            text: editor.text().to_owned(),
+            selection: buffer_selection(&editor),
         };
         self.pending_preview = Some(PendingPreview {
             action,
@@ -898,35 +879,29 @@ impl TextEditState {
         }
     }
 
-    fn apply_action(&mut self, action: glyphon::Action) {
+    fn apply_action(&mut self, action: TextEditAction) {
         self.pending_preview = None;
         if !matches!(
             action,
-            glyphon::Action::Motion(
-                cosmic_text::Motion::Up
-                    | cosmic_text::Motion::Down
-                    | cosmic_text::Motion::PageUp
-                    | cosmic_text::Motion::PageDown
-                    | cosmic_text::Motion::Vertical(_)
+            TextEditAction::Motion(
+                TextEditMotion::Up
+                    | TextEditMotion::Down
+                    | TextEditMotion::PageUp
+                    | TextEditMotion::PageDown
+                    | TextEditMotion::Vertical(_)
             )
         ) {
             self.preferred_cursor_x = None;
         }
-        self.editor.action(&mut shaping_fonts(), action);
+        self.editor.apply_action(action);
     }
 
     fn clear_preferred_cursor_x(&mut self) {
         self.preferred_cursor_x = None;
     }
 
-    fn preferred_cursor_x_mut(&mut self) -> &mut Option<i32> {
+    fn preferred_cursor_x_mut(&mut self) -> &mut Option<f32> {
         &mut self.preferred_cursor_x
-    }
-
-    fn set_cursor_and_selection(&mut self, cursor: Cursor, selection: Option<Selection>) {
-        self.editor.set_cursor(cursor);
-        self.editor
-            .set_selection(selection.unwrap_or(Selection::None));
     }
 
     fn set_cursor_and_selection_offsets(
@@ -934,203 +909,68 @@ impl TextEditState {
         cursor_offset: usize,
         selection: Option<TextSelection>,
     ) {
-        let cursor = self.text_offset_to_cursor(cursor_offset);
-        let editor_selection = if let Some(selection) = selection
+        if let Some(selection) = selection
             && !selection.is_collapsed()
         {
-            Some(Selection::Normal(
-                self.text_offset_to_cursor(selection.start),
-            ))
+            self.editor
+                .set_selection_offsets(selection.start, cursor_offset);
         } else {
-            None
-        };
-        self.set_cursor_and_selection(cursor, editor_selection);
+            self.editor.set_cursor_offset(cursor_offset);
+        }
     }
 
-    fn cursor_line(&self) -> usize {
-        self.cursor().line
+    fn scroll(&self) -> TextScroll {
+        self.editor.scroll()
     }
 
-    fn scroll(&self) -> glyphon::cosmic_text::Scroll {
-        self.editor.with_buffer(|buffer| buffer.scroll())
+    fn set_wrap(&mut self, wrap: TextWrapMode) {
+        self.editor.set_wrap(wrap);
     }
 
-    fn metrics_and_scroll(&self) -> (glyphon::Metrics, glyphon::cosmic_text::Scroll) {
-        self.editor
-            .with_buffer(|buffer| (buffer.metrics(), buffer.scroll()))
-    }
-    fn with_buffer<R>(&self, f: impl FnOnce(&glyphon::Buffer) -> R) -> R {
-        self.editor.with_buffer(f)
-    }
-    fn last_line_index(&self) -> usize {
-        self.editor
-            .with_buffer(|buffer| buffer.lines.len().saturating_sub(1))
-    }
-
-    fn line_len(&self, line_index: usize) -> usize {
-        self.editor
-            .with_buffer(|buffer| buffer.lines[line_index].text().len())
-    }
-
-    fn first_line_start_cursor(&self) -> Cursor {
-        Cursor::new(0, 0)
-    }
-
-    fn last_line_end_cursor(&self) -> Cursor {
-        let last_line_index = self.last_line_index();
-        Cursor::new(last_line_index, self.line_len(last_line_index))
-    }
-
-    fn cursor_to_text_offset(&self, cursor: Cursor) -> usize {
-        self.editor
-            .with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, cursor))
-    }
-
-    fn text_offset_to_cursor(&self, offset: usize) -> Cursor {
-        self.editor
-            .with_buffer(|buffer| text_offset_to_cursor_in_buffer(buffer, offset))
-    }
-
-    fn set_wrap(&mut self, wrap: glyphon::Wrap) {
-        self.editor.with_buffer_mut(|buffer| {
-            buffer.set_wrap(wrap);
-        });
-    }
-
-    fn set_scroll(&mut self, scroll: glyphon::cosmic_text::Scroll) {
-        self.editor.with_buffer_mut(|buffer| {
-            buffer.set_scroll(scroll);
-        });
+    fn set_scroll(&mut self, scroll: TextScroll) {
+        self.editor.set_scroll(scroll);
     }
 
     fn sync_size_and_shape_until_scroll(&mut self, constraint: &TextConstraint) {
-        self.editor.with_buffer_mut(|buffer| {
-            buffer.set_size(constraint.max_width, constraint.max_height);
-            buffer.shape_until_scroll(&mut shaping_fonts(), false);
-        });
+        self.editor.resize(constraint);
+        let _ = self.editor.ensure_layout();
     }
 
     fn scroll_horizontal_by(&mut self, delta: f32) -> bool {
-        self.editor.with_buffer_mut(|buffer| {
-            let viewport_width = buffer.size().0.unwrap_or(0.0);
-            let content_width = buffer
-                .layout_runs()
-                .fold(0.0f32, |width, run| width.max(run.line_w));
-            let max_horizontal = (content_width - viewport_width).max(0.0);
-            let mut scroll = buffer.scroll();
-            let next_horizontal = (scroll.horizontal + delta).clamp(0.0, max_horizontal);
-            if (next_horizontal - scroll.horizontal).abs() <= f32::EPSILON {
-                return false;
-            }
-            scroll.horizontal = next_horizontal;
-            buffer.set_scroll(scroll);
-            true
-        })
+        self.editor.scroll_horizontal_by(delta)
     }
 
     fn has_horizontal_overflow(&mut self) -> bool {
-        self.editor.with_buffer_mut(|buffer| {
-            let viewport_width = buffer.size().0.unwrap_or(0.0);
-            if viewport_width <= f32::EPSILON {
-                return false;
-            }
-            let content_width = buffer
-                .layout_runs()
-                .fold(0.0f32, |width, run| width.max(run.line_w));
-            content_width - viewport_width > f32::EPSILON
-        })
+        self.editor.has_horizontal_overflow()
     }
 
-    fn shape_until_cursor(&mut self) -> glyphon::cosmic_text::Scroll {
-        let cursor = self.cursor();
+    fn shape_until_cursor(&mut self) -> TextScroll {
         let single_line = self.single_line;
-        self.editor.with_buffer_mut(|buffer| {
-            buffer.shape_until_cursor(&mut shaping_fonts(), cursor, false);
-        });
-        if single_line && let Some((cursor_x, _)) = self.editor.cursor_position() {
-            self.editor.with_buffer_mut(|buffer| {
-                let viewport_width = buffer.size().0.unwrap_or(0.0);
-                if viewport_width > f32::EPSILON {
-                    let content_width = buffer
-                        .layout_runs()
-                        .fold(0.0f32, |width, run| width.max(run.line_w));
-                    let max_horizontal = (content_width - viewport_width)
-                        .max(buffer.scroll().horizontal)
-                        .max(0.0);
-                    if max_horizontal > f32::EPSILON {
-                        let margin = SINGLE_LINE_PEEK_MARGIN
-                            .to_pixels_f32()
-                            .min(viewport_width * 0.25);
-                        let cursor_w = CURSOR_WIDTH.to_pixels_f32();
-                        let mut scroll = buffer.scroll();
-                        let cursor_x = cursor_x as f32;
-                        if cursor_x < scroll.horizontal + margin {
-                            scroll.horizontal = (cursor_x - margin).clamp(0.0, max_horizontal);
-                            buffer.set_scroll(scroll);
-                        } else if cursor_x + cursor_w > scroll.horizontal + viewport_width - margin
-                        {
-                            scroll.horizontal = (cursor_x + cursor_w + margin - viewport_width)
-                                .clamp(0.0, max_horizontal);
-                            buffer.set_scroll(scroll);
-                        }
-                    }
-                }
-            });
-        }
-        self.scroll()
+        self.editor.ensure_cursor_visible(
+            single_line,
+            SINGLE_LINE_PEEK_MARGIN.to_pixels_f32(),
+            CURSOR_WIDTH.to_pixels_f32(),
+        )
     }
 
-    fn motion_target_offset(&mut self, motion: cosmic_text::Motion) -> Option<usize> {
-        let is_vertical = is_vertical_motion(motion);
-        let cursor_x_opt = if is_vertical {
-            self.preferred_cursor_x
-        } else {
-            None
-        };
-        let cursor = self.cursor();
-        let (next_cursor, next_x_opt) = self.editor.with_buffer_mut(|buffer| {
-            buffer.cursor_motion(&mut shaping_fonts(), cursor, cursor_x_opt, motion)
-        })?;
-        self.preferred_cursor_x = if is_vertical { next_x_opt } else { None };
-        Some(self.cursor_to_text_offset(next_cursor))
+    fn motion_target_offset(&mut self, motion: TextEditMotion) -> Option<usize> {
+        self.editor
+            .motion_target_offset(motion, &mut self.preferred_cursor_x)
     }
 
     fn set_text_and_selection(&mut self, text: &str, selection: TextSelection) {
         self.preferred_cursor_x = None;
-        self.editor.with_buffer_mut(|buffer| {
-            let color = color_to_glyphon(self.text_color);
-            let alignment = buffer.lines.first().and_then(|line| line.align());
-            buffer.set_text(
-                text,
-                &editor_font_attrs(self.style).color(color),
-                glyphon::Shaping::Advanced,
-                alignment,
-            );
-            buffer.set_redraw(true);
-        });
-
+        self.editor.set_text(text);
+        self.editor.set_text_color(self.text_color);
         let clamped_start = clamp_to_char_boundary(text, selection.start);
         let clamped_end = clamp_to_char_boundary(text, selection.end);
-        let start = self
-            .editor
-            .with_buffer(|buffer| text_offset_to_cursor_in_buffer(buffer, clamped_start));
-        let end = self
-            .editor
-            .with_buffer(|buffer| text_offset_to_cursor_in_buffer(buffer, clamped_end));
-        let editor_selection = if clamped_start == clamped_end {
-            None
-        } else {
-            Some(Selection::Normal(start))
-        };
-        self.set_cursor_and_selection(end, editor_selection);
+        self.editor
+            .set_selection_offsets(clamped_start, clamped_end);
     }
 
     fn select_all(&mut self) {
         self.preferred_cursor_x = None;
-        let end = editor_content_len(&self.editor);
-        let start_cursor = self.text_offset_to_cursor(0);
-        let end_cursor = self.text_offset_to_cursor(end);
-        self.set_cursor_and_selection(end_cursor, Some(Selection::Normal(start_cursor)));
+        self.editor.select_all();
     }
 }
 
@@ -1300,13 +1140,13 @@ struct TextScrollControllerState {
 }
 
 impl TextScrollControllerState {
-    fn new(scroll: glyphon::cosmic_text::Scroll) -> Self {
+    fn new(scroll: TextScroll) -> Self {
         Self {
             state: TextScrollState::from_scroll(scroll),
         }
     }
 
-    fn as_scroll(&self) -> glyphon::cosmic_text::Scroll {
+    fn as_scroll(&self) -> TextScroll {
         self.state.as_scroll()
     }
 
@@ -1318,7 +1158,7 @@ impl TextScrollControllerState {
         self.state.horizontal()
     }
 
-    fn sync_from_scroll(&mut self, scroll: glyphon::cosmic_text::Scroll) -> bool {
+    fn sync_from_scroll(&mut self, scroll: TextScroll) -> bool {
         if self.state.as_scroll() == scroll {
             return false;
         }
@@ -1373,13 +1213,8 @@ impl TextImeState {
             .map(|composition| composition.range.clone())
     }
 
-    fn composition_cursor_range(&self, edit_state: &TextEditState) -> Option<(Cursor, Cursor)> {
-        self.composition_range().map(|range| {
-            (
-                edit_state.text_offset_to_cursor(range.start),
-                edit_state.text_offset_to_cursor(range.end),
-            )
-        })
+    fn composition_cursor_range(&self) -> Option<Range<usize>> {
+        self.composition_range()
     }
 
     fn plan_event(
@@ -1496,7 +1331,7 @@ enum PointerActionOutcome {
         selection: Option<TextSelection>,
     },
     #[cfg(test)]
-    ApplyAction(glyphon::Action),
+    ApplyAction(TextEditAction),
     Ignored,
 }
 
@@ -1596,7 +1431,7 @@ impl TextLayoutState {
         self.snapshot.computed_data = None;
     }
 
-    fn sync_snapshot_scroll(&mut self, scroll: glyphon::cosmic_text::Scroll) {
+    fn sync_snapshot_scroll(&mut self, scroll: TextScroll) {
         if let Some(data) = self.snapshot.text_data.as_mut() {
             data.set_scroll(scroll);
         }
@@ -1604,7 +1439,6 @@ impl TextLayoutState {
             && buffer.scroll() != scroll
         {
             buffer.set_scroll(scroll);
-            buffer.shape_until_scroll(&mut shaping_fonts(), false);
         }
     }
 
@@ -1625,7 +1459,7 @@ impl TextLayoutState {
     fn cached_text_data_for_constraint(
         &mut self,
         constraint: &TextConstraint,
-        scroll: glyphon::cosmic_text::Scroll,
+        scroll: TextScroll,
     ) -> Option<TextData> {
         let cache_key = self.text_cache_key(constraint);
         if self.snapshot.text_cache_key != Some(cache_key) {
@@ -1638,7 +1472,7 @@ impl TextLayoutState {
     fn set_text_snapshot(
         &mut self,
         cache_key: TextLayoutCacheKey,
-        buffer: Option<glyphon::Buffer>,
+        buffer: Option<TextEditBuffer>,
         transformed_text: Option<TransformedText>,
         text_data: TextData,
     ) {
@@ -1652,7 +1486,7 @@ impl TextLayoutState {
     fn set_text_snapshot_for_constraint(
         &mut self,
         constraint: &TextConstraint,
-        buffer: Option<glyphon::Buffer>,
+        buffer: Option<TextEditBuffer>,
         transformed_text: Option<TransformedText>,
         text_data: TextData,
     ) {
@@ -1700,37 +1534,26 @@ impl TextLayoutState {
         &self,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-    ) -> Option<(glyphon::Editor<'static>, TransformedText)> {
-        let buffer = self.snapshot.buffer.clone()?;
+    ) -> Option<(TextEditBuffer, TransformedText)> {
+        let mut buffer = self.snapshot.buffer.clone()?;
         let transformed_text = self.cloned_transformed_text()?;
-        let cursor =
-            text_offset_to_cursor_in_buffer(&buffer, transformed_text.map_from_raw(cursor_offset));
-        let selection = selection.map(|selection| {
-            let ordered = selection.ordered_range();
-            let start = text_offset_to_cursor_in_buffer(
-                &buffer,
-                transformed_text.map_from_raw(ordered.start),
-            );
-            let end = text_offset_to_cursor_in_buffer(
-                &buffer,
-                transformed_text.map_from_raw(ordered.end),
-            );
-            if selection.start <= selection.end {
-                (start, end)
-            } else {
-                (end, start)
-            }
-        });
-        Some((
-            build_display_editor(buffer, cursor, selection),
-            transformed_text,
-        ))
+        let cursor = transformed_text.map_from_raw(cursor_offset);
+        if let Some(selection) = selection
+            && !selection.is_collapsed()
+        {
+            let start = transformed_text.map_from_raw(selection.start);
+            let end = transformed_text.map_from_raw(selection.end);
+            buffer.set_selection_offsets(start, end);
+        } else {
+            buffer.set_cursor_offset(cursor);
+        }
+        Some((buffer, transformed_text))
     }
 
     fn derived_geometry(
         &self,
         input: DerivedGeometryInput,
-        raw_editor: &glyphon::Editor<'_>,
+        raw_editor: &TextEditBuffer,
     ) -> Option<DerivedLayoutGeometry> {
         let DerivedGeometryInput {
             scroll_horizontal,
@@ -1741,35 +1564,41 @@ impl TextLayoutState {
             ..
         } = input;
 
-        if let Some((display_editor, transformed_text)) =
+        if let Some((mut display_editor, transformed_text)) =
             self.display_editor(cursor_offset, selection)
         {
-            let composition_rects = display_editor.with_buffer(|buffer| {
-                composition_range
-                    .clone()
-                    .map(|composition| {
-                        compute_transformed_composition_rects(
-                            buffer,
-                            &transformed_text,
-                            composition,
-                        )
-                    })
-                    .unwrap_or_default()
-            });
+            let composition_rects = composition_range
+                .clone()
+                .map(|composition| {
+                    let start = transformed_text.map_from_raw(composition.start);
+                    let end = transformed_text.map_from_raw(composition.end);
+                    composition_underline_rects(rects_from_tuples(
+                        display_editor.range_rects(start..end, false),
+                    ))
+                })
+                .unwrap_or_default();
+            let selection_rects = rects_from_tuples(display_editor.selection_rects());
+            let cursor_position = display_editor.cursor_position();
             return Some(DerivedLayoutGeometry {
-                selection_rects: compute_selection_rects(&display_editor),
+                selection_rects,
                 composition_rects,
-                cursor_position: display_editor.cursor_position(),
+                cursor_position,
                 scroll_horizontal,
             });
         }
 
-        let composition_rects = raw_editor
-            .with_buffer(|buffer| compute_composition_rects_for_range(buffer, raw_composition));
+        let mut raw = raw_editor.clone();
+        let composition_rects = raw_composition
+            .map(|range| {
+                composition_underline_rects(rects_from_tuples(raw.range_rects(range, false)))
+            })
+            .unwrap_or_default();
+        let selection_rects = rects_from_tuples(raw.selection_rects());
+        let cursor_position = raw.cursor_position();
         Some(DerivedLayoutGeometry {
-            selection_rects: compute_selection_rects(raw_editor),
+            selection_rects,
             composition_rects,
-            cursor_position: raw_editor.cursor_position(),
+            cursor_position,
             scroll_horizontal,
         })
     }
@@ -1781,25 +1610,26 @@ impl TextLayoutState {
         x: f32,
         y: f32,
     ) -> Option<(TransformedText, usize)> {
-        let (editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
-        let hit_offset = editor_hit_offset_f32(&editor, x, y)?;
+        let (mut editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
+        let hit_offset = editor.hit_offset(x, y)?;
         Some((transformed_text, hit_offset))
     }
 
-    fn raw_hit_offset(editor: &glyphon::Editor<'_>, x: f32, y: f32) -> Option<usize> {
-        editor_hit_offset_f32(editor, x, y)
+    fn raw_hit_offset(editor: &TextEditBuffer, x: f32, y: f32) -> Option<usize> {
+        let mut copy = editor.clone();
+        copy.hit_offset(x, y)
     }
 
     fn display_motion_offsets(
         &self,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-        motion: cosmic_text::Motion,
-        preferred_cursor_x: &mut Option<i32>,
+        motion: TextEditMotion,
+        preferred_cursor_x: &mut Option<f32>,
     ) -> Option<(TransformedText, usize, usize)> {
         let (mut editor, transformed_text) = self.display_editor(cursor_offset, selection)?;
-        let current_offset = editor_cursor_offset(&editor);
-        let next_offset = editor_motion_offset(&mut editor, motion, preferred_cursor_x)?;
+        let current_offset = editor.cursor_offset();
+        let next_offset = editor.motion_target_offset(motion, preferred_cursor_x)?;
         Some((transformed_text, current_offset, next_offset))
     }
 
@@ -1827,17 +1657,17 @@ impl TextLayoutState {
         &self,
         cursor_offset: usize,
         selection: Option<TextSelection>,
-        motion: cosmic_text::Motion,
-        preferred_cursor_x: &mut Option<i32>,
+        motion: TextEditMotion,
+        preferred_cursor_x: &mut Option<f32>,
     ) -> Option<usize> {
         if let Some(transformed_text) = self.transformed_text() {
             let display_offset = transformed_text.map_from_raw(cursor_offset);
             let next_display_offset = match motion {
-                cosmic_text::Motion::LeftWord => {
+                TextEditMotion::LeftWord => {
                     *preferred_cursor_x = None;
                     previous_word_boundary(transformed_text.text(), display_offset)
                 }
-                cosmic_text::Motion::RightWord => {
+                TextEditMotion::RightWord => {
                     *preferred_cursor_x = None;
                     next_word_boundary(transformed_text.text(), display_offset)
                 }
@@ -1960,7 +1790,7 @@ impl TextLayoutState {
     }
 
     fn raw_drag_outcome(
-        editor: &glyphon::Editor<'_>,
+        editor: &TextEditBuffer,
         origin: Option<Range<usize>>,
         cursor_offset: usize,
         selection: Option<TextSelection>,
@@ -2001,7 +1831,7 @@ impl TextLayoutState {
     }
 
     fn raw_pointer_outcome(
-        editor: &glyphon::Editor<'_>,
+        editor: &TextEditBuffer,
         text: &str,
         kind: ClickType,
         x: f32,
@@ -2037,7 +1867,7 @@ impl TextLayoutState {
 
     fn pointer_drag_outcome_at(
         &self,
-        editor: &glyphon::Editor<'_>,
+        editor: &TextEditBuffer,
         raw_text: &str,
         cursor_offset: usize,
         selection: Option<TextSelection>,
@@ -2073,7 +1903,7 @@ impl TextLayoutState {
 
     fn pointer_click_outcome_at(
         &self,
-        editor: &glyphon::Editor<'_>,
+        editor: &TextEditBuffer,
         raw_text: &str,
         cursor_offset: usize,
         selection: Option<TextSelection>,
@@ -2093,7 +1923,7 @@ impl TextLayoutState {
     #[cfg(test)]
     fn pointer_action_outcome(
         &self,
-        editor: &glyphon::Editor<'_>,
+        editor: &TextEditBuffer,
         context: PointerActionContext<'_>,
     ) -> PointerActionOutcome {
         let PointerActionContext {
@@ -2106,42 +1936,42 @@ impl TextLayoutState {
         } = context;
 
         match action {
-            glyphon::Action::Drag { x, y } => self.pointer_drag_outcome_at(
+            TextEditAction::Drag { x, y } => self.pointer_drag_outcome_at(
                 editor,
                 raw_text,
                 cursor_offset,
                 selection,
                 drag_selection_mode,
                 drag_origin_selection,
-                x as f32,
-                y as f32,
+                x,
+                y,
             ),
-            glyphon::Action::Click { x, y } => self.pointer_click_outcome_at(
+            TextEditAction::Click { x, y } => self.pointer_click_outcome_at(
                 editor,
                 raw_text,
                 cursor_offset,
                 selection,
                 ClickType::Single,
-                x as f32,
-                y as f32,
+                x,
+                y,
             ),
-            glyphon::Action::DoubleClick { x, y } => self.pointer_click_outcome_at(
+            TextEditAction::DoubleClick { x, y } => self.pointer_click_outcome_at(
                 editor,
                 raw_text,
                 cursor_offset,
                 selection,
                 ClickType::Double,
-                x as f32,
-                y as f32,
+                x,
+                y,
             ),
-            glyphon::Action::TripleClick { x, y } => self.pointer_click_outcome_at(
+            TextEditAction::TripleClick { x, y } => self.pointer_click_outcome_at(
                 editor,
                 raw_text,
                 cursor_offset,
                 selection,
                 ClickType::Triple,
-                x as f32,
-                y as f32,
+                x,
+                y,
             ),
             other => PointerActionOutcome::ApplyAction(other),
         }
@@ -2150,7 +1980,7 @@ impl TextLayoutState {
     #[cfg(test)]
     fn set_snapshot_buffer(
         &mut self,
-        buffer: glyphon::Buffer,
+        buffer: TextEditBuffer,
         transformed_text: Option<TransformedText>,
     ) {
         self.snapshot.buffer = Some(buffer);
@@ -2391,7 +2221,7 @@ fn coalesce_kind_for_text_diff(
 }
 
 fn coalesce_kind_for_action(
-    action: glyphon::Action,
+    action: TextEditAction,
     before_selection: &TextSelection,
     after_selection: &TextSelection,
 ) -> EditCoalesceKind {
@@ -2399,17 +2229,17 @@ fn coalesce_kind_for_action(
         return EditCoalesceKind::Discrete;
     }
     match action {
-        glyphon::Action::Insert(ch) if ch == '\n' || ch == '\r' => EditCoalesceKind::Discrete,
-        glyphon::Action::Insert(ch) if ch.is_whitespace() => EditCoalesceKind::InsertWhitespace {
+        TextEditAction::Insert(ch) if ch == '\n' || ch == '\r' => EditCoalesceKind::Discrete,
+        TextEditAction::Insert(ch) if ch.is_whitespace() => EditCoalesceKind::InsertWhitespace {
             end_offset: after_selection.end,
         },
-        glyphon::Action::Insert(_) => EditCoalesceKind::InsertWord {
+        TextEditAction::Insert(_) => EditCoalesceKind::InsertWord {
             end_offset: after_selection.end,
         },
-        glyphon::Action::Backspace => EditCoalesceKind::DeleteBackward {
+        TextEditAction::Backspace => EditCoalesceKind::DeleteBackward {
             end_offset: after_selection.end,
         },
-        glyphon::Action::Delete => EditCoalesceKind::DeleteForward {
+        TextEditAction::Delete => EditCoalesceKind::DeleteForward {
             end_offset: after_selection.end,
         },
         _ => EditCoalesceKind::Discrete,
@@ -2592,18 +2422,16 @@ impl TextEditorController {
                 raw.as_str()
             }
         };
-        let (metrics, _) = self.edit_state.metrics_and_scroll();
-        let buffer = build_display_buffer(
+        let format = self.edit_state.editor.format();
+        let mut buffer = build_display_buffer(
             content,
             self.edit_state.text_color(),
-            metrics.font_size,
-            metrics.line_height,
+            format,
             constraint,
             self.wrap_mode(),
-            glyphon::cosmic_text::Scroll::default(),
-            Some(self.edit_state.style),
+            TextScroll::default(),
         );
-        let text_data = TextData::from_buffer(buffer);
+        let text_data = buffer.to_text_data();
         let size = measured_editor_size(&text_data, constraint, self.single_line());
         self.intrinsic_size_cache = Some((
             TextLayoutCacheKey::new(self.text_layout_version(), constraint),
@@ -2625,7 +2453,7 @@ impl TextEditorController {
     #[cfg(test)]
     fn set_layout_snapshot_buffer(
         &mut self,
-        buffer: glyphon::Buffer,
+        buffer: TextEditBuffer,
         transformed_text: Option<TransformedText>,
     ) {
         self.layout_state
@@ -2645,30 +2473,35 @@ impl TextEditorController {
     pub fn with_selection_color(size: Dp, line_height: Option<Dp>, selection_color: Color) -> Self {
         let final_line_height = line_height.unwrap_or(Dp(size.0 * 1.2));
         let line_height_px: Px = final_line_height.into();
-        let mut buffer = glyphon::Buffer::new(
-            &mut shaping_fonts(),
-            glyphon::Metrics::new(size.to_pixels_f32(), line_height_px.to_f32()),
-        );
-        buffer.set_wrap(glyphon::Wrap::WordOrGlyph);
-        let scroll_controller = TextScrollControllerState::new(buffer.scroll());
-        let editor = glyphon::Editor::new(buffer);
+        let style = TextStyle {
+            font_size: size,
+            line_height: Some(final_line_height),
+            ..Default::default()
+        };
+        let format = TextFormat::new(
+            style.font_size,
+            final_line_height,
+            style.font_weight,
+            style.letter_spacing,
+            style.font_family,
+        )
+        .with_line_height_px(line_height_px.to_f32());
         let text_color = Color::BLACK;
         let cursor_color = Color::BLACK;
+        let mut buffer = TextEditBuffer::new(format, text_color);
+        buffer.set_wrap(TextWrapMode::WordOrGlyph);
+        let scroll_controller = TextScrollControllerState::new(buffer.scroll());
         Self {
             line_height: line_height_px,
             fonts: None,
             blink_epoch: 0,
             focus_handler: FocusRequester::new(),
             edit_state: TextEditState {
-                editor,
+                editor: buffer,
                 display_transform: None,
                 text_color,
                 cursor_color,
-                style: TextStyle {
-                    font_size: size,
-                    line_height: Some(final_line_height),
-                    ..Default::default()
-                },
+                style,
                 single_line: false,
                 max_length: None,
                 preferred_cursor_x: None,
@@ -2719,11 +2552,7 @@ impl TextEditorController {
     }
 
     fn set_fonts(&mut self, fonts: Option<u64>) {
-        self.edit_state.editor.with_buffer_mut(|buffer| {
-            for line in &mut buffer.lines {
-                line.reset_shaping();
-            }
-        });
+        self.edit_state.editor.invalidate_layout();
         self.invalidate_text_layout();
         self.fonts = fonts;
     }
@@ -2745,28 +2574,27 @@ impl TextEditorController {
         self.clamp_scroll_to_extents();
         self.sync_scroll_state_from_editor();
 
-        let (display_buffer, transformed_text) = if let Some(transformed) = display {
-            let (metrics, scroll) = self.edit_state.metrics_and_scroll();
-            let text_buffer = build_display_buffer(
+        let (mut display_buffer, transformed_text) = if let Some(transformed) = display {
+            let format = self.edit_state.editor.format();
+            let scroll = self.edit_state.scroll();
+            let mut text_buffer = build_display_buffer(
                 transformed.text(),
                 self.edit_state.text_color(),
-                metrics.font_size,
-                metrics.line_height,
+                format,
                 &constraint,
                 self.wrap_mode(),
                 scroll,
-                Some(self.edit_state.style),
             );
+            text_buffer.set_alignment(self.edit_state.editor.alignment());
             (Some(text_buffer), Some(transformed))
         } else {
             (None, None)
         };
 
-        let text_data = if let Some(buffer) = display_buffer.as_ref() {
-            TextData::from_buffer(buffer.clone())
+        let text_data = if let Some(buffer) = display_buffer.as_mut() {
+            buffer.to_text_data()
         } else {
-            self.edit_state
-                .with_buffer(|buffer| TextData::from_buffer(buffer.clone()))
+            self.edit_state.editor.to_text_data()
         };
         self.layout_state.set_text_snapshot_for_constraint(
             &constraint,
@@ -2791,21 +2619,20 @@ impl TextEditorController {
         &self.focus_handler
     }
 
-    /// Returns a reference to the underlying `glyphon::Editor`.
-    pub fn editor(&self) -> &glyphon::Editor<'static> {
+    pub(crate) fn set_alignment(&mut self, alignment: TextAlign) {
+        self.edit_state.editor.set_alignment(alignment);
+        self.invalidate_text_layout();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer(&self) -> &TextEditBuffer {
         self.edit_state.editor()
     }
 
-    /// Mutates the underlying `glyphon::Editor` and refreshes layout state.
-    pub fn with_editor_mut<F, R>(&mut self, f: F) -> R
-    where
-        F: FnOnce(&mut glyphon::Editor<'static>) -> R,
-    {
-        let result = self.edit_state.with_editor_mut(f);
-        self.reset_cursor_blink();
-        self.ensure_cursor_visible();
+    #[cfg(test)]
+    pub(crate) fn buffer_mut(&mut self) -> &mut TextEditBuffer {
         self.invalidate_text_layout();
-        result
+        self.edit_state.editor_mut()
     }
 
     // Counts caret blink restarts; the blink task restarts its phase on the
@@ -2858,16 +2685,17 @@ impl TextEditorController {
             return;
         }
         self.edit_state.style = style;
-        self.line_height = style
-            .line_height
-            .unwrap_or(Dp(style.font_size.0 * 1.2))
-            .to_px();
-        self.edit_state.editor.with_buffer_mut(|buffer| {
-            buffer.set_metrics(glyphon::Metrics::new(
-                style.font_size.to_pixels_f32(),
-                self.line_height.to_f32(),
-            ));
-        });
+        let final_line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
+        self.line_height = final_line_height.to_px();
+        let format = TextFormat::new(
+            style.font_size,
+            final_line_height,
+            style.font_weight,
+            style.letter_spacing,
+            style.font_family,
+        )
+        .with_line_height_px(self.line_height.to_f32());
+        self.edit_state.editor.set_format(format);
         let text = self.text();
         let selection = self.selection();
         self.set_text_and_selection(&text, selection);
@@ -2922,7 +2750,7 @@ impl TextEditorController {
     }
 
     #[cfg(test)]
-    pub(crate) fn scroll(&self) -> glyphon::cosmic_text::Scroll {
+    pub(crate) fn scroll(&self) -> TextScroll {
         self.scroll_controller.as_scroll()
     }
 
@@ -2972,12 +2800,8 @@ impl TextEditorController {
         let edge_inset = Dp(2.0).to_pixels_f32().max(1.0);
         let min_thumb = Dp(18.0).to_pixels_f32().max(6.0);
         if self.single_line() {
-            let (total, offset) = self.edit_state.editor().with_buffer(|buffer| {
-                let total = buffer
-                    .layout_runs()
-                    .fold(0.0f32, |width, run| width.max(run.line_w));
-                (total, buffer.scroll().horizontal)
-            });
+            let total = self.edit_state.editor.cached_content_width();
+            let offset = self.edit_state.editor.scroll().horizontal;
             if vw <= edge_inset * 2.0 + 4.0 || vh <= thickness + edge_inset || total <= vw + 1.0 {
                 return None;
             }
@@ -2994,17 +2818,7 @@ impl TextEditorController {
             })
         } else {
             let total = *self.vertical_scroll_layout.tops.last()?;
-            let scroll = self
-                .edit_state
-                .editor()
-                .with_buffer(|buffer| buffer.scroll());
-            let offset = self
-                .vertical_scroll_layout
-                .tops
-                .get(scroll.line)
-                .copied()
-                .unwrap_or(total)
-                + scroll.vertical;
+            let offset = self.edit_state.editor.scroll().vertical;
             if vh <= edge_inset * 2.0 + 4.0 || vw <= thickness + edge_inset || total <= vh + 1.0 {
                 return None;
             }
@@ -3054,22 +2868,20 @@ impl TextEditorController {
 
     fn clamp_scroll_to_extents(&mut self) {
         if self.single_line() {
-            self.edit_state.editor.with_buffer_mut(|buffer| {
-                let viewport_width = buffer.size().0.unwrap_or(0.0);
-                if viewport_width <= 0.0 {
-                    return;
-                }
-                let content_width = buffer
-                    .layout_runs()
-                    .fold(0.0f32, |width, run| width.max(run.line_w));
-                let max_horizontal = (content_width - viewport_width).max(0.0);
-                let mut scroll = buffer.scroll();
-                let clamped = scroll.horizontal.clamp(0.0, max_horizontal);
-                if (clamped - scroll.horizontal).abs() > f32::EPSILON {
-                    scroll.horizontal = clamped;
-                    buffer.set_scroll(scroll);
-                }
-            });
+            let Some(viewport_width) = self.edit_state.editor.max_width() else {
+                return;
+            };
+            if viewport_width <= 0.0 {
+                return;
+            }
+            let content_width = self.edit_state.editor.content_width();
+            let max_horizontal = (content_width - viewport_width).max(0.0);
+            let mut scroll = self.edit_state.scroll();
+            let clamped = scroll.horizontal.clamp(0.0, max_horizontal);
+            if (clamped - scroll.horizontal).abs() > f32::EPSILON {
+                scroll.horizontal = clamped;
+                self.edit_state.set_scroll(scroll);
+            }
             return;
         }
         let (total, visible, before) = self.vertical_scroll_extents();
@@ -3081,15 +2893,9 @@ impl TextEditorController {
         if (next - before).abs() <= f32::EPSILON {
             return;
         }
-        let tops = &self.vertical_scroll_layout.tops;
-        let line = tops.partition_point(|&top| top <= next).saturating_sub(1);
         let mut scroll = self.edit_state.scroll();
-        scroll.line = line;
-        scroll.vertical = (next - tops.get(line).copied().unwrap_or(0.0)).max(0.0);
-        self.edit_state.editor.with_buffer_mut(|buffer| {
-            buffer.set_scroll(scroll);
-            buffer.shape_until_scroll(&mut shaping_fonts(), false);
-        });
+        scroll.vertical = next;
+        self.edit_state.set_scroll(scroll);
     }
 
     pub(crate) fn scroll_vertical_consumed(&mut self, delta: f32) -> f32 {
@@ -3105,15 +2911,9 @@ impl TextEditorController {
         if next == before {
             return 0.0;
         }
-        let tops = &self.vertical_scroll_layout.tops;
-        let line = tops.partition_point(|&top| top <= next).saturating_sub(1);
         let mut scroll = self.scroll_controller.as_scroll();
-        scroll.line = line;
-        scroll.vertical = (next - tops.get(line).copied().unwrap_or(0.0)).max(0.0);
-        self.edit_state.editor.with_buffer_mut(|buffer| {
-            buffer.set_scroll(scroll);
-            buffer.shape_until_scroll(&mut shaping_fonts(), false);
-        });
+        scroll.vertical = next;
+        self.edit_state.set_scroll(scroll);
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.sync_scroll_state_from_editor();
         self.sync_layout_snapshot_scroll();
@@ -3131,36 +2931,19 @@ impl TextEditorController {
     }
 
     fn vertical_scroll_extents(&mut self) -> (f32, f32, f32) {
+        let Some(visible) = self.edit_state.editor.max_height() else {
+            return (0.0, 0.0, 0.0);
+        };
         let version = self.text_layout_version();
-        let cache = &mut self.vertical_scroll_layout;
-        self.edit_state.editor.with_buffer_mut(|buffer| {
-            let (width, height) = buffer.size();
-            let Some(visible) = height else {
-                return (0.0, 0.0, 0.0);
-            };
-            let key = (version, width);
-            if cache.key != Some(key) {
-                let mut fonts = shaping_fonts();
-                let line_height = buffer.metrics().line_height;
-                cache.tops.clear();
-                cache.tops.push(0.0);
-                let mut total = 0.0;
-                for line in 0..buffer.lines.len() {
-                    if let Some(layout) = buffer.line_layout(&mut fonts, line) {
-                        total += layout
-                            .iter()
-                            .map(|row| row.line_height_opt.unwrap_or(line_height))
-                            .sum::<f32>();
-                    }
-                    cache.tops.push(total);
-                }
-                cache.key = Some(key);
-            }
-            let scroll = buffer.scroll();
-            let total = *cache.tops.last().unwrap_or(&0.0);
-            let offset = cache.tops.get(scroll.line).copied().unwrap_or(total) + scroll.vertical;
-            (total, visible, offset)
-        })
+        let width = self.edit_state.editor.max_width();
+        let key = (version, width);
+        if self.vertical_scroll_layout.key != Some(key) {
+            self.vertical_scroll_layout.tops = self.edit_state.editor.visual_line_tops();
+            self.vertical_scroll_layout.key = Some(key);
+        }
+        let total = *self.vertical_scroll_layout.tops.last().unwrap_or(&0.0);
+        let offset = self.edit_state.scroll().vertical;
+        (total, visible, offset)
     }
 
     pub(crate) fn scrollbar_metrics(&self) -> EditorScrollbarMetrics {
@@ -3179,13 +2962,9 @@ impl TextEditorController {
 
     fn measure_scrollbar(&mut self) -> EditorScrollbarMetrics {
         let (total, visible, offset) = if self.single_line() {
-            self.edit_state.with_buffer(|buffer| {
-                let visible = buffer.size().0.unwrap_or(0.0);
-                let total = buffer
-                    .layout_runs()
-                    .fold(0.0f32, |width, run| width.max(run.line_w));
-                (total, visible, buffer.scroll().horizontal)
-            })
+            let visible = self.edit_state.editor.max_width().unwrap_or(0.0);
+            let total = self.edit_state.editor.content_width();
+            (total, visible, self.edit_state.scroll().horizontal)
         } else {
             self.vertical_scroll_extents()
         };
@@ -3241,11 +3020,10 @@ impl TextEditorController {
     fn ensure_cursor_visible(&mut self) {
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         let mut scroll_after = self.edit_state.shape_until_cursor();
-        if self.single_line() && (scroll_after.line != 0 || scroll_after.vertical != 0.0) {
+        if self.single_line() && scroll_after.vertical != 0.0 {
             // Typography can change before layout publishes the larger
             // viewport. A single-line editor must not retain
             // vertical caret reveal from that temporary constraint.
-            scroll_after.line = 0;
             scroll_after.vertical = 0.0;
             self.edit_state.set_scroll(scroll_after);
         }
@@ -3255,7 +3033,7 @@ impl TextEditorController {
     }
 
     #[cfg(test)]
-    fn current_raw_layout_editor(&self) -> &glyphon::Editor<'static> {
+    fn current_raw_layout_editor(&self) -> &TextEditBuffer {
         self.edit_state.editor()
     }
 
@@ -3266,7 +3044,7 @@ impl TextEditorController {
                 cursor_offset: self.cursor_offset(),
                 selection: self.has_selection().then(|| self.selection()),
                 composition_range: self.ime_state.composition_range(),
-                raw_composition: self.ime_state.composition_cursor_range(&self.edit_state),
+                raw_composition: self.ime_state.composition_cursor_range(),
             },
             self.edit_state.editor(),
         )
@@ -3393,23 +3171,25 @@ impl TextEditorController {
         raw_offset: usize,
         affinity: CursorAffinity,
     ) -> Option<RectDef> {
-        let scroll_horizontal = Px(self.scroll_controller.horizontal().round() as i32);
-        if let (Some(buffer), Some(transformed)) = (
+        let parley_affinity = match affinity {
+            CursorAffinity::Upstream => parley::Affinity::Upstream,
+            CursorAffinity::Downstream => parley::Affinity::Downstream,
+        };
+        let scroll = self.scroll_controller.as_scroll();
+        let (mut buffer, target_offset) = if let (Some(buffer), Some(transformed)) = (
             &self.layout_state.snapshot.buffer,
             &self.layout_state.snapshot.transformed_text,
         ) {
-            let display_offset = transformed.map_from_raw(raw_offset);
-            let cursor = text_offset_to_cursor_in_buffer(buffer, display_offset);
-            return cursor_rect_in_buffer_with_affinity(
-                buffer,
-                cursor,
-                scroll_horizontal,
-                affinity,
-            );
-        }
-        self.edit_state.editor().with_buffer(|buffer| {
-            let cursor = text_offset_to_cursor_in_buffer(buffer, raw_offset);
-            cursor_rect_in_buffer_with_affinity(buffer, cursor, scroll_horizontal, affinity)
+            (buffer.clone(), transformed.map_from_raw(raw_offset))
+        } else {
+            (self.edit_state.editor.clone(), raw_offset)
+        };
+        let (x, y, h) = buffer.cursor_rect_with_affinity(target_offset, parley_affinity)?;
+        Some(RectDef {
+            x: Px((x - scroll.horizontal).round() as i32),
+            y: Px((y - scroll.vertical).round() as i32),
+            width: CURSOR_WIDTH.to_px(),
+            height: Px(h.round() as i32),
         })
     }
 
@@ -3504,7 +3284,7 @@ impl TextEditorController {
     }
 
     #[cfg(test)]
-    pub(crate) fn apply_pointer_action(&mut self, action: glyphon::Action) {
+    pub(crate) fn apply_pointer_action(&mut self, action: TextEditAction) {
         self.undo_history.break_coalescing();
         self.edit_state.clear_preferred_cursor_x();
         let text = self.text();
@@ -3522,7 +3302,7 @@ impl TextEditorController {
         self.apply_pointer_outcome(outcome);
     }
 
-    fn motion_target_offset(&mut self, motion: cosmic_text::Motion) -> Option<usize> {
+    fn motion_target_offset(&mut self, motion: TextEditMotion) -> Option<usize> {
         let cursor_offset = self.cursor_offset();
         let selection = self.has_selection().then(|| self.selection());
         if let Some(next_offset) = self.layout_state.transformed_motion_target_offset(
@@ -3542,7 +3322,7 @@ impl TextEditorController {
             .paragraph_motion_offset(&self.text(), self.cursor_offset(), forward)
     }
 
-    fn move_cursor_with_motion(&mut self, motion: cosmic_text::Motion) -> bool {
+    fn move_cursor_with_motion(&mut self, motion: TextEditMotion) -> bool {
         let Some(next_offset) = self.motion_target_offset(motion) else {
             return false;
         };
@@ -3568,14 +3348,14 @@ impl TextEditorController {
 
         self.edit_state.clear_preferred_cursor_x();
         self.edit_state
-            .set_cursor_and_selection(self.text_offset_to_cursor(target), None);
+            .set_cursor_and_selection_offsets(target, None);
         self.reset_cursor_blink();
         self.ensure_cursor_visible();
         self.invalidate_layout_geometry();
         true
     }
 
-    fn extend_selection_with_motion(&mut self, motion: cosmic_text::Motion) -> bool {
+    fn extend_selection_with_motion(&mut self, motion: TextEditMotion) -> bool {
         if let Some(next_offset) = self.motion_target_offset(motion) {
             let selection = self.selection_state.extended_selection(
                 self.selection(),
@@ -3602,7 +3382,7 @@ impl TextEditorController {
 
     pub(crate) fn deletion_range_for_motion(
         &mut self,
-        motion: cosmic_text::Motion,
+        motion: TextEditMotion,
     ) -> Option<std::ops::Range<usize>> {
         let target_offset = self.motion_target_offset(motion);
         self.selection_state
@@ -3648,25 +3428,12 @@ impl TextEditorController {
         true
     }
 
-    /// Maps a key event to editor actions; clipboard shortcuts are not mapped.
-    pub fn map_key_event_to_action(
-        &mut self,
-        key_event: tessera_ui::KeyboardEvent,
-        key_modifiers: winit::keyboard::ModifiersState,
-    ) -> Option<Vec<glyphon::Action>> {
-        self.map_key_event_to_action_for_platform(
-            key_event,
-            key_modifiers,
-            cfg!(target_os = "macos"),
-        )
-    }
-
     pub(crate) fn map_key_event_to_action_for_platform(
         &mut self,
         key_event: tessera_ui::KeyboardEvent,
         key_modifiers: winit::keyboard::ModifiersState,
         is_macos: bool,
-    ) -> Option<Vec<glyphon::Action>> {
+    ) -> Option<Vec<TextEditAction>> {
         let is_shift = key_modifiers.shift_key();
 
         match key_event.state {
@@ -3679,10 +3446,10 @@ impl TextEditorController {
                 if is_macos
                     && key_modifiers.super_key()
                     && let Some(motion) = match named_key {
-                        NamedKey::ArrowLeft => Some(cosmic_text::Motion::Home),
-                        NamedKey::ArrowRight => Some(cosmic_text::Motion::End),
-                        NamedKey::ArrowUp => Some(cosmic_text::Motion::BufferStart),
-                        NamedKey::ArrowDown => Some(cosmic_text::Motion::BufferEnd),
+                        NamedKey::ArrowLeft => Some(TextEditMotion::Home),
+                        NamedKey::ArrowRight => Some(TextEditMotion::End),
+                        NamedKey::ArrowUp => Some(TextEditMotion::BufferStart),
+                        NamedKey::ArrowDown => Some(TextEditMotion::BufferEnd),
                         _ => None,
                     }
                 {
@@ -3702,7 +3469,7 @@ impl TextEditorController {
                     if self.move_cursor_with_motion(motion) {
                         return None;
                     }
-                    return Some(vec![glyphon::Action::Motion(motion)]);
+                    return Some(vec![TextEditAction::Motion(motion)]);
                 }
                 let is_word_or_doc_mod = if is_macos {
                     key_modifiers.alt_key() || key_modifiers.control_key()
@@ -3716,7 +3483,7 @@ impl TextEditorController {
                 if key_modifiers.control_key() || key_modifiers.super_key() {
                     return None;
                 }
-                Some(s.chars().map(glyphon::Action::Insert).collect::<Vec<_>>())
+                Some(s.chars().map(TextEditAction::Insert).collect::<Vec<_>>())
             }
             _ => None,
         }
@@ -3727,7 +3494,7 @@ impl TextEditorController {
         named_key: NamedKey,
         is_ctrl: bool,
         is_shift: bool,
-    ) -> Option<Vec<glyphon::Action>> {
+    ) -> Option<Vec<TextEditAction>> {
         if matches!(
             named_key,
             NamedKey::ArrowLeft
@@ -3742,43 +3509,43 @@ impl TextEditorController {
             self.undo_history.break_coalescing();
         }
         match named_key {
-            NamedKey::Backspace => Some(vec![glyphon::Action::Backspace]),
-            NamedKey::Delete => Some(vec![glyphon::Action::Delete]),
-            NamedKey::Enter => Some(vec![glyphon::Action::Enter]),
-            NamedKey::Escape => Some(vec![glyphon::Action::Escape]),
+            NamedKey::Backspace => Some(vec![TextEditAction::Backspace]),
+            NamedKey::Delete => Some(vec![TextEditAction::Delete]),
+            NamedKey::Enter => Some(vec![TextEditAction::Enter]),
+            NamedKey::Escape => Some(vec![TextEditAction::Escape]),
             NamedKey::Tab => {
                 if is_shift {
                     None
                 } else {
-                    Some(vec![glyphon::Action::Insert('\t')])
+                    Some(vec![TextEditAction::Insert('\t')])
                 }
             }
             NamedKey::ArrowLeft => {
                 let motion = if is_ctrl {
-                    cosmic_text::Motion::LeftWord
+                    TextEditMotion::LeftWord
                 } else {
-                    cosmic_text::Motion::Left
+                    TextEditMotion::Left
                 };
                 if is_shift {
                     self.extend_selection_with_motion(motion);
                     None
                 } else {
                     (!self.collapse_selection(false) && !self.move_cursor_with_motion(motion))
-                        .then(|| vec![glyphon::Action::Motion(motion)])
+                        .then(|| vec![TextEditAction::Motion(motion)])
                 }
             }
             NamedKey::ArrowRight => {
                 let motion = if is_ctrl {
-                    cosmic_text::Motion::RightWord
+                    TextEditMotion::RightWord
                 } else {
-                    cosmic_text::Motion::Right
+                    TextEditMotion::Right
                 };
                 if is_shift {
                     self.extend_selection_with_motion(motion);
                     None
                 } else {
                     (!self.collapse_selection(true) && !self.move_cursor_with_motion(motion))
-                        .then(|| vec![glyphon::Action::Motion(motion)])
+                        .then(|| vec![TextEditAction::Motion(motion)])
                 }
             }
             NamedKey::ArrowUp => {
@@ -3792,28 +3559,16 @@ impl TextEditorController {
                     return None;
                 }
                 if is_shift {
-                    self.extend_selection_with_motion(cosmic_text::Motion::Up);
+                    self.extend_selection_with_motion(TextEditMotion::Up);
                     return None;
                 }
                 if self.collapse_selection(false) {
                     return None;
                 }
-                if self.move_cursor_with_motion(cosmic_text::Motion::Up) {
+                if self.move_cursor_with_motion(TextEditMotion::Up) {
                     return None;
                 }
-                // if we are on the first line, we move the cursor to the
-                // beginning of the line
-                if self.edit_state.cursor_line() == 0 {
-                    self.edit_state.clear_preferred_cursor_x();
-                    self.edit_state
-                        .set_cursor_and_selection(self.edit_state.first_line_start_cursor(), None);
-                    self.reset_cursor_blink();
-                    self.ensure_cursor_visible();
-
-                    return None;
-                }
-
-                Some(vec![glyphon::Action::Motion(cosmic_text::Motion::Up)])
+                Some(vec![TextEditAction::Motion(TextEditMotion::Up)])
             }
             NamedKey::ArrowDown => {
                 if is_ctrl {
@@ -3826,55 +3581,42 @@ impl TextEditorController {
                     return None;
                 }
                 if is_shift {
-                    self.extend_selection_with_motion(cosmic_text::Motion::Down);
+                    self.extend_selection_with_motion(TextEditMotion::Down);
                     return None;
                 }
                 if self.collapse_selection(true) {
                     return None;
                 }
-                if self.move_cursor_with_motion(cosmic_text::Motion::Down) {
+                if self.move_cursor_with_motion(TextEditMotion::Down) {
                     return None;
                 }
-                let last_line_index = self.edit_state.last_line_index();
-
-                // if we are on the last line, we move the cursor to the end of
-                // the line
-                if self.edit_state.cursor_line() >= last_line_index {
-                    self.edit_state.clear_preferred_cursor_x();
-                    self.edit_state
-                        .set_cursor_and_selection(self.edit_state.last_line_end_cursor(), None);
-                    self.reset_cursor_blink();
-                    self.ensure_cursor_visible();
-                    return None;
-                }
-
-                Some(vec![glyphon::Action::Motion(cosmic_text::Motion::Down)])
+                Some(vec![TextEditAction::Motion(TextEditMotion::Down)])
             }
             NamedKey::PageUp => {
                 if is_shift {
-                    self.extend_selection_with_motion(cosmic_text::Motion::PageUp);
+                    self.extend_selection_with_motion(TextEditMotion::PageUp);
                     None
                 } else {
                     (!self.collapse_selection(false)
-                        && !self.move_cursor_with_motion(cosmic_text::Motion::PageUp))
-                    .then(|| vec![glyphon::Action::Motion(cosmic_text::Motion::PageUp)])
+                        && !self.move_cursor_with_motion(TextEditMotion::PageUp))
+                    .then(|| vec![TextEditAction::Motion(TextEditMotion::PageUp)])
                 }
             }
             NamedKey::PageDown => {
                 if is_shift {
-                    self.extend_selection_with_motion(cosmic_text::Motion::PageDown);
+                    self.extend_selection_with_motion(TextEditMotion::PageDown);
                     None
                 } else {
                     (!self.collapse_selection(true)
-                        && !self.move_cursor_with_motion(cosmic_text::Motion::PageDown))
-                    .then(|| vec![glyphon::Action::Motion(cosmic_text::Motion::PageDown)])
+                        && !self.move_cursor_with_motion(TextEditMotion::PageDown))
+                    .then(|| vec![TextEditAction::Motion(TextEditMotion::PageDown)])
                 }
             }
             NamedKey::Home => {
                 let motion = if is_ctrl {
-                    cosmic_text::Motion::BufferStart
+                    TextEditMotion::BufferStart
                 } else {
-                    cosmic_text::Motion::Home
+                    TextEditMotion::Home
                 };
                 if is_shift {
                     self.extend_selection_with_motion(motion);
@@ -3882,14 +3624,14 @@ impl TextEditorController {
                 } else if self.move_cursor_with_motion(motion) {
                     None
                 } else {
-                    Some(vec![glyphon::Action::Motion(motion)])
+                    Some(vec![TextEditAction::Motion(motion)])
                 }
             }
             NamedKey::End => {
                 let motion = if is_ctrl {
-                    cosmic_text::Motion::BufferEnd
+                    TextEditMotion::BufferEnd
                 } else {
-                    cosmic_text::Motion::End
+                    TextEditMotion::End
                 };
                 if is_shift {
                     self.extend_selection_with_motion(motion);
@@ -3897,10 +3639,10 @@ impl TextEditorController {
                 } else if self.move_cursor_with_motion(motion) {
                     None
                 } else {
-                    Some(vec![glyphon::Action::Motion(motion)])
+                    Some(vec![TextEditAction::Motion(motion)])
                 }
             }
-            NamedKey::Space => Some(vec![glyphon::Action::Insert(' ')]),
+            NamedKey::Space => Some(vec![TextEditAction::Insert(' ')]),
             _ => None,
         }
     }
@@ -4167,12 +3909,12 @@ impl TextEditorController {
 
     pub(crate) fn apply_action_with_pipeline(
         &mut self,
-        action: glyphon::Action,
+        action: TextEditAction,
         on_change: CallbackWith<String, String>,
         input_transform: Option<CallbackWith<String, String>>,
     ) {
         if let Some(max_chars) = self.edit_state.max_length()
-            && matches!(action, glyphon::Action::Insert(_) | glyphon::Action::Enter)
+            && matches!(action, TextEditAction::Insert(_) | TextEditAction::Enter)
         {
             let current = self.text();
             let selected = self.selection().ordered_range();
@@ -4542,7 +4284,7 @@ impl TextEditorController {
 
     pub(crate) fn delete_motion_with_pipeline(
         &mut self,
-        motion: cosmic_text::Motion,
+        motion: TextEditMotion,
         on_change: CallbackWith<String, String>,
         input_transform: Option<CallbackWith<String, String>>,
     ) -> bool {
@@ -4567,15 +4309,11 @@ impl TextEditorController {
         self.invalidate_text_layout();
     }
 
-    fn text_offset_to_cursor(&self, offset: usize) -> Cursor {
-        self.edit_state.text_offset_to_cursor(offset)
-    }
-
-    fn wrap_mode(&self) -> glyphon::Wrap {
+    fn wrap_mode(&self) -> TextWrapMode {
         if self.edit_state.single_line() {
-            glyphon::Wrap::None
+            TextWrapMode::None
         } else {
-            glyphon::Wrap::WordOrGlyph
+            TextWrapMode::WordOrGlyph
         }
     }
 
@@ -4593,7 +4331,7 @@ impl TextEditorController {
     }
 
     #[cfg(test)]
-    fn snapshot_buffer(&self) -> Option<glyphon::Buffer> {
+    fn snapshot_buffer(&self) -> Option<TextEditBuffer> {
         self.layout_state.snapshot.buffer.clone()
     }
 
@@ -4606,211 +4344,33 @@ impl TextEditorController {
     }
 }
 
-fn compute_selection_rects_for_range(
-    buffer: &glyphon::Buffer,
-    selection: Option<(Cursor, Cursor)>,
-) -> Vec<RectDef> {
-    let Some((selection_start, selection_end)) = selection else {
-        return Vec::new();
-    };
-    compute_range_rects(buffer, selection_start, selection_end, true)
-}
-
-fn compute_selection_rects(editor: &glyphon::Editor) -> Vec<RectDef> {
-    let selection = match editor.selection() {
-        Selection::None => None,
-        Selection::Normal(anchor) | Selection::Line(anchor) | Selection::Word(anchor) => {
-            Some((anchor, editor.cursor()))
-        }
-    };
-
-    editor.with_buffer(|buffer| compute_selection_rects_for_range(buffer, selection))
-}
-
-fn editor_cursor_offset(editor: &glyphon::Editor<'_>) -> usize {
-    editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, editor.cursor()))
-}
-
-fn cursor_rect_in_buffer_with_affinity(
-    buffer: &glyphon::Buffer,
-    cursor: Cursor,
-    scroll_horizontal: Px,
-    affinity: CursorAffinity,
-) -> Option<RectDef> {
-    let mut matches = buffer.layout_runs().filter_map(|run| {
-        let x = run.cursor_position(&cursor)?;
-        Some(RectDef {
-            x: Px(x.round() as i32) - scroll_horizontal,
-            y: Px(run.line_top as i32),
-            width: CURSOR_WIDTH.to_px(),
-            height: Px(run.line_height as i32),
+fn rects_from_tuples(tuples: Vec<(f32, f32, f32, f32)>) -> Vec<RectDef> {
+    tuples
+        .into_iter()
+        .map(|(x, y, w, h)| RectDef {
+            x: Px(x.round() as i32),
+            y: Px(y.round() as i32),
+            width: Px(w.round() as i32),
+            height: Px(h.round() as i32),
         })
-    });
-    match affinity {
-        CursorAffinity::Upstream => matches.next(),
-        CursorAffinity::Downstream => matches.last(),
-    }
+        .collect()
 }
 
-fn hit_cursor_on_visible_runs(buffer: &glyphon::Buffer, x: f32, y: f32) -> Option<Cursor> {
-    let mut closest_line_mid_y = None::<(f32, f32)>;
-
-    for run in buffer.layout_runs() {
-        let line_top = run.line_top;
-        let line_bottom = line_top + run.line_height;
-        let line_mid_y = line_top + (run.line_height * 0.5);
-        if y >= line_top && y < line_bottom {
-            return buffer.hit(x, line_mid_y);
-        }
-        let distance = if y < line_top {
-            line_top - y
-        } else {
-            y - line_bottom
-        };
-        match closest_line_mid_y {
-            Some((best_distance, _)) if best_distance <= distance => {}
-            _ => {
-                closest_line_mid_y = Some((distance, line_mid_y));
-            }
-        }
-    }
-
-    if let Some((_, line_mid_y)) = closest_line_mid_y {
-        buffer.hit(x, line_mid_y)
-    } else {
-        buffer
-            .hit(x, y)
-            .or_else(|| (!buffer.lines.is_empty()).then(|| Cursor::new(0, 0)))
-    }
-}
-
-fn editor_hit_offset_f32(editor: &glyphon::Editor<'_>, x: f32, y: f32) -> Option<usize> {
-    let cursor = editor.with_buffer(|buffer| hit_cursor_on_visible_runs(buffer, x, y))?;
-    Some(editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, cursor)))
-}
-
-fn is_vertical_motion(motion: cosmic_text::Motion) -> bool {
-    matches!(
-        motion,
-        cosmic_text::Motion::Up
-            | cosmic_text::Motion::Down
-            | cosmic_text::Motion::PageUp
-            | cosmic_text::Motion::PageDown
-            | cosmic_text::Motion::Vertical(_)
-    )
-}
-
-fn editor_motion_offset(
-    editor: &mut glyphon::Editor<'_>,
-    motion: cosmic_text::Motion,
-    preferred_cursor_x: &mut Option<i32>,
-) -> Option<usize> {
-    let is_vertical = is_vertical_motion(motion);
-    let cursor_x_opt = if is_vertical {
-        *preferred_cursor_x
-    } else {
-        None
-    };
-    let cursor = editor.cursor();
-    let (next_cursor, next_x_opt) = editor.with_buffer_mut(|buffer| {
-        buffer.cursor_motion(&mut shaping_fonts(), cursor, cursor_x_opt, motion)
-    })?;
-    *preferred_cursor_x = if is_vertical { next_x_opt } else { None };
-    Some(editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, next_cursor)))
-}
-
-fn cursor_to_text_offset_in_buffer(buffer: &glyphon::Buffer, cursor: Cursor) -> usize {
-    let mut offset = 0usize;
-    for (line_index, line) in buffer.lines.iter().enumerate() {
-        let line_len = line.text().len();
-        if line_index == cursor.line {
-            return offset + cursor.index.min(line_len);
-        }
-        offset += line_len + line.ending().as_str().len();
-    }
-    offset
-}
-
-fn text_offset_to_cursor_in_buffer(buffer: &glyphon::Buffer, offset: usize) -> Cursor {
-    if buffer.lines.is_empty() {
-        return Cursor::new(0, 0);
-    }
-
-    let mut remaining = offset;
-    for (line_index, line) in buffer.lines.iter().enumerate() {
-        let line_len = line.text().len();
-        if remaining <= line_len {
-            return Cursor::new(line_index, clamp_to_char_boundary(line.text(), remaining));
-        }
-
-        let line_total_len = line_len + line.ending().as_str().len();
-        if remaining < line_total_len {
-            return Cursor::new(line_index, line_len);
-        }
-        remaining = remaining.saturating_sub(line_total_len);
-    }
-
-    let last_line_index = buffer.lines.len().saturating_sub(1);
-    let last_line_len = buffer.lines[last_line_index].text().len();
-    Cursor::new(last_line_index, last_line_len)
-}
-
-fn compute_range_rects(
-    buffer: &glyphon::Buffer,
-    range_start: Cursor,
-    range_end: Cursor,
-    include_newline_indicator: bool,
-) -> Vec<RectDef> {
-    let mut rects = Vec::new();
-    let (range_start, range_end) = if cursor_to_text_offset_in_buffer(buffer, range_start)
-        <= cursor_to_text_offset_in_buffer(buffer, range_end)
-    {
-        (range_start, range_end)
-    } else {
-        (range_end, range_start)
-    };
-
-    let mut runs = buffer.layout_runs().peekable();
-    while let Some(run) = runs.next() {
-        // LayoutRun::highlight clips byte offsets within endpoint paragraphs,
-        // but assumes the caller excludes paragraphs outside the range.
-        if run.line_i < range_start.line || run.line_i > range_end.line {
-            continue;
-        }
-        let is_last_run_of_paragraph = runs.peek().is_none_or(|next| next.line_i != run.line_i);
-        let includes_trailing_newline =
-            include_newline_indicator && is_last_run_of_paragraph && run.line_i < range_end.line;
-        let newline_width = Px(((run.line_height * 0.35).round() as i32).max(4));
-        let line_top = Px(run.line_top as i32);
-        let line_height = Px(run.line_height as i32);
-
-        let mut run_start_index = None;
-        for (x, w) in run.highlight(range_start, range_end) {
-            run_start_index.get_or_insert(rects.len());
-            rects.push(RectDef {
-                x: Px(x as i32),
-                y: line_top,
-                width: Px(w as i32),
-                height: line_height,
-            });
-        }
-        if includes_trailing_newline {
-            if run_start_index.is_some()
-                && let Some(last) = rects.last_mut()
-            {
-                last.width += newline_width;
+fn buffer_selection(buffer: &TextEditBuffer) -> TextSelection {
+    match buffer.selection_bounds() {
+        None => TextSelection::collapsed(buffer.cursor_offset()),
+        Some((start, end)) => {
+            let cursor = buffer.cursor_offset();
+            if cursor == start {
+                TextSelection {
+                    start: end,
+                    end: start,
+                }
             } else {
-                rects.push(RectDef {
-                    x: Px::ZERO,
-                    y: line_top,
-                    width: newline_width,
-                    height: line_height,
-                });
+                TextSelection { start, end }
             }
         }
     }
-
-    rects
 }
 
 fn composition_underline_rects(rects: Vec<RectDef>) -> Vec<RectDef> {
@@ -4825,27 +4385,6 @@ fn composition_underline_rects(rects: Vec<RectDef>) -> Vec<RectDef> {
             rect
         })
         .collect()
-}
-
-fn compute_transformed_composition_rects(
-    buffer: &glyphon::Buffer,
-    transformed_text: &TransformedText,
-    raw_range: Range<usize>,
-) -> Vec<RectDef> {
-    let start =
-        text_offset_to_cursor_in_buffer(buffer, transformed_text.map_from_raw(raw_range.start));
-    let end = text_offset_to_cursor_in_buffer(buffer, transformed_text.map_from_raw(raw_range.end));
-    composition_underline_rects(compute_range_rects(buffer, start, end, false))
-}
-
-fn compute_composition_rects_for_range(
-    buffer: &glyphon::Buffer,
-    composition: Option<(Cursor, Cursor)>,
-) -> Vec<RectDef> {
-    let Some((start, end)) = composition else {
-        return Vec::new();
-    };
-    composition_underline_rects(compute_range_rects(buffer, start, end, false))
 }
 
 fn rect_union(rects: &[RectDef]) -> Option<RectDef> {
@@ -4885,50 +4424,6 @@ fn apply_horizontal_scroll_offset(rects: &mut [RectDef], scroll_horizontal: Px) 
     }
 }
 
-fn editor_content_len(editor: &glyphon::Editor) -> usize {
-    editor.with_buffer(|buffer| {
-        buffer
-            .lines
-            .iter()
-            .map(|line| line.text().len() + line.ending().as_str().len())
-            .sum()
-    })
-}
-
-fn editor_content(editor: &glyphon::Editor) -> String {
-    editor.with_buffer(|buffer| {
-        let total_len: usize = buffer
-            .lines
-            .iter()
-            .map(|line| line.text().len() + line.ending().as_str().len())
-            .sum();
-        let mut out = String::with_capacity(total_len);
-        for line in &buffer.lines {
-            out.push_str(line.text());
-            out.push_str(line.ending().as_str());
-        }
-        out
-    })
-}
-
-fn editor_selection(editor: &glyphon::Editor<'_>) -> TextSelection {
-    match editor.selection() {
-        glyphon::cosmic_text::Selection::None => {
-            let cursor = editor.cursor();
-            let offset =
-                editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, cursor));
-            TextSelection::collapsed(offset)
-        }
-        glyphon::cosmic_text::Selection::Normal(anchor)
-        | glyphon::cosmic_text::Selection::Line(anchor)
-        | glyphon::cosmic_text::Selection::Word(anchor) => TextSelection {
-            start: editor.with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, anchor)),
-            end: editor
-                .with_buffer(|buffer| cursor_to_text_offset_in_buffer(buffer, editor.cursor())),
-        },
-    }
-}
-
 fn rebase_selection(before: &str, after: &str, selection: TextSelection) -> TextSelection {
     TextSelection {
         start: rebase_offset(before, after, selection.start),
@@ -4946,65 +4441,21 @@ fn rebase_offset(before: &str, after: &str, offset: usize) -> usize {
     TransformedText::from_strings(before, after.to_string()).map_from_raw(offset.min(before.len()))
 }
 
-fn glyphon_color(color: Color) -> glyphon::Color {
-    color_to_glyphon(color)
-}
-
-fn editor_font_attrs(style: TextStyle) -> glyphon::Attrs<'static> {
-    glyphon::Attrs::new()
-        .family(style.font_family.map_or(
-            glyphon::fontdb::Family::SansSerif,
-            glyphon::fontdb::Family::Name,
-        ))
-        .weight(glyphon::Weight(style.font_weight.clamp(1, 1000)))
-        .letter_spacing(if style.font_size.0 > 0.0 {
-            (style.letter_spacing.0 / style.font_size.0) as f32
-        } else {
-            0.0
-        })
-}
-
 fn build_display_buffer(
     text: &str,
     color: Color,
-    font_size: f32,
-    line_height: f32,
+    format: TextFormat,
     constraint: &TextConstraint,
-    wrap: glyphon::Wrap,
-    scroll: glyphon::cosmic_text::Scroll,
-    style: Option<TextStyle>,
-) -> glyphon::Buffer {
-    let mut buffer = glyphon::Buffer::new(
-        &mut shaping_fonts(),
-        glyphon::Metrics::new(font_size, line_height),
-    );
+    wrap: TextWrapMode,
+    scroll: TextScroll,
+) -> TextEditBuffer {
+    let mut buffer = TextEditBuffer::new(format, color);
     buffer.set_wrap(wrap);
-    buffer.set_size(constraint.max_width, constraint.max_height);
-    buffer.set_text(
-        text,
-        &editor_font_attrs(style.unwrap_or_default()).color(glyphon_color(color)),
-        glyphon::Shaping::Advanced,
-        None,
-    );
+    buffer.resize(constraint);
+    buffer.set_text(text);
     buffer.set_scroll(scroll);
-    buffer.shape_until_scroll(&mut shaping_fonts(), false);
+    let _ = buffer.ensure_layout();
     buffer
-}
-
-fn build_display_editor(
-    buffer: glyphon::Buffer,
-    cursor: Cursor,
-    selection: Option<(Cursor, Cursor)>,
-) -> glyphon::Editor<'static> {
-    let mut editor = glyphon::Editor::new(buffer);
-    if let Some((start, end)) = selection {
-        editor.set_selection(Selection::Normal(start));
-        editor.set_cursor(end);
-    } else {
-        editor.set_cursor(cursor);
-        editor.set_selection(Selection::None);
-    }
-    editor
 }
 
 fn clip_and_take_visible(rects: Vec<RectDef>, visible_x1: Px, visible_y1: Px) -> Vec<RectDef> {
@@ -5585,11 +5036,14 @@ pub fn text_edit_core(
 mod tests {
     use super::{
         ClickType, RectDef, TextEditorController, TextLayoutCacheKey, TextSelection,
-        TransformedText, active_ime_rect, build_display_buffer, build_display_editor,
-        compute_transformed_composition_rects, text_offset_to_cursor_in_buffer,
+        TransformedText, active_ime_rect, build_display_buffer, composition_underline_rects,
+        rects_from_tuples,
     };
-    use crate::pipelines::text::command::TextConstraint;
-    use glyphon::{Action as GlyphonAction, Edit as _, cosmic_text::Motion};
+    use crate::pipelines::text::{
+        command::TextConstraint,
+        editor::{TextEditAction, TextEditMotion, TextScroll, TextWrapMode},
+        pipeline::TextFormat,
+    };
     use tessera_ui::winit::keyboard::NamedKey;
     use tessera_ui::{CallbackWith, ComputedData, Dp, Px, winit};
 
@@ -5941,20 +5395,15 @@ mod tests {
         controller
     }
 
-    fn cursor_position_at_raw(controller: &TextEditorController, raw: usize) -> (i32, i32) {
-        let buffer = controller.snapshot_buffer().expect("transformed layout");
+    fn cursor_position_at_raw(controller: &TextEditorController, raw: usize) -> (f32, f32) {
+        let mut buffer = controller.snapshot_buffer().expect("transformed layout");
         let offset = controller
             .layout_state
             .transformed_text()
             .expect("display mapping")
             .map_from_raw(raw);
-        build_display_editor(
-            buffer.clone(),
-            text_offset_to_cursor_in_buffer(&buffer, offset),
-            None,
-        )
-        .cursor_position()
-        .expect("display cursor")
+        let (x, y) = buffer.cursor_position_at(offset).expect("display cursor");
+        (x as f32, y as f32)
     }
 
     fn prepare_transformed_layout(
@@ -5974,18 +5423,15 @@ mod tests {
             max_height: Some(max_height),
             ..Default::default()
         };
-        let (metrics, scroll) = controller
-            .editor()
-            .with_buffer(|buffer| (buffer.metrics(), buffer.scroll()));
+        let format = controller.buffer().format();
+        let scroll = controller.buffer().scroll();
         let buffer = build_display_buffer(
             transformed.text(),
             controller.text_color(),
-            metrics.font_size,
-            metrics.line_height,
+            format,
             &constraint,
             controller.wrap_mode(),
             scroll,
-            Some(controller.text_style()),
         );
         controller.set_layout_snapshot_buffer(buffer, Some(transformed.clone()));
         transformed
@@ -6019,8 +5465,7 @@ mod tests {
             },
             controller.prepare_display(),
         );
-        let scroll = controller.editor().with_buffer(|buffer| buffer.scroll());
-        assert_eq!(scroll.line, 0);
+        let scroll = controller.buffer().scroll();
         assert_eq!(
             scroll.vertical, 0.0,
             "a complete single line must remain visible after its font and viewport grow together"
@@ -6111,10 +5556,7 @@ mod tests {
             controller.text_cache_key(),
             Some(key) if key == text_cache_key
         ));
-        assert_eq!(
-            controller.editor().with_buffer(|buffer| buffer.scroll()),
-            controller.scroll()
-        );
+        assert_eq!(controller.buffer().scroll(), controller.scroll());
 
         controller.text_data(constraint, controller.prepare_display());
         assert!(matches!(
@@ -6204,7 +5646,7 @@ mod tests {
         assert!(controller.scroll_controller().horizontal() > 0.0);
         assert_eq!(
             controller.scroll_controller().as_scroll(),
-            controller.editor().with_buffer(|buffer| buffer.scroll())
+            controller.buffer().scroll()
         );
     }
 
@@ -6233,7 +5675,7 @@ mod tests {
         ));
         assert_eq!(
             controller.scroll_controller().as_scroll(),
-            controller.editor().with_buffer(|buffer| buffer.scroll())
+            controller.buffer().scroll()
         );
     }
 
@@ -6253,20 +5695,8 @@ mod tests {
         );
 
         let raw_editor = controller.current_raw_layout_editor();
-        let anchor = match raw_editor.selection() {
-            glyphon::cosmic_text::Selection::Normal(anchor)
-            | glyphon::cosmic_text::Selection::Line(anchor)
-            | glyphon::cosmic_text::Selection::Word(anchor) => anchor,
-            glyphon::cosmic_text::Selection::None => {
-                panic!("raw layout editor should preserve selection")
-            }
-        };
-        let cursor = raw_editor.cursor();
-
-        raw_editor.with_buffer(|buffer| {
-            assert_eq!(super::cursor_to_text_offset_in_buffer(buffer, anchor), 4);
-            assert_eq!(super::cursor_to_text_offset_in_buffer(buffer, cursor), 1);
-        });
+        assert_eq!(raw_editor.anchor_offset(), 4);
+        assert_eq!(raw_editor.cursor_offset(), 1);
     }
 
     #[test]
@@ -6330,7 +5760,7 @@ mod tests {
 
         assert!(controller.collapse_selection(false));
         assert_eq!(controller.cursor_offset(), 1);
-        assert!(controller.editor().selection_bounds().is_none());
+        assert!(controller.buffer().selection_bounds().is_none());
     }
 
     #[test]
@@ -6342,7 +5772,7 @@ mod tests {
 
         assert!(controller.collapse_selection(true));
         assert_eq!(controller.cursor_offset(), 4);
-        assert!(controller.editor().selection_bounds().is_none());
+        assert!(controller.buffer().selection_bounds().is_none());
     }
 
     fn assert_named_key_sequence(
@@ -6549,7 +5979,7 @@ mod tests {
         let mut controller = controller_with_text("hello");
         controller.set_text_and_selection("hello", TextSelection::collapsed(1));
 
-        assert!(controller.extend_selection_with_motion(Motion::Right));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::Right));
         assert_eq!(controller.selection(), TextSelection { start: 1, end: 2 });
     }
 
@@ -6560,10 +5990,10 @@ mod tests {
         let mut controller = controller_with_text("hello");
         controller.set_text_and_selection("hello", TextSelection::collapsed(1));
 
-        assert!(controller.extend_selection_with_motion(Motion::Right));
-        assert!(controller.extend_selection_with_motion(Motion::Left));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::Right));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::Left));
         assert_eq!(controller.selection(), TextSelection::collapsed(1));
-        assert!(controller.editor().selection_bounds().is_none());
+        assert!(controller.buffer().selection_bounds().is_none());
     }
 
     #[test]
@@ -6573,7 +6003,7 @@ mod tests {
         let mut controller = controller_with_text("hello world");
         controller.set_text_and_selection("hello world", TextSelection::collapsed(0));
 
-        assert!(controller.extend_selection_with_motion(Motion::RightWord));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::RightWord));
         assert_eq!(controller.selection(), TextSelection { start: 0, end: 5 });
     }
 
@@ -6601,7 +6031,7 @@ mod tests {
         let mut controller = controller_with_text("hello");
         controller.set_text_and_selection("hello", TextSelection::collapsed(1));
         let anchor_pos = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("cursor position should be available for shaped text");
 
@@ -6617,7 +6047,7 @@ mod tests {
                 tessera_ui::Px(anchor_pos.1),
             ))
         );
-        assert!(controller.editor().selection_bounds().is_none());
+        assert!(controller.buffer().selection_bounds().is_none());
     }
 
     #[test]
@@ -6626,8 +6056,10 @@ mod tests {
         let _scope = runtime.enter();
         let text = "hello world hello world";
         let mut controller = controller_with_text(text);
-        controller.with_editor_mut(|editor| {
-            editor.with_buffer_mut(|buffer| buffer.set_size(Some(40.0), Some(20.0)))
+        controller.buffer_mut().resize(&TextConstraint {
+            max_width: Some(40.0),
+            max_height: Some(20.0),
+            ..Default::default()
         });
         controller.set_single_line(true);
         controller.set_text_and_selection(text, TextSelection::collapsed(text.len()));
@@ -6666,11 +6098,14 @@ mod tests {
         let mut controller = controller_with_text("foo bar");
         controller.set_text_and_selection("foo bar", TextSelection::collapsed(5));
         let (x, y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick { x, y });
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
+            x: x as f32,
+            y: y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 7 });
         assert_eq!(controller.cursor_offset(), 7);
@@ -6683,21 +6118,24 @@ mod tests {
         let mut controller = controller_with_text("foo bar baz");
         controller.set_text_and_selection("foo bar baz", TextSelection::collapsed(5));
         let (start_x, start_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
         controller.set_text_and_selection("foo bar baz", TextSelection::collapsed(9));
         let (end_x, end_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
-            x: start_x,
-            y: start_y,
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
+            x: start_x as f32,
+            y: start_y as f32,
         });
         controller.start_drag(ClickType::Double);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: end_x as f32,
+            y: end_y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
         assert_eq!(controller.cursor_offset(), 11);
@@ -6710,21 +6148,24 @@ mod tests {
         let mut controller = controller_with_text("foo bar baz");
         controller.set_text_and_selection("foo bar baz", TextSelection::collapsed(5));
         let (start_x, start_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
         controller.set_text_and_selection("foo bar baz", TextSelection::collapsed(1));
         let (end_x, end_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
-            x: start_x,
-            y: start_y,
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
+            x: start_x as f32,
+            y: start_y as f32,
         });
         controller.start_drag(ClickType::Double);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: end_x as f32,
+            y: end_y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 7, end: 0 });
         assert_eq!(controller.cursor_offset(), 0);
@@ -6737,11 +6178,14 @@ mod tests {
         let mut controller = controller_with_text("111\n222\n333");
         controller.set_text_and_selection("111\n222\n333", TextSelection::collapsed(5));
         let (x, y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick { x, y });
+        controller.apply_pointer_action(TextEditAction::TripleClick {
+            x: x as f32,
+            y: y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 7 });
         assert_eq!(controller.cursor_offset(), 7);
@@ -6754,21 +6198,24 @@ mod tests {
         let mut controller = controller_with_text("111\n222\n333");
         controller.set_text_and_selection("111\n222\n333", TextSelection::collapsed(5));
         let (start_x, start_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
         controller.set_text_and_selection("111\n222\n333", TextSelection::collapsed(9));
         let (end_x, end_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick {
-            x: start_x,
-            y: start_y,
+        controller.apply_pointer_action(TextEditAction::TripleClick {
+            x: start_x as f32,
+            y: start_y as f32,
         });
         controller.start_drag(ClickType::Triple);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: end_x as f32,
+            y: end_y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
         assert_eq!(controller.cursor_offset(), 11);
@@ -6781,21 +6228,24 @@ mod tests {
         let mut controller = controller_with_text("111\n222\n333");
         controller.set_text_and_selection("111\n222\n333", TextSelection::collapsed(5));
         let (start_x, start_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
         controller.set_text_and_selection("111\n222\n333", TextSelection::collapsed(1));
         let (end_x, end_y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("raw cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick {
-            x: start_x,
-            y: start_y,
+        controller.apply_pointer_action(TextEditAction::TripleClick {
+            x: start_x as f32,
+            y: start_y as f32,
         });
         controller.start_drag(ClickType::Triple);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: end_x as f32,
+            y: end_y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 7, end: 0 });
         assert_eq!(controller.cursor_offset(), 0);
@@ -6830,21 +6280,19 @@ mod tests {
             &mut controller,
             TransformedText::from_strings("1234567890", "123 456 7890".to_string()),
         );
-        let buffer = controller
+        let mut buffer = controller
             .snapshot_buffer()
             .expect("transformed layout buffer should exist");
         let display_offset = 4;
-        let display_editor = build_display_editor(
-            buffer.clone(),
-            text_offset_to_cursor_in_buffer(&buffer, display_offset),
-            None,
-        );
-        let (x, y) = display_editor
-            .cursor_position()
+        let (x, y) = buffer
+            .cursor_position_at(display_offset)
             .expect("transformed cursor position should be available");
 
         controller.set_layout_snapshot_buffer(buffer, Some(transformed));
-        controller.apply_pointer_action(GlyphonAction::Click { x, y });
+        controller.apply_pointer_action(TextEditAction::Click {
+            x: x as f32,
+            y: y as f32,
+        });
 
         assert_eq!(controller.cursor_offset(), 3);
     }
@@ -6860,17 +6308,15 @@ mod tests {
             ..Default::default()
         };
         controller.text_data(constraint, controller.prepare_display());
-        let buffer = controller.editor().with_buffer(|buffer| buffer.clone());
-        let editor = build_display_editor(
-            buffer.clone(),
-            text_offset_to_cursor_in_buffer(&buffer, "hello".len()),
-            None,
-        );
-        let (x, y) = editor
-            .cursor_position()
+        let mut buffer = controller.buffer().clone();
+        let (x, y) = buffer
+            .cursor_position_at("hello".len())
             .expect("cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::Click { x, y: y + 24 });
+        controller.apply_pointer_action(TextEditAction::Click {
+            x: x as f32,
+            y: (y + 24) as f32,
+        });
 
         assert_eq!(controller.cursor_offset(), "hello".len());
     }
@@ -6886,7 +6332,7 @@ mod tests {
         );
         let (x, y) = cursor_position_at_raw(&controller, 4);
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick { x, y });
+        controller.apply_pointer_action(TextEditAction::DoubleClick { x, y });
 
         assert_eq!(controller.selection(), TextSelection { start: 3, end: 6 });
         assert_eq!(controller.cursor_offset(), 6);
@@ -6904,12 +6350,12 @@ mod tests {
         let (start_x, start_y) = cursor_position_at_raw(&controller, 4);
         let (end_x, end_y) = cursor_position_at_raw(&controller, 8);
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
             x: start_x,
             y: start_y,
         });
         controller.start_drag(ClickType::Double);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag { x: end_x, y: end_y });
 
         assert_eq!(controller.selection(), TextSelection { start: 3, end: 10 });
         assert_eq!(controller.cursor_offset(), 10);
@@ -6927,12 +6373,12 @@ mod tests {
         let (start_x, start_y) = cursor_position_at_raw(&controller, 4);
         let (end_x, end_y) = cursor_position_at_raw(&controller, 1);
 
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
             x: start_x,
             y: start_y,
         });
         controller.start_drag(ClickType::Double);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag { x: end_x, y: end_y });
 
         assert_eq!(controller.selection(), TextSelection { start: 6, end: 0 });
         assert_eq!(controller.cursor_offset(), 0);
@@ -6950,11 +6396,11 @@ mod tests {
         let (start_x, start_y) = cursor_position_at_raw(&controller, 6);
         let (end_x, end_y) = cursor_position_at_raw(&controller, 3);
 
-        controller.apply_pointer_action(GlyphonAction::Click {
+        controller.apply_pointer_action(TextEditAction::Click {
             x: start_x,
             y: start_y,
         });
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag { x: end_x, y: end_y });
 
         assert_eq!(controller.selection(), TextSelection { start: 6, end: 3 });
         assert_eq!(controller.cursor_offset(), 3);
@@ -6972,36 +6418,26 @@ mod tests {
             max_height: Some(80.0),
             ..Default::default()
         };
-        let (metrics, scroll) = controller
-            .editor()
-            .with_buffer(|buffer| (buffer.metrics(), buffer.scroll()));
-        let buffer = build_display_buffer(
+        let format = controller.buffer().format();
+        let scroll = controller.buffer().scroll();
+        let mut buffer = build_display_buffer(
             transformed.text(),
             controller.text_color(),
-            metrics.font_size,
-            metrics.line_height,
+            format,
             &constraint,
             controller.wrap_mode(),
             scroll,
-            Some(controller.text_style()),
         );
         controller.set_layout_snapshot_buffer(buffer.clone(), Some(transformed.clone()));
 
-        let display_editor = build_display_editor(
-            buffer,
-            text_offset_to_cursor_in_buffer(
-                &controller
-                    .snapshot_buffer()
-                    .expect("transformed layout buffer should exist"),
-                transformed.map_from_raw(9),
-            ),
-            None,
-        );
-        let (x, y) = display_editor
-            .cursor_position()
+        let (x, y) = buffer
+            .cursor_position_at(transformed.map_from_raw(9))
             .expect("transformed cursor position should be available");
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick { x, y });
+        controller.apply_pointer_action(TextEditAction::TripleClick {
+            x: x as f32,
+            y: y as f32,
+        });
 
         assert_eq!(controller.selection(), TextSelection { start: 7, end: 13 });
         assert_eq!(controller.cursor_offset(), 13);
@@ -7020,12 +6456,12 @@ mod tests {
         let (start_x, start_y) = cursor_position_at_raw(&controller, 5);
         let (end_x, end_y) = cursor_position_at_raw(&controller, 9);
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick {
+        controller.apply_pointer_action(TextEditAction::TripleClick {
             x: start_x,
             y: start_y,
         });
         controller.start_drag(ClickType::Triple);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag { x: end_x, y: end_y });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
         assert_eq!(controller.cursor_offset(), 11);
@@ -7044,12 +6480,12 @@ mod tests {
         let (start_x, start_y) = cursor_position_at_raw(&controller, 5);
         let (end_x, end_y) = cursor_position_at_raw(&controller, 1);
 
-        controller.apply_pointer_action(GlyphonAction::TripleClick {
+        controller.apply_pointer_action(TextEditAction::TripleClick {
             x: start_x,
             y: start_y,
         });
         controller.start_drag(ClickType::Triple);
-        controller.apply_pointer_action(GlyphonAction::Drag { x: end_x, y: end_y });
+        controller.apply_pointer_action(TextEditAction::Drag { x: end_x, y: end_y });
 
         assert_eq!(controller.selection(), TextSelection { start: 7, end: 0 });
         assert_eq!(controller.cursor_offset(), 0);
@@ -7067,26 +6503,23 @@ mod tests {
             max_height: Some(80.0),
             ..Default::default()
         };
-        let (metrics, scroll) = controller
-            .editor()
-            .with_buffer(|buffer| (buffer.metrics(), buffer.scroll()));
+        let format = controller.buffer().format();
+        let scroll = controller.buffer().scroll();
         let buffer = build_display_buffer(
             transformed.text(),
             controller.text_color(),
-            metrics.font_size,
-            metrics.line_height,
+            format,
             &constraint,
             controller.wrap_mode(),
             scroll,
-            Some(controller.text_style()),
         );
         controller.set_layout_snapshot_buffer(buffer, Some(transformed));
         controller.set_text_and_selection("123456\nabcdef", TextSelection::collapsed(4));
 
-        assert!(controller.move_cursor_with_motion(Motion::Down));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::Down));
         assert_eq!(controller.cursor_offset(), 11);
 
-        assert!(controller.move_cursor_with_motion(Motion::Up));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::Up));
         assert_eq!(controller.cursor_offset(), 4);
     }
 
@@ -7101,10 +6534,10 @@ mod tests {
         );
         controller.set_text_and_selection("123456\nabcdef", TextSelection::collapsed(4));
 
-        assert!(controller.move_cursor_with_motion(Motion::Home));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::Home));
         assert_eq!(controller.cursor_offset(), 0);
 
-        assert!(controller.move_cursor_with_motion(Motion::End));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::End));
         assert_eq!(controller.cursor_offset(), 6);
     }
 
@@ -7119,11 +6552,11 @@ mod tests {
         );
         controller.set_text_and_selection("123456\nabcdef", TextSelection::collapsed(4));
 
-        assert!(controller.extend_selection_with_motion(Motion::Home));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::Home));
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 0 });
 
         controller.set_text_and_selection("123456\nabcdef", TextSelection::collapsed(4));
-        assert!(controller.extend_selection_with_motion(Motion::End));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::End));
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 6 });
     }
 
@@ -7142,10 +6575,10 @@ mod tests {
         );
         controller.set_text_and_selection("111\n222\n333\n444", TextSelection::collapsed(1));
 
-        assert!(controller.move_cursor_with_motion(Motion::PageDown));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::PageDown));
         assert_eq!(controller.cursor_offset(), 9);
 
-        assert!(controller.move_cursor_with_motion(Motion::PageUp));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::PageUp));
         assert_eq!(controller.cursor_offset(), 1);
     }
 
@@ -7164,7 +6597,7 @@ mod tests {
         );
         controller.set_text_and_selection("111\n222\n333\n444", TextSelection::collapsed(1));
 
-        assert!(controller.extend_selection_with_motion(Motion::PageDown));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::PageDown));
         assert_eq!(controller.selection(), TextSelection { start: 1, end: 9 });
     }
 
@@ -7179,10 +6612,10 @@ mod tests {
         );
         controller.set_text_and_selection("1234567890", TextSelection::collapsed(0));
 
-        assert!(controller.move_cursor_with_motion(Motion::RightWord));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::RightWord));
         assert_eq!(controller.cursor_offset(), 3);
 
-        assert!(controller.move_cursor_with_motion(Motion::RightWord));
+        assert!(controller.move_cursor_with_motion(TextEditMotion::RightWord));
         assert_eq!(controller.cursor_offset(), 6);
     }
 
@@ -7197,7 +6630,7 @@ mod tests {
         );
         controller.set_text_and_selection("1234567890", TextSelection::collapsed(0));
 
-        assert!(controller.extend_selection_with_motion(Motion::RightWord));
+        assert!(controller.extend_selection_with_motion(TextEditMotion::RightWord));
         assert_eq!(controller.selection(), TextSelection { start: 0, end: 3 });
     }
 
@@ -7213,11 +6646,11 @@ mod tests {
         controller.set_text_and_selection("1234567890", TextSelection::collapsed(6));
 
         assert_eq!(
-            controller.deletion_range_for_motion(Motion::LeftWord),
+            controller.deletion_range_for_motion(TextEditMotion::LeftWord),
             Some(3..6)
         );
         assert_eq!(
-            controller.deletion_range_for_motion(Motion::RightWord),
+            controller.deletion_range_for_motion(TextEditMotion::RightWord),
             Some(6..10)
         );
     }
@@ -7230,7 +6663,7 @@ mod tests {
         controller.set_text_and_selection("hello world", TextSelection { start: 8, end: 2 });
 
         assert_eq!(
-            controller.deletion_range_for_motion(Motion::LeftWord),
+            controller.deletion_range_for_motion(TextEditMotion::LeftWord),
             Some(2..8)
         );
     }
@@ -7245,23 +6678,24 @@ mod tests {
             max_height: Some(24.0),
             ..Default::default()
         };
-        let buffer = build_display_buffer(
+        let format = TextFormat::new(Dp(14.0), Dp(18.0), 400, Dp(0.0), None);
+        let mut buffer = build_display_buffer(
             transformed.text(),
             tessera_ui::Color::BLACK,
-            14.0,
-            18.0,
+            format,
             &constraint,
-            glyphon::Wrap::None,
-            glyphon::cosmic_text::Scroll::default(),
-            None,
+            TextWrapMode::None,
+            TextScroll::default(),
         );
-        let expected_start = text_offset_to_cursor_in_buffer(&buffer, transformed.map_from_raw(3));
-        let expected_x = build_display_editor(buffer.clone(), expected_start, None)
-            .cursor_position()
+        let start = transformed.map_from_raw(3);
+        let end = transformed.map_from_raw(6);
+        let expected_x = buffer
+            .cursor_position_at(start)
             .expect("cursor position should be available")
             .0;
 
-        let rects = compute_transformed_composition_rects(&buffer, &transformed, 3..6);
+        let rects =
+            composition_underline_rects(rects_from_tuples(buffer.range_rects(start..end, false)));
 
         assert!(!rects.is_empty());
         assert_eq!(rects[0].x, tessera_ui::Px(expected_x));
@@ -7351,9 +6785,11 @@ mod tests {
         );
         controller.set_text("Roboto");
         let _ = controller.text_data(constraint, controller.prepare_display());
-        let buffer = controller.editor().with_buffer(Clone::clone);
-        let glyph = &buffer.layout_runs().next().unwrap().glyphs[0];
-        assert_eq!(glyph.font_weight, glyphon::Weight::BOLD);
+        let weight = controller
+            .buffer_mut()
+            .first_glyph_weight()
+            .expect("first glyph weight");
+        assert_eq!(weight, 700.0);
     }
 
     #[test]
@@ -7426,16 +6862,12 @@ mod tests {
             },
             controller.prepare_display(),
         );
-        let line_texts: Vec<String> = controller.editor().with_buffer(|buffer| {
-            buffer
-                .layout_runs()
-                .map(|run| {
-                    let start = run.glyphs.first().map_or(0, |glyph| glyph.start);
-                    let end = run.glyphs.last().map_or(0, |glyph| glyph.end);
-                    run.text[start..end].trim_end().to_string()
-                })
-                .collect()
-        });
+        let line_texts: Vec<String> = controller
+            .buffer_mut()
+            .visual_line_texts()
+            .into_iter()
+            .map(|s| s.trim_end().to_string())
+            .collect();
         assert_eq!(line_texts, vec!["alpha", "beta"]);
     }
 
@@ -7449,13 +6881,13 @@ mod tests {
 
         for ch in ['h', 'i'] {
             controller.apply_action_with_pipeline(
-                GlyphonAction::Insert(ch),
+                TextEditAction::Insert(ch),
                 CallbackWith::identity(),
                 None,
             );
         }
         controller.apply_action_with_pipeline(
-            GlyphonAction::Insert(' '),
+            TextEditAction::Insert(' '),
             CallbackWith::identity(),
             None,
         );
@@ -7658,7 +7090,7 @@ mod tests {
 
         let mut controller = controller_with_text("seed");
         controller.apply_action_with_pipeline(
-            GlyphonAction::Insert('!'),
+            TextEditAction::Insert('!'),
             CallbackWith::identity(),
             None,
         );

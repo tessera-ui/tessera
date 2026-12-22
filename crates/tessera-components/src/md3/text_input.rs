@@ -5,7 +5,6 @@
 //! Collect short-form input when the full text field decoration is not needed.
 use std::time::Duration;
 
-use glyphon::Action as GlyphonAction;
 use tessera_foundation::{
     modifier::{InteractionState, InteractionVisualState, ModifierExt as _},
     scroll_physics::{
@@ -49,6 +48,7 @@ use crate::{
         },
     },
     nested_scroll::{NestedScrollConnection, ScrollDelta, ScrollVelocity},
+    pipelines::text::editor::{TextEditAction, TextEditMotion},
     shape_def::{RoundedCorner, Shape},
 };
 
@@ -1828,7 +1828,7 @@ fn handle_editor_escape(
     {
         return false;
     }
-    controller.apply_action_with_pipeline(GlyphonAction::Escape, on_change, input_transform);
+    controller.apply_action_with_pipeline(TextEditAction::Escape, on_change, input_transform);
     true
 }
 
@@ -1924,7 +1924,7 @@ fn handle_text_input_keyboard(
                         } else {
                             handle_action(
                                 controller,
-                                GlyphonAction::Insert('\t'),
+                                TextEditAction::Insert('\t'),
                                 *on_change,
                                 *input_transform,
                             );
@@ -2506,7 +2506,7 @@ fn deletion_motion_for_platform(
     key_state: winit::event::ElementState,
     logical_key: &winit::keyboard::Key,
     is_macos: bool,
-) -> Option<glyphon::cosmic_text::Motion> {
+) -> Option<TextEditMotion> {
     if key_state != winit::event::ElementState::Pressed {
         return None;
     }
@@ -2514,10 +2514,10 @@ fn deletion_motion_for_platform(
         if modifiers.super_key() {
             return match logical_key {
                 winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
-                    Some(glyphon::cosmic_text::Motion::Home)
+                    Some(TextEditMotion::Home)
                 }
                 winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
-                    Some(glyphon::cosmic_text::Motion::End)
+                    Some(TextEditMotion::End)
                 }
                 _ => None,
             };
@@ -2539,17 +2539,17 @@ fn deletion_motion_for_key(
     is_ctrl: bool,
     key_state: winit::event::ElementState,
     logical_key: &winit::keyboard::Key,
-) -> Option<glyphon::cosmic_text::Motion> {
+) -> Option<TextEditMotion> {
     if !is_ctrl || key_state != winit::event::ElementState::Pressed {
         return None;
     }
 
     match logical_key {
         winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
-            Some(glyphon::cosmic_text::Motion::LeftWord)
+            Some(TextEditMotion::LeftWord)
         }
         winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
-            Some(glyphon::cosmic_text::Motion::RightWord)
+            Some(TextEditMotion::RightWord)
         }
         _ => None,
     }
@@ -2602,7 +2602,7 @@ fn single_line_key_behavior(
 
 pub(crate) fn handle_action(
     state: &State<TextInputController>,
-    action: GlyphonAction,
+    action: TextEditAction,
     on_change: CallbackWith<String, String>,
     input_transform: Option<CallbackWith<String, String>>,
 ) {
@@ -2624,13 +2624,13 @@ impl SemanticsModifierNode for TextInputSemanticsModifierNode {
     }
 }
 
-fn is_editing_action(action: &GlyphonAction) -> bool {
+fn is_editing_action(action: &TextEditAction) -> bool {
     matches!(
         action,
-        GlyphonAction::Insert(_)
-            | GlyphonAction::Backspace
-            | GlyphonAction::Delete
-            | GlyphonAction::Enter
+        TextEditAction::Insert(_)
+            | TextEditAction::Backspace
+            | TextEditAction::Delete
+            | TextEditAction::Enter
     )
 }
 
@@ -2894,7 +2894,7 @@ mod clipboard_tests;
 mod tests {
     use std::time::Duration;
 
-    use glyphon::{Action as GlyphonAction, Edit as _};
+    use crate::pipelines::text::editor::{TextEditAction, TextEditMotion};
     use tessera_ui::{
         CallbackWith, Color, ComputedData, Dp, Px, PxPosition, PxSize, accesskit::Role,
         time::Instant, winit,
@@ -3028,7 +3028,7 @@ mod tests {
         let mut controller = TextEditorController::new(tessera_ui::Dp(14.0), None);
         controller.set_text_and_selection(text, TextSelection::collapsed(offset));
         let (x, y) = controller
-            .editor()
+            .buffer_mut()
             .cursor_position()
             .expect("cursor position should be available");
         PxPosition::new(Px(x), Px(y))
@@ -3245,14 +3245,14 @@ mod tests {
 
         let click_type = controller.handle_click(start_position, start_position, click_time);
         assert!(matches!(click_type, ClickType::Single));
-        controller.apply_pointer_action(GlyphonAction::Click {
-            x: start_position.x_px().0,
-            y: start_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Click {
+            x: start_position.x,
+            y: start_position.y,
         });
         controller.start_drag(click_type);
-        controller.apply_pointer_action(GlyphonAction::Drag {
-            x: drag_position.x_px().0,
-            y: drag_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: drag_position.x,
+            y: drag_position.y,
         });
 
         assert_eq!(controller.selection(), TextSelection { start: 6, end: 1 });
@@ -3274,22 +3274,22 @@ mod tests {
         let first_click_type =
             controller.handle_click(first_position, first_position, first_click_time);
         assert!(matches!(first_click_type, ClickType::Single));
-        controller.apply_pointer_action(GlyphonAction::Click {
-            x: first_position.x_px().0,
-            y: first_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Click {
+            x: first_position.x,
+            y: first_position.y,
         });
 
         let second_click_type =
             controller.handle_click(first_position, first_position, second_click_time);
         assert!(matches!(second_click_type, ClickType::Double));
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
-            x: first_position.x_px().0,
-            y: first_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
+            x: first_position.x,
+            y: first_position.y,
         });
         controller.start_drag(second_click_type);
-        controller.apply_pointer_action(GlyphonAction::Drag {
-            x: drag_position.x_px().0,
-            y: drag_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: drag_position.x,
+            y: drag_position.y,
         });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
@@ -3312,30 +3312,30 @@ mod tests {
         let first_click_type =
             controller.handle_click(line_position, line_position, first_click_time);
         assert!(matches!(first_click_type, ClickType::Single));
-        controller.apply_pointer_action(GlyphonAction::Click {
-            x: line_position.x_px().0,
-            y: line_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Click {
+            x: line_position.x,
+            y: line_position.y,
         });
 
         let second_click_type =
             controller.handle_click(line_position, line_position, second_click_time);
         assert!(matches!(second_click_type, ClickType::Double));
-        controller.apply_pointer_action(GlyphonAction::DoubleClick {
-            x: line_position.x_px().0,
-            y: line_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::DoubleClick {
+            x: line_position.x,
+            y: line_position.y,
         });
 
         let third_click_type =
             controller.handle_click(line_position, line_position, third_click_time);
         assert!(matches!(third_click_type, ClickType::Triple));
-        controller.apply_pointer_action(GlyphonAction::TripleClick {
-            x: line_position.x_px().0,
-            y: line_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::TripleClick {
+            x: line_position.x,
+            y: line_position.y,
         });
         controller.start_drag(third_click_type);
-        controller.apply_pointer_action(GlyphonAction::Drag {
-            x: drag_position.x_px().0,
-            y: drag_position.y_px().0,
+        controller.apply_pointer_action(TextEditAction::Drag {
+            x: drag_position.x,
+            y: drag_position.y,
         });
 
         assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
@@ -3480,7 +3480,7 @@ mod tests {
                 winit::event::ElementState::Pressed,
                 &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
             ),
-            Some(glyphon::cosmic_text::Motion::LeftWord)
+            Some(TextEditMotion::LeftWord)
         );
     }
 
@@ -3492,7 +3492,7 @@ mod tests {
                 winit::event::ElementState::Pressed,
                 &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete),
             ),
-            Some(glyphon::cosmic_text::Motion::RightWord)
+            Some(TextEditMotion::RightWord)
         );
     }
 
@@ -4214,7 +4214,7 @@ mod tests {
                 &Key::Named(NamedKey::Backspace),
                 true,
             ),
-            Some(glyphon::cosmic_text::Motion::Home)
+            Some(TextEditMotion::Home)
         );
         assert_eq!(
             deletion_motion_for_platform(
@@ -4223,7 +4223,7 @@ mod tests {
                 &Key::Named(NamedKey::Backspace),
                 true,
             ),
-            Some(glyphon::cosmic_text::Motion::LeftWord)
+            Some(TextEditMotion::LeftWord)
         );
         assert_eq!(
             deletion_motion_for_platform(
@@ -4232,7 +4232,7 @@ mod tests {
                 &Key::Named(NamedKey::Backspace),
                 false,
             ),
-            Some(glyphon::cosmic_text::Motion::LeftWord)
+            Some(TextEditMotion::LeftWord)
         );
     }
 

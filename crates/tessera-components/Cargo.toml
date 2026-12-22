@@ -16,7 +16,7 @@ bytemuck.workspace = true
 encase.workspace = true
 etagere.workspace = true
 glam = { workspace = true, features = ["encase-013"] }
-glyphon.workspace = true
+icu_segmenter = { workspace = true, features = ["compiled_data", "auto"] }
 image = { workspace = true, features = ["png", "jpeg"] }
 lru.workspace = true
 lyon_geom.workspace = true
@@ -24,20 +24,29 @@ lyon_path.workspace = true
 lyon_tessellation.workspace = true
 material-color-utilities.workspace = true
 parking_lot = { workspace = true, features = ["arc_lock"] }
+parley = { workspace = true, features = ["std", "system"] }
+png.workspace = true
+rustc-hash.workspace = true
+skrifa.workspace = true
 smallvec.workspace = true
+sys-locale.workspace = true
 tessera-foundation.workspace = true
 tessera-i18n.workspace = true
 tessera-platform.workspace = true
 tessera-ui.workspace = true
 thiserror.workspace = true
+tiny-skia = { workspace = true, features = ["std", "simd"] }
 tracing.workspace = true
-unicode-linebreak.workspace = true
-unicode-segmentation.workspace = true
 usvg.workspace = true
 wuff = { workspace = true, features = ["brotli"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc.workspace = true
+roxmltree.workspace = true
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
+sys-locale = { workspace = true, features = ["js"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["Response", "Window"] }
@@ -46,4 +55,5 @@ web-sys = { workspace = true, features = ["Response", "Window"] }
 tessera-build.workspace = true
 
 [dev-dependencies]
+roxmltree.workspace = true
 tessera-ui = { workspace = true, features = ["testing", "headless"] }

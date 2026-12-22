@@ -20,8 +20,6 @@ use crate::{
     },
 };
 
-pub use crate::pipelines::text::pipeline::{read_font_system, write_font_system};
-
 /// Shared string content accepted by [`text`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextContent(Arc<str>);

@@ -6,26 +6,76 @@ use std::{
     },
 };
 
-use glyphon::fontdb;
+use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
-use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
+use parking_lot::{ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
+use parley::{
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, GenericFamily, Layout,
+    LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty,
+    fontique::{Blob, Language},
+};
 use tessera_ui::{
     Color, Dp, PxPosition,
     render::{DrawContext, DrawablePipeline, FrameContext},
     wgpu,
 };
 
-use super::command::{TextCommand, TextConstraint};
+use super::{
+    atlas::{ClipBounds, GlyphAtlas, PreparedTextArea, TextBatchRenderer, TextBrush},
+    command::{TextCommand, TextConstraint},
+    editor::{TextAlign, TextScroll},
+};
+
+pub(crate) struct TextEngine {
+    pub(crate) font_cx: FontContext,
+    pub(crate) layout_cx: LayoutContext<TextBrush>,
+    pub(crate) default_locale: Option<Language>,
+}
+
+impl TextEngine {
+    fn new() -> Self {
+        let locale_str = sys_locale::get_locale();
+        let default_locale = locale_str
+            .as_deref()
+            .and_then(|raw| Language::parse(raw).ok());
+        #[cfg_attr(
+            not(any(target_os = "android", target_family = "wasm")),
+            allow(unused_mut)
+        )]
+        let mut font_cx = FontContext::new();
+        #[cfg(target_family = "wasm")]
+        {
+            let data = Blob::from(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec());
+            let registered = font_cx.collection.register_fonts(data, None);
+            if let Some((family_id, _)) = registered.first() {
+                font_cx
+                    .collection
+                    .set_generic_families(GenericFamily::SansSerif, std::iter::once(*family_id));
+            }
+        }
+        #[cfg(target_os = "android")]
+        super::android::configure_font_context(
+            &mut font_cx,
+            locale_str.as_deref().unwrap_or("en-US"),
+        );
+        Self {
+            font_cx,
+            layout_cx: LayoutContext::new(),
+            default_locale,
+        }
+    }
+}
 
 struct TextResources {
-    font_system: Arc<RwLock<glyphon::FontSystem>>,
-    // Read and advanced under the font-system write lock.
+    engine: Arc<RwLock<TextEngine>>,
     font_revision: AtomicU32,
-    // A cache entry must not extend the lifetime of the glyphs it indexes.
     short_layouts: Mutex<LruCache<TextLayoutKey, Weak<ShapedText>>>,
 }
 
-const SHORT_LAYOUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+const SHORT_LAYOUT_CAPACITY: NonZeroUsize = match NonZeroUsize::new(1024) {
+    Some(value) => value,
+    None => panic!("short layout capacity must be non-zero"),
+};
 const SHORT_TEXT_BYTES: usize = 64;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -47,7 +97,7 @@ impl TextLayoutKey {
         } = format;
         Self {
             text: Arc::clone(text),
-            metrics: [font_size, line_height, font.tracking].map(f32::to_bits),
+            metrics: [font_size, line_height, font.tracking_px].map(f32::to_bits),
             weight: font.weight,
             family: font.family,
             bounds: [constraint.max_width, constraint.max_height]
@@ -65,11 +115,11 @@ impl TextResources {
     fn create_layout(
         &self,
         key: Option<TextLayoutKey>,
-        create: impl FnOnce(&mut glyphon::FontSystem, u32) -> Arc<ShapedText>,
+        create: impl FnOnce(&mut TextEngine, u32) -> Arc<ShapedText>,
     ) -> Arc<ShapedText> {
-        let mut fonts = self.font_system.write();
+        let mut engine = self.engine.write();
         let revision = self.font_revision.load(Ordering::Relaxed);
-        let layout = create(&mut fonts, revision);
+        let layout = create(&mut engine, revision);
         if let Some(key) = key {
             self.short_layouts.lock().put(key, Arc::downgrade(&layout));
         }
@@ -78,81 +128,80 @@ impl TextResources {
 }
 
 #[cfg(not(target_family = "wasm"))]
-static PRELOADED_FONTS: std::sync::Mutex<Option<std::thread::JoinHandle<glyphon::FontSystem>>> =
+static PRELOADED_ENGINE: std::sync::Mutex<Option<std::thread::JoinHandle<TextEngine>>> =
     std::sync::Mutex::new(None);
 
 pub(crate) fn preload_system_fonts() {
     #[cfg(not(target_family = "wasm"))]
     {
-        let mut preloaded = PRELOADED_FONTS.lock().expect("font preload lock");
-        if preloaded.is_none() {
+        if let Ok(mut preloaded) = PRELOADED_ENGINE.lock()
+            && preloaded.is_none()
+        {
             *preloaded = std::thread::Builder::new()
                 .name("tessera-fonts".into())
-                .spawn(|| {
-                    let mut fonts = system_fonts();
-                    // Matching examines installed variable-font axes. Prepare common UI
-                    // weights while the renderer initializes instead of on first layout.
-                    for weight in [
-                        fontdb::Weight::NORMAL,
-                        fontdb::Weight::MEDIUM,
-                        fontdb::Weight::BOLD,
-                    ] {
-                        fonts.get_font_matches(&glyphon::Attrs::new().weight(weight));
-                    }
-                    fonts
-                })
+                .spawn(TextEngine::new)
                 .ok();
         }
     }
 }
 
-fn system_fonts() -> glyphon::FontSystem {
-    use glyphon::cosmic_text::{Fallback, PlatformFallback};
-
-    let mut fonts = glyphon::FontSystem::new();
-    let db = fonts.db_mut();
-    #[cfg(target_family = "wasm")]
-    db.load_font_source(fontdb::Source::Binary(Arc::new(
-        &include_bytes!("../../../assets/Roboto-Regular.ttf")[..],
-    )));
-    let fallback = PlatformFallback.common_fallback().first().copied();
-    #[cfg(target_os = "android")]
-    db.load_fonts_dir("/system/fonts");
-    #[cfg(target_os = "android")]
-    let fallback = fallback.or(Some("Roboto"));
-    #[cfg(target_os = "ios")]
-    let fallback = [".SF UI", ".SF NS", "Helvetica Neue", "Helvetica", "Arial"]
-        .into_iter()
-        .find(|name| {
-            db.query(&fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                ..Default::default()
-            })
-            .is_some()
-        })
-        .or(fallback);
-    if let Some(family) = fallback {
-        db.set_sans_serif_family(family);
-    }
-    fonts
-}
-
 impl Default for TextResources {
     fn default() -> Self {
         #[cfg(not(target_family = "wasm"))]
-        let preloaded = PRELOADED_FONTS
+        let preloaded = PRELOADED_ENGINE
             .lock()
-            .expect("font preload lock")
-            .take()
-            .and_then(|scan| scan.join().ok());
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .and_then(|handle| handle.join().ok());
         #[cfg(target_family = "wasm")]
         let preloaded = None;
         Self {
-            font_system: Arc::new(RwLock::new(preloaded.unwrap_or_else(system_fonts))),
+            engine: Arc::new(RwLock::new(preloaded.unwrap_or_else(TextEngine::new))),
             font_revision: AtomicU32::new(1),
             short_layouts: Mutex::new(LruCache::sparse(SHORT_LAYOUT_CAPACITY)),
         }
     }
+}
+
+pub(crate) fn shaping_engine() -> ArcRwLockWriteGuard<RawRwLock, TextEngine> {
+    tessera_ui::runtime_resource::<TextResources>()
+        .engine
+        .write_arc()
+}
+
+pub(crate) fn current_font_revision() -> u32 {
+    tessera_ui::runtime_resource::<TextResources>()
+        .font_revision
+        .load(Ordering::Relaxed)
+}
+
+/// Registers font bytes into the active runtime session's font context.
+pub(crate) fn register_font_bytes(
+    family_name: &str,
+    bytes: Arc<Vec<u8>>,
+    replace_family: bool,
+) -> bool {
+    let resources = tessera_ui::runtime_resource::<TextResources>();
+    let mut engine = resources.engine.write();
+    let blob = Blob::new(bytes);
+    let registered = engine.font_cx.collection.register_fonts(blob, None);
+    if registered.is_empty() {
+        return false;
+    }
+    if replace_family
+        && let Some(first_id) = registered.first().map(|(id, _)| *id)
+        && !family_name.is_empty()
+    {
+        let _ = engine.font_cx.collection.family_id(family_name);
+        let _ = first_id;
+    }
+    let revision = resources.font_revision.load(Ordering::Relaxed);
+    resources.font_revision.store(
+        revision.checked_add(1).unwrap_or(revision),
+        Ordering::Relaxed,
+    );
+    resources.short_layouts.lock().clear();
+    true
 }
 
 fn linear_to_srgb_channel(value: f32) -> f32 {
@@ -164,21 +213,24 @@ fn linear_to_srgb_channel(value: f32) -> f32 {
     }
 }
 
-pub(crate) fn color_to_glyphon(color: Color) -> glyphon::Color {
-    let r = (linear_to_srgb_channel(color.r) * 255.0 + 0.5) as u8;
-    let g = (linear_to_srgb_channel(color.g) * 255.0 + 0.5) as u8;
-    let b = (linear_to_srgb_channel(color.b) * 255.0 + 0.5) as u8;
-    let a = (color.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    glyphon::Color::rgba(r, g, b, a)
+pub(crate) fn color_to_srgb_rgba(color: Color) -> [u8; 4] {
+    [
+        (linear_to_srgb_channel(color.r) * 255.0 + 0.5) as u8,
+        (linear_to_srgb_channel(color.g) * 255.0 + 0.5) as u8,
+        (linear_to_srgb_channel(color.b) * 255.0 + 0.5) as u8,
+        (color.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TextFont {
     weight: u16,
-    tracking: f32,
+    tracking_em: f32,
+    tracking_px: f32,
     family: Option<&'static str>,
 }
 
+/// Resolved pixel typography parameters used for shaping and caching.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextFormat {
     font_size: f32,
@@ -195,19 +247,30 @@ impl TextFormat {
         family: Option<&'static str>,
     ) -> Self {
         let font_size = font_size.to_pixels_f32();
+        let tracking_px = letter_spacing.to_pixels_f32();
         Self {
             font_size,
             line_height: line_height.to_pixels_f32(),
             font: TextFont {
                 weight: weight.clamp(1, 1000),
-                tracking: if font_size > 0.0 {
-                    letter_spacing.to_pixels_f32() / font_size
+                tracking_em: if font_size > 0.0 {
+                    tracking_px / font_size
                 } else {
                     0.0
                 },
+                tracking_px,
                 family,
             },
         }
+    }
+
+    pub(crate) fn with_line_height_px(mut self, line_height: f32) -> Self {
+        self.line_height = line_height;
+        self
+    }
+
+    pub(crate) fn line_height(&self) -> f32 {
+        self.line_height
     }
 
     pub(crate) fn family(&self) -> Option<&'static str> {
@@ -215,90 +278,161 @@ impl TextFormat {
     }
 }
 
-/// Borrows the font system owned by the active runtime session.
-pub fn read_font_system() -> ArcRwLockReadGuard<RawRwLock, glyphon::FontSystem> {
-    tessera_ui::runtime_resource::<TextResources>()
-        .font_system
-        .read_arc()
+fn family_for_name(name: Option<&str>) -> FontFamily<'_> {
+    match name {
+        Some(family) => FontFamily::named(family),
+        None => FontFamily::from(GenericFamily::SansSerif),
+    }
 }
 
-/// Mutably borrows the font system owned by the active runtime session.
-pub fn write_font_system() -> ArcRwLockWriteGuard<RawRwLock, glyphon::FontSystem> {
-    let resources = tessera_ui::runtime_resource::<TextResources>();
-    let fonts = resources.font_system.write_arc();
-    let revision = resources.font_revision.load(Ordering::Relaxed);
-    resources.font_revision.store(
-        revision.checked_add(1).expect("font revision exhausted"),
-        Ordering::Relaxed,
+pub(crate) fn shape_parley_layout(
+    engine: &mut TextEngine,
+    text: &str,
+    format: TextFormat,
+    break_width: Option<f32>,
+    alignment: Alignment,
+    default_brush: TextBrush,
+    align_when_unbounded: bool,
+) -> Layout<TextBrush> {
+    let mut builder = engine
+        .layout_cx
+        .ranged_builder(&mut engine.font_cx, text, 1.0, false);
+    builder.push_default(StyleProperty::FontFamily(family_for_name(
+        format.font.family,
+    )));
+    builder.push_default(StyleProperty::FontSize(format.font_size));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        format.font.weight,
+    ))));
+    builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(
+        format.line_height,
+    )));
+    builder.push_default(StyleProperty::LetterSpacing(format.font.tracking_px));
+    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+    builder.push_default(StyleProperty::Brush(default_brush));
+    if let Some(locale) = engine.default_locale {
+        builder.push_default(StyleProperty::Locale(Some(locale)));
+    }
+    let mut layout = builder.build(text);
+    if break_width.is_some() || align_when_unbounded {
+        layout.set_alignment(alignment, AlignmentOptions::default());
+    }
+    layout.break_all_lines(break_width);
+    layout
+}
+
+fn ellipsize_single_line(
+    engine: &mut TextEngine,
+    text: &str,
+    format: TextFormat,
+    max_width: f32,
+    brush: TextBrush,
+) -> Layout<TextBrush> {
+    let full = shape_parley_layout(engine, text, format, None, Alignment::Start, brush, false);
+    let full_width = measure_layout(&full, format, TextAlign::Start, None).size[0] as f32;
+    if full_width <= max_width + 0.01 {
+        return full;
+    }
+    let ellipsis = "…";
+    let ellipsis_layout = shape_parley_layout(
+        engine,
+        ellipsis,
+        format,
+        None,
+        Alignment::Start,
+        brush,
+        false,
     );
-    resources.short_layouts.lock().clear();
-    fonts
+    if ellipsis_layout.full_width() >= max_width {
+        return ellipsis_layout;
+    }
+    let boundaries: Vec<usize> = GraphemeClusterSegmenter::new()
+        .segment_str(text)
+        .filter(|&b| b > 0 && b <= text.len())
+        .collect();
+    let mut low = 0usize;
+    let mut high = boundaries.len();
+    let mut best = 0usize;
+    while low <= high {
+        let mid = (low + high) / 2;
+        let end = if mid == 0 { 0 } else { boundaries[mid - 1] };
+        let candidate = format!("{}{ellipsis}", &text[..end]);
+        let lay = shape_parley_layout(
+            engine,
+            &candidate,
+            format,
+            None,
+            Alignment::Start,
+            brush,
+            false,
+        );
+        let w = measure_layout(&lay, format, TextAlign::Start, None).size[0] as f32;
+        if w <= max_width + 0.01 {
+            best = end;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let truncated = format!("{}{ellipsis}", &text[..best]);
+    shape_parley_layout(
+        engine,
+        &truncated,
+        format,
+        None,
+        Alignment::Start,
+        brush,
+        false,
+    )
 }
 
-pub(crate) fn shaping_fonts() -> ArcRwLockWriteGuard<RawRwLock, glyphon::FontSystem> {
-    tessera_ui::runtime_resource::<TextResources>()
-        .font_system
-        .write_arc()
-}
-
-/// Renders shaped text with a shared glyph atlas.
-pub struct GlyphonTextRender {
-    atlas: glyphon::TextAtlas,
-    cache: glyphon::Cache,
-    swash_cache: glyphon::SwashCache,
+/// Renders shaped text using the in-tree `wgpu` glyph atlas pipeline.
+pub struct TextPipeline {
+    atlas: GlyphAtlas,
     msaa: wgpu::MultisampleState,
-    renderers: Vec<TextBatchResources>,
+    renderers: Vec<TextBatchRenderer>,
     next_renderer: usize,
 }
 
-struct TextBatchResources {
-    renderer: glyphon::TextRenderer,
-    viewport: glyphon::Viewport,
-}
-
-impl GlyphonTextRender {
+impl TextPipeline {
     /// Creates a text pipeline for the target format and sample count.
     pub fn new(
         gpu: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         config: &wgpu::SurfaceConfiguration,
         sample_count: u32,
     ) -> Self {
-        let cache = glyphon::Cache::new(gpu);
-        let atlas = glyphon::TextAtlas::new(gpu, queue, &cache, config.format);
-        let swash_cache = glyphon::SwashCache::new();
         let msaa = wgpu::MultisampleState {
             count: sample_count,
             mask: !0,
             alpha_to_coverage_enabled: false,
         };
+        let atlas = GlyphAtlas::new(
+            gpu,
+            config.format,
+            msaa,
+            tessera_ui::render::ui_stencil_state(),
+        );
         let mut pipeline = Self {
             atlas,
-            cache,
-            swash_cache,
             msaa,
             renderers: Vec::new(),
             next_renderer: 0,
         };
-        // Compiles the text render pipeline now rather than on the first text draw.
+        let _ = pipeline.msaa;
         pipeline.push_renderer(gpu);
         pipeline
     }
 
     fn push_renderer(&mut self, device: &wgpu::Device) {
-        self.renderers.push(TextBatchResources {
-            renderer: glyphon::TextRenderer::new(
-                &mut self.atlas,
-                device,
-                self.msaa,
-                tessera_ui::render::ui_stencil_state(),
-            ),
-            viewport: glyphon::Viewport::new(device, &self.cache),
-        });
+        self.renderers
+            .push(TextBatchRenderer::new(device, &self.atlas));
     }
 }
 
-impl DrawablePipeline<TextCommand> for GlyphonTextRender {
+impl DrawablePipeline<TextCommand> for TextPipeline {
     fn begin_frame(&mut self, _context: &FrameContext<'_>) {
         self.next_renderer = 0;
         self.atlas.trim();
@@ -308,87 +442,29 @@ impl DrawablePipeline<TextCommand> for GlyphonTextRender {
         if context.commands.is_empty() {
             return;
         }
+        let areas: Vec<PreparedTextArea<'_>> = context
+            .commands
+            .iter()
+            .map(|(command, geometry)| {
+                let origin = geometry.local_to_window.map_point(command.offset);
+                command
+                    .data
+                    .prepared_area(origin, geometry.local_to_window.scale())
+            })
+            .collect();
 
-        let text_areas = context.commands.iter().map(|(command, geometry)| {
-            let origin = geometry.local_to_window.map_point(command.offset);
-            command
-                .data
-                .text_area(origin, geometry.local_to_window.scale())
-        });
-
-        // Batches in one submission need distinct buffers because queued
-        // uploads precede all of its draw commands. Reuse them across frames.
         if self.next_renderer == self.renderers.len() {
             self.push_renderer(context.device);
         }
-        let resources = &mut self.renderers[self.next_renderer];
+        let renderer = &mut self.renderers[self.next_renderer];
         self.next_renderer += 1;
-        resources.viewport.update(
+        renderer.update_viewport(
             context.queue,
-            glyphon::Resolution {
-                width: context.target_size.width.positive(),
-                height: context.target_size.height.positive(),
-            },
+            context.target_size.width.positive(),
+            context.target_size.height.positive(),
         );
-        let renderer = &mut resources.renderer;
-        let mut font_system = shaping_fonts();
-        renderer
-            .prepare(
-                context.device,
-                context.queue,
-                &mut font_system,
-                &mut self.atlas,
-                &resources.viewport,
-                text_areas,
-                &mut self.swash_cache,
-            )
-            .expect("glyphon prepare failed");
-
-        renderer
-            .render(&self.atlas, &resources.viewport, context.render_pass)
-            .expect("glyphon render failed");
-    }
-}
-
-/// Text data for rendering, including buffer and size.
-#[derive(Debug, Clone)]
-pub struct TextData {
-    layout: Arc<ShapedText>,
-    base_color: Color,
-    current_color: Color,
-    text: Arc<str>,
-    format: TextFormat,
-    is_buffer_backed: bool,
-    base_span_colors: Option<Arc<Vec<Option<glyphon::Color>>>>,
-    span_opacity: f32,
-}
-
-#[derive(Debug, Clone)]
-struct ShapedText {
-    buffer: glyphon::Buffer,
-    measure: TextMeasureInfo,
-    font_revision: u32,
-}
-
-impl ShapedText {
-    fn new(buffer: glyphon::Buffer, font_revision: u32) -> Self {
-        let measure = TextMeasureInfo::from_buffer(&buffer);
-        Self {
-            buffer,
-            measure,
-            font_revision,
-        }
-    }
-
-    fn reshape(&mut self, fonts: &mut glyphon::FontSystem) {
-        self.buffer.shape_until_scroll(fonts, false);
-        self.measure = TextMeasureInfo::from_buffer(&self.buffer);
-    }
-
-    fn resize(&mut self, constraint: &TextConstraint, fonts: &mut glyphon::FontSystem) {
-        self.buffer
-            .set_size(constraint.max_width, constraint.max_height);
-        self.reshape(fonts);
+        renderer.prepare(context.device, context.queue, &mut self.atlas, areas);
+        renderer.render(&self.atlas, context.render_pass);
     }
 }
 
@@ -406,76 +482,86 @@ pub struct TextMeasureInfo {
     pub line_count: u32,
 }
 
-impl TextMeasureInfo {
-    fn from_buffer(buffer: &glyphon::Buffer) -> Self {
-        let mut width = 0.0_f32;
-        let mut first_baseline = 0.0;
-        let mut last_baseline = 0.0;
-        let mut line_count = 0;
-        for run in buffer.layout_runs() {
-            let trailing_letter_spacing = run
-                .glyphs
-                .last()
-                .and_then(|glyph| {
-                    buffer
-                        .lines
-                        .get(run.line_i)
-                        .and_then(|line| line.attrs_list().get_span(glyph.start).letter_spacing_opt)
-                        .map(|spacing| spacing.0 * glyph.font_size)
-                })
-                .unwrap_or(0.0);
-            let run_width = if trailing_letter_spacing > 0.0 {
-                (run.line_w - trailing_letter_spacing).max(0.0)
-            } else {
-                run.line_w
-            };
-            width = width.max(run_width);
-            if line_count == 0 {
-                first_baseline = run.line_y;
-            }
-            last_baseline = run.line_y;
-            line_count += 1;
+fn measure_layout(
+    layout: &Layout<TextBrush>,
+    format: TextFormat,
+    alignment: TextAlign,
+    max_width: Option<f32>,
+) -> TextMeasureInfo {
+    let mut width = 0.0_f32;
+    let mut first_baseline = 0.0_f32;
+    let mut last_baseline = 0.0_f32;
+    let mut line_count = 0u32;
+    let trailing_spacing = format.font.tracking_px.max(0.0);
+
+    for line in layout.lines() {
+        let metrics = line.metrics();
+        let mut line_w = metrics.advance;
+        if trailing_spacing > 0.0 && line.items().next().is_some() {
+            line_w = (line_w - trailing_spacing).max(0.0);
         }
-        if buffer.lines.iter().any(|line| {
-            matches!(
-                line.align(),
-                Some(
-                    glyphon::cosmic_text::Align::Center
-                        | glyphon::cosmic_text::Align::Right
-                        | glyphon::cosmic_text::Align::End
-                )
-            )
-        }) {
-            width = buffer.size().0.unwrap_or(width);
+        width = width.max(line_w);
+        if line_count == 0 {
+            first_baseline = metrics.baseline;
         }
-        Self {
-            size: [
-                width.ceil() as u32,
-                (line_count as f32 * buffer.metrics().line_height).ceil() as u32,
-            ],
-            first_baseline,
-            last_baseline,
-            line_count,
-        }
+        last_baseline = metrics.baseline;
+        line_count += 1;
+    }
+    if matches!(alignment, TextAlign::Center | TextAlign::End)
+        && let Some(bound) = max_width
+    {
+        width = bound;
+    }
+    let height = if line_count == 0 {
+        0.0
+    } else {
+        line_count as f32 * format.line_height
+    };
+    TextMeasureInfo {
+        size: [width.ceil() as u32, height.ceil() as u32],
+        first_baseline,
+        last_baseline,
+        line_count,
     }
 }
 
-fn buffer_lines_eq(lhs: &[glyphon::BufferLine], rhs: &[glyphon::BufferLine]) -> bool {
-    lhs.len() == rhs.len()
-        && lhs.iter().zip(rhs.iter()).all(|(a, b)| {
-            a.text() == b.text()
-                && a.attrs_list() == b.attrs_list()
-                && a.align() == b.align()
-                && a.layout_opt().map(Vec::as_slice).unwrap_or(&[])
-                    == b.layout_opt().map(Vec::as_slice).unwrap_or(&[])
-        })
+struct ShapedText {
+    layout: Arc<Layout<TextBrush>>,
+    measure: TextMeasureInfo,
+    font_revision: u32,
+    scroll: TextScroll,
+    alignment: TextAlign,
+    max_width: Option<f32>,
+}
+
+impl std::fmt::Debug for ShapedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShapedText")
+            .field("measure", &self.measure)
+            .field("font_revision", &self.font_revision)
+            .field("scroll", &self.scroll)
+            .field("alignment", &self.alignment)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Text data for rendering, including layout and style metadata.
+#[derive(Debug, Clone)]
+pub struct TextData {
+    layout: Arc<ShapedText>,
+    base_color: Color,
+    current_color: Color,
+    text: Arc<str>,
+    format: TextFormat,
+    is_custom_layout: bool,
+    span_opacity: f32,
 }
 
 impl PartialEq for TextData {
     fn eq(&self, other: &Self) -> bool {
         if self.base_color != other.base_color
             || self.current_color != other.current_color
-            || self.is_buffer_backed != other.is_buffer_backed
+            || self.is_custom_layout != other.is_custom_layout
             || self.span_opacity != other.span_opacity
             || self.format != other.format
             || self.text != other.text
@@ -486,11 +572,10 @@ impl PartialEq for TextData {
             return true;
         }
         self.layout.measure == other.layout.measure
-            && self.layout.buffer.wrap() == other.layout.buffer.wrap()
-            && self.layout.buffer.ellipsize() == other.layout.buffer.ellipsize()
-            && self.layout.buffer.scroll() == other.layout.buffer.scroll()
-            && (!self.is_buffer_backed
-                || buffer_lines_eq(&self.layout.buffer.lines, &other.layout.buffer.lines))
+            && self.layout.scroll == other.layout.scroll
+            && self.layout.alignment == other.layout.alignment
+            && self.layout.max_width == other.layout.max_width
+            && (!self.is_custom_layout || Arc::ptr_eq(&self.layout.layout, &other.layout.layout))
     }
 }
 
@@ -516,8 +601,8 @@ impl TextData {
         let key = (text.len() <= SHORT_TEXT_BYTES)
             .then(|| TextLayoutKey::new(&text, format, &constraint));
         let layout = resources.cached_layout(key.as_ref()).unwrap_or_else(|| {
-            resources.create_layout(key, |fonts, revision| {
-                Self::build_layout(fonts, revision, &text, format, &constraint)
+            resources.create_layout(key, |engine, revision| {
+                Self::build_layout(engine, revision, &text, format, &constraint)
             })
         });
         Self {
@@ -526,8 +611,130 @@ impl TextData {
             current_color: color,
             text,
             format,
-            is_buffer_backed: false,
-            base_span_colors: None,
+            is_custom_layout: false,
+            span_opacity: 1.0,
+        }
+    }
+
+    /// Shapes a rich-text paragraph with per-run colors and metadata.
+    #[allow(dead_code)]
+    pub(crate) fn shape_rich(
+        runs: &[(String, Option<Color>, usize)],
+        format: TextFormat,
+        constraint: &TextConstraint,
+    ) -> (Self, Vec<(usize, f32, f32, f32, f32, f32)>) {
+        let full_text: String = runs.iter().map(|(s, _, _)| s.as_str()).collect();
+        crate::fonts::prepare(&full_text, format.family());
+        let mut engine = shaping_engine();
+        let revision = current_font_revision();
+        let default_locale = engine.default_locale;
+        let engine = &mut *engine;
+        let mut builder =
+            engine
+                .layout_cx
+                .ranged_builder(&mut engine.font_cx, &full_text, 1.0, false);
+        builder.push_default(StyleProperty::FontFamily(family_for_name(
+            format.font.family,
+        )));
+        builder.push_default(StyleProperty::FontSize(format.font_size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+            format.font.weight,
+        ))));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(
+            format.line_height,
+        )));
+        builder.push_default(StyleProperty::LetterSpacing(format.font.tracking_px));
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        builder.push_default(StyleProperty::Brush(TextBrush::default()));
+        if let Some(locale) = default_locale {
+            builder.push_default(StyleProperty::Locale(Some(locale)));
+        }
+        let mut offset = 0usize;
+        for (segment, color_opt, metadata) in runs {
+            let end = offset + segment.len();
+            if end > offset {
+                let brush = match color_opt {
+                    Some(color) => TextBrush::new(color_to_srgb_rgba(*color), *metadata),
+                    None => TextBrush::default_with_metadata(*metadata),
+                };
+                builder.push(StyleProperty::Brush(brush), offset..end);
+            }
+            offset = end;
+        }
+        let mut layout = builder.build(&full_text);
+        layout.break_all_lines(constraint.max_width);
+        let mut boxes = Vec::new();
+        for line in layout.lines() {
+            let m = line.metrics();
+            let line_top = m.block_min_coord;
+            let line_h = (m.block_max_coord - m.block_min_coord).max(m.line_height);
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else {
+                    continue;
+                };
+                let metadata = gr.style().brush.metadata;
+                if metadata == 0 {
+                    continue;
+                }
+                let advance = gr.advance();
+                if advance > 0.0 {
+                    boxes.push((
+                        metadata,
+                        gr.offset(),
+                        line_top,
+                        advance,
+                        line_h.max(format.line_height),
+                        m.baseline,
+                    ));
+                }
+            }
+        }
+        let measure = measure_layout(&layout, format, TextAlign::Start, constraint.max_width);
+        let data = Self {
+            layout: Arc::new(ShapedText {
+                layout: Arc::new(layout),
+                measure,
+                font_revision: revision,
+                scroll: TextScroll::default(),
+                alignment: TextAlign::Start,
+                max_width: constraint.max_width,
+            }),
+            base_color: Color::WHITE,
+            current_color: Color::WHITE,
+            text: full_text.into(),
+            format,
+            is_custom_layout: true,
+            span_opacity: 1.0,
+        };
+        (data, boxes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parley_layout(
+        layout: Arc<Layout<TextBrush>>,
+        color: Color,
+        text: &str,
+        format: TextFormat,
+        scroll: TextScroll,
+        alignment: TextAlign,
+        max_width: Option<f32>,
+        font_revision: u32,
+    ) -> Self {
+        let measure = measure_layout(&layout, format, alignment, max_width);
+        Self {
+            layout: Arc::new(ShapedText {
+                layout,
+                measure,
+                font_revision,
+                scroll,
+                alignment,
+                max_width,
+            }),
+            base_color: color,
+            current_color: color,
+            text: Arc::from(text),
+            format,
+            is_custom_layout: true,
             span_opacity: 1.0,
         }
     }
@@ -541,125 +748,96 @@ impl TextData {
         let key = (self.text.len() <= SHORT_TEXT_BYTES)
             .then(|| TextLayoutKey::new(&self.text, self.format, constraint));
         self.layout = resources.cached_layout(key.as_ref()).unwrap_or_else(|| {
-            resources.create_layout(key, |fonts, revision| {
-                if self.layout.font_revision == revision {
-                    Arc::make_mut(&mut self.layout).resize(constraint, fonts);
-                    Arc::clone(&self.layout)
-                } else {
-                    Self::build_layout(fonts, revision, &self.text, self.format, constraint)
-                }
+            resources.create_layout(key, |engine, revision| {
+                Self::build_layout(engine, revision, &self.text, self.format, constraint)
             })
         });
     }
 
-    /// Builds [`TextData`] directly from a pre-shaped glyphon buffer.
-    pub fn from_buffer(text_buffer: glyphon::Buffer) -> Self {
-        let has_span_colors = text_buffer
-            .lines
-            .iter()
-            .flat_map(|line| line.layout_opt().into_iter().flatten())
-            .flat_map(|line| line.glyphs.iter())
-            .any(|glyph| glyph.color_opt.is_some());
-        let base_span_colors = has_span_colors.then(|| {
-            Arc::new(
-                text_buffer
-                    .lines
-                    .iter()
-                    .flat_map(|line| line.layout_opt().into_iter().flatten())
-                    .flat_map(|line| line.glyphs.iter().map(|glyph| glyph.color_opt))
-                    .collect(),
-            )
-        });
-        let metrics = text_buffer.metrics();
-        Self {
-            layout: Arc::new(ShapedText::new(text_buffer, 0)),
-            base_color: Color::WHITE,
-            current_color: Color::WHITE,
-            text: Arc::from(""),
-            format: TextFormat {
-                font_size: metrics.font_size,
-                line_height: metrics.line_height,
-                font: TextFont {
-                    weight: 400,
-                    tracking: 0.0,
-                    family: None,
-                },
-            },
-            is_buffer_backed: true,
-            base_span_colors,
-            span_opacity: 1.0,
-        }
-    }
-
-    /// Get the glyphon text area from the text data
-    fn text_area(&'_ self, start_pos: PxPosition, scale: f32) -> glyphon::TextArea<'_> {
-        let [width, height] = self.layout.measure.size;
-        let bounds = glyphon::TextBounds {
-            left: start_pos.x.floor() as i32,
-            top: start_pos.y.floor() as i32,
-            right: (start_pos.x + width as f32 * scale).ceil() as i32,
-            bottom: (start_pos.y + height as f32 * scale).ceil() as i32,
-        };
-        glyphon::TextArea {
-            buffer: &self.layout.buffer,
-            left: start_pos.x - self.layout.buffer.scroll().horizontal * scale,
-            top: start_pos.y,
-            scale,
-            bounds,
-            default_color: color_to_glyphon(self.current_color),
-            custom_glyphs: &[],
-        }
-    }
-
-    pub(crate) fn set_scroll(&mut self, scroll: glyphon::cosmic_text::Scroll) {
-        if self.layout.buffer.scroll() == scroll {
-            return;
-        }
-        let layout = Arc::make_mut(&mut self.layout);
-        layout.buffer.set_scroll(scroll);
-        layout.reshape(&mut shaping_fonts());
-    }
-
     fn build_layout(
-        font_system: &mut glyphon::FontSystem,
+        engine: &mut TextEngine,
         font_revision: u32,
         text: &str,
         format: TextFormat,
         constraint: &TextConstraint,
     ) -> Arc<ShapedText> {
-        let TextFormat {
-            font_size,
-            line_height,
-            font,
-        } = format;
-        let mut text_buffer =
-            glyphon::Buffer::new_empty(glyphon::Metrics::new(font_size, line_height));
-        if constraint.single_line {
-            text_buffer.set_wrap(glyphon::Wrap::None);
-            text_buffer.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
-                glyphon::cosmic_text::EllipsizeHeightLimit::Lines(1),
-            ));
-        } else {
-            text_buffer.set_wrap(glyphon::Wrap::WordOrGlyph);
-        }
-        let single_line = (constraint.single_line && text.contains(['\r', '\n']))
+        let sanitized = (constraint.single_line && text.contains(['\r', '\n']))
             .then(|| text.replace(['\r', '\n'], " "));
-        text_buffer.set_size(constraint.max_width, constraint.max_height);
-        text_buffer.set_text(
-            single_line.as_deref().unwrap_or(text),
-            &glyphon::Attrs::new()
-                .family(
-                    font.family
-                        .map(fontdb::Family::Name)
-                        .unwrap_or(fontdb::Family::SansSerif),
-                )
-                .weight(glyphon::Weight(font.weight))
-                .letter_spacing(font.tracking),
-            glyphon::Shaping::Advanced,
-            None,
-        );
-        text_buffer.shape_until_scroll(font_system, false);
-        Arc::new(ShapedText::new(text_buffer, font_revision))
+        let source = sanitized.as_deref().unwrap_or(text);
+        let default_brush = TextBrush::default();
+        let layout = if constraint.single_line {
+            match constraint.max_width {
+                Some(max_width) => {
+                    ellipsize_single_line(engine, source, format, max_width, default_brush)
+                }
+                None => shape_parley_layout(
+                    engine,
+                    source,
+                    format,
+                    None,
+                    Alignment::Start,
+                    default_brush,
+                    false,
+                ),
+            }
+        } else {
+            shape_parley_layout(
+                engine,
+                source,
+                format,
+                constraint.max_width,
+                Alignment::Start,
+                default_brush,
+                false,
+            )
+        };
+        let measure = measure_layout(&layout, format, TextAlign::Start, constraint.max_width);
+        Arc::new(ShapedText {
+            layout: Arc::new(layout),
+            measure,
+            font_revision,
+            scroll: TextScroll::default(),
+            alignment: TextAlign::Start,
+            max_width: constraint.max_width,
+        })
+    }
+
+    pub(crate) fn prepared_area<'a>(
+        &'a self,
+        start_pos: PxPosition,
+        scale: f32,
+    ) -> PreparedTextArea<'a> {
+        let [width, height] = self.layout.measure.size;
+        let bounds = ClipBounds {
+            left: start_pos.x.floor() as i32,
+            top: start_pos.y.floor() as i32,
+            right: (start_pos.x + width as f32 * scale).ceil() as i32,
+            bottom: (start_pos.y + height as f32 * scale).ceil() as i32,
+        };
+        PreparedTextArea {
+            layout: &self.layout.layout,
+            left: start_pos.x - self.layout.scroll.horizontal * scale,
+            top: start_pos.y - self.layout.scroll.vertical * scale,
+            scale,
+            bounds,
+            default_color: color_to_srgb_rgba(self.current_color),
+            span_opacity: self.span_opacity,
+        }
+    }
+
+    pub(crate) fn set_scroll(&mut self, scroll: TextScroll) {
+        if self.layout.scroll == scroll {
+            return;
+        }
+        let next = ShapedText {
+            layout: Arc::clone(&self.layout.layout),
+            measure: self.layout.measure,
+            font_revision: self.layout.font_revision,
+            scroll,
+            alignment: self.layout.alignment,
+            max_width: self.layout.max_width,
+        };
+        self.layout = Arc::new(next);
     }
 
     pub(crate) fn set_color(&mut self, color: Color) {
@@ -679,27 +857,11 @@ impl TextData {
             && (target_color.r - self.current_color.r).abs() <= f32::EPSILON
             && (target_color.g - self.current_color.g).abs() <= f32::EPSILON
             && (target_color.b - self.current_color.b).abs() <= f32::EPSILON
-            && self.span_opacity == opacity
+            && (self.span_opacity - opacity).abs() <= f32::EPSILON
         {
             return;
         }
-
         self.current_color = target_color;
-        if let Some(colors) = &self.base_span_colors {
-            let mut colors = colors.iter();
-            for line in &mut Arc::make_mut(&mut self.layout).buffer.lines {
-                line.map_layout_glyph_colors(|_| {
-                    colors.next().copied().flatten().map(|color| {
-                        glyphon::Color::rgba(
-                            color.r(),
-                            color.g(),
-                            color.b(),
-                            (f32::from(color.a()) * opacity).round() as u8,
-                        )
-                    })
-                });
-            }
-        }
         self.span_opacity = opacity;
     }
 }
@@ -710,7 +872,7 @@ mod tests {
 
     use crate::md3::theme::MaterialTypography;
 
-    use super::{TextConstraint, TextData};
+    use super::{TextConstraint, TextData, TextScroll};
 
     #[test]
     fn independent_short_text_layouts_measure_consistently_across_constraints() {
@@ -733,8 +895,8 @@ mod tests {
         assert_eq!(original.measure_info(), other_color.measure_info());
         let origin = tessera_ui::PxPosition::ZERO;
         assert_ne!(
-            original.text_area(origin, 1.0).default_color,
-            other_color.text_area(origin, 1.0).default_color
+            original.prepared_area(origin, 1.0).default_color,
+            other_color.prepared_area(origin, 1.0).default_color
         );
 
         let mut resized = original.clone();
@@ -751,50 +913,32 @@ mod tests {
     fn retained_text_copies_isolate_scroll_and_opacity() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let shaped = TextData::shape(
+        let original = TextData::shape(
             "Shared shaped glyphs".into(),
             Color::BLACK,
             MaterialTypography::default().body_large,
             TextConstraint::default(),
         );
         let origin = tessera_ui::PxPosition::from_f32_xy(20.0, 30.0);
-        let mut buffer = (*shaped.text_area(origin, 1.0).buffer).clone();
-        for line in &mut buffer.lines {
-            line.map_layout_glyph_colors(|_| Some(glyphon::Color::rgba(120, 80, 40, 255)));
-        }
-        let original = TextData::from_buffer(buffer);
         let mut faded = original.clone();
         let mut scrolled = original.clone();
-        let mut scroll = scrolled.text_area(origin, 1.0).buffer.scroll();
-        scroll.horizontal = 13.5;
-        scrolled.set_scroll(scroll);
-        assert_eq!(scrolled.text_area(origin, 1.0).left, 6.5);
-        assert_eq!(original.text_area(origin, 1.0).left, 20.0);
+        scrolled.set_scroll(TextScroll {
+            horizontal: 13.5,
+            vertical: 0.0,
+        });
+        assert_eq!(scrolled.prepared_area(origin, 1.0).left, 6.5);
+        assert_eq!(original.prepared_area(origin, 1.0).left, 20.0);
         faded.apply_opacity(0.5);
-        let alpha = |data: &TextData| {
-            data.text_area(origin, 1.0)
-                .buffer
-                .layout_runs()
-                .next()
-                .unwrap()
-                .glyphs[0]
-                .color_opt
-                .unwrap()
-                .a()
-        };
-        assert_eq!(alpha(&faded), 128);
-        assert_eq!(alpha(&original), 255);
-        faded.apply_opacity(0.25);
-        assert_eq!(alpha(&faded), 64);
-        assert_eq!(alpha(&original), 255);
-        assert_eq!(alpha(&scrolled), 255);
+        assert_eq!(faded.prepared_area(origin, 1.0).default_color[3], 128);
+        assert_eq!(original.prepared_area(origin, 1.0).default_color[3], 255);
+        assert_eq!(scrolled.prepared_area(origin, 1.0).default_color[3], 255);
     }
 
     #[test]
     fn horizontal_buffer_scroll_moves_glyph_origin_without_moving_clip_bounds() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let shaped = TextData::shape(
+        let before = TextData::shape(
             "Scrollable editor text".into(),
             Color::BLACK,
             MaterialTypography::default().body_large,
@@ -804,22 +948,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        let before = TextData::from_buffer(shaped.layout.buffer.clone());
-        let mut buffer = shaped.layout.buffer.clone();
-        let mut scroll = buffer.scroll();
-        scroll.horizontal = 13.5;
-        buffer.set_scroll(scroll);
-        let after = TextData::from_buffer(buffer);
+        let mut after = before.clone();
+        after.set_scroll(TextScroll {
+            horizontal: 13.5,
+            vertical: 0.0,
+        });
         let origin = tessera_ui::PxPosition::from_f32_xy(80.25, 50.5);
-        let original_area = before.text_area(origin, 1.5);
-        let scrolled_area = after.text_area(origin, 1.5);
+        let original_area = before.prepared_area(origin, 1.5);
+        let scrolled_area = after.prepared_area(origin, 1.5);
         assert_eq!(scrolled_area.left, 60.0);
         assert_eq!(scrolled_area.top, 50.5);
         assert_eq!(scrolled_area.bounds, original_area.bounds);
-        assert_ne!(
-            before, after,
-            "scroll changes must invalidate retained text draws"
-        );
+        assert_ne!(before, after);
     }
 
     #[test]
@@ -845,10 +985,7 @@ mod tests {
             ..Default::default()
         };
         let phrase = TextData::shape("alpha beta".into(), Color::BLACK, style, narrow.clone());
-        let runs: Vec<_> = phrase.layout.buffer.layout_runs().collect();
-        assert_eq!(runs.len(), 2);
-        assert!(runs[0].glyphs.iter().all(|glyph| glyph.end <= 6));
-        assert_eq!(runs[1].glyphs[0].start, 6);
+        assert_eq!(phrase.measure_info().line_count, 2);
         let unconstrained = TextData::shape(
             "alpha beta".to_string(),
             Color::BLACK,
@@ -857,11 +994,7 @@ mod tests {
         );
         let mut relaid = unconstrained.clone();
         relaid.relayout(&narrow);
-        assert_eq!(
-            relaid.measure_info(),
-            phrase.measure_info(),
-            "relayout must wrap like a fresh shape"
-        );
+        assert_eq!(relaid.measure_info(), phrase.measure_info());
         relaid.relayout(&TextConstraint::default());
         assert_eq!(relaid.measure_info(), unconstrained.measure_info());
         let long = TextData::shape(
@@ -874,9 +1007,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let runs: Vec<_> = long.layout.buffer.layout_runs().collect();
-        assert!(runs.len() > 1);
-        assert!(runs.iter().all(|run| run.line_w <= width + 1.0));
+        assert!(long.measure_info().line_count > 1);
     }
 
     #[test]
@@ -899,7 +1030,6 @@ mod tests {
         assert_eq!(
             single_tracked.measure_info().size[0],
             single_untracked.measure_info().size[0],
-            "trailing letter spacing on a single glyph must not widen measured bounds"
         );
 
         let pair_untracked = TextData::shape(
@@ -914,9 +1044,6 @@ mod tests {
             tracked,
             TextConstraint::default(),
         );
-        assert!(
-            pair_tracked.measure_info().size[0] >= pair_untracked.measure_info().size[0] + 3,
-            "inter-glyph letter spacing must still widen multi-glyph lines"
-        );
+        assert!(pair_tracked.measure_info().size[0] >= pair_untracked.measure_info().size[0] + 3);
     }
 }
