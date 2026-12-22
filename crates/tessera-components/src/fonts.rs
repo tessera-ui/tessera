@@ -213,11 +213,7 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
                     continue;
                 }
                 LoadState::Ready(bytes) => {
-                    let replace = !requests.iter().any(|request| {
-                        request.installed.is_some_and(|installed| installed > 0)
-                            && request.font.family == font.family
-                    });
-                    if register_font_bytes(&font.family, Arc::clone(&bytes), replace) {
+                    if register_font_bytes(&font.family, Arc::clone(&bytes)) {
                         *revision += 1;
                         *revision
                     } else {

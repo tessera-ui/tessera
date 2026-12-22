@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use fontique::{Blob, Language};
+use fontique::{Blob, FontInfoOverride, Language};
 use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
 use parking_lot::{ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
@@ -176,24 +176,20 @@ pub(crate) fn current_font_revision() -> u32 {
 }
 
 /// Registers font bytes into the active runtime session's font context.
-pub(crate) fn register_font_bytes(
-    family_name: &str,
-    bytes: Arc<Vec<u8>>,
-    replace_family: bool,
-) -> bool {
+pub(crate) fn register_font_bytes(family_name: &str, bytes: Arc<Vec<u8>>) -> bool {
     let resources = tessera_ui::runtime_resource::<TextResources>();
     let mut engine = resources.engine.write();
     let blob = Blob::new(bytes);
-    let registered = engine.font_cx.collection.register_fonts(blob, None);
+    let info_override = (!family_name.is_empty()).then_some(FontInfoOverride {
+        family_name: Some(family_name),
+        ..Default::default()
+    });
+    let registered = engine
+        .font_cx
+        .collection
+        .register_fonts(blob, info_override);
     if registered.is_empty() {
         return false;
-    }
-    if replace_family
-        && let Some(first_id) = registered.first().map(|(id, _)| *id)
-        && !family_name.is_empty()
-    {
-        let _ = engine.font_cx.collection.family_id(family_name);
-        let _ = first_id;
     }
     let revision = resources.font_revision.load(Ordering::Relaxed);
     resources.font_revision.store(
@@ -868,11 +864,16 @@ impl TextData {
 
 #[cfg(test)]
 mod tests {
-    use tessera_ui::Color;
+    use std::sync::Arc;
+
+    use parley::PositionedLayoutItem;
+    use tessera_ui::{Color, Dp};
 
     use crate::md3::theme::MaterialTypography;
 
-    use super::{TextConstraint, TextData, TextScroll};
+    use super::{
+        TextConstraint, TextData, TextFormat, TextScroll, register_font_bytes, shaping_engine,
+    };
 
     #[test]
     fn independent_short_text_layouts_measure_consistently_across_constraints() {
@@ -1045,5 +1046,52 @@ mod tests {
             TextConstraint::default(),
         );
         assert!(pair_tracked.measure_info().size[0] >= pair_untracked.measure_info().size[0] + 3);
+    }
+
+    #[test]
+    fn register_font_bytes_honors_family_name_override() {
+        let session = tessera_ui::RuntimeSession::new();
+        let _session = session.enter();
+        let font_bytes = include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec();
+        let expected_bytes = Arc::new(font_bytes);
+        assert!(register_font_bytes(
+            "Tessera Alias Sans",
+            Arc::clone(&expected_bytes)
+        ));
+        assert!(
+            shaping_engine()
+                .font_cx
+                .collection
+                .family_id("Tessera Alias Sans")
+                .is_some()
+        );
+        let format = TextFormat::new(
+            Dp(16.0),
+            Dp(24.0),
+            400,
+            Dp::ZERO,
+            Some("Tessera Alias Sans"),
+        );
+        let shaped = TextData::shape(
+            "Hello".into(),
+            Color::BLACK,
+            format,
+            TextConstraint::default(),
+        );
+        let mut matched_font = false;
+        for line in shaped.layout.layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(run) = item {
+                    let data = run.run().font().data.data();
+                    if data == expected_bytes.as_slice() {
+                        matched_font = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            matched_font,
+            "shaped run must resolve to the font registered under the overridden family name"
+        );
     }
 }

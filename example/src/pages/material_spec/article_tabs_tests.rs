@@ -58,6 +58,7 @@ fn ink_luma_sum(renderer: &UiTest, pixels: &[(usize, usize)]) -> u64 {
 
 #[tessera]
 fn fixture(output: tessera_ui::testing::TestProbe<Option<Observed>>) {
+    super::super::media::load_fonts();
     let selected = remember(|| "ui-specs");
     let scroll = remember(ScrollableController::new);
     let pinned = remember(|| false);
