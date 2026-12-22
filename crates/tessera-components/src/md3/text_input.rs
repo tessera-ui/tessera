@@ -1011,16 +1011,15 @@ fn text_input_padded_content(
         layout(EditorScrollbarLayout { horizontal })
             .modifier(Modifier::new().padding_all(padding))
             .child(move || {
-                editor_surface(props, controller, Modifier::new(), true);
+                editor_surface(props, controller, true);
                 editor_scrollbar(controller, horizontal);
             });
     } else {
-        editor_surface(
-            props,
-            controller,
-            Modifier::new().padding_all(padding),
-            false,
-        );
+        layout(Stack)
+            .modifier(Modifier::new().padding_all(padding))
+            .child(move || {
+                editor_surface(props, controller, false);
+            });
     }
 }
 
@@ -1028,12 +1027,11 @@ fn text_input_padded_content(
 fn editor_surface(
     props: State<TextInputProps>,
     controller: State<TextInputController>,
-    modifier: Modifier,
     show_scrollbar: bool,
 ) {
     let field_geometry = props.with(|p| p.field_geometry);
     let modifier = if let Some(geometry) = field_geometry {
-        modifier
+        Modifier::new()
             .on_layout_coordinates(move |bounds| {
                 if geometry.with(|g| g.editor) != Some(bounds) {
                     geometry.with_mut(|g| g.editor = Some(bounds));
@@ -1050,7 +1048,7 @@ fn editor_surface(
                 }
             })
     } else {
-        modifier
+        Modifier::new()
     };
     layout(Stack).modifier(modifier).child(move || {
         let p = props.get();
@@ -4560,6 +4558,16 @@ mod tests {
                     )
                 })
                 .expect("end handle rect");
+            let expected_tip_y = editor_bounds.y.to_f32() + (end_rect.y + end_rect.height).to_f32();
+            let handle_aligned = session.inspect_components().nodes().iter().any(|n| {
+                n.name() == "touch_selection_handle_popup"
+                    && n.bounds()
+                        .is_some_and(|b| (b.y - expected_tip_y).abs() <= 2.0)
+            });
+            assert!(
+                handle_aligned,
+                "standalone text_input handle anchor must align with padded text_edit_core baseline ({expected_tip_y})"
+            );
             let end_grab = PxPosition::from_f32_xy(
                 editor_bounds.x.to_f32() + end_rect.x.to_f32() + 8.0,
                 editor_bounds.y.to_f32() + (end_rect.y + end_rect.height).to_f32() + 8.0,
