@@ -3621,31 +3621,41 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Scene {
         Gallery(GalleryKind),
         Placement(Placement),
         Docked(DockedLayout),
     }
 
+    #[tessera]
+    fn toolbar_scene_content(scene: Scene) {
+        column()
+            .modifier(Modifier::new().fill_max_width())
+            .children(move || match scene {
+                Scene::Gallery(kind) => {
+                    gallery(kind);
+                }
+                Scene::Placement(placement) => {
+                    placement_figure(placement);
+                }
+                Scene::Docked(layout) => {
+                    docked_layout_figure(layout);
+                }
+            });
+    }
+
+    #[tessera]
+    fn toolbar_scene(scene: Scene) {
+        material_theme().child(move || {
+            toolbar_scene_content(scene);
+        });
+    }
+
     fn settled(scene: Scene, width: u32, height: u32) -> tessera_ui::testing::LayoutSnapshot {
         let mut session = UiTest::new()
             .content(move || {
-                material_theme().child(move || {
-                    column()
-                        .modifier(Modifier::new().fill_max_width())
-                        .children(move || match scene {
-                            Scene::Gallery(kind) => {
-                                gallery(kind);
-                            }
-                            Scene::Placement(placement) => {
-                                placement_figure(placement);
-                            }
-                            Scene::Docked(layout) => {
-                                docked_layout_figure(layout);
-                            }
-                        });
-                })
+                toolbar_scene(scene);
             })
             .viewport(width, height);
         session.frame();

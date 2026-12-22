@@ -33,7 +33,7 @@ jobs:
         with:
           tessera-version: workspace
       - name: Check all targets
-        run: cargo tessera check --workspace --all-targets --verbose
+        run: cargo tessera check --workspace --all-targets --deny warnings --verbose
       - name: Run tests
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
