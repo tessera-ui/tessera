@@ -604,15 +604,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "bitmaps"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031043d04099746d8db04daf1fa424b2bc8bd69d92b25962dcde24da39ab64a2"
-dependencies = [
- "typenum",
-]
-
-[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -800,7 +791,6 @@ dependencies = [
  "console",
  "csv",
  "dirs",
- "globset",
  "handlebars",
  "heck 0.5.0",
  "hex",
@@ -1987,7 +1977,6 @@ dependencies = [
  "tessera-components",
  "tessera-foundation",
  "tessera-i18n",
- "tessera-platform",
  "tessera-shard",
  "tessera-ui",
  "wasm-bindgen",
@@ -2847,20 +2836,6 @@ dependencies = [
  "same-file",
  "walkdir",
  "winapi-util",
-]
-
-[[package]]
-name = "im"
-version = "15.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0acd33ff0285af998aaf9b57342af478078f53492322fafc47450e09397e0e9"
-dependencies = [
- "bitmaps",
- "rand_core",
- "rand_xoshiro",
- "sized-chunks",
- "typenum",
- "version_check",
 ]
 
 [[package]]
@@ -5901,15 +5876,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_xoshiro"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
-dependencies = [
- "rand_core",
-]
-
-[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6709,16 +6675,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
-name = "sized-chunks"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16d69225bde7a69b235da73377861095455d298f2b970996eec25ddbb42b3d1e"
-dependencies = [
- "bitmaps",
- "typenum",
-]
-
-[[package]]
 name = "skrifa"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7239,7 +7195,6 @@ dependencies = [
  "tessera-ui",
  "thiserror 2.0.21",
  "tiny-skia 0.12.0",
- "tracing",
  "usvg",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -7333,7 +7288,6 @@ dependencies = [
 name = "tessera-shard"
 version = "1.0.1"
 dependencies = [
- "parking_lot 0.13.0",
  "tessera-macros",
  "tessera-ui",
 ]
@@ -7354,7 +7308,6 @@ dependencies = [
  "futures-util",
  "glow",
  "hashbrown 0.17.1",
- "im",
  "indextree",
  "interprocess",
  "jni 0.21.1",

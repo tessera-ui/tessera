@@ -37,7 +37,6 @@ tessera-platform.workspace = true
 tessera-ui.workspace = true
 thiserror.workspace = true
 tiny-skia = { workspace = true, features = ["std", "simd"] }
-tracing.workspace = true
 usvg.workspace = true
 wuff = { workspace = true, features = ["brotli"] }
 

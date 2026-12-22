@@ -79,7 +79,6 @@ hex = "0.4.3"
 home = "0.5"
 icu_segmenter = { version = "2.4", default-features = false }
 ignore = "0.4"
-im = "15.1"
 image = { version = "0.25", default-features = false }
 include_dir = "0.7"
 indextree = "4.9"
