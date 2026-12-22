@@ -236,12 +236,13 @@ pub(crate) fn clamp_reported_main(
     constraint_max: Option<Px>,
     fallback_limit: Option<Px>,
 ) -> Px {
-    let viewport = viewport_span.max(Px::ZERO);
-    let mut report = total_main.min(viewport);
-    if let Some(max_value) = constraint_max.or(fallback_limit) {
-        report = report.min(max_value.max(Px::ZERO));
-    }
-    report
+    let limit = match (constraint_max, fallback_limit) {
+        (Some(constraint_max), Some(fallback_limit)) => constraint_max.min(fallback_limit),
+        (Some(constraint_max), None) => constraint_max,
+        (None, Some(fallback_limit)) => fallback_limit,
+        (None, None) => viewport_span,
+    };
+    total_main.min(limit.max(Px::ZERO))
 }
 
 macro_rules! impl_lazy_builder {

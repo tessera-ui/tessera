@@ -27,9 +27,7 @@ use tessera_ui::{
 };
 
 use crate::{
-    alignment::Alignment,
     animation::run_frames,
-    boxed::boxed,
     nested_scroll::{NestedScrollConnection, ScrollDelta, ScrollVelocity},
     pipelines::overscroll_stretch::OverscrollStretchCommand,
     pos_misc::is_position_inside_bounds,
@@ -994,6 +992,60 @@ impl tessera_ui::LayoutPolicy for ScrollableAlongsideLayout {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct ScrollableOverlayLayout {
+    vertical: bool,
+    horizontal: bool,
+}
+
+impl tessera_ui::LayoutPolicy for ScrollableOverlayLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let mut result = LayoutResult::default();
+        let children = input.children();
+        let content_constraint = Constraint::new(
+            input.parent_constraint().width(),
+            input.parent_constraint().height(),
+        );
+        let content = children[0];
+        let content_measurement = content.measure(input, &content_constraint)?;
+        let final_size = content_measurement.size();
+        result.place_child(content, PxPosition::ZERO);
+
+        let scrollbar_constraint = Constraint::new(
+            AxisConstraint::at_most(final_size.width),
+            AxisConstraint::at_most(final_size.height),
+        );
+        if self.vertical {
+            let scrollbar = children[1];
+            let size = scrollbar.measure(input, &scrollbar_constraint)?;
+            result.place_child(
+                scrollbar,
+                PxPosition::new(
+                    (final_size.width - size.width).max(Px::ZERO),
+                    (final_size.height - size.height).max(Px::ZERO),
+                ),
+            );
+        }
+        if self.horizontal {
+            let scrollbar = if self.vertical {
+                children[2]
+            } else {
+                children[1]
+            };
+            let size = scrollbar.measure(input, &scrollbar_constraint)?;
+            result.place_child(
+                scrollbar,
+                PxPosition::new(
+                    (final_size.width - size.width).max(Px::ZERO),
+                    (final_size.height - size.height).max(Px::ZERO),
+                ),
+            );
+        }
+
+        Ok(result.with_size(final_size))
+    }
+}
+
 struct ScrollLayoutModifierNode {
     controller: State<ScrollableController>,
     vertical: bool,
@@ -1019,10 +1071,18 @@ impl LayoutModifier for ScrollLayoutModifierNode {
         let parent = input.layout_input.parent_constraint();
         let mut child_constraint = *parent.as_ref();
         if self.vertical {
-            child_constraint.height = AxisConstraint::NONE;
+            child_constraint.height = if self.apply_child_offset {
+                AxisConstraint::NONE
+            } else {
+                parent.height().without_min()
+            };
         }
         if self.horizontal {
-            child_constraint.width = AxisConstraint::NONE;
+            child_constraint.width = if self.apply_child_offset {
+                AxisConstraint::NONE
+            } else {
+                parent.width().without_min()
+            };
         }
 
         let child_measurement = child.measure(&child_constraint)?;
@@ -1411,55 +1471,47 @@ fn scrollable_with_overlay_scrollbar(
     let controller = controller.expect("scrollable_with_overlay_scrollbar requires controller");
     let child = child.unwrap_or_else(RenderSlot::empty);
 
-    boxed()
-        .modifier(Modifier::new().fill_max_size())
-        .alignment(Alignment::BottomEnd)
-        .children(move || {
-            {
-                let child = child;
-                let scrollbar_v_state = ScrollBarController::viewport(controller, true);
-                let scrollbar_h_state = ScrollBarController::viewport(controller, false);
-                let scrollbar_behavior = scrollbar_behavior.clone();
-                scrollable_viewport()
-                    .vertical(vertical)
-                    .horizontal(horizontal)
-                    .scroll_smoothing(scroll_smoothing)
-                    .apply_child_offset(apply_child_offset)
-                    .scrollbar_behavior(scrollbar_behavior.clone())
-                    .controller(controller)
-                    .scrollbar_state_v(scrollbar_v_state)
-                    .scrollbar_state_h(scrollbar_h_state)
-                    .child_shared(child);
-            };
-            {
-                let scrollbar_v_state = ScrollBarController::viewport(controller, true);
-                let scrollbar_behavior = scrollbar_behavior.clone();
-                if vertical {
-                    scrollbar_v_bound()
-                        .controller(controller)
-                        .scrollbar_behavior(scrollbar_behavior.clone())
-                        .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
-                        .track_color_optional(scrollbar_track_color)
-                        .thumb_color_optional(scrollbar_thumb_color)
-                        .thumb_hover_color_optional(scrollbar_thumb_hover_color)
-                        .scrollbar_controller(scrollbar_v_state);
-                }
-            };
-            {
-                let scrollbar_h_state = ScrollBarController::viewport(controller, false);
-                let scrollbar_behavior = scrollbar_behavior.clone();
-                if horizontal {
-                    scrollbar_h_bound()
-                        .controller(controller)
-                        .scrollbar_behavior(scrollbar_behavior.clone())
-                        .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
-                        .track_color_optional(scrollbar_track_color)
-                        .thumb_color_optional(scrollbar_thumb_color)
-                        .thumb_hover_color_optional(scrollbar_thumb_hover_color)
-                        .scrollbar_controller(scrollbar_h_state);
-                }
-            };
-        });
+    let scrollbar_v_state = ScrollBarController::viewport(controller, true);
+    let scrollbar_h_state = ScrollBarController::viewport(controller, false);
+
+    tessera_ui::layout::layout(ScrollableOverlayLayout {
+        vertical,
+        horizontal,
+    })
+    .child(move || {
+        scrollable_viewport()
+            .vertical(vertical)
+            .horizontal(horizontal)
+            .scroll_smoothing(scroll_smoothing)
+            .apply_child_offset(apply_child_offset)
+            .scrollbar_behavior(scrollbar_behavior.clone())
+            .controller(controller)
+            .scrollbar_state_v(scrollbar_v_state)
+            .scrollbar_state_h(scrollbar_h_state)
+            .child_shared(child);
+
+        if vertical {
+            scrollbar_v_bound()
+                .controller(controller)
+                .scrollbar_behavior(scrollbar_behavior.clone())
+                .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
+                .track_color_optional(scrollbar_track_color)
+                .thumb_color_optional(scrollbar_thumb_color)
+                .thumb_hover_color_optional(scrollbar_thumb_hover_color)
+                .scrollbar_controller(scrollbar_v_state);
+        }
+
+        if horizontal {
+            scrollbar_h_bound()
+                .controller(controller)
+                .scrollbar_behavior(scrollbar_behavior.clone())
+                .thickness(DEFAULT_OVERLAY_SCROLLBAR_THICKNESS)
+                .track_color_optional(scrollbar_track_color)
+                .thumb_color_optional(scrollbar_thumb_color)
+                .thumb_hover_color_optional(scrollbar_thumb_hover_color)
+                .scrollbar_controller(scrollbar_h_state);
+        }
+    });
 }
 
 struct ScrollSampleConsumption {
