@@ -6,29 +6,47 @@ use tessera_ui::{
 
 use super::*;
 
+#[tessera]
+fn tabs_content(selection: Option<tessera_ui::testing::TestProbe<Option<State<usize>>>>) {
+    boxed()
+        .modifier(Modifier::new().fill_max_size())
+        .children(move || match &selection {
+            Some(selection) => {
+                let selected = remember(|| 0usize);
+                selection.set(Some(selected));
+                swipe_tabs(selected);
+            }
+            None => {
+                native_tabs_figure(true, true, false, 0, 3);
+            }
+        });
+}
+
+#[tessera]
+fn tabs_scene(selection: Option<tessera_ui::testing::TestProbe<Option<State<usize>>>>) {
+    material_theme().child(move || match selection.clone() {
+        Some(selection) => {
+            tabs_content().selection(selection);
+        }
+        None => {
+            tabs_content();
+        }
+    });
+}
+
 fn renderer(
     selection: Option<tessera_ui::testing::TestProbe<Option<State<usize>>>>,
 ) -> UiTest<'static> {
-    let mut renderer = UiTest::new().viewport(600, 480).content(move || {
-        material_theme().child({
-            let selection = selection.clone();
-            move || {
-                boxed().modifier(Modifier::new().fill_max_size()).children({
-                    let selection = selection.clone();
-                    move || match &selection {
-                        Some(selection) => {
-                            let selected = remember(|| 0usize);
-                            selection.set(Some(selected));
-                            swipe_tabs(selected);
-                        }
-                        None => {
-                            native_tabs_figure(true, true, false, 0, 3);
-                        }
-                    }
-                });
+    let mut renderer = UiTest::new()
+        .viewport(600, 480)
+        .content(move || match selection.clone() {
+            Some(selection) => {
+                tabs_scene().selection(selection);
             }
-        })
-    });
+            None => {
+                tabs_scene();
+            }
+        });
     renderer.frames(8);
     renderer
 }

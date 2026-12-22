@@ -8,11 +8,35 @@ use tessera_ui::{
     winit::event::Ime,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Scene {
     Overview,
     Color(bool),
     Configuration(bool, bool),
+}
+
+#[tessera]
+fn time_picker_content(scene: Scene) {
+    column()
+        .modifier(Modifier::new().fill_max_size())
+        .children(move || match scene {
+            Scene::Overview => {
+                super::time_variants();
+            }
+            Scene::Color(input) => {
+                super::time_color_pair(input);
+            }
+            Scene::Configuration(input, twenty_four) => {
+                super::time_configuration_pair(input, twenty_four);
+            }
+        });
+}
+
+#[tessera]
+fn time_picker_scene(scene: Scene) {
+    material_theme().child(move || {
+        time_picker_content(scene);
+    });
 }
 
 fn renderer(scene: Scene, width: u32) -> UiTest<'static> {
@@ -20,21 +44,7 @@ fn renderer(scene: Scene, width: u32) -> UiTest<'static> {
         .viewport(width, 1400)
         .rendered(crate::TestPipelines)
         .content(move || {
-            material_theme().child(move || {
-                column()
-                    .modifier(Modifier::new().fill_max_size())
-                    .children(move || match scene {
-                        Scene::Overview => {
-                            super::time_variants();
-                        }
-                        Scene::Color(input) => {
-                            super::time_color_pair(input);
-                        }
-                        Scene::Configuration(input, twenty_four) => {
-                            super::time_configuration_pair(input, twenty_four);
-                        }
-                    });
-            })
+            time_picker_scene(scene);
         });
     renderer.frames(4);
     renderer

@@ -6,7 +6,7 @@ use tessera_ui::{
 
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Scene {
     Color(bool),
     Configuration,
@@ -20,58 +20,72 @@ enum Scene {
     Keyboard,
 }
 
+#[tessera]
+fn tooltip_content(scene: Scene) {
+    match scene {
+        Scene::PlainPlacement => {
+            tooltip_plain_placement();
+        }
+        Scene::Keyboard => {
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(Modifier::new().fill_max_size())
+                .children(tooltip_keyboard_table);
+        }
+        scene => {
+            let modifier = if matches!(scene, Scene::Color(_) | Scene::Configuration) {
+                Modifier::new().fill_max_size()
+            } else {
+                Modifier::new().fill_max_width()
+            };
+            column().modifier(modifier).children(move || match scene {
+                Scene::Color(rich) => {
+                    tooltip_color_pair(rich);
+                }
+                Scene::Configuration => {
+                    tooltip_configurations();
+                }
+                Scene::Figure(rich, measurements) => {
+                    tooltip_figure(rich, measurements);
+                }
+                Scene::Overview => {
+                    tooltip_variant_examples();
+                }
+                Scene::Placement => {
+                    placement_examples();
+                }
+                Scene::Anatomy(rich) => {
+                    tooltip_figure(rich, false).guidelines(true);
+                }
+                Scene::Wording(rich) => {
+                    tooltip_writing_examples(rich);
+                }
+                _ => unreachable!(),
+            });
+        }
+    }
+}
+
+#[tessera]
+fn tooltip_scene(scene: Scene) {
+    match scene {
+        Scene::Live(width, actions) => {
+            fixture(width, actions);
+        }
+        scene => {
+            material_theme().child(move || {
+                tooltip_content(scene.clone());
+            });
+        }
+    }
+}
+
 fn reference_renderer(scene: Scene, width: u32) -> UiTest<'static> {
     let mut renderer = UiTest::new()
         .viewport(width, 1000)
         .rendered(crate::TestPipelines)
-        .content(move || match scene.clone() {
-            Scene::Live(width, actions) => {
-                fixture(width, actions);
-            }
-            scene => {
-                material_theme().child(move || match scene.clone() {
-                    Scene::PlainPlacement => {
-                        tooltip_plain_placement();
-                    }
-                    Scene::Keyboard => {
-                        boxed()
-                            .alignment(Alignment::TopStart)
-                            .modifier(Modifier::new().fill_max_size())
-                            .children(tooltip_keyboard_table);
-                    }
-                    scene => {
-                        let modifier = if matches!(scene, Scene::Color(_) | Scene::Configuration) {
-                            Modifier::new().fill_max_size()
-                        } else {
-                            Modifier::new().fill_max_width()
-                        };
-                        column().modifier(modifier).children(move || match scene {
-                            Scene::Color(rich) => {
-                                tooltip_color_pair(rich);
-                            }
-                            Scene::Configuration => {
-                                tooltip_configurations();
-                            }
-                            Scene::Figure(rich, measurements) => {
-                                tooltip_figure(rich, measurements);
-                            }
-                            Scene::Overview => {
-                                tooltip_variant_examples();
-                            }
-                            Scene::Placement => {
-                                placement_examples();
-                            }
-                            Scene::Anatomy(rich) => {
-                                tooltip_figure(rich, false).guidelines(true);
-                            }
-                            Scene::Wording(rich) => {
-                                tooltip_writing_examples(rich);
-                            }
-                            _ => unreachable!(),
-                        });
-                    }
-                });
-            }
+        .content(move || {
+            tooltip_scene(scene.clone());
         });
     renderer.frames(4);
     renderer

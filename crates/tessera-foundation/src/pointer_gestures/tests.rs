@@ -232,14 +232,18 @@ fn tap_fixture(
         });
 }
 
+#[tessera_ui::tessera]
+fn nested_tap_fixture(events: Rc<RefCell<Vec<(usize, &'static str)>>>) {
+    tap_fixture(0, events.clone()).child(move || {
+        tap_fixture(1, events.clone());
+    });
+}
+
 #[test]
 fn nested_tap_claims_exclude_ancestors_without_consuming_the_press() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let mut test = UiTest::new().content(|| {
-        let child_events = events.clone();
-        tap_fixture(0, events.clone()).child(move || {
-            tap_fixture(1, child_events.clone());
-        });
+        nested_tap_fixture(events.clone());
     });
     test.frame();
     test.click_at(PxPosition::from_f32_xy(10.0, 10.0));
