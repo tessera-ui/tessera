@@ -1,19 +1,18 @@
 use std::sync::LazyLock;
 
-use tessera_i18n::{Catalog, I18n, fluent_templates, langid};
+use tessera_i18n::{Catalog, EmbeddedLoader, I18n, langid};
 use tessera_ui::{
     EntryRegistry, State, remember, tessera,
     testing::{TestProbe, UiTest},
 };
 
-fluent_templates::static_loader! {
-    static LOCALES = {
-        locales: "./tests/locales",
-        fallback_language: "en",
-    };
-}
+static LOCALES: &[(&str, &[&str])] = &[
+    ("en", &[include_str!("locales/en/main.ftl")]),
+    ("zh-CN", &[include_str!("locales/zh-CN/main.ftl")]),
+];
 
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| Catalog::new(&*LOCALES, langid!("en")));
+static CATALOG: LazyLock<Catalog> =
+    LazyLock::new(|| Catalog::new(EmbeddedLoader::new(LOCALES, langid!("en")), langid!("en")));
 
 #[derive(Clone, Default, PartialEq)]
 struct Observation {

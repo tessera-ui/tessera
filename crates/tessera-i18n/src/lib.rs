@@ -14,10 +14,57 @@ use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
 use tessera_ui::{EntryRegistry, ModelStore, State, TesseraPackage, runtime_resource};
 
 pub use fluent_bundle::FluentValue;
-pub use fluent_templates::{self, LanguageIdentifier, Loader, langid};
+pub use unic_langid::LanguageIdentifier;
+
+/// Parses a BCP 47 language identifier string into a [`LanguageIdentifier`].
+///
+/// Panics if the literal is not a valid language identifier.
+#[macro_export]
+macro_rules! langid {
+    ($id:expr $(,)?) => {
+        $id.parse::<$crate::LanguageIdentifier>()
+            .expect("invalid language identifier")
+    };
+}
 
 /// Named values supplied to a Fluent message.
 pub type Arguments<'a> = HashMap<Cow<'static, str>, FluentValue<'a>>;
+
+/// Source of localized messages keyed by language identifier and message ID.
+pub trait Loader {
+    /// Formats a message or attribute with fallback, returning a diagnostic
+    /// string when no matching message exists.
+    fn lookup_complete(
+        &self,
+        lang: &LanguageIdentifier,
+        text_id: &str,
+        args: Option<&Arguments<'_>>,
+    ) -> String;
+
+    /// Formats a message or attribute with fallback, returning `None` when no
+    /// matching message exists.
+    fn try_lookup_complete(
+        &self,
+        lang: &LanguageIdentifier,
+        text_id: &str,
+        args: Option<&Arguments<'_>>,
+    ) -> Option<String>;
+
+    /// Lists available language identifiers in this loader.
+    fn locales(&self) -> Box<dyn Iterator<Item = &LanguageIdentifier> + '_>;
+
+    /// Formats a message without arguments, returning a diagnostic string when
+    /// no matching message exists.
+    fn lookup(&self, lang: &LanguageIdentifier, text_id: &str) -> String {
+        self.lookup_complete(lang, text_id, None)
+    }
+
+    /// Formats a message without arguments, returning `None` when no matching
+    /// message exists.
+    fn try_lookup(&self, lang: &LanguageIdentifier, text_id: &str) -> Option<String> {
+        self.try_lookup_complete(lang, text_id, None)
+    }
+}
 
 /// Fluent catalogs embedded in the binary and parsed per locale on first lookup.
 ///

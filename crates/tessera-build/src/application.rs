@@ -11,8 +11,6 @@ use image::{
     codecs::ico::{IcoEncoder, IcoFrame},
     imageops::FilterType,
 };
-use proc_macro2::TokenStream;
-use quote::quote;
 use resvg::{tiny_skia, usvg};
 use serde::Deserialize;
 
@@ -244,7 +242,7 @@ pub(super) fn generate(
     output: &Path,
     package_name: &str,
     tessera: Option<&crate::TesseraConfig>,
-) -> Result<TokenStream> {
+) -> Result<String> {
     let declared = tessera.and_then(|config| config.app.clone());
     let is_application = declared.is_some();
     let config = AppConfig::resolve(project, package_name, declared.unwrap_or_default())?;
@@ -262,10 +260,9 @@ pub(super) fn generate(
     let rgba = output.join("app-icon.rgba");
     fs::write(&rgba, source.render(256)?.as_raw())?;
     let rgba = rgba.to_string_lossy();
-    let icon = quote!(Some(
-        tessera_ui::winit::window::Icon::from_rgba(include_bytes!(#rgba).to_vec(), 256, 256,)
-            .expect("Invalid generated application icon")
-    ));
+    let icon = format!(
+        "Some(\n        tessera_ui::winit::window::Icon::from_rgba(include_bytes!({rgba:?}).to_vec(), 256, 256)\n            .expect(\"Invalid generated application icon\"),\n    )"
+    );
     if target_os == "windows" && is_application {
         let mut resource = String::from("#pragma code_page(65001)\n");
         let ico = output.join("app-icon.ico");
@@ -323,24 +320,26 @@ END
         fs::write(&rc, resource)?;
         embed_resource::compile(&rc, embed_resource::NONE).manifest_required()?;
     }
-    Ok(quote! {
-        /// Returns application defaults from `tessera.toml`.
-        pub fn application() -> tessera_ui::renderer::TesseraConfig {
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
-            let icon = #icon;
-            #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
-            let icon = None;
-            tessera_ui::renderer::TesseraConfig {
-                window_title: #name.into(),
-                window: tessera_ui::renderer::WindowConfig {
-                    application_id: Some(#identifier.into()),
-                    icon,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }
-    })
+    Ok(format!(
+        r#"
+/// Returns application defaults from `tessera.toml`.
+pub fn application() -> tessera_ui::renderer::TesseraConfig {{
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    let icon = {icon};
+    #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+    let icon = None;
+    tessera_ui::renderer::TesseraConfig {{
+        window_title: {name:?}.into(),
+        window: tessera_ui::renderer::WindowConfig {{
+            application_id: Some({identifier:?}.into()),
+            icon,
+            ..Default::default()
+        }},
+        ..Default::default()
+    }}
+}}
+"#
+    ))
 }
 
 #[cfg(test)]

@@ -38,10 +38,8 @@ pub(crate) struct SessionState {
     resources: RefCell<Resources>,
     previous: RefCell<SessionSelection>,
     gate: Arc<AccessGate>,
-    gate_guard: RefCell<Option<GateGuard>>,
+    gate_guard: Cell<bool>,
 }
-
-type GateGuard = <parking_lot::RawMutex as parking_lot::lock_api::RawMutex>::Guard;
 
 // The owner only yields the gate at frame boundaries, so a build never sees a
 // concurrent write and the owner needs no per-access lock.
@@ -90,18 +88,16 @@ pub(crate) fn with_inactive_session<R>(session: u128, access: impl FnOnce() -> R
     }
     gate.waiting.fetch_add(1, Ordering::AcqRel);
     crate::dispatcher::dispatch_to_session(session, || {});
-    let guard = gate.raw.lock();
+    gate.raw.lock();
     gate.waiting.fetch_sub(1, Ordering::AcqRel);
-    struct Release<'a>(&'a AccessGate, Option<GateGuard>);
+    struct Release<'a>(&'a AccessGate);
     impl Drop for Release<'_> {
         fn drop(&mut self) {
-            if let Some(guard) = self.1.take() {
-                // SAFETY: the guard came from locking this mutex.
-                unsafe { self.0.raw.unlock_fair(guard) };
-            }
+            // SAFETY: this guard is created immediately after locking `raw`.
+            unsafe { self.0.raw.unlock_fair() };
         }
     }
-    let _release = Release(&gate, Some(guard));
+    let _release = Release(&gate);
     if gate.closed.load(Ordering::Acquire) {
         return None;
     }
@@ -129,9 +125,9 @@ pub(crate) fn serve_other_threads() {
     if gate.waiting.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(guard) = session.0.gate_guard.borrow_mut().as_mut() {
-        // SAFETY: the guard came from locking this mutex on the owning thread.
-        unsafe { gate.raw.bump(guard) };
+    if session.0.gate_guard.get() {
+        // SAFETY: the owning thread holds `raw` while `gate_guard` is true.
+        unsafe { gate.raw.bump() };
     }
 }
 
@@ -334,9 +330,9 @@ impl RuntimeSession {
             closed: AtomicBool::new(false),
             owner: std::thread::current().id(),
         });
-        let gate_guard = gate.raw.lock();
+        gate.raw.lock();
         let state = Rc::new(SessionState {
-            identity: uuid::Uuid::new_v4().as_u128(),
+            identity: crate::next_unique_id(),
             root_claimed: Cell::new(false),
             closing: Cell::new(false),
             density: Cell::new(1.0),
@@ -345,7 +341,7 @@ impl RuntimeSession {
             resources: RefCell::new(Resources::default()),
             previous: RefCell::default(),
             gate: gate.clone(),
-            gate_guard: RefCell::new(Some(gate_guard)),
+            gate_guard: Cell::new(true),
         });
         gates()
             .lock()
@@ -501,10 +497,10 @@ impl RuntimeSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0.identity);
         self.0.gate.closed.store(true, Ordering::Release);
-        if let Some(guard) = self.0.gate_guard.borrow_mut().take() {
-            // SAFETY: the owning thread has held this guard since creation;
+        if self.0.gate_guard.replace(false) {
+            // SAFETY: the owning thread has held this lock since creation;
             // waiting threads now observe the closed session and return.
-            unsafe { self.0.gate.raw.unlock(guard) };
+            unsafe { self.0.gate.raw.unlock() };
         }
     }
 }
