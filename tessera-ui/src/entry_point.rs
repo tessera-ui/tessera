@@ -111,7 +111,7 @@ impl EntryPoint {
         }
 
         init_tracing();
-        #[cfg(debug_assertions)]
+        #[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
         init_deadlock_detection();
         Renderer::run_with_config(self.entry, self.registry.finish(), self.config)
     }
@@ -130,7 +130,7 @@ impl EntryPoint {
     pub fn run_android(self, android_app: AndroidApp) -> Result<(), winit::error::EventLoopError> {
         let _session = self.session.enter();
         init_tracing();
-        #[cfg(debug_assertions)]
+        #[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
         init_deadlock_detection();
         Renderer::run_with_config(self.entry, self.registry.finish(), android_app, self.config)
     }
@@ -141,13 +141,13 @@ fn init_web_panic_hook() {
     console_error_panic_hook::set_once();
 }
 
-#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+#[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
 struct DeadlockMonitor {
     stop: std::sync::mpsc::Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+#[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
 impl Default for DeadlockMonitor {
     fn default() -> Self {
         let (stop, receive) = std::sync::mpsc::channel();
@@ -177,7 +177,7 @@ impl Default for DeadlockMonitor {
     }
 }
 
-#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+#[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
 impl Drop for DeadlockMonitor {
     fn drop(&mut self) {
         let _ = self.stop.send(());
@@ -187,13 +187,13 @@ impl Drop for DeadlockMonitor {
     }
 }
 
-#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+#[cfg(all(feature = "deadlock-detection", not(target_family = "wasm")))]
 fn init_deadlock_detection() {
     let _ = crate::local_runtime_resource::<DeadlockMonitor>();
 }
 
 fn init_tracing() {
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(feature = "default-tracing", target_family = "wasm"))]
     {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
@@ -203,7 +203,7 @@ fn init_tracing() {
             .try_init();
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(all(feature = "default-tracing", target_os = "android"))]
     {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -211,7 +211,11 @@ fn init_tracing() {
             .try_init();
     }
 
-    #[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
+    #[cfg(all(
+        feature = "default-tracing",
+        not(target_os = "android"),
+        not(target_family = "wasm")
+    ))]
     {
         let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
             Ok(filter) => filter,
@@ -229,10 +233,10 @@ fn init_tracing() {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "default-tracing", target_family = "wasm"))]
 struct WebConsoleMakeWriter;
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "default-tracing", target_family = "wasm"))]
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WebConsoleMakeWriter {
     type Writer = WebConsoleWriter;
 
@@ -251,13 +255,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WebConsoleMakeWriter {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "default-tracing", target_family = "wasm"))]
 struct WebConsoleWriter {
     level: tracing::Level,
     buffer: Vec<u8>,
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "default-tracing", target_family = "wasm"))]
 impl std::io::Write for WebConsoleWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         self.buffer.extend_from_slice(buffer);
@@ -280,7 +284,7 @@ impl std::io::Write for WebConsoleWriter {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(feature = "default-tracing", target_family = "wasm"))]
 impl Drop for WebConsoleWriter {
     fn drop(&mut self) {
         let _ = std::io::Write::flush(self);

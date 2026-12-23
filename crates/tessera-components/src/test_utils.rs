@@ -50,7 +50,14 @@ impl OverlayController {
 }
 
 pub(crate) fn pixel_near(before: &[u8], after: &[u8]) -> bool {
-    use material_color_utilities::utils::color::linearized;
+    let linearized = |channel: u8| {
+        let normalized = f64::from(channel) / 255.0;
+        if normalized <= 0.040_449_936 {
+            normalized / 12.92 * 100.0
+        } else {
+            ((normalized + 0.055) / 1.055).powf(2.4) * 100.0
+        }
+    };
 
     // Compare rounding in encoded and linear light; atlas coverage adds a step.
     let opaque = before.get(3).is_none_or(|a| *a == 255) && after.get(3).is_none_or(|a| *a == 255);
@@ -61,8 +68,7 @@ pub(crate) fn pixel_near(before: &[u8], after: &[u8]) -> bool {
         .enumerate()
         .all(|(channel, (a, b))| {
             a.abs_diff(*b) <= tolerance
-                || channel < 3
-                    && (linearized::<f64>(*a) - linearized::<f64>(*b)).abs() <= 100.0 / 255.0
+                || channel < 3 && (linearized(*a) - linearized(*b)).abs() <= 100.0 / 255.0
         })
 }
 

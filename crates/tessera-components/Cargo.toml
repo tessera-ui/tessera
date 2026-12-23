@@ -23,7 +23,6 @@ lru.workspace = true
 lyon_geom.workspace = true
 lyon_path.workspace = true
 lyon_tessellation.workspace = true
-material-color-utilities.workspace = true
 parking_lot = { workspace = true, features = ["arc_lock"] }
 parley = { workspace = true, features = ["std", "system"] }
 png.workspace = true

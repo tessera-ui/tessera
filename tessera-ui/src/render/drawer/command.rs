@@ -1,6 +1,7 @@
 //! Draw command traits and barrier requirements.
 
-use downcast_rs::{Downcast, impl_downcast};
+use std::any::Any;
+
 use dyn_clone::DynClone;
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
 ///     }
 /// }
 /// ```
-pub trait DrawCommand: DynClone + Downcast + Send + Sync {
+pub trait DrawCommand: DynClone + Any + Send + Sync {
     /// Whether unchanged commands can keep their pixels between frames.
     ///
     /// Opt in only when every visual change invalidates the command's paint
@@ -72,6 +73,36 @@ pub trait DrawCommand: DynClone + Downcast + Send + Sync {
     }
 }
 
-impl_downcast!(DrawCommand);
+impl dyn DrawCommand {
+    /// Returns this command as `&dyn Any`.
+    #[inline]
+    pub fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    /// Returns this command as `&mut dyn Any`.
+    #[inline]
+    pub fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    /// Returns `true` if the boxed command has concrete type `T`.
+    #[inline]
+    pub fn is<T: DrawCommand>(&self) -> bool {
+        self.as_any().is::<T>()
+    }
+
+    /// Returns a reference to the concrete command if it has type `T`.
+    #[inline]
+    pub fn downcast_ref<T: DrawCommand>(&self) -> Option<&T> {
+        self.as_any().downcast_ref::<T>()
+    }
+
+    /// Returns a mutable reference to the concrete command if it has type `T`.
+    #[inline]
+    pub fn downcast_mut<T: DrawCommand>(&mut self) -> Option<&mut T> {
+        self.as_any_mut().downcast_mut::<T>()
+    }
+}
 
 dyn_clone::clone_trait_object!(DrawCommand);

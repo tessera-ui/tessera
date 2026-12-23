@@ -1,18 +1,18 @@
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use fluent_templates::{ArcLoader, LanguageIdentifier, Loader};
-use proc_macro2::{Literal, TokenStream};
-use quote::quote;
+use anyhow::{Context, Result, bail, ensure};
+use fluent_bundle::{FluentBundle, FluentResource};
+use unic_langid::LanguageIdentifier;
 
 use crate::I18nConfig;
 
-pub(super) fn generate(root: &Path, config: Option<&I18nConfig>) -> Result<TokenStream> {
+pub(super) fn generate(root: &Path, config: Option<&I18nConfig>) -> Result<String> {
     let Some(config) = config else {
-        return Ok(TokenStream::new());
+        return Ok(String::new());
     };
     let directory = root.join(config.dir.as_deref().unwrap_or("locales"));
     println!("cargo:rerun-if-changed={}", directory.display());
@@ -20,40 +20,55 @@ pub(super) fn generate(root: &Path, config: Option<&I18nConfig>) -> Result<Token
         .fallback
         .parse()
         .context("Invalid i18n fallback language")?;
-    let loader = ArcLoader::builder(&directory, fallback.clone())
-        .build()
-        .with_context(|| format!("Invalid localization catalogs in {}", directory.display()))?;
+    let sources = catalog_sources(&directory)?;
+    let mut has_fallback = false;
+    for (locale, files) in &sources {
+        let locale_id: LanguageIdentifier = locale
+            .parse()
+            .with_context(|| format!("Invalid localization locale `{locale}`"))?;
+        if locale_id == fallback {
+            has_fallback = true;
+        }
+        let mut bundle = FluentBundle::new(vec![locale_id]);
+        for file in files {
+            let content = fs::read_to_string(file)
+                .with_context(|| format!("Failed to read {}", file.display()))?;
+            let resource = match FluentResource::try_new(content) {
+                Ok(resource) => resource,
+                Err((_, errors)) => {
+                    bail!("Invalid Fluent source in {}: {:?}", file.display(), errors);
+                }
+            };
+            if let Err(errors) = bundle.add_resource(resource) {
+                bail!(
+                    "Duplicate Fluent message in {}: {:?}",
+                    file.display(),
+                    errors
+                );
+            }
+        }
+    }
     ensure!(
-        loader.locales().any(|locale| *locale == fallback),
+        has_fallback,
         "Localization fallback `{fallback}` has no catalog"
     );
-    let locales = catalog_sources(&directory)?
-        .into_iter()
-        .map(|(locale, files)| {
-            let locale = Literal::string(&locale);
-            let files = files
-                .iter()
-                .map(|file| Literal::string(&file.to_string_lossy()));
-            quote! { (#locale, &[#(include_str!(#files)),*]) }
-        });
-    let fallback = Literal::string(&config.fallback);
-    Ok(quote! {
-        mod __tessera_i18n {
-            use tessera_i18n::{Catalog, EmbeddedLoader, langid};
-
-            static LOCALES: &[(&str, &[&str])] = &[#(#locales),*];
-
-            /// Embedded messages formatted in the current entry's language.
-            pub static I18N: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
-                Catalog::new(EmbeddedLoader::new(LOCALES, langid!(#fallback)), langid!(#fallback))
-            });
-
-            /// Registers this package's catalog and language controller with an entry.
-            pub fn i18n() -> Catalog { I18N.clone() }
+    let mut out = String::from(
+        "\nmod __tessera_i18n {\n    use tessera_i18n::{Catalog, EmbeddedLoader, langid};\n\n    static LOCALES: &[(&str, &[&str])] = &[\n",
+    );
+    for (locale, files) in &sources {
+        let _ = write!(out, "        ({locale:?}, &[");
+        for file in files {
+            let path = file.to_string_lossy();
+            let _ = write!(out, "include_str!({path:?}), ");
         }
-
-        pub use __tessera_i18n::{I18N, i18n};
-    })
+        out.push_str("]),\n");
+    }
+    let fallback_str = &config.fallback;
+    let _ = write!(
+        out,
+        "    ];\n\n    /// Embedded messages formatted in the current entry's language.\n    pub static I18N: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {{\n        Catalog::new(EmbeddedLoader::new(LOCALES, langid!({fallback_str:?})), langid!({fallback_str:?}))\n    }});\n\n    /// Registers this package's catalog and language controller with an entry.\n    pub fn i18n() -> Catalog {{\n        I18N.clone()\n    }}\n}}\n\npub use __tessera_i18n::{{I18N, i18n}};\n"
+    );
+    Ok(out)
 }
 
 fn catalog_sources(directory: &Path) -> Result<Vec<(String, Vec<PathBuf>)>> {

@@ -4,16 +4,14 @@
 //!
 //! Provide app-wide defaults for Material components.
 
-use material_color_utilities::{
-    dynamiccolor::{DynamicSchemeBuilder, MaterialDynamicColors, SpecVersion, Variant},
-    hct::Hct,
-};
 use tessera_ui::{CallbackWith, Color, Dp, RenderSlot, provide_context, tessera};
 
 use crate::{
     pipelines::text::pipeline::TextFormat,
     shape_def::{RoundedCorner, Shape},
 };
+
+mod color_scheme;
 
 const DEFAULT_SEED_ARGB: u32 = 0xFF6750A4;
 
@@ -613,88 +611,7 @@ impl Default for MaterialColorScheme {
 }
 
 fn scheme_from_seed(seed: Color, is_dark: bool) -> MaterialColorScheme {
-    let scheme = DynamicSchemeBuilder::default()
-        .source_color_hct(Hct::from_int(color_to_argb(seed)))
-        .variant(Variant::TonalSpot)
-        .spec_version(SpecVersion::Spec2025)
-        .is_dark(is_dark)
-        .build();
-    let dynamic_colors = MaterialDynamicColors::new();
-
-    MaterialColorScheme {
-        is_dark,
-        primary: argb_to_color(dynamic_colors.primary().get_argb(&scheme)),
-        on_primary: argb_to_color(dynamic_colors.on_primary().get_argb(&scheme)),
-        primary_container: argb_to_color(dynamic_colors.primary_container().get_argb(&scheme)),
-        on_primary_container: argb_to_color(
-            dynamic_colors.on_primary_container().get_argb(&scheme),
-        ),
-        secondary: argb_to_color(dynamic_colors.secondary().get_argb(&scheme)),
-        on_secondary: argb_to_color(dynamic_colors.on_secondary().get_argb(&scheme)),
-        secondary_container: argb_to_color(dynamic_colors.secondary_container().get_argb(&scheme)),
-        on_secondary_container: argb_to_color(
-            dynamic_colors.on_secondary_container().get_argb(&scheme),
-        ),
-        tertiary: argb_to_color(dynamic_colors.tertiary().get_argb(&scheme)),
-        on_tertiary: argb_to_color(dynamic_colors.on_tertiary().get_argb(&scheme)),
-        tertiary_container: argb_to_color(dynamic_colors.tertiary_container().get_argb(&scheme)),
-        on_tertiary_container: argb_to_color(
-            dynamic_colors.on_tertiary_container().get_argb(&scheme),
-        ),
-        error: argb_to_color(dynamic_colors.error().get_argb(&scheme)),
-        on_error: argb_to_color(dynamic_colors.on_error().get_argb(&scheme)),
-        error_container: argb_to_color(dynamic_colors.error_container().get_argb(&scheme)),
-        on_error_container: argb_to_color(dynamic_colors.on_error_container().get_argb(&scheme)),
-        background: argb_to_color(dynamic_colors.background().get_argb(&scheme)),
-        on_background: argb_to_color(dynamic_colors.on_background().get_argb(&scheme)),
-        surface: argb_to_color(dynamic_colors.surface().get_argb(&scheme)),
-        on_surface: argb_to_color(dynamic_colors.on_surface().get_argb(&scheme)),
-        surface_variant: argb_to_color(dynamic_colors.surface_variant().get_argb(&scheme)),
-        on_surface_variant: argb_to_color(dynamic_colors.on_surface_variant().get_argb(&scheme)),
-        outline: argb_to_color(dynamic_colors.outline().get_argb(&scheme)),
-        outline_variant: argb_to_color(dynamic_colors.outline_variant().get_argb(&scheme)),
-        shadow: argb_to_color(dynamic_colors.shadow().get_argb(&scheme)),
-        scrim: argb_to_color(dynamic_colors.scrim().get_argb(&scheme)),
-        surface_tint: argb_to_color(dynamic_colors.surface_tint().get_argb(&scheme)),
-        inverse_surface: argb_to_color(dynamic_colors.inverse_surface().get_argb(&scheme)),
-        inverse_on_surface: argb_to_color(dynamic_colors.inverse_on_surface().get_argb(&scheme)),
-        inverse_primary: argb_to_color(dynamic_colors.inverse_primary().get_argb(&scheme)),
-        surface_bright: argb_to_color(dynamic_colors.surface_bright().get_argb(&scheme)),
-        surface_dim: argb_to_color(dynamic_colors.surface_dim().get_argb(&scheme)),
-        surface_container: argb_to_color(dynamic_colors.surface_container().get_argb(&scheme)),
-        surface_container_high: argb_to_color(
-            dynamic_colors.surface_container_high().get_argb(&scheme),
-        ),
-        surface_container_highest: argb_to_color(
-            dynamic_colors.surface_container_highest().get_argb(&scheme),
-        ),
-        surface_container_low: argb_to_color(
-            dynamic_colors.surface_container_low().get_argb(&scheme),
-        ),
-        surface_container_lowest: argb_to_color(
-            dynamic_colors.surface_container_lowest().get_argb(&scheme),
-        ),
-        primary_fixed: argb_to_color(dynamic_colors.primary_fixed().get_argb(&scheme)),
-        primary_fixed_dim: argb_to_color(dynamic_colors.primary_fixed_dim().get_argb(&scheme)),
-        on_primary_fixed: argb_to_color(dynamic_colors.on_primary_fixed().get_argb(&scheme)),
-        on_primary_fixed_variant: argb_to_color(
-            dynamic_colors.on_primary_fixed_variant().get_argb(&scheme),
-        ),
-        secondary_fixed: argb_to_color(dynamic_colors.secondary_fixed().get_argb(&scheme)),
-        secondary_fixed_dim: argb_to_color(dynamic_colors.secondary_fixed_dim().get_argb(&scheme)),
-        on_secondary_fixed: argb_to_color(dynamic_colors.on_secondary_fixed().get_argb(&scheme)),
-        on_secondary_fixed_variant: argb_to_color(
-            dynamic_colors
-                .on_secondary_fixed_variant()
-                .get_argb(&scheme),
-        ),
-        tertiary_fixed: argb_to_color(dynamic_colors.tertiary_fixed().get_argb(&scheme)),
-        tertiary_fixed_dim: argb_to_color(dynamic_colors.tertiary_fixed_dim().get_argb(&scheme)),
-        on_tertiary_fixed: argb_to_color(dynamic_colors.on_tertiary_fixed().get_argb(&scheme)),
-        on_tertiary_fixed_variant: argb_to_color(
-            dynamic_colors.on_tertiary_fixed_variant().get_argb(&scheme),
-        ),
-    }
+    color_scheme::scheme_from_seed(seed, is_dark)
 }
 
 fn linear_to_srgb_channel(v: f32) -> f32 {
@@ -812,5 +729,312 @@ mod tests {
                 [0.187820772, 0.171441101, 0.208636870],
             ],
         );
+    }
+
+    #[test]
+    fn all_roles_match_material_color_utilities_spec2025_tonal_spot_reference() {
+        let cases: &[(u32, bool, [u32; 49])] = &[
+            (
+                0xFF6750A4,
+                false,
+                [
+                    0xFF655789, 0xFFFDF7FF, 0xFFD4C3FD, 0xFF493C6C, 0xFF625C71, 0xFFFDF7FF,
+                    0xFFE8DEF8, 0xFF554F63, 0xFF7B5270, 0xFFFFF7F9, 0xFFF4BFE3, 0xFF5F3956,
+                    0xFFA8364B, 0xFFFFF7F7, 0xFFF97386, 0xFF6E0523, 0xFFFDF7FE, 0xFF34313A,
+                    0xFFFDF7FE, 0xFF34313A, 0xFFE7E0EC, 0xFF615D68, 0xFF7D7983, 0xFFB5B0BB,
+                    0xFF000000, 0xFF000000, 0xFF655789, 0xFF0F0D12, 0xFFA09BA1, 0xFFD4C3FD,
+                    0xFFFDF7FF, 0xFFDED8E4, 0xFFF2ECF5, 0xFFECE6F0, 0xFFE7E0EC, 0xFFF8F1FA,
+                    0xFFFFFFFF, 0xFFD4C3FD, 0xFFC6B6EE, 0xFF352857, 0xFF524576, 0xFFE8DEF8,
+                    0xFFDAD0EA, 0xFF423C50, 0xFF5F586E, 0xFFF4BFE3, 0xFFE5B2D5, 0xFF4A2642,
+                    0xFF694260,
+                ],
+            ),
+            (
+                0xFF6750A4,
+                true,
+                [
+                    0xFFCDC0EC, 0xFF443A5F, 0xFF574D72, 0xFFE9DEFF, 0xFFCBC2DB, 0xFF433D51,
+                    0xFF3E384C, 0xFFC4BBD4, 0xFFFFCFEF, 0xFF69415F, 0xFFF4BFE3, 0xFF5F3956,
+                    0xFFF97386, 0xFF490013, 0xFF871C34, 0xFFFF97A3, 0xFF0F0D12, 0xFFEAE3EF,
+                    0xFF0F0D12, 0xFFEAE3EF, 0xFF27242D, 0xFFAEA9B4, 0xFF78737E, 0xFF4A4650,
+                    0xFF000000, 0xFF000000, 0xFFCDC0EC, 0xFFFDF7FE, 0xFF575459, 0xFF645980,
+                    0xFF2D2B30, 0xFF0F0D12, 0xFF1B181F, 0xFF211E26, 0xFF27242D, 0xFF141218,
+                    0xFF000000, 0xFFDED0FE, 0xFFD0C3EF, 0xFF3C3256, 0xFF594E74, 0xFFE8DEF8,
+                    0xFFDAD0EA, 0xFF423C50, 0xFF5F586E, 0xFFF4BFE3, 0xFFE5B2D5, 0xFF4A2642,
+                    0xFF694260,
+                ],
+            ),
+            (
+                0xFFFF0000,
+                false,
+                [
+                    0xFF8C4E44, 0xFFFFF7F6, 0xFFFAAA9D, 0xFF602B23, 0xFF785752, 0xFFFFF7F6,
+                    0xFFFFDAD4, 0xFF694A45, 0xFF7A5927, 0xFFFFF8F2, 0xFFFDD092, 0xFF634514,
+                    0xFFA8364B, 0xFFFFF7F7, 0xFFF97386, 0xFF6E0523, 0xFFFFF8F6, 0xFF3E2F2C,
+                    0xFFFFF8F6, 0xFF3E2F2C, 0xFFF6DDD9, 0xFF6D5B58, 0xFF8A7673, 0xFFC3ADA9,
+                    0xFF000000, 0xFF000000, 0xFF8C4E44, 0xFF130D0B, 0xFFA79A98, 0xFFFAAA9D,
+                    0xFFFFF8F6, 0xFFEDD5D1, 0xFFFEE9E6, 0xFFFAE3E0, 0xFFF6DDD9, 0xFFFFF0EE,
+                    0xFFFFFFFF, 0xFFFAAA9D, 0xFFEA9D90, 0xFF451610, 0xFF6B332B, 0xFFFFDAD4,
+                    0xFFF6CBC4, 0xFF553833, 0xFF74544E, 0xFFFDD092, 0xFFEEC286, 0xFF4E3303,
+                    0xFF6E4E1D,
+                ],
+            ),
+            (
+                0xFFFF0000,
+                true,
+                [
+                    0xFFF9B6AC, 0xFF61342C, 0xFF76453D, 0xFFFFDBD5, 0xFFE7BDB6, 0xFF563934,
+                    0xFF513430, 0xFFDFB6AF, 0xFFFFE1BA, 0xFF6D4E1C, 0xFFFDD092, 0xFF634514,
+                    0xFFF97386, 0xFF490013, 0xFF871C34, 0xFFFF97A3, 0xFF130D0B, 0xFFF9E0DC,
+                    0xFF130D0B, 0xFFF9E0DC, 0xFF302220, 0xFFBCA6A3, 0xFF84716E, 0xFF554441,
+                    0xFF000000, 0xFF000000, 0xFFF9B6AC, 0xFFFFF8F6, 0xFF5D5351, 0xFF855149,
+                    0xFF332A29, 0xFF130D0B, 0xFF221715, 0xFF291D1B, 0xFF302220, 0xFF1A1110,
+                    0xFF000000, 0xFFF9B6AC, 0xFFEAA99E, 0xFF49201A, 0xFF6C3C35, 0xFFFFDAD4,
+                    0xFFF6CBC4, 0xFF553833, 0xFF74544E, 0xFFFDD092, 0xFFEEC286, 0xFF4E3303,
+                    0xFF6E4E1D,
+                ],
+            ),
+            (
+                0xFFFFD600,
+                false,
+                [
+                    0xFF6E5E1C, 0xFFFFF8ED, 0xFFF6DF8F, 0xFF5E4F0D, 0xFF685F40, 0xFFFFF8ED,
+                    0xFFEFE2BC, 0xFF5A5134, 0xFF7F562B, 0xFFFFF7F4, 0xFFDAA774, 0xFF492902,
+                    0xFFA73B21, 0xFFFFF7F6, 0xFFFD795A, 0xFF6E1400, 0xFFFFF8EF, 0xFF363225,
+                    0xFFFFF8EF, 0xFF363225, 0xFFEAE2CE, 0xFF645F4F, 0xFF807A6A, 0xFFB9B19F,
+                    0xFF000000, 0xFF000000, 0xFF6E5E1C, 0xFF100E08, 0xFFA19C92, 0xFFF6DF8F,
+                    0xFFFFF8EF, 0xFFE2D9C6, 0xFFF5EDDD, 0xFFF0E7D6, 0xFFEAE2CE, 0xFFFAF3E4,
+                    0xFFFFFFFF, 0xFFF6DF8F, 0xFFE7D182, 0xFF4A3C00, 0xFF695917, 0xFFEFE2BC,
+                    0xFFE1D4AE, 0xFF473F23, 0xFF645B3D, 0xFFDAA774, 0xFFCB9968, 0xFF271300,
+                    0xFF543109,
+                ],
+            ),
+            (
+                0xFFFFD600,
+                true,
+                [
+                    0xFFD8C688, 0xFF4B3F0F, 0xFF5F5220, 0xFFF6E3A2, 0xFFD2C6A1, 0xFF484024,
+                    0xFF433B20, 0xFFCBBF9A, 0xFFE9B481, 0xFF55330A, 0xFFDAA774, 0xFF492902,
+                    0xFFFD795A, 0xFF4A0A00, 0xFF85230A, 0xFFFF9B82, 0xFF100E08, 0xFFEDE5D1,
+                    0xFF100E08, 0xFFEDE5D1, 0xFF292619, 0xFFB2AB98, 0xFF7B7565, 0xFF4C4839,
+                    0xFF000000, 0xFF000000, 0xFFD8C688, 0xFFFFF8EF, 0xFF58554C, 0xFF6C5E2B,
+                    0xFF2F2C24, 0xFF100E08, 0xFF1C1910, 0xFF231F15, 0xFF292619, 0xFF16130B,
+                    0xFF000000, 0xFFF5E2A2, 0xFFE6D495, 0xFF4A3F0E, 0xFF685B28, 0xFFEFE2BC,
+                    0xFFE1D4AE, 0xFF473F23, 0xFF645B3D, 0xFFDAA774, 0xFFCB9968, 0xFF271300,
+                    0xFF543109,
+                ],
+            ),
+            (
+                0xFF00C853,
+                false,
+                [
+                    0xFF3E6942, 0xFFE9FFE5, 0xFFBEEFBD, 0xFF315B35, 0xFF526451, 0xFFEAFFE6,
+                    0xFFD4E8D0, 0xFF455644, 0xFF5D632F, 0xFFF8FEBC, 0xFFF8FFBC, 0xFF5D632F,
+                    0xFFA73B21, 0xFFFFF7F6, 0xFFFD795A, 0xFF6E1400, 0xFFF8FAF3, 0xFF2D342C,
+                    0xFFF8FAF3, 0xFF2D342C, 0xFFDDE5D9, 0xFF596158, 0xFF757D73, 0xFFACB4A9,
+                    0xFF000000, 0xFF000000, 0xFF3E6942, 0xFF0C0F0B, 0xFF9B9E98, 0xFFC7F8C6,
+                    0xFFF4FCEF, 0xFFD4DCD0, 0xFFEAF0E5, 0xFFE4EADF, 0xFFDDE5D9, 0xFFF1F5EC,
+                    0xFFFFFFFF, 0xFFBEEFBD, 0xFFB0E1B0, 0xFF1E4824, 0xFF3A653E, 0xFFD4E8D0,
+                    0xFFC6DAC3, 0xFF334333, 0xFF4E604E, 0xFFF8FFBC, 0xFFEAF0AF, 0xFF4B501F,
+                    0xFF676E39,
+                ],
+            ),
+            (
+                0xFF00C853,
+                true,
+                [
+                    0xFFABD0AA, 0xFF28472B, 0xFF3A5A3C, 0xFFC8EDC5, 0xFFB8CCB5, 0xFF334433,
+                    0xFF2F402F, 0xFFB1C5AE, 0xFFF8FFBC, 0xFF5D632F, 0xFFEAF0AF, 0xFF545A28,
+                    0xFFFD795A, 0xFF4A0A00, 0xFF85230A, 0xFFFF9B82, 0xFF0C0F0B, 0xFFE0E8DC,
+                    0xFF0C0F0B, 0xFFE0E8DC, 0xFF202820, 0xFFA5ADA2, 0xFF70786E, 0xFF424A41,
+                    0xFF000000, 0xFF000000, 0xFFABD0AA, 0xFFF8FAF3, 0xFF525651, 0xFF466748,
+                    0xFF292D28, 0xFF0C0F0B, 0xFF161B15, 0xFF1B211B, 0xFF202820, 0xFF101510,
+                    0xFF000000, 0xFFC7ECC5, 0xFFB9DEB7, 0xFF27462A, 0xFF436344, 0xFFD4E8D0,
+                    0xFFC6DAC3, 0xFF334333, 0xFF4E604E, 0xFFF8FFBC, 0xFFEAF0AF, 0xFF4B501F,
+                    0xFF676E39,
+                ],
+            ),
+            (
+                0xFF00BCD4,
+                false,
+                [
+                    0xFF1D6874, 0xFFEDFBFF, 0xFFA4E8F6, 0xFF005763, 0xFF4B6368, 0xFFEDFBFF,
+                    0xFFCDE7ED, 0xFF3E565B, 0xFF446182, 0xFFF7F9FF, 0xFFB9D7FD, 0xFF2D4B6A,
+                    0xFFA83836, 0xFFFFF7F6, 0xFFFA746F, 0xFF6E0A12, 0xFFF6FAFB, 0xFF2A3436,
+                    0xFFF6FAFB, 0xFF2A3436, 0xFFDAE4E7, 0xFF576163, 0xFF727C7F, 0xFFA9B4B6,
+                    0xFF000000, 0xFF000000, 0xFF1D6874, 0xFF0A0F10, 0xFF999E9F, 0xFFA4E8F6,
+                    0xFFF1FBFE, 0xFFD1DCDE, 0xFFE8EFF1, 0xFFE1EAEC, 0xFFDAE4E7, 0xFFEFF5F6,
+                    0xFFFFFFFF, 0xFFA4E8F6, 0xFF96D9E8, 0xFF00424C, 0xFF11616D, 0xFFCDE7ED,
+                    0xFFBFD9DF, 0xFF2B4348, 0xFF485F65, 0xFFB9D7FD, 0xFFABC9EE, 0xFF183856,
+                    0xFF375574,
+                ],
+            ),
+            (
+                0xFF00BCD4,
+                true,
+                [
+                    0xFF9DCFDA, 0xFF0F4750, 0xFF275963, 0xFFB9ECF7, 0xFFB1CBD1, 0xFF2C4449,
+                    0xFF273F44, 0xFFAAC4CA, 0xFFD0E4FF, 0xFF365474, 0xFFB9D7FD, 0xFF2D4B6A,
+                    0xFFFA746F, 0xFF490006, 0xFF871F21, 0xFFFF9993, 0xFF0A0F10, 0xFFDDE7EA,
+                    0xFF0A0F10, 0xFFDDE7EA, 0xFF1E2729, 0xFFA3ADAF, 0xFF6D777A, 0xFF404A4C,
+                    0xFF000000, 0xFF000000, 0xFF9DCFDA, 0xFFF6FAFB, 0xFF515657, 0xFF356670,
+                    0xFF282D2E, 0xFF0A0F10, 0xFF131B1C, 0xFF192123, 0xFF1E2729, 0xFF0E1416,
+                    0xFF000000, 0xFFB9EBF6, 0xFFABDDE8, 0xFF0D464F, 0xFF31626C, 0xFFCDE7ED,
+                    0xFFBFD9DF, 0xFF2B4348, 0xFF485F65, 0xFFB9D7FD, 0xFFABC9EE, 0xFF183856,
+                    0xFF375574,
+                ],
+            ),
+            (
+                0xFF1A73E8,
+                false,
+                [
+                    0xFF495F8B, 0xFFF9F8FF, 0xFFB0C7F9, 0xFF29406A, 0xFF575F72, 0xFFF9F8FF,
+                    0xFFDBE2F9, 0xFF4A5264, 0xFF685781, 0xFFFEF7FF, 0xFFE4CEFF, 0xFF54436B,
+                    0xFFA83836, 0xFFFFF7F6, 0xFFFA746F, 0xFF6E0A12, 0xFFFAF9FE, 0xFF2F323A,
+                    0xFFFAF9FE, 0xFF2F323A, 0xFFE0E2ED, 0xFF5C5F68, 0xFF787A84, 0xFFAFB1BC,
+                    0xFF000000, 0xFF000000, 0xFF495F8B, 0xFF0D0E12, 0xFF9C9CA2, 0xFFB0C7F9,
+                    0xFFF9F9FF, 0xFFD8D9E4, 0xFFEDEDF6, 0xFFE7E8F1, 0xFFE0E2ED, 0xFFF3F3FA,
+                    0xFFFFFFFF, 0xFFB0C7F9, 0xFFA2B9EA, 0xFF122B54, 0xFF324973, 0xFFDBE2F9,
+                    0xFFCCD4EA, 0xFF373F51, 0xFF545B6E, 0xFFE4CEFF, 0xFFD6C0F1, 0xFF403157,
+                    0xFF5D4D75,
+                ],
+            ),
+            (
+                0xFF1A73E8,
+                true,
+                [
+                    0xFFB6C6ED, 0xFF304060, 0xFF425274, 0xFFD9E3FF, 0xFFBFC6DC, 0xFF384052,
+                    0xFF333B4D, 0xFFB7BFD5, 0xFFEFDFFF, 0xFF5C4C75, 0xFFE4CEFF, 0xFF54436B,
+                    0xFFFA746F, 0xFF490006, 0xFF871F21, 0xFFFF9993, 0xFF0D0E12, 0xFFE3E5F0,
+                    0xFF0D0E12, 0xFFE3E5F0, 0xFF23262D, 0xFFA8ABB5, 0xFF72757E, 0xFF454850,
+                    0xFF000000, 0xFF000000, 0xFFB6C6ED, 0xFFFAF9FE, 0xFF545559, 0xFF4F5F81,
+                    0xFF2B2C30, 0xFF0D0E12, 0xFF171A1F, 0xFF1D2026, 0xFF23262D, 0xFF111318,
+                    0xFF000000, 0xFFC7D7FF, 0xFFB9C9F0, 0xFF273858, 0xFF445476, 0xFFDBE2F9,
+                    0xFFCCD4EA, 0xFF373F51, 0xFF545B6E, 0xFFE4CEFF, 0xFFD6C0F1, 0xFF403157,
+                    0xFF5D4D75,
+                ],
+            ),
+            (
+                0xFFE91E63,
+                false,
+                [
+                    0xFF8A4D58, 0xFFFFF7F7, 0xFFF6A9B5, 0xFF5F2A34, 0xFF76575B, 0xFFFFF7F7,
+                    0xFFFFD9DE, 0xFF684A4E, 0xFF765377, 0xFFFFF7FA, 0xFFF8CCF6, 0xFF624164,
+                    0xFFA83836, 0xFFFFF7F6, 0xFFFA746F, 0xFF6E0A12, 0xFFFFF8F7, 0xFF3D2F31,
+                    0xFFFFF8F7, 0xFF3D2F31, 0xFFF4DDDF, 0xFF6C5B5D, 0xFF897678, 0xFFC2ADAF,
+                    0xFF000000, 0xFF000000, 0xFF8A4D58, 0xFF130C0D, 0xFFA79A9B, 0xFFF6A9B5,
+                    0xFFFFF8F7, 0xFFEBD5D7, 0xFFFDE9EB, 0xFFF8E3E5, 0xFFF4DDDF, 0xFFFFF0F1,
+                    0xFFFFFFFF, 0xFFF6A9B5, 0xFFE79CA8, 0xFF451520, 0xFF69323D, 0xFFFFD9DE,
+                    0xFFF3CACF, 0xFF54383C, 0xFF725358, 0xFFF8CCF6, 0xFFE9BFE8, 0xFF4E2F50,
+                    0xFF6C4B6E,
+                ],
+            ),
+            (
+                0xFFE91E63,
+                true,
+                [
+                    0xFFF6B6BF, 0xFF60333B, 0xFF75454D, 0xFFFFDADE, 0xFFE5BDC2, 0xFF55393D,
+                    0xFF4F3438, 0xFFDDB5BA, 0xFFFFDEFC, 0xFF6B4A6D, 0xFFF8CCF6, 0xFF624164,
+                    0xFFFA746F, 0xFF490006, 0xFF871F21, 0xFFFF9993, 0xFF130C0D, 0xFFF7E0E2,
+                    0xFF130C0D, 0xFFF7E0E2, 0xFF302224, 0xFFBBA6A8, 0xFF837173, 0xFF544446,
+                    0xFF000000, 0xFF000000, 0xFFF6B6BF, 0xFFFFF8F7, 0xFF5D5354, 0xFF835159,
+                    0xFF322A2B, 0xFF130C0D, 0xFF211718, 0xFF281D1E, 0xFF302224, 0xFF1A1112,
+                    0xFF000000, 0xFFFFBEC7, 0xFFF0B0BA, 0xFF4F252D, 0xFF704149, 0xFFFFD9DE,
+                    0xFFF3CACF, 0xFF54383C, 0xFF725358, 0xFFF8CCF6, 0xFFE9BFE8, 0xFF4E2F50,
+                    0xFF6C4B6E,
+                ],
+            ),
+            (
+                0xFF808080,
+                false,
+                [
+                    0xFF1C6872, 0xFFEBFCFF, 0xFFA9EEF9, 0xFF005B65, 0xFF4B6367, 0xFFEBFCFF,
+                    0xFFCDE7EC, 0xFF3E565A, 0xFF426281, 0xFFF7F9FF, 0xFFBADAFF, 0xFF2D4D6B,
+                    0xFFA83836, 0xFFFFF7F6, 0xFFFA746F, 0xFF6E0A12, 0xFFF6FAFB, 0xFF2A3436,
+                    0xFFF6FAFB, 0xFF2A3436, 0xFFDAE4E6, 0xFF576163, 0xFF727D7E, 0xFFA9B4B6,
+                    0xFF000000, 0xFF000000, 0xFF1C6872, 0xFF0A0F10, 0xFF999E9E, 0xFFACF1FC,
+                    0xFFF1FBFD, 0xFFD1DCDE, 0xFFE8EFF1, 0xFFE1EAEB, 0xFFDAE4E6, 0xFFEEF5F6,
+                    0xFFFFFFFF, 0xFFA9EEF9, 0xFF9BDFEB, 0xFF00474F, 0xFF16656F, 0xFFCDE7EC,
+                    0xFFBFD9DE, 0xFF2B4347, 0xFF476064, 0xFFBADAFF, 0xFFACCCF0, 0xFF173A57,
+                    0xFF375775,
+                ],
+            ),
+            (
+                0xFF808080,
+                true,
+                [
+                    0xFF9CCFD8, 0xFF0E474E, 0xFF265961, 0xFFB9ECF5, 0xFFB1CBD0, 0xFF2C4448,
+                    0xFF273F43, 0xFFAAC4C9, 0xFFD4E7FF, 0xFF365675, 0xFFBADAFF, 0xFF2D4D6B,
+                    0xFFFA746F, 0xFF490006, 0xFF871F21, 0xFFFF9993, 0xFF0A0F10, 0xFFDDE7E9,
+                    0xFF0A0F10, 0xFFDDE7E9, 0xFF1E2729, 0xFFA2ADAF, 0xFF6D7779, 0xFF404A4B,
+                    0xFF000000, 0xFF000000, 0xFF9CCFD8, 0xFFF6FAFB, 0xFF515657, 0xFF34666E,
+                    0xFF282D2E, 0xFF0A0F10, 0xFF131B1C, 0xFF192122, 0xFF1E2729, 0xFF0E1416,
+                    0xFF000000, 0xFFB8EBF4, 0xFFAADDE6, 0xFF0C464D, 0xFF30636A, 0xFFCDE7EC,
+                    0xFFBFD9DE, 0xFF2B4347, 0xFF476064, 0xFFBADAFF, 0xFFACCCF0, 0xFF173A57,
+                    0xFF375775,
+                ],
+            ),
+        ];
+        for &(seed, is_dark, expected) in cases {
+            let s = super::scheme_from_seed(super::argb_to_color(seed), is_dark);
+            let actual = [
+                s.primary,
+                s.on_primary,
+                s.primary_container,
+                s.on_primary_container,
+                s.secondary,
+                s.on_secondary,
+                s.secondary_container,
+                s.on_secondary_container,
+                s.tertiary,
+                s.on_tertiary,
+                s.tertiary_container,
+                s.on_tertiary_container,
+                s.error,
+                s.on_error,
+                s.error_container,
+                s.on_error_container,
+                s.background,
+                s.on_background,
+                s.surface,
+                s.on_surface,
+                s.surface_variant,
+                s.on_surface_variant,
+                s.outline,
+                s.outline_variant,
+                s.shadow,
+                s.scrim,
+                s.surface_tint,
+                s.inverse_surface,
+                s.inverse_on_surface,
+                s.inverse_primary,
+                s.surface_bright,
+                s.surface_dim,
+                s.surface_container,
+                s.surface_container_high,
+                s.surface_container_highest,
+                s.surface_container_low,
+                s.surface_container_lowest,
+                s.primary_fixed,
+                s.primary_fixed_dim,
+                s.on_primary_fixed,
+                s.on_primary_fixed_variant,
+                s.secondary_fixed,
+                s.secondary_fixed_dim,
+                s.on_secondary_fixed,
+                s.on_secondary_fixed_variant,
+                s.tertiary_fixed,
+                s.tertiary_fixed_dim,
+                s.on_tertiary_fixed,
+                s.on_tertiary_fixed_variant,
+            ]
+            .map(super::color_to_argb);
+            for (index, (got, want)) in actual.into_iter().zip(expected).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "seed {seed:#010X} is_dark={is_dark} role[{index}]: got {got:#010X}, expected {want:#010X}"
+                );
+            }
+        }
     }
 }

@@ -180,6 +180,11 @@ pub use windows_platform_views::{
 
 pub(crate) use crate::thread_utils::SendSync;
 
+pub(crate) fn next_unique_id() -> u128 {
+    static NEXT_UNIQUE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    u128::from(NEXT_UNIQUE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 use ime_state::ImeState;
 
 #[cfg(target_os = "android")]

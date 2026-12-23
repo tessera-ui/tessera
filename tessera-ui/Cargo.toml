@@ -12,10 +12,12 @@ metadata = { tessera = {} }
 
 [features]
 default = []
+default-tracing = ["dep:tracing-subscriber"]
+deadlock-detection = ["parking_lot/deadlock_detection"]
 profiling = ["serde", "serde_json", "interprocess"]
 debug-dirty-overlay = []
 testing = []
-headless = ["serde", "serde_json", "wgpu/counters"]
+headless = ["serde", "serde_json", "wgpu/counters", "dep:tracing-subscriber"]
 
 [dependencies]
 bumpalo.workspace = true
@@ -24,8 +26,6 @@ futures-util.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
-dirs.workspace = true
-downcast-rs.workspace = true
 dyn-clone.workspace = true
 hashbrown.workspace = true
 indextree.workspace = true
@@ -39,13 +39,12 @@ smallbox.workspace = true
 smallvec.workspace = true
 tessera-macros.workspace = true
 tracing.workspace = true
-uuid = { workspace = true, features = ["v4", "js"] }
 wgpu.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-parking_lot = { workspace = true, features = ["deadlock_detection"] }
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "io-util"] }
-tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
+tracing-subscriber = { workspace = true, optional = true, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
 
 [target.'cfg(not(any(target_family = "wasm", target_os = "android")))'.dependencies]
 memmap2.workspace = true
@@ -87,13 +86,13 @@ objc2-quartz-core = { workspace = true, features = [
 ] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-winit.workspace = true
+winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook.workspace = true
 js-sys.workspace = true
 parking_lot.workspace = true
-tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
+tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "tracing-log"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
@@ -106,7 +105,7 @@ jni.workspace = true
 khronos-egl.workspace = true
 ndk-context.workspace = true
 ndk-sys.workspace = true
-winit = { workspace = true, features = ["android-game-activity"] }
+winit = { workspace = true, features = ["rwh_06", "android-game-activity"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2.workspace = true

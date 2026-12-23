@@ -43,11 +43,11 @@ pub(crate) type FocusHandleId = u128;
 pub(crate) type FocusRequesterId = u128;
 
 fn next_focus_handle_id() -> FocusHandleId {
-    uuid::Uuid::new_v4().as_u128()
+    crate::next_unique_id()
 }
 
 fn next_focus_requester_id() -> FocusRequesterId {
-    uuid::Uuid::new_v4().as_u128()
+    crate::next_unique_id()
 }
 
 fn with_bound_focus_owner<R>(f: impl FnOnce(&FocusOwner) -> R) -> Option<R> {
