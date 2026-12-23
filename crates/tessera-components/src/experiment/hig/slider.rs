@@ -261,6 +261,7 @@ impl DrawModifierNode for Fill {
     }
 }
 
+#[derive(PartialEq)]
 struct Shadow;
 
 impl DrawModifierNode for Shadow {

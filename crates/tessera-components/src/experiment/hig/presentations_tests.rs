@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Dp, Modifier, PxPosition, State,
+    Callback, Dp, Modifier, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
@@ -114,8 +114,11 @@ fn alert_fixture(confirm: bool, probe: TestProbe<Option<Controls>>) {
     probe.set(Some(Controls { shown, log }));
     presentation_host().child(move || {
         let actions = vec![
-            AlertAction::new("Delete", move || log.with_mut(|log| log.push("delete")))
-                .role(ButtonRole::Destructive),
+            AlertAction::new(
+                "Delete",
+                Callback::new(move || log.with_mut(|log| log.push("delete"))),
+            )
+            .role(ButtonRole::Destructive),
         ];
         let dismiss = move || {
             log.with_mut(|log| log.push("dismiss"));
@@ -129,8 +132,11 @@ fn alert_fixture(confirm: bool, probe: TestProbe<Option<Controls>>) {
             alert("Delete file?", shown.get())
                 .message("You can’t undo this action.")
                 .actions(vec![
-                    AlertAction::new("Keep", move || log.with_mut(|log| log.push("cancel")))
-                        .role(ButtonRole::Cancel),
+                    AlertAction::new(
+                        "Keep",
+                        Callback::new(move || log.with_mut(|log| log.push("cancel"))),
+                    )
+                    .role(ButtonRole::Cancel),
                     actions[0].clone(),
                 ])
                 .on_dismiss(dismiss);

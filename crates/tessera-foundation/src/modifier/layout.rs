@@ -64,15 +64,20 @@ pub(crate) struct PaddingModifierNode {
 }
 
 impl LayoutModifier for PaddingModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
         child: &mut dyn LayoutModifierChild,
     ) -> Result<LayoutResult, MeasurementError> {
-        let left_px: Px = self.padding.left.into();
-        let top_px: Px = self.padding.top.into();
-        let right_px: Px = self.padding.right.into();
-        let bottom_px: Px = self.padding.bottom.into();
+        let scale = tessera_ui::dp::scale_factor();
+        let left_px = Px::saturating_from_f32((self.padding.left.0 * scale) as f32);
+        let top_px = Px::saturating_from_f32((self.padding.top.0 * scale) as f32);
+        let right_px = Px::saturating_from_f32((self.padding.right.0 * scale) as f32);
+        let bottom_px = Px::saturating_from_f32((self.padding.bottom.0 * scale) as f32);
 
         let parent_constraint = input.layout_input.parent_constraint();
         let constraint = Constraint::new(
@@ -110,6 +115,10 @@ pub(crate) struct ConstraintModifierNode {
 }
 
 impl LayoutModifier for ConstraintModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -144,6 +153,10 @@ pub(crate) struct RequiredSizeModifierNode {
 }
 
 impl LayoutModifier for RequiredSizeModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -169,6 +182,10 @@ pub(crate) struct DefaultMinSizeModifierNode {
 }
 
 impl LayoutModifier for DefaultMinSizeModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -199,6 +216,10 @@ fn default_min_axis(parent: AxisConstraint, default_min: Dp) -> AxisConstraint {
 pub(crate) struct MinimumInteractiveModifierNode;
 
 impl LayoutModifier for MinimumInteractiveModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn measure(
         &self,
         input: &LayoutModifierInput<'_>,
@@ -219,8 +240,8 @@ impl LayoutModifier for MinimumInteractiveModifierNode {
         let height = parent_constraint
             .height
             .clamp(child_size.height.max(min_px));
-        let x = ((width - child_size.width) / 2).max(Px(0));
-        let y = ((height - child_size.height) / 2).max(Px(0));
+        let x = (width - child_size.width) / 2;
+        let y = (height - child_size.height) / 2;
         child.place(PxPosition::new(x, y));
         Ok(LayoutResult::new(ComputedData { width, height }))
     }
@@ -239,6 +260,10 @@ pub(crate) struct WeightParentDataModifierNode {
 }
 
 impl ParentDataModifierNode for WeightParentDataModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn equivalent(&self, other: &dyn ParentDataModifierNode) -> bool {
         (other as &dyn std::any::Any)
             .downcast_ref::<Self>()
@@ -268,6 +293,10 @@ pub(crate) struct AlignmentParentDataModifierNode {
 }
 
 impl ParentDataModifierNode for AlignmentParentDataModifierNode {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
     fn equivalent(&self, other: &dyn ParentDataModifierNode) -> bool {
         (other as &dyn std::any::Any)
             .downcast_ref::<Self>()
@@ -286,7 +315,7 @@ impl ParentDataModifierNode for AlignmentParentDataModifierNode {
 
 #[cfg(test)]
 mod tests {
-    use tessera_ui::{AxisConstraint, Px};
+    use tessera_ui::{AxisConstraint, Px, tessera};
 
     use super::constrain_axis_to_parent;
 
@@ -312,5 +341,71 @@ mod tests {
             constrain_axis_to_parent(AxisConstraint::exact(Px::new(50)), parent),
             AxisConstraint::exact(Px::new(50))
         );
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct FixedChild {
+        width: i32,
+        height: i32,
+    }
+
+    impl tessera_ui::LayoutPolicy for FixedChild {
+        fn measure(
+            &self,
+            _input: &mut tessera_ui::layout::MeasureScope<'_>,
+        ) -> Result<tessera_ui::LayoutResult, tessera_ui::MeasurementError> {
+            Ok(tessera_ui::LayoutResult::new(tessera_ui::ComputedData {
+                width: Px::new(self.width),
+                height: Px::new(self.height),
+            }))
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct PassThrough;
+
+    impl tessera_ui::LayoutPolicy for PassThrough {
+        fn measure(
+            &self,
+            input: &mut tessera_ui::layout::MeasureScope<'_>,
+        ) -> Result<tessera_ui::LayoutResult, tessera_ui::MeasurementError> {
+            let child = input.children()[0];
+            let size = child.measure(input, input.parent_constraint().as_ref())?;
+            let mut result = tessera_ui::LayoutResult::default();
+            result.place_child(child, tessera_ui::PxPosition::ZERO);
+            Ok(result.with_size(size.size()))
+        }
+    }
+
+    #[tessera]
+    fn constrained_minimum_interactive_fixture() {
+        use crate::modifier::{ModifierExt as _, SemanticsArgs};
+        use tessera_ui::{Dp, Modifier, layout::layout};
+
+        layout(PassThrough)
+            .modifier(
+                Modifier::new()
+                    .required_size(Dp(40.0), Dp(22.0))
+                    .minimum_interactive_component_size(),
+            )
+            .child(|| {
+                layout(FixedChild {
+                    width: 40,
+                    height: 40,
+                })
+                .modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("child".into()),
+                    ..Default::default()
+                }));
+            });
+    }
+
+    #[test]
+    fn minimum_interactive_centers_child_when_parent_is_smaller_than_child() {
+        let test = tessera_ui::testing::UiTest::new()
+            .viewport(100, 100)
+            .content(constrained_minimum_interactive_fixture)
+            .frame();
+        test.node("child").rect(0, -9, 40, 40);
     }
 }

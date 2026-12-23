@@ -10,7 +10,7 @@ use crate::{
     PxSize,
     clip::{finite_exponent, finite_radius},
     render::{ClipRegion, ClipShape},
-    render_pass::{ClipOps, DrawOrClip, RenderPassPlan},
+    render_pass::{ClipOps, DrawOrClip},
 };
 
 #[repr(C)]
@@ -36,8 +36,23 @@ pub(super) struct ShapeClipper {
 }
 
 impl ShapeClipper {
-    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/clip.wgsl"));
+    pub(super) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        sample_shading: bool,
+    ) -> Self {
+        let mut shader = wgpu::include_wgsl!("../shaders/clip.wgsl");
+        if samples == 1 || !sample_shading {
+            // Keep the same mask math on adapters that can only shade once per pixel.
+            // The vertices have constant clip-space w, so perspective interpolation is affine.
+            if let wgpu::ShaderSource::Wgsl(source) = &mut shader.source {
+                *source = source
+                    .replace("@interpolate(perspective, sample) ", "")
+                    .into();
+            }
+        }
+        let shader = device.create_shader_module(shader);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Clip masks"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -132,20 +147,15 @@ impl ShapeClipper {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        passes: &mut [RenderPassPlan<'_>],
+        draws: &mut [DrawOrClip<'_>],
         viewport: [f32; 2],
     ) {
         self.stack.clear();
         self.instances.clear();
-        for pass in passes {
-            let RenderPassPlan::Draw { draws, .. } = pass else {
-                continue;
-            };
-            for op in draws {
-                if let DrawOrClip::Clip(ClipOps::ShapePush { region, index }) = op {
-                    *index = self.instances.len() as u32;
-                    self.instances.push(Self::instance(*region, viewport));
-                }
+        for op in draws {
+            if let DrawOrClip::Clip(ClipOps::ShapePush { region, index }) = op {
+                *index = self.instances.len() as u32;
+                self.instances.push(Self::instance(*region, viewport));
             }
         }
         if self.instances.len() > self.capacity {
@@ -181,7 +191,6 @@ impl ShapeClipper {
         }
     }
 
-    /// Redraws the active masks into a pass whose stencil starts cleared.
     pub(super) fn restore(&self, pass: &mut wgpu::RenderPass<'_>, size: PxSize) {
         let mut depth = 0;
         for index in self.stack.iter().flatten() {

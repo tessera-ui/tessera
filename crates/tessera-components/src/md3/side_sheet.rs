@@ -1,4 +1,4 @@
-//! Side sheet provider - slide supporting content in from the screen edge.
+//! Side sheets present supporting content from a window edge.
 //!
 //! ## Usage
 //!
@@ -6,34 +6,36 @@
 
 mod input;
 
-use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Callback, CallbackWith, Color, ComputedData, Constraint, Dp, FocusProperties, FocusScopeNode,
-    FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, PxSize,
-    RenderSlot, State, launch,
+    Callback, CallbackWith, ComputedData, Constraint, Dp, FocusProperties, FocusRestorationTarget,
+    FocusScopeNode, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
+    PxSize, RenderSlot, State, focus, launch,
     layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::FocusModifierExt as _,
+    popup::{WindowOrigin, popup},
     remember,
-    system_back::SystemBackEvent,
+    system_back::{BackSwipeEdge, SystemBackEvent, system_back_handler},
     tessera,
     time::Instant,
-    use_context, winit,
+    use_context, visual_layer,
 };
 
 use crate::{
     animation::{
         Motion, run_frames,
         sheet_drag::SheetDrag,
-        visibility_motion::{VisibilityMotion, VisibilitySample, modal_back_handler},
+        visibility_motion::{
+            BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+        },
     },
-    md3::{surface::surface, theme::MaterialTheme},
-    modal_focus::{ModalFocusState, modal_focus_modifier},
+    md3::{modal_scrim::modal_scrim, surface::surface, theme::MaterialTheme},
     modifier::with_keyboard_input,
     nested_scroll::{
         NestedScrollConnection, PostScrollInput, PreFlingInput, PreScrollInput, ScrollDelta,
         ScrollVelocity,
     },
-    overlay_semantics::{dialog_semantics, overlay_background},
+    overlay_semantics::dialog_semantics,
     shape_def::{RoundedCorner, Shape},
 };
 
@@ -69,26 +71,13 @@ pub enum SideSheetPosition {
     End,
 }
 
-/// Controller for side sheet providers, managing open/closed state.
-///
-/// # Example
-///
-/// ```
-/// use tessera_components::md3::side_sheet::SideSheetController;
-///
-/// let session = tessera_ui::RuntimeSession::new();
-/// let _scope = session.enter();
-/// let mut controller = SideSheetController::new(false);
-/// assert!(!controller.is_open());
-/// controller.open();
-/// assert!(controller.is_open());
-/// controller.close();
-/// assert!(!controller.is_open());
-/// ```
+/// Controller for side sheets, managing open/closed state.
 #[derive(Clone, PartialEq)]
 pub struct SideSheetController {
     is_open: bool,
     motion: VisibilityMotion,
+    back: BackPreviewMotion,
+    sheet_height_dp: f64,
     drag: SheetDrag,
     requests: u32,
 }
@@ -99,6 +88,8 @@ impl SideSheetController {
         Self {
             is_open: initial_open,
             motion: VisibilityMotion::new(initial_open, true),
+            back: BackPreviewMotion::new(),
+            sheet_height_dp: 0.0,
             drag: SheetDrag::new(),
             requests: 0,
         }
@@ -110,6 +101,7 @@ impl SideSheetController {
     pub fn open(&mut self) {
         if !self.is_open {
             self.motion.request(true);
+            self.back.on_open();
             self.is_open = true;
             self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
@@ -121,9 +113,18 @@ impl SideSheetController {
     /// No-op if already closed; reverses an in-progress open.
     pub fn close(&mut self) {
         if self.is_open {
-            self.motion.request(false);
+            if let Some((open_fraction, norm_velocity, released_at)) =
+                self.drag.take_dismiss_handoff()
+            {
+                self.motion
+                    .request_close_from_drag(open_fraction, norm_velocity, released_at);
+                self.drag.reset();
+            } else {
+                self.motion.request(false);
+                self.drag.settle();
+            }
+            self.back.on_close();
             self.is_open = false;
-            self.drag.settle();
             self.requests = self.requests.wrapping_add(1);
         }
     }
@@ -136,24 +137,65 @@ impl SideSheetController {
     /// Returns whether the side sheet is animating or is about to start
     /// animating on the next frame.
     pub fn is_animating(&self) -> bool {
-        self.motion.sample().active || (self.is_open && self.drag.is_animating())
+        self.motion.sample().active
+            || (self.is_open && (self.drag.is_animating() || self.back.is_animating()))
     }
 
     /// Advances the sheet's motions to `now` and returns whether they are
     /// still running.
     fn advance(&mut self, now: Instant) -> bool {
         self.motion.advance(now);
+        self.back.advance(now);
         self.drag.advance(now);
+        if !self.is_open && !self.motion.sample().active {
+            self.back.reset();
+        }
         self.is_animating()
     }
 
     fn preview_back(&mut self, event: SystemBackEvent) {
-        self.motion.preview_back(event);
+        self.back.preview_back(event);
         self.requests = self.requests.wrapping_add(1);
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample, f32) {
-        (self.is_open, self.motion.sample(), self.drag_offset())
+    fn back_scales(&self, position: SideSheetPosition, back: BackPreviewSample) -> (f32, f32) {
+        if back.progress <= 0.0 {
+            return (1.0, 1.0);
+        }
+        let width_dp = if self.drag.extent() > 0.0 {
+            self.drag.extent()
+        } else {
+            MAX_SHEET_WIDTH.0
+        };
+        let height_dp = if self.sheet_height_dp > 0.0 {
+            self.sheet_height_dp
+        } else {
+            640.0
+        };
+        let matches_edge = matches!(
+            (position, back.edge),
+            (SideSheetPosition::Start, BackSwipeEdge::Left)
+                | (SideSheetPosition::End, BackSwipeEdge::Right)
+        );
+        let max_shrink_x = (24.0 / width_dp.max(48.0)).min(0.15) as f32;
+        let scale_x = 1.0 - max_shrink_x * back.progress;
+        let scale_y = if matches_edge {
+            1.0
+        } else {
+            let max_shrink_y = (48.0 / height_dp.max(48.0)).min(0.15) as f32;
+            1.0 - max_shrink_y * back.progress
+        };
+        (scale_x, scale_y)
+    }
+
+    fn snapshot(&self, position: SideSheetPosition) -> (bool, VisibilitySample, f32, (f32, f32)) {
+        let back = self.back.sample();
+        (
+            self.is_open,
+            self.motion.sample(),
+            self.drag_offset(),
+            self.back_scales(position, back),
+        )
     }
 
     fn drag_offset(&self) -> f32 {
@@ -178,7 +220,12 @@ impl SideSheetController {
         self.drag.apply_delta(delta_x * direction) * direction
     }
 
-    fn complete_drag(&mut self, velocity: f32, position: SideSheetPosition) -> bool {
+    fn complete_drag(
+        &mut self,
+        velocity: f32,
+        position: SideSheetPosition,
+        released_at: Option<Instant>,
+    ) -> bool {
         let direction = if position == SideSheetPosition::Start {
             -1.0
         } else {
@@ -189,8 +236,16 @@ impl SideSheetController {
         } else {
             MAX_SHEET_WIDTH.0
         };
+        let open_fraction = self.motion.position_fraction();
         self.requests = self.requests.wrapping_add(1);
-        self.drag.release(velocity * direction, extent * 0.5, 500.0)
+        self.drag.release(
+            velocity * direction,
+            extent * 0.5,
+            500.0,
+            open_fraction,
+            extent,
+            released_at,
+        )
     }
 }
 impl Default for SideSheetController {
@@ -240,31 +295,6 @@ fn compute_side_sheet_x(
     x + drag_offset
 }
 
-/// Create the keyboard handler closure used to close the sheet on Escape.
-fn make_keyboard_closure(on_close: Callback) -> Box<dyn Fn(tessera_ui::KeyboardInput<'_>)> {
-    Box::new(move |mut input: tessera_ui::KeyboardInput<'_>| {
-        let mut handled = false;
-        input.keyboard_events.retain(|event| {
-            if event.state != winit::event::ElementState::Pressed {
-                return true;
-            }
-
-            if let winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape) =
-                event.physical_key
-            {
-                on_close.call();
-                handled = true;
-                return false;
-            }
-
-            true
-        });
-        if handled {
-            input.block_keyboard();
-        }
-    })
-}
-
 fn is_close_direction(delta_x: f32, position: SideSheetPosition) -> bool {
     match position {
         SideSheetPosition::Start => delta_x < 0.0,
@@ -275,9 +305,16 @@ fn is_close_direction(delta_x: f32, position: SideSheetPosition) -> bool {
 fn side_sheet_extent_modifier(controller: State<SideSheetController>) -> Modifier {
     Modifier::new().fill_max_height().on_layout_coordinates(
         move |coordinates: tessera_ui::LayoutCoordinates| {
+            if controller.with(|c| c.back.sample().progress > 0.0) {
+                return;
+            }
             let extent = Dp::from_pixels_f64(f64::from(coordinates.local_size.width.0)).0;
-            if controller.with(|c| c.drag.extent() != extent) {
-                controller.with_mut(|c| c.drag.set_extent(extent));
+            let height = Dp::from_pixels_f64(f64::from(coordinates.local_size.height.0)).0;
+            if controller.with(|c| c.drag.extent() != extent || c.sheet_height_dp != height) {
+                controller.with_mut(|c| {
+                    c.drag.set_extent(extent);
+                    c.sheet_height_dp = height;
+                });
             }
         },
     )
@@ -290,56 +327,50 @@ fn is_open_direction(delta_x: f32, position: SideSheetPosition) -> bool {
     }
 }
 
-fn build_side_sheet_nested_scroll_connection(
+fn side_sheet_pre_scroll(
     controller: State<SideSheetController>,
-    on_close_request: Callback,
     position: State<SideSheetPosition>,
-    parent: Option<NestedScrollConnection>,
-) -> NestedScrollConnection {
-    NestedScrollConnection::new()
-        .with_pre_scroll_handler(CallbackWith::new({
-            move |input: PreScrollInput| {
-                if input.source != tessera_ui::ScrollEventSource::Touch
-                    || !is_open_direction(input.available.x, position.get())
-                    || controller.with(|c| c.drag_offset()) == 0.0
-                {
-                    return ScrollDelta::ZERO;
-                }
+    input: PreScrollInput,
+) -> ScrollDelta {
+    if input.source != tessera_ui::ScrollEventSource::Touch
+        || !is_open_direction(input.available.x, position.get())
+        || controller.with(|c| c.drag_offset()) == 0.0
+    {
+        return ScrollDelta::ZERO;
+    }
+    let consumed_x = controller.with_mut(|c| c.apply_drag_delta(input.available.x, position.get()));
+    ScrollDelta::new(consumed_x, 0.0)
+}
 
-                let consumed_x =
-                    controller.with_mut(|c| c.apply_drag_delta(input.available.x, position.get()));
-                ScrollDelta::new(consumed_x, 0.0)
-            }
-        }))
-        .with_post_scroll_handler(CallbackWith::new({
-            move |input: PostScrollInput| {
-                if input.source != tessera_ui::ScrollEventSource::Touch
-                    || !is_close_direction(input.available.x, position.get())
-                {
-                    return ScrollDelta::ZERO;
-                }
+fn side_sheet_post_scroll(
+    controller: State<SideSheetController>,
+    position: State<SideSheetPosition>,
+    input: PostScrollInput,
+) -> ScrollDelta {
+    if input.source != tessera_ui::ScrollEventSource::Touch
+        || !is_close_direction(input.available.x, position.get())
+    {
+        return ScrollDelta::ZERO;
+    }
+    let consumed_x = controller.with_mut(|c| c.apply_drag_delta(input.available.x, position.get()));
+    ScrollDelta::new(consumed_x, 0.0)
+}
 
-                let consumed_x =
-                    controller.with_mut(|c| c.apply_drag_delta(input.available.x, position.get()));
-                ScrollDelta::new(consumed_x, 0.0)
-            }
-        }))
-        .with_pre_fling_handler(CallbackWith::new({
-            move |input: PreFlingInput| {
-                if controller.with(|c| c.drag_offset()) == 0.0 {
-                    return ScrollVelocity::ZERO;
-                }
-
-                let should_close =
-                    controller.with_mut(|c| c.complete_drag(input.available.x, position.get()));
-                if should_close {
-                    on_close_request.call();
-                }
-
-                ScrollVelocity::new(input.available.x, 0.0)
-            }
-        }))
-        .with_parent(parent)
+fn side_sheet_pre_fling(
+    controller: State<SideSheetController>,
+    position: State<SideSheetPosition>,
+    on_close_request: Callback,
+    input: PreFlingInput,
+) -> ScrollVelocity {
+    if controller.with(|c| c.drag_offset()) == 0.0 {
+        return ScrollVelocity::ZERO;
+    }
+    let should_close =
+        controller.with_mut(|c| c.complete_drag(input.available.x, position.get(), None));
+    if should_close {
+        on_close_request.call();
+    }
+    ScrollVelocity::new(input.available.x, 0.0)
 }
 
 fn place_side_sheet_if_present(
@@ -353,11 +384,9 @@ fn place_side_sheet_if_present(
     drag_offset: f32,
 ) {
     let children = input.children();
-    if children.len() <= 2 {
+    let Some(&side_sheet) = children.get(1) else {
         return;
-    }
-
-    let side_sheet = children[2];
+    };
     let parent_width = host_size.width;
     let parent_height = host_size.height;
 
@@ -386,7 +415,7 @@ fn place_side_sheet_if_present(
     result.place_child(side_sheet, PxPosition::from_f32_xy(x, 0.0));
 }
 
-/// # modal_side_sheet_provider
+/// # modal_side_sheet
 ///
 /// Show a modal side sheet that blocks interaction with the main content.
 ///
@@ -397,14 +426,15 @@ fn place_side_sheet_if_present(
 /// ## Parameters
 ///
 /// - `accessibility_label` — accessible name describing the dialog or sheet.
-/// - `on_close_request` — optional close-request callback.
+/// - `on_close_request` — called on a scrim tap, unhandled Escape, system back,
+///   or a dismissing drag. Defaults to closing the controller.
 /// - `position` — side sheet edge position.
-/// - `max_width` — maximum surface width, constrained by the host; defaults to
+/// - `max_width` — maximum surface width, constrained by the window; defaults to
 ///   400dp.
 /// - `content_padding` — inset inside the surface; defaults to 24dp. Negative
 ///   dimensions become zero; non-finite dimensions use their defaults.
-/// - `controller` — optional external controller.
-/// - `main_content` — optional main content rendered behind the sheet.
+/// - `controller` — controls visibility. Keep the component mounted when
+///   closing so its exit animation can finish.
 /// - `side_sheet_content` — optional side sheet content.
 ///
 /// ## Examples
@@ -414,48 +444,45 @@ fn place_side_sheet_if_present(
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 /// # #[tessera]
 /// # fn component() {
-/// use tessera_components::md3::side_sheet::{SideSheetController, modal_side_sheet_provider};
+/// use tessera_components::md3::{side_sheet::{SideSheetController, modal_side_sheet}, text::text};
 /// use tessera_ui::remember;
 /// material_theme()
 ///     .theme(|| MaterialTheme::default())
 ///     .child(|| {
-///         modal_side_sheet_provider()
+///         let controller = remember(|| SideSheetController::new(true));
+///         modal_side_sheet(controller)
 ///             .accessibility_label("Filters")
-///             .on_close_request(|| {})
-///             .controller(remember(|| SideSheetController::new(true)))
 ///             .max_width(tessera_ui::Dp(360.0))
 ///             .content_padding(tessera_ui::Dp::ZERO)
-///             .main_content(|| { /* main content */ })
-///             .side_sheet_content(|| { /* side sheet content */ });
+///             .side_sheet_content(|| text("Filter options"));
 ///     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
-pub fn modal_side_sheet_provider(
+pub fn modal_side_sheet(
+    controller: State<SideSheetController>,
     #[prop(into)] accessibility_label: Option<String>,
     on_close_request: Option<Callback>,
     position: Option<SideSheetPosition>,
     max_width: Option<Dp>,
     content_padding: Option<Dp>,
-    controller: Option<State<SideSheetController>>,
-    main_content: Option<RenderSlot>,
     side_sheet_content: Option<RenderSlot>,
 ) {
-    let position = position.unwrap_or_default();
-    side_sheet_provider_inner()
+    let on_close_request = match on_close_request {
+        Some(callback) => callback,
+        None => Callback::new(move || controller.with_mut(SideSheetController::close)),
+    };
+    side_sheet_container(controller)
         .accessibility_label_optional(accessibility_label)
         .sheet_type(SideSheetType::Modal)
-        .on_close_request_optional(on_close_request)
-        .position(position)
+        .on_close_request_shared(on_close_request)
+        .position_optional(position)
         .max_width_optional(max_width)
         .content_padding_optional(content_padding)
-        .main_content_shared(main_content.unwrap_or_else(RenderSlot::empty))
-        .side_sheet_content_shared(side_sheet_content.unwrap_or_else(RenderSlot::empty))
-        .controller_optional(controller);
+        .side_sheet_content_optional(side_sheet_content);
 }
 
-/// # standard_side_sheet_provider
+/// # standard_side_sheet
 ///
 /// Show a standard side sheet that keeps the main content interactive.
 ///
@@ -480,23 +507,22 @@ pub fn modal_side_sheet_provider(
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 /// # #[tessera]
 /// # fn component() {
-/// use tessera_components::md3::side_sheet::{SideSheetController, standard_side_sheet_provider};
+/// use tessera_components::md3::{side_sheet::{SideSheetController, standard_side_sheet}, text::text};
 /// use tessera_ui::remember;
 /// material_theme()
 ///     .theme(|| MaterialTheme::default())
 ///     .child(|| {
-///         standard_side_sheet_provider()
+///         let controller = remember(|| SideSheetController::new(true));
+///         standard_side_sheet()
 ///             .accessibility_label("Details")
-///             .on_close_request(|| {})
-///             .controller(remember(|| SideSheetController::new(true)))
-///             .main_content(|| { /* main content */ })
-///             .side_sheet_content(|| { /* side sheet content */ });
+///             .controller(controller)
+///             .main_content(|| text("Main content"))
+///             .side_sheet_content(|| text("Details"));
 ///     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
-pub fn standard_side_sheet_provider(
+pub fn standard_side_sheet(
     #[prop(into)] accessibility_label: Option<String>,
     on_close_request: Option<Callback>,
     position: Option<SideSheetPosition>,
@@ -504,69 +530,32 @@ pub fn standard_side_sheet_provider(
     main_content: Option<RenderSlot>,
     side_sheet_content: Option<RenderSlot>,
 ) {
-    let position = position.unwrap_or_default();
-    side_sheet_provider_inner()
-        .accessibility_label_optional(accessibility_label)
-        .sheet_type(SideSheetType::Standard)
-        .on_close_request_shared(on_close_request.unwrap_or_default())
-        .position(position)
-        .main_content_shared(main_content.unwrap_or_else(RenderSlot::empty))
-        .side_sheet_content_shared(side_sheet_content.unwrap_or_else(RenderSlot::empty))
-        .controller_optional(controller);
-}
-
-#[tessera]
-fn side_sheet_provider_inner(
-    accessibility_label: Option<String>,
-    max_width: Option<Dp>,
-    content_padding: Option<Dp>,
-    sheet_type: Option<SideSheetType>,
-    on_close_request: Option<Callback>,
-    position: Option<SideSheetPosition>,
-    controller: Option<State<SideSheetController>>,
-    main_content: Option<RenderSlot>,
-    side_sheet_content: Option<RenderSlot>,
-) {
-    let max_width = side_sheet_dimension(max_width, MAX_SHEET_WIDTH);
-    let content_padding = side_sheet_dimension(content_padding, Dp(24.0));
-    let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
-    let position = position.unwrap_or_default();
-    let main_content = main_content.unwrap_or_else(RenderSlot::empty);
-    let side_sheet_content = side_sheet_content.unwrap_or_else(RenderSlot::empty);
-    let external_controller = controller;
-    let controller = match external_controller {
-        Some(value) => value,
+    let controller = match controller {
+        Some(controller) => controller,
         None => remember(|| SideSheetController::new(false)),
     };
-    let on_close_request = if let Some(on_close_request) = on_close_request {
-        on_close_request
-    } else if external_controller.is_some() && sheet_type == SideSheetType::Modal {
-        Callback::new(move || controller.with_mut(SideSheetController::close))
-    } else {
-        Callback::default()
+    let on_close_request = match on_close_request {
+        Some(callback) => callback,
+        None => Callback::new(move || controller.with_mut(SideSheetController::close)),
     };
-
-    side_sheet_provider_render()
+    side_sheet_container(controller)
         .accessibility_label_optional(accessibility_label)
-        .max_width(max_width)
-        .content_padding(content_padding)
-        .sheet_type(sheet_type)
+        .sheet_type(SideSheetType::Standard)
         .on_close_request_shared(on_close_request)
-        .position(position)
-        .controller(controller)
-        .main_content_shared(main_content)
-        .side_sheet_content_shared(side_sheet_content);
+        .position_optional(position)
+        .main_content_optional(main_content)
+        .side_sheet_content_optional(side_sheet_content);
 }
 
 #[tessera]
-fn side_sheet_provider_render(
+fn side_sheet_container(
+    controller: State<SideSheetController>,
     accessibility_label: Option<String>,
     max_width: Option<Dp>,
     content_padding: Option<Dp>,
     sheet_type: Option<SideSheetType>,
     on_close_request: Option<Callback>,
     position: Option<SideSheetPosition>,
-    controller: Option<State<SideSheetController>>,
     main_content: Option<RenderSlot>,
     side_sheet_content: Option<RenderSlot>,
 ) {
@@ -575,7 +564,6 @@ fn side_sheet_provider_render(
     let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
     let position = position.unwrap_or_default();
     let on_close_request = on_close_request.unwrap_or_default();
-    let controller = controller.expect("side_sheet_provider_render requires controller");
     let main_content = main_content.unwrap_or_else(RenderSlot::empty);
     let side_sheet_content = side_sheet_content.unwrap_or_else(RenderSlot::empty);
 
@@ -583,23 +571,28 @@ fn side_sheet_provider_render(
     if current_position.get() != position {
         current_position.set(position);
     }
-    let parent_nested_scroll = NestedScrollConnection::nearest();
+    let is_modal = sheet_type == SideSheetType::Modal;
+    let parent_nested_scroll = if is_modal {
+        None
+    } else {
+        NestedScrollConnection::nearest()
+    };
     let coordinate_scale = remember(|| 1.0_f32);
-    let nested_scroll_connection = build_side_sheet_nested_scroll_connection(
-        controller,
-        on_close_request,
-        current_position,
-        parent_nested_scroll,
-    )
-    .with_coordinate_scale(coordinate_scale);
-    let (is_open, visibility, drag_offset) = controller.get().snapshot();
-    let is_animating = controller.get().is_animating();
-    let side_sheet_open_state = remember(|| false);
-    let mut just_opened = false;
-    side_sheet_open_state.with_mut(|was_open| {
-        just_opened = !*was_open && is_open;
-        *was_open = is_open;
-    });
+    let nested_scroll_connection = NestedScrollConnection::new()
+        .with_pre_scroll_handler(CallbackWith::new(move |input| {
+            side_sheet_pre_scroll(controller, current_position, input)
+        }))
+        .with_post_scroll_handler(CallbackWith::new(move |input| {
+            side_sheet_post_scroll(controller, current_position, input)
+        }))
+        .with_pre_fling_handler(CallbackWith::new(move |input| {
+            side_sheet_pre_fling(controller, current_position, on_close_request, input)
+        }))
+        .with_parent(parent_nested_scroll)
+        .with_coordinate_scale(coordinate_scale);
+    let (is_open, visibility, drag_offset, (back_scale_x, back_scale_y)) =
+        controller.with(|controller| controller.snapshot(position));
+    let is_animating = controller.with(SideSheetController::is_animating);
     if is_animating {
         launch(
             controller.with(|c| c.requests),
@@ -613,9 +606,35 @@ fn side_sheet_provider_render(
     } else {
         drag_offset
     };
-    let focus_scope = remember(FocusScopeNode::new).get();
-    let focus_state = remember(ModalFocusState::default);
-    let modifier = modal_focus_modifier(Modifier::new(), focus_state, show_side_sheet, focus_scope);
+    let mut modifier =
+        Modifier::new().on_local_to_window(move |transform: tessera_ui::LocalToWindow| {
+            if coordinate_scale.get() != transform.scale() {
+                coordinate_scale.set(transform.scale());
+            }
+        });
+    let focus_scope = if is_modal {
+        None
+    } else {
+        let scope = remember(FocusScopeNode::new).get();
+        let focus = remember(StandardSheetFocus::default);
+        modifier = standard_sheet_focus(modifier, focus, show_side_sheet, scope);
+        Some(scope)
+    };
+    if is_modal && !show_side_sheet {
+        return;
+    }
+    let scrim = if is_modal {
+        Some(
+            use_context::<MaterialTheme>()
+                .expect("MaterialTheme must be provided")
+                .get()
+                .color_scheme
+                .scrim
+                .with_alpha(visibility.opacity * SCRIM_ALPHA),
+        )
+    } else {
+        None
+    };
 
     let progress = if is_open {
         visibility.position
@@ -623,87 +642,105 @@ fn side_sheet_provider_render(
         1.0 - visibility.position
     };
 
-    tessera_ui::layout::layout(SideSheetLayout {
-        max_width,
-        progress,
-        is_open,
-        position,
-        drag_offset,
-    })
-    .modifier(
-        modifier.on_local_to_window(move |transform: tessera_ui::LocalToWindow| {
-            if coordinate_scale.get() != transform.scale() {
-                coordinate_scale.set(transform.scale());
+    let layer = RenderSlot::new(move || {
+        let nested_scroll_connection = nested_scroll_connection.clone();
+        let accessibility_label = accessibility_label.clone();
+        layout(SideSheetLayout {
+            max_width,
+            progress,
+            is_open,
+            position,
+            drag_offset,
+        })
+        .modifier(modifier.clone())
+        .child(move || {
+            if let Some(scrim) = scrim {
+                modal_scrim(scrim).on_dismiss_optional(is_open.then_some(on_close_request));
+            } else {
+                side_sheet_main_content(main_content);
             }
-        }),
-    )
-    .child(move || {
-        let side_sheet_content = side_sheet_content;
-        overlay_background(
-            main_content,
-            show_side_sheet && sheet_type == SideSheetType::Modal,
-        );
-        modal_back_handler(
-            is_open && sheet_type == SideSheetType::Modal,
-            on_close_request,
-        )
-        .on_preview(move |event| {
-            controller.with_mut(|controller| controller.preview_back(event));
+            if show_side_sheet {
+                side_sheet_content_wrapper()
+                    .content_padding(content_padding)
+                    .nested_scroll_connection(nested_scroll_connection.clone())
+                    .accessibility_label_optional(accessibility_label.clone())
+                    .focus_scope_optional(focus_scope)
+                    .sheet_type(sheet_type)
+                    .position(current_position)
+                    .controller(controller)
+                    .back_scale_x(back_scale_x)
+                    .back_scale_y(back_scale_y)
+                    .on_close_request_shared(on_close_request)
+                    .content_shared(side_sheet_content);
+            }
         });
-
-        if show_side_sheet {
-            match sheet_type {
-                SideSheetType::Modal => {
-                    let scrim_alpha = visibility.opacity * SCRIM_ALPHA;
-                    let scrim_color = use_context::<MaterialTheme>()
-                        .expect("MaterialTheme must be provided")
-                        .get()
-                        .color_scheme
-                        .scrim;
-                    surface()
-                        .style(scrim_color.with_alpha(scrim_alpha).into())
-                        .on_click_shared(on_close_request)
-                        .show_ripple(false)
-                        .show_state_layer(false)
-                        .modifier(
-                            Modifier::new()
-                                .fill_max_size()
-                                .clear_and_set_semantics(SemanticsArgs {
-                                    hidden: true,
-                                    ..Default::default()
-                                })
-                                .focusable()
-                                .focus_properties(
-                                    FocusProperties::new()
-                                        .can_focus(false)
-                                        .can_request_focus(false)
-                                        .skip_traversal(true),
-                                ),
-                        )
-                        .block_input(true)
-                        .child(|| {});
-                }
-                SideSheetType::Standard => {
-                    surface()
-                        .style(Color::TRANSPARENT.into())
-                        .modifier(Modifier::new().fill_max_size())
-                        .child(|| {});
-                }
-            }
-
-            side_sheet_content_wrapper()
-                .content_padding(content_padding)
-                .nested_scroll_connection(nested_scroll_connection.clone())
-                .accessibility_label_optional(accessibility_label.clone())
-                .focus_scope(focus_scope)
-                .sheet_type(sheet_type)
-                .position(current_position)
-                .controller(controller)
-                .on_close_request_shared(on_close_request)
-                .just_opened(just_opened)
-                .content_shared(side_sheet_content);
-        }
     });
+    if is_modal {
+        popup(WindowOrigin)
+            .modal(true)
+            .dismiss_on_outside_press(false)
+            .dismiss_on_escape(is_open)
+            .dismiss_on_back(is_open)
+            .on_back_preview(move |event| {
+                controller.with_mut(|controller| controller.preview_back(event));
+            })
+            .on_dismiss_request(on_close_request)
+            .child(layer);
+    } else {
+        system_back_handler(is_open).on_back(move |event| {
+            controller.with_mut(|controller| controller.preview_back(event));
+            if event == SystemBackEvent::Committed {
+                on_close_request.call();
+            }
+        });
+        layer.render();
+    }
+}
+
+#[derive(Default)]
+struct StandardSheetFocus {
+    visible: bool,
+    origin: Option<FocusRestorationTarget>,
+    pending: Option<FocusRestorationTarget>,
+}
+
+fn standard_sheet_focus(
+    modifier: Modifier,
+    state: State<StandardSheetFocus>,
+    visible: bool,
+    scope: FocusScopeNode,
+) -> Modifier {
+    if visible != state.with(|state| state.visible) {
+        focus::defer_keyboard_until_layout();
+        if visible {
+            state.set(StandardSheetFocus {
+                visible,
+                origin: focus::save_focus(),
+                pending: None,
+            });
+            scope.restore_focus();
+        } else {
+            let restore = scope.has_focus();
+            state.with_mut(|state| {
+                state.visible = false;
+                state.pending = state.origin.take().filter(|_| restore);
+            });
+        }
+    }
+    if state.with(|state| state.pending.is_some()) {
+        modifier.on_globally_positioned(move |_| {
+            if let Some(target) = state.with_mut(|state| state.pending.take()) {
+                target.restore();
+            }
+        })
+    } else {
+        modifier
+    }
+}
+
+#[tessera]
+fn side_sheet_main_content(content: RenderSlot) {
+    layout(Stack).child(content);
 }
 
 #[tessera]
@@ -715,14 +752,16 @@ fn side_sheet_content_wrapper(
     sheet_type: Option<SideSheetType>,
     position: Option<State<SideSheetPosition>>,
     controller: Option<State<SideSheetController>>,
+    back_scale_x: Option<f32>,
+    back_scale_y: Option<f32>,
     on_close_request: Option<Callback>,
-    just_opened: Option<bool>,
     content: Option<RenderSlot>,
 ) {
     let content_padding = side_sheet_dimension(content_padding, Dp(24.0));
+    let back_scale_x = back_scale_x.unwrap_or(1.0);
+    let back_scale_y = back_scale_y.unwrap_or(1.0);
     let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
     let position = position.expect("sheet wrapper requires its edge state");
-    let just_opened = just_opened.unwrap_or(false);
     let controller = controller.expect("side_sheet_content_wrapper requires controller");
     let on_close_request = on_close_request.unwrap_or_default();
     let content = content.expect("side_sheet_content_wrapper requires content");
@@ -737,68 +776,77 @@ fn side_sheet_content_wrapper(
         SideSheetType::Standard => scheme.surface,
     };
     let is_modal = sheet_type == SideSheetType::Modal;
-    let on_close_request_for_keyboard = on_close_request;
-
-    let focus_scope = focus_scope.expect("side sheet content requires its focus scope");
-    let modifier = dialog_semantics(
-        with_keyboard_input(
-            Modifier::new()
-                .focus_scope(Some(focus_scope))
-                .focus_properties(FocusProperties::new().skip_traversal(true))
-                .focus_traversal_policy(
-                    FocusTraversalPolicy::linear()
-                        .wrap(is_modal)
-                        .tab_navigation(true),
-                ),
-            make_keyboard_closure(on_close_request_for_keyboard),
-        ),
-        accessibility_label,
-        is_modal,
-    );
-    if just_opened {
-        if is_modal {
-            focus_scope.request_focus();
-        } else {
-            focus_scope.restore_focus();
-        }
+    let scope = if let Some(scope) = focus_scope {
+        scope
+    } else {
+        remember(FocusScopeNode::new).get()
+    };
+    let mut modifier = Modifier::new()
+        .focus_scope(Some(scope))
+        .focus_properties(FocusProperties::new().skip_traversal(true))
+        .focus_traversal_policy(
+            FocusTraversalPolicy::linear()
+                .wrap(is_modal)
+                .tab_navigation(true),
+        );
+    if !is_modal {
+        modifier = with_keyboard_input(
+            modifier,
+            Box::new(move |mut input: tessera_ui::KeyboardInput<'_>| {
+                let mut handled = false;
+                input.keyboard_events.retain(|event| {
+                    if event.state == tessera_ui::winit::event::ElementState::Pressed
+                        && event.physical_key
+                            == tessera_ui::winit::keyboard::PhysicalKey::Code(
+                                tessera_ui::winit::keyboard::KeyCode::Escape,
+                            )
+                    {
+                        on_close_request.call();
+                        handled = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if handled {
+                    input.block_keyboard();
+                }
+            }),
+        );
     }
-    layout(Stack).modifier(modifier).child(move || {
-        let content = content;
-        let nested_scroll_connection = nested_scroll_connection.clone();
-        let edge = position.get();
-        if is_modal {
-            surface()
-                .elevation(MODAL_ELEVATION)
-                .style(container_color.into())
-                .shape(sheet_shape(edge))
-                .modifier(side_sheet_extent_modifier(controller))
-                .block_input(true)
-                .child(move || {
-                    side_sheet_body()
-                        .content_padding(content_padding)
-                        .controller(controller)
-                        .position(position)
-                        .on_close_shared(on_close_request)
-                        .content_shared(content)
-                        .nested_scroll_connection(nested_scroll_connection.clone());
-                });
-        } else {
-            surface()
-                .style(container_color.into())
-                .shape(sheet_shape(edge))
-                .modifier(side_sheet_extent_modifier(controller))
-                .block_input(true)
-                .child(move || {
-                    side_sheet_body()
-                        .content_padding(content_padding)
-                        .controller(controller)
-                        .position(position)
-                        .on_close_shared(on_close_request)
-                        .content_shared(content)
-                        .nested_scroll_connection(nested_scroll_connection.clone());
-                });
-        }
-    });
+    let modifier = dialog_semantics(modifier, accessibility_label, is_modal);
+    let pivot = match position.get() {
+        SideSheetPosition::Start => [0.0, 0.5],
+        SideSheetPosition::End => [1.0, 0.5],
+    };
+    visual_layer()
+        .scale_x(back_scale_x)
+        .scale_y(back_scale_y)
+        .pivot(pivot)
+        .child(move || {
+            let content = content;
+            let nested_scroll_connection = nested_scroll_connection.clone();
+            layout(Stack).modifier(modifier.clone()).child(move || {
+                let content = content;
+                let nested_scroll_connection = nested_scroll_connection.clone();
+                let edge = position.get();
+                surface()
+                    .elevation(if is_modal { MODAL_ELEVATION } else { Dp::ZERO })
+                    .style(container_color.into())
+                    .shape(sheet_shape(edge))
+                    .modifier(side_sheet_extent_modifier(controller))
+                    .block_input(true)
+                    .child(move || {
+                        side_sheet_body()
+                            .content_padding(content_padding)
+                            .controller(controller)
+                            .position(position)
+                            .on_close_shared(on_close_request)
+                            .content_shared(content)
+                            .nested_scroll_connection(nested_scroll_connection.clone());
+                    });
+            });
+        });
 }
 
 #[derive(Clone, PartialEq)]
@@ -824,10 +872,7 @@ impl tessera_ui::LayoutPolicy for SideSheetLayout {
         let main_content = children.first()?;
         let mut result = LayoutResult::new(input.size());
         result.place_child(*main_content, PxPosition::ZERO);
-        if let Some(scrim) = children.get(1) {
-            result.place_child(*scrim, PxPosition::ZERO);
-        }
-        if let Some(sheet) = children.get(2) {
+        if let Some(sheet) = children.get(1) {
             let parent_width = input.size().width;
             let x = compute_side_sheet_x(
                 parent_width,
@@ -859,12 +904,6 @@ impl tessera_ui::LayoutPolicy for SideSheetLayout {
                 .clamp(main_content_size.height),
         );
         result.place_child(main_content, PxPosition::new(Px(0), Px(0)));
-
-        if children.len() > 1 {
-            let scrim = children[1];
-            scrim.measure(input, &Constraint::exact(host_size.width, host_size.height))?;
-            result.place_child(scrim, PxPosition::new(Px(0), Px(0)));
-        }
 
         place_side_sheet_if_present(
             input,

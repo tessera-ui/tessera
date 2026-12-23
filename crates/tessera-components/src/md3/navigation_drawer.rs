@@ -6,8 +6,12 @@
 
 use tessera_foundation::modifier::{InteractionState, ModifierExt as _, Padding, SelectableArgs};
 use tessera_ui::{
-    Callback, Dp, FocusRequester, Modifier, RenderSlot, accesskit::Role,
-    modifier::FocusModifierExt as _, provide_context, remember, tessera, use_context,
+    Callback, CursorEventContent, Dp, FocusRequester, Modifier, PointerEventPass,
+    PointerInputScope, PressKeyEventType, RenderSlot, State,
+    accesskit::Role,
+    layout::{Stack, layout},
+    modifier::FocusModifierExt as _,
+    provide_context, remember, tessera, use_context,
 };
 
 use crate::{
@@ -15,6 +19,7 @@ use crate::{
     column::column,
     md3::{
         ripple_state::{RippleSpec, RippleState},
+        side_sheet::{SideSheetController, SideSheetPosition, modal_side_sheet},
         surface::surface,
         text::text,
         theme::MaterialTheme,
@@ -52,18 +57,22 @@ pub enum NavigationDrawerStyle {
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::md3::navigation_drawer::{navigation_drawer, navigation_drawer_item};
+/// use tessera_components::md3::{navigation_drawer::{navigation_drawer, navigation_drawer_item}, theme::material_theme};
 /// use tessera_ui::{remember, tessera};
 ///
 /// #[tessera]
 /// fn navigation() {
 ///     let selected = remember(|| 0usize);
-///     navigation_drawer().content(move || {
+///     material_theme().child(move || navigation_drawer().content(move || {
 ///         navigation_drawer_item()
 ///             .label("Inbox")
 ///             .selected(selected.get() == 0)
 ///             .on_click(move || selected.set(0));
-///     });
+///         navigation_drawer_item()
+///             .label("Archive")
+///             .selected(selected.get() == 1)
+///             .on_click(move || selected.set(1));
+///     }));
 /// }
 /// ```
 #[tessera]
@@ -112,7 +121,7 @@ pub fn navigation_drawer(
                         .fill_max_width()
                         .padding_symmetric(Dp(12.0), Dp(12.0)),
                 )
-                .children_shared(content.clone().unwrap_or_else(RenderSlot::empty));
+                .children_shared(content.unwrap_or_else(RenderSlot::empty));
         });
 }
 
@@ -133,22 +142,6 @@ pub fn navigation_drawer(
 /// - `on_click` — destination activation callback.
 /// - `icon` — optional 24dp leading icon.
 /// - `badge` — optional trailing count or status.
-///
-/// ## Examples
-///
-/// ```
-/// use tessera_components::md3::navigation_drawer::navigation_drawer_item;
-/// use tessera_ui::{remember, tessera};
-///
-/// #[tessera]
-/// fn destination() {
-///     let selected = remember(|| false);
-///     navigation_drawer_item()
-///         .label("Saved")
-///         .selected(selected.get())
-///         .on_click(move || selected.set(true));
-/// }
-/// ```
 #[tessera]
 pub fn navigation_drawer_item(
     modifier: Option<Modifier>,
@@ -261,6 +254,159 @@ pub fn navigation_drawer_item(
                     }
                 });
         });
+}
+
+async fn drawer_edge_open_detector(
+    mut scope: PointerInputScope,
+    controller: State<SideSheetController>,
+) {
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                tessera_ui::DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        if controller.with(SideSheetController::is_open) {
+            continue;
+        }
+        let Some(start) = down.position else { continue };
+        let local_start = down.local_to_window.inverse_point(start);
+        if local_start.x > Dp(24.0).to_pixels_f32() {
+            continue;
+        }
+        loop {
+            let event = scope.await_pointer_event(PointerEventPass::Initial).await;
+            if event.is_cancelled() {
+                return;
+            }
+            let Some(change) = event
+                .changes
+                .iter()
+                .find(|change| change.pointer_id == down.change.pointer_id)
+            else {
+                continue;
+            };
+            match change.content {
+                CursorEventContent::Cancelled(_) | CursorEventContent::Released(_) => break,
+                CursorEventContent::Moved(point) => {
+                    let travel = point - start;
+                    if travel.y.abs() > travel.x.abs() && travel.y.abs() >= Dp(8.0).to_pixels_f32()
+                    {
+                        break;
+                    }
+                    if travel.x >= Dp(20.0).to_pixels_f32() {
+                        let main_event = scope.await_pointer_event(PointerEventPass::Main).await;
+                        if main_event.is_cancelled() {
+                            return;
+                        }
+                        if let Some(mut main_change) =
+                            main_event.changes.into_iter().find(|change| {
+                                change.pointer_id == down.change.pointer_id && !change.is_consumed()
+                            })
+                        {
+                            controller.with_mut(SideSheetController::open);
+                            main_change.consume();
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// # modal_navigation_drawer
+///
+/// Present a 360dp Material 3 modal navigation drawer over main content with
+/// slide motion, scrim dismissal, horizontal drag-to-close, top/bottom-pinned
+/// predictive back, and optional start-edge swipe-to-open.
+///
+/// ## Usage
+///
+/// Wrap primary screen content on compact or medium viewports so users can open
+/// navigation destinations from a menu button or a 24dp start-edge swipe.
+///
+/// ## Parameters
+///
+/// - `controller` — shared visibility and motion controller.
+/// - `accessibility_label` — accessible name announced for the modal drawer.
+/// - `on_close_request` — optional dismissal callback; defaults to closing
+///   `controller`.
+/// - `gestures_enabled` — whether a 24dp start-edge rightward swipe opens the
+///   drawer when closed; `true` by default.
+/// - `drawer_content` — destinations, headings, and dividers inside the drawer.
+/// - `content` — main screen content rendered behind the modal drawer.
+///
+/// ## Examples
+///
+/// ```
+/// use tessera_components::md3::{
+///     navigation_drawer::{modal_navigation_drawer, navigation_drawer_item},
+///     side_sheet::SideSheetController,
+///     text::text,
+///     theme::material_theme,
+/// };
+/// use tessera_ui::{remember, tessera};
+///
+/// #[tessera]
+/// fn app_shell() {
+///     let drawer = remember(|| SideSheetController::new(false));
+///     material_theme().child(move || {
+///         modal_navigation_drawer(drawer)
+///             .accessibility_label("Navigation")
+///             .drawer_content(move || {
+///                 navigation_drawer_item()
+///                     .label("Inbox")
+///                     .selected(true)
+///                     .on_click(move || drawer.with_mut(SideSheetController::close));
+///             })
+///             .content(|| text("Inbox messages"));
+///     });
+/// }
+/// ```
+#[tessera]
+pub fn modal_navigation_drawer(
+    controller: State<SideSheetController>,
+    #[prop(into)] accessibility_label: Option<String>,
+    on_close_request: Option<Callback>,
+    gestures_enabled: Option<bool>,
+    drawer_content: Option<RenderSlot>,
+    content: Option<RenderSlot>,
+) {
+    let gestures_enabled = gestures_enabled.unwrap_or(true);
+    let content = content.unwrap_or_else(RenderSlot::empty);
+    let drawer_content = drawer_content.unwrap_or_else(RenderSlot::empty);
+    let host_modifier = if gestures_enabled {
+        Modifier::new()
+            .fill_max_size()
+            .pointer_input(controller, move |scope| {
+                drawer_edge_open_detector(scope, controller)
+            })
+    } else {
+        Modifier::new().fill_max_size()
+    };
+    layout(Stack).modifier(host_modifier).child(move || {
+        content.render();
+        let label = accessibility_label.clone();
+        modal_side_sheet(controller)
+            .position(SideSheetPosition::Start)
+            .max_width(Dp(360.0))
+            .content_padding(Dp::ZERO)
+            .accessibility_label_optional(label.clone())
+            .on_close_request_optional(on_close_request)
+            .side_sheet_content(move || {
+                navigation_drawer()
+                    .modifier(Modifier::new().fill_max_height())
+                    .style(NavigationDrawerStyle::Modal)
+                    .content_shared(drawer_content);
+            });
+    });
 }
 
 #[cfg(test)]
@@ -386,5 +532,59 @@ mod tests {
         for (x, y) in [(359, 0), (359, 99), (356, 2), (356, 97)] {
             assert_eq!(pixel(x, y), [255; 4]);
         }
+    }
+
+    #[tessera]
+    fn modal_drawer_fixture(
+        probe: tessera_ui::testing::TestProbe<Option<State<SideSheetController>>>,
+    ) {
+        let drawer = remember(|| SideSheetController::new(false));
+        probe.set(Some(drawer));
+        material_theme().child(move || {
+            modal_navigation_drawer(drawer)
+                .accessibility_label("App navigation")
+                .drawer_content(move || {
+                    navigation_drawer_item()
+                        .label("Inbox")
+                        .selected(true)
+                        .on_click(move || drawer.with_mut(SideSheetController::close));
+                })
+                .content(|| {
+                    spacer().modifier(Modifier::new().fill_max_size());
+                });
+        });
+    }
+
+    #[test]
+    fn modal_navigation_drawer_opens_via_start_edge_swipe_and_closes_on_predictive_back() {
+        let probe = tessera_ui::testing::TestProbe::default();
+        let mut session = UiTest::new()
+            .viewport(400, 640)
+            .content(|| modal_drawer_fixture(probe.clone()));
+        session.frame();
+        let controller = probe.get().expect("mounted drawer controller");
+        assert!(!session.run(|| controller.with(SideSheetController::is_open)));
+
+        session.touch_start(1, PxPosition::from_f32_xy(8.0, 320.0));
+        session.frames(1);
+        session.touch_move(1, PxPosition::from_f32_xy(44.0, 322.0));
+        session.frames(1);
+        session.touch_end(1);
+        session.frames(24);
+        assert!(session.run(|| controller.with(SideSheetController::is_open)));
+
+        session.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Started(
+            tessera_ui::system_back::BackSwipeEdge::Left,
+        ));
+        session.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Progress {
+            progress: 1.0,
+            edge: tessera_ui::system_back::BackSwipeEdge::Left,
+        });
+        session.frames(1);
+        assert!(session.run(|| controller.with(SideSheetController::is_open)));
+
+        session.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+        session.frames(1);
+        assert!(!session.run(|| controller.with(SideSheetController::is_open)));
     }
 }

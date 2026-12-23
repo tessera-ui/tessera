@@ -135,15 +135,19 @@ fn unlabeled_pickers_start_at_the_control() {
     assert_eq!(group.bounds().map(|bounds| bounds.x0), Some(0.0));
 }
 
+#[tessera]
+fn hosted_fixture(probe: TestProbe<Option<Controls>>) {
+    super::super::presentation::presentation_host().child(move || {
+        fixture(PickerStyle::Automatic, true, probe.clone());
+    });
+}
+
 #[test]
 fn pop_up_buttons_open_with_the_selection_over_the_button_and_choose_from_the_menu() {
     let probe = TestProbe::default();
-    let mut ui = UiTest::new().viewport(400, 300).content(|| {
-        let probe = probe.clone();
-        super::super::presentation::presentation_host().child(move || {
-            fixture(PickerStyle::Automatic, true, probe.clone());
-        });
-    });
+    let mut ui = UiTest::new()
+        .viewport(400, 300)
+        .content(|| hosted_fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().expect("fixture state");
     controls.selection.set(1);

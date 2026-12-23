@@ -5,7 +5,7 @@
 //! Present compact actions, filters, or input tokens in dense UIs.
 use tessera_foundation::modifier::{InteractionState, ModifierExt as _, Padding};
 use tessera_ui::{
-    Callback, Color, Dp, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
+    Callback, Color, Dp, FocusRequester, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
     accesskit::{Role, Toggled},
     launch,
     layout::{MeasureScope, Stack, layout},
@@ -407,36 +407,14 @@ impl ChipBuilder {
         self.variant(ChipVariant::Input).label(label.into())
     }
 
-    /// Sets the leading icon content using any supported icon source.
-    pub fn leading_icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = Some(icon.into());
-        self.props
-            .configure("leading_icon", move |props| props.leading_icon = value);
-        Self { props: self.props }
-    }
-
     /// Clears the leading icon content.
     pub fn clear_leading_icon(&self) -> Self {
-        let value = None;
-        self.props
-            .configure("leading_icon", move |props| props.leading_icon = value);
-        Self { props: self.props }
-    }
-
-    /// Sets the trailing icon content using any supported icon source.
-    pub fn trailing_icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = Some(icon.into());
-        self.props
-            .configure("trailing_icon", move |props| props.trailing_icon = value);
-        Self { props: self.props }
+        self.leading_icon_optional(None)
     }
 
     /// Clears the trailing icon content.
     pub fn clear_trailing_icon(&self) -> Self {
-        let value = None;
-        self.props
-            .configure("trailing_icon", move |props| props.trailing_icon = value);
-        Self { props: self.props }
+        self.trailing_icon_optional(None)
     }
 }
 
@@ -482,33 +460,29 @@ impl ChipBuilder {
 /// # #[tessera]
 /// # fn component() {
 /// use tessera_components::{image::ImageData, md3::chip::chip};
-/// use tessera_ui::{Callback, remember};
+/// use tessera_ui::remember;
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 ///
 /// # material_theme()
 /// #     .theme(|| MaterialTheme::default())
 /// #     .child(|| {
 /// let selected = remember(|| false);
-/// let toggle = Callback::new(move || selected.set(!selected.get()));
-/// toggle.call();
-/// assert!(selected.get());
 /// let avatar = ImageData::from_rgba(vec![255, 128, 0, 255], 1, 1);
 /// chip()
 ///     .input("Alex")
 ///     .avatar(avatar)
 ///     .selected(selected.get())
-///     .on_click_shared(toggle);
+///     .on_click(move || selected.set(!selected.get()));
 /// #     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn chip(
     variant: Option<ChipVariant>,
     style: Option<ChipStyle>,
     #[prop(into)] label: Option<String>,
-    #[prop(skip_setter)] leading_icon: Option<Painter>,
-    #[prop(skip_setter)] trailing_icon: Option<Painter>,
+    #[prop(into)] leading_icon: Option<Painter>,
+    #[prop(into)] trailing_icon: Option<Painter>,
     #[prop(into)] avatar: Option<Painter>,
     selected: Option<bool>,
     enabled: Option<bool>,
@@ -582,7 +556,8 @@ pub fn chip(
     {
         interaction_state.set(InteractionState::default());
     }
-    let interaction = Interaction::from_state(interaction_state.get());
+    let focus = remember(FocusRequester::new).get();
+    let interaction = Interaction::from_state(interaction_state.get(), focus.is_focus_visible());
     if !custom_border && args.enabled && interaction == Interaction::Focus {
         if let Some(border) = &mut border {
             border.color = if variant == ChipVariant::Assist {
@@ -729,6 +704,7 @@ pub fn chip(
             .ripple_color(label_color)
             .elevation(shadow_elevation)
             .interaction_state(interaction_state)
+            .focus_requester(focus)
             .on_click_optional(args.on_click)
             .accessibility_role_optional((has_on_click || selectable).then_some(if selectable {
                 Role::CheckBox

@@ -45,19 +45,15 @@ fn click(renderer: &mut UiTest, x: f32, y: f32) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for adjacent label illustrations"]
 fn adjacent_labels_activate_their_native_control_and_preserve_canonical_scaled_geometry() {
     for is_switch in [false, true] {
-        let mut renderer = UiTest::new()
-            .viewport(676, 400)
-            .rendered(crate::TestPipelines)
-            .content(move || {
-                if is_switch {
-                    switch_fixture();
-                } else {
-                    checkbox_fixture();
-                }
-            });
+        let mut renderer = UiTest::new().viewport(676, 400).content(move || {
+            if is_switch {
+                switch_fixture();
+            } else {
+                checkbox_fixture();
+            }
+        });
         renderer.frames(8);
         let app = node(&renderer, "Adjacent labels app viewport", Role::Group)
             .bounds()

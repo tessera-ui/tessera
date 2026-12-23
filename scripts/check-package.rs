@@ -402,8 +402,8 @@ fn aab(app: &App, directory: &Path) -> Result<()> {
     ensure!(
         names
             .iter()
-            .any(|name| name.starts_with("base/assets/tessera/")),
-        "AAB does not contain platform assets"
+            .any(|name| is_example_menu_asset(name, "base/assets/tessera/")),
+        "AAB does not contain the example's Material menu icon asset"
     );
     ensure!(
         names
@@ -423,6 +423,13 @@ fn aab(app: &App, directory: &Path) -> Result<()> {
         app.identifier
     );
     Ok(())
+}
+
+fn is_example_menu_asset(name: &str, asset_root: &str) -> bool {
+    name.strip_prefix(asset_root).is_some_and(|relative| {
+        relative.starts_with("tessera-components/")
+            && relative.ends_with("/material_icons/filled/menu.svg")
+    })
 }
 
 fn pe_metadata(app: &App, path: &Path, application: bool) -> Result<()> {
@@ -747,6 +754,13 @@ fn android(app: &App, directory: &Path) -> Result<()> {
             })
             .collect::<BTreeMap<_, _>>();
         let mut archive = zip::ZipArchive::new(fs::File::open(&apk)?)?;
+        ensure!(
+            archive
+                .file_names()
+                .any(|name| name
+                    .is_ok_and(|name| { is_example_menu_asset(&name, "assets/tessera/") })),
+            "APK does not contain the example's Material menu icon asset"
+        );
         let icons = resources
             .get(&icon)
             .context("Missing launcher icon resource")?;

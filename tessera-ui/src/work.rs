@@ -27,8 +27,6 @@ pub enum WorkPhase {
     all(feature = "headless", not(target_family = "wasm"))
 ))]
 mod collector {
-    use std::cell::RefCell;
-
     use rustc_hash::FxHashMap;
 
     use super::WorkPhase;
@@ -110,31 +108,59 @@ mod collector {
         }
     }
 
-    #[derive(Default)]
-    struct Observer(RefCell<Option<FrameWork>>);
-
     pub(crate) fn begin() {
-        crate::local_runtime_resource::<Observer>()
-            .0
-            .replace(Some(FrameWork {
-                session: crate::RuntimeSession::current().map(|session| session.identity()),
-                ..Default::default()
-            }));
+        let Some(session) = crate::RuntimeSession::current() else {
+            return;
+        };
+        let globals = session.runtime_globals();
+        let mut executions = std::mem::take(&mut *globals.recycled_work_executions.borrow_mut());
+        executions.clear();
+        if let Some(prev) = globals.work_observer.borrow_mut().replace(FrameWork {
+            session: Some(session.identity()),
+            executions,
+        }) {
+            recycle(prev);
+        }
     }
 
     pub(crate) fn finish() -> FrameWork {
-        crate::local_runtime_resource::<Observer>()
-            .0
+        let Some(session) = crate::RuntimeSession::current() else {
+            return FrameWork::default();
+        };
+        session
+            .runtime_globals()
+            .work_observer
+            .borrow_mut()
             .take()
             .unwrap_or_default()
     }
 
-    pub(crate) fn record(instance: u64, phase: WorkPhase, target: &'static str) {
-        if crate::RuntimeSession::current().is_none() {
+    pub(crate) fn recycle(mut frame: FrameWork) {
+        let Some(session) = crate::RuntimeSession::current() else {
             return;
+        };
+        if frame.executions.capacity() <= 16_384 {
+            frame.executions.clear();
+            let mut slot = session
+                .runtime_globals()
+                .recycled_work_executions
+                .borrow_mut();
+            if frame.executions.capacity() > slot.capacity() {
+                *slot = frame.executions;
+            }
         }
-        if let Some(frame) = crate::local_runtime_resource::<Observer>()
-            .0
+    }
+
+    #[inline]
+    pub(crate) fn record_in(
+        session: &crate::RuntimeSession,
+        instance: u64,
+        phase: WorkPhase,
+        target: &'static str,
+    ) {
+        if let Some(frame) = session
+            .runtime_globals()
+            .work_observer
             .borrow_mut()
             .as_mut()
         {
@@ -146,17 +172,54 @@ mod collector {
         }
     }
 
-    pub(crate) fn record_policy<T>(phase: WorkPhase) {
-        if crate::RuntimeSession::current().is_none() {
-            return;
-        }
-        let instance = crate::execution_context::with_execution_context(|context| {
-            context.instance_logic_id_stack.last().copied().unwrap_or(0)
+    pub(crate) fn record(instance: u64, phase: WorkPhase, target: &'static str) {
+        crate::session::try_with_current_session_state(|session| {
+            if let Some(frame) = session
+                .runtime_globals()
+                .work_observer
+                .borrow_mut()
+                .as_mut()
+            {
+                frame.executions.push(WorkExecution {
+                    instance,
+                    phase,
+                    target,
+                });
+            }
         });
-        record(instance, phase, std::any::type_name::<T>());
+    }
+
+    pub(crate) fn record_policy<T>(phase: WorkPhase) {
+        crate::session::try_with_current_session_state(|session| {
+            if let Some(frame) = session
+                .runtime_globals()
+                .work_observer
+                .borrow_mut()
+                .as_mut()
+            {
+                let instance = session
+                    .execution_context()
+                    .borrow()
+                    .instance_logic_id_stack
+                    .last()
+                    .copied()
+                    .unwrap_or(0);
+                frame.executions.push(WorkExecution {
+                    instance,
+                    phase,
+                    target: std::any::type_name::<T>(),
+                });
+            }
+        });
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+))]
+pub use collector::WorkExecution;
 #[cfg(any(
     test,
     feature = "testing",
@@ -168,10 +231,24 @@ pub use collector::{FrameWork, WorkTotals};
     feature = "testing",
     all(feature = "headless", not(target_family = "wasm"))
 ))]
-pub(crate) use collector::{begin, finish, record, record_policy};
+pub(crate) use collector::{begin, finish, record, record_in, record_policy};
 
 #[cfg(any(test, feature = "testing"))]
-pub use collector::WorkExecution;
+pub(crate) use collector::recycle;
+
+#[cfg(not(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+)))]
+#[inline]
+pub(crate) fn record_in(
+    _session: &crate::RuntimeSession,
+    _instance: u64,
+    _phase: WorkPhase,
+    _target: &'static str,
+) {
+}
 
 #[cfg(not(any(
     test,

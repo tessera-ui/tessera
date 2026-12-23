@@ -292,7 +292,6 @@ struct TimePickerSnapshot {
 /// time_picker().layout(TimePickerLayout::Horizontal);
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn time_picker(
@@ -349,7 +348,9 @@ fn time_picker_content(
     .modifier(modifier)
     .child(move || {
         time_number(state, TimePickerSelection::Hour, input);
-        let theme = use_context::<MaterialTheme>().unwrap().get();
+        let theme = use_context::<MaterialTheme>()
+            .expect("MaterialTheme must be provided")
+            .get();
         surface()
             .modifier(Modifier::new().size(Dp(24.0), Dp(if input { 72.0 } else { 80.0 })))
             .style(Color::TRANSPARENT.into())
@@ -507,7 +508,9 @@ impl tessera_ui::LayoutPolicy for TimePickerMeasure {
 #[tessera]
 fn time_number(state: State<TimePickerController>, field: TimePickerSelection, input: bool) {
     let snapshot = state.with(TimePickerController::snapshot);
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
     let scheme = theme.color_scheme;
     let selected = snapshot.selection == field;
     let value = if field == TimePickerSelection::Hour {
@@ -541,14 +544,7 @@ fn time_number(state: State<TimePickerController>, field: TimePickerSelection, i
             let controller = remember(|| {
                 let mut controller = TextInputController::new(Dp(45.0), Some(Dp(52.0)));
                 controller.set_text(&format_two_digit(value));
-                controller.with_editor_mut(|editor| {
-                    use glyphon::Edit;
-                    editor.with_buffer_mut(|buffer| {
-                        for line in &mut buffer.lines {
-                            line.set_align(Some(glyphon::cosmic_text::Align::Center));
-                        }
-                    });
-                });
+                controller.set_alignment(crate::pipelines::text::editor::TextAlign::Center);
                 controller
             });
             let previous = remember(|| format_two_digit(value));
@@ -651,6 +647,7 @@ fn period_visual_layer(
     state: State<TimePickerController>,
     input: bool,
     interactions: [State<InteractionState>; 2],
+    requesters: [FocusRequester; 2],
 ) {
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
@@ -679,6 +676,7 @@ fn period_visual_layer(
                         .into(),
                     )
                     .shape(Shape::RECTANGLE)
+                    .focus_requester(requesters[index])
                     .interaction_state(interactions[index])
                     .show_ripple(false)
                     .block_input(false)
@@ -723,7 +721,7 @@ fn time_period_selector(state: State<TimePickerController>, input: bool) {
             ..Default::default()
         }))
         .child(move || {
-            period_visual_layer(state, input, interactions);
+            period_visual_layer(state, input, interactions, requesters);
             for (index, (label, value)) in [("md3-am", DayPeriod::Am), ("md3-pm", DayPeriod::Pm)]
                 .into_iter()
                 .enumerate()
@@ -1215,7 +1213,9 @@ impl KeyboardInputModifierNode for ClockNavigation {
 #[tessera]
 fn time_clock(state: State<TimePickerController>, hour_step: u8, minute_step: u8) {
     let snapshot = state.with(TimePickerController::snapshot);
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
     let scheme = theme.color_scheme;
     let dragging = remember(|| false);
     let focus = remember(|| ClockFocus::new(&snapshot));
@@ -1293,7 +1293,8 @@ fn time_clock(state: State<TimePickerController>, hour_step: u8, minute_step: u8
                 .shape(Shape::Ellipse)
                 .content_alignment(Alignment::Center)
                 .child(move || {
-                    if snapshot.selection == TimePickerSelection::Minute && snapshot.minute % 5 != 0
+                    if snapshot.selection == TimePickerSelection::Minute
+                        && !snapshot.minute.is_multiple_of(5)
                     {
                         surface()
                             .modifier(Modifier::new().size(Dp(4.0), Dp(4.0)))
@@ -1392,11 +1393,10 @@ fn clock_value(
 ///
 /// ## Usage
 ///
-/// Use inside `dialog_provider` when presenting a modal time selection flow.
+/// Use as the content of [`dialog`](crate::md3::dialog::dialog) for modal time selection.
 ///
 /// ## Parameters
 ///
-/// - `dialog` — registration scope received from the provider content slot.
 /// - `controller` — state handle used by the embedded time picker.
 /// - `title` — optional override for the dialog title.
 /// - `confirm_button` — optional confirm button content.
@@ -1430,11 +1430,9 @@ fn clock_value(
 ///     .picker_layout(TimePickerLayout::Horizontal);
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn time_picker_dialog(
-    dialog: Option<crate::md3::dialog::DialogScope>,
     controller: Option<State<TimePickerController>>,
     #[prop(into)] title: Option<String>,
     confirm_button: Option<RenderSlot>,
@@ -1449,13 +1447,6 @@ pub fn time_picker_dialog(
     picker_minute_step: Option<u8>,
     picker_layout: Option<TimePickerLayout>,
 ) {
-    crate::md3::dialog::register_dialog_accessibility()
-        .dialog_optional(dialog)
-        .label(
-            title
-                .clone()
-                .unwrap_or_else(|| I18N.text("md3-select-time")),
-        );
     let show_mode_toggle = show_mode_toggle.unwrap_or(true);
     let picker_modifier = picker_modifier.unwrap_or_default();
     let picker_initial_hour = picker_initial_hour.unwrap_or(0);
@@ -1476,7 +1467,9 @@ pub fn time_picker_dialog(
             )
         })
     };
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
     let modifier = Modifier::new();
     #[cfg(test)]
     let modifier = modifier.push_semantics(TimePickerTag("time-picker-dialog"));

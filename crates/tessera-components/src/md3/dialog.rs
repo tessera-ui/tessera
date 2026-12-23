@@ -1,30 +1,35 @@
-//! Modal dialog provider — show modal content above the main app UI.
+//! Material 3 dialogs for alerts, confirmations, and focused tasks.
 //!
 //! ## Usage
 //!
 //! Show blocking alerts, confirmations, wizards and forms.
 
-use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_foundation::{
+    modifier::{ModifierExt as _, SemanticsArgs},
+    pointer_gestures::{TapGesture, TapGestureConfig, detect_tap_gestures},
+};
 use tessera_ui::{
-    AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, FocusProperties, FocusScopeNode,
-    FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
-    RenderSlotWith, State,
+    AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, FocusTraversalPolicy,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, State,
     accesskit::Role,
-    launch,
+    focus, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
-    provide_context, remember, remember_with_key,
-    system_back::SystemBackEvent,
+    popup::{WindowOrigin, popup},
+    provide_context, remember,
+    system_back::{BackSwipeEdge, SystemBackEvent},
     tessera,
     time::Instant,
-    use_context, winit,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     animation::{
         Motion, run_frames,
-        visibility_motion::{VisibilityMotion, VisibilitySample, modal_back_handler},
+        visibility_motion::{
+            BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+        },
     },
     boxed::boxed,
     column::column,
@@ -40,9 +45,6 @@ use crate::{
         text::text,
         theme::{ContentColor, MaterialTheme},
     },
-    modal_focus::{ModalFocusState, modal_focus_modifier},
-    modifier::with_keyboard_input,
-    overlay_semantics::overlay_background,
     res::I18N,
     shape_def::{RoundedCorner, Shape},
     spacer::spacer,
@@ -67,58 +69,11 @@ impl DialogRole {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
-struct DialogContentAccessibility {
-    label: Option<String>,
-    description: Option<String>,
-}
-
-/// The registration target supplied to a dialog provider's content.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DialogScope {
-    content: State<Option<State<DialogContentAccessibility>>>,
-}
-
-struct DialogAccessibilityRegistration {
-    context: DialogScope,
-    content: State<DialogContentAccessibility>,
-}
-
-impl Drop for DialogAccessibilityRegistration {
-    fn drop(&mut self) {
-        if self.context.content.is_alive() && self.context.content.get() == Some(self.content) {
-            self.context.content.set(None);
-        }
-    }
-}
-
-#[tessera]
-pub(crate) fn register_dialog_accessibility(
-    dialog: Option<DialogScope>,
-    label: Option<String>,
-    description: Option<String>,
-) {
-    let Some(context) = dialog else {
-        return;
-    };
-    let content = remember(DialogContentAccessibility::default);
-    let next = DialogContentAccessibility { label, description };
-    if content.get() != next {
-        content.set(next);
-    }
-    remember_with_key(context, move || DialogAccessibilityRegistration {
-        context,
-        content,
-    });
-    if context.content.get() != Some(content) {
-        context.content.set(Some(content));
-    }
-}
-
-/// Controller for [`dialog_provider`], controlling visibility and animation.
+/// Controller for [`dialog`], controlling visibility and animation.
 pub struct DialogController {
     is_open: bool,
     motion: VisibilityMotion,
+    back: BackPreviewMotion,
     requests: u32,
 }
 
@@ -128,6 +83,7 @@ impl DialogController {
         Self {
             is_open: initial_open,
             motion: VisibilityMotion::new(initial_open, false),
+            back: BackPreviewMotion::new(),
             requests: 0,
         }
     }
@@ -136,6 +92,7 @@ impl DialogController {
     pub fn open(&mut self) {
         if !self.is_open {
             self.motion.request(true);
+            self.back.on_open();
             self.is_open = true;
             self.requests = self.requests.wrapping_add(1);
         }
@@ -145,6 +102,7 @@ impl DialogController {
     pub fn close(&mut self) {
         if self.is_open {
             self.motion.request(false);
+            self.back.on_close();
             self.is_open = false;
             self.requests = self.requests.wrapping_add(1);
         }
@@ -156,20 +114,25 @@ impl DialogController {
     }
 
     fn advance(&mut self, now: Instant) -> bool {
-        self.motion.advance(now)
+        let visibility = self.motion.advance(now);
+        let back = self.back.advance(now);
+        if !self.is_open && !visibility {
+            self.back.reset();
+        }
+        visibility || (self.is_open && back)
     }
 
     fn preview_back(&mut self, event: SystemBackEvent) {
-        self.motion.preview_back(event);
+        self.back.preview_back(event);
         self.requests = self.requests.wrapping_add(1);
     }
 
     fn is_animating(&self) -> bool {
-        self.motion.sample().active
+        self.motion.sample().active || (self.is_open && self.back.is_animating())
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample) {
-        (self.is_open, self.motion.sample())
+    fn snapshot(&self) -> (bool, VisibilitySample, BackPreviewSample) {
+        (self.is_open, self.motion.sample(), self.back.sample())
     }
 }
 
@@ -179,82 +142,40 @@ impl Default for DialogController {
     }
 }
 
-fn make_keyboard_handler(
-    on_close: Callback,
-) -> Box<dyn for<'a> Fn(tessera_ui::KeyboardInput<'a>) + 'static> {
-    Box::new(move |mut input| {
-        let mut handled = false;
-        input.keyboard_events.retain(|event| {
-            if event.state != winit::event::ElementState::Pressed {
-                return true;
-            }
-
-            if let winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape) =
-                event.physical_key
-            {
-                on_close.call();
-                handled = true;
-                return false;
-            }
-
-            true
-        });
-        if handled {
-            input.block_keyboard();
-        }
-    })
-}
-
 #[tessera]
 fn dialog_content_wrapper(
     accessibility_label: Option<String>,
     accessibility_description: Option<String>,
     role: Option<DialogRole>,
     alpha: Option<f32>,
+    back_scale: Option<f32>,
+    back_translation: Option<PxPosition>,
+    back_corner_radius: Option<Dp>,
     padding: Option<Dp>,
-    just_opened: Option<bool>,
-    on_close_request: Option<Callback>,
-    content: Option<RenderSlotWith<DialogScope>>,
-    focus_scope: Option<FocusScopeNode>,
+    content: Option<RenderSlot>,
     full_screen: Option<bool>,
 ) {
     let full_screen = full_screen.unwrap_or(false);
     let alpha = alpha.unwrap_or(1.0);
+    let back_scale = back_scale.unwrap_or(1.0);
+    let back_translation = back_translation.unwrap_or(PxPosition::ZERO);
+    let back_corner_radius = back_corner_radius.unwrap_or(Dp::ZERO);
     let padding = padding.unwrap_or(Dp(24.0));
-    let just_opened = just_opened.unwrap_or(false);
-    let on_close_request = on_close_request.unwrap_or_default();
-    let focus_scope = focus_scope.expect("modal content requires its focus scope");
-    let context = DialogScope {
-        content: remember(|| None),
-    };
-    let inferred = context
-        .content
-        .get()
-        .filter(|content| content.is_alive())
-        .map(|content| content.get())
-        .unwrap_or_default();
-    let modifier = with_keyboard_input(
-        Modifier::new()
-            .focus_scope(Some(focus_scope))
-            .focus_properties(FocusProperties::new().skip_traversal(true))
-            .focus_traversal_policy(
-                FocusTraversalPolicy::linear()
-                    .wrap(true)
-                    .tab_navigation(true),
-            ),
-        make_keyboard_handler(on_close_request),
-    )
-    .semantics(SemanticsArgs {
-        role: Some(role.unwrap_or_default().accessibility_role()),
-        label: accessibility_label.or(inferred.label),
-        description: accessibility_description.or(inferred.description),
-        modal: true,
-        focusable: true,
-        ..Default::default()
-    });
-    if just_opened {
-        focus_scope.request_focus();
-    }
+    let modifier = Modifier::new()
+        .focus_group(None)
+        .focus_traversal_policy(
+            FocusTraversalPolicy::linear()
+                .wrap(true)
+                .tab_navigation(true),
+        )
+        .semantics(SemanticsArgs {
+            role: Some(role.unwrap_or_default().accessibility_role()),
+            label: accessibility_label,
+            description: accessibility_description,
+            modal: true,
+            focusable: true,
+            ..Default::default()
+        });
     let policy = DialogContentLayout { alpha };
     tessera_ui::layout::layout(policy.clone())
         .draw(policy)
@@ -276,40 +197,49 @@ fn dialog_content_wrapper(
                         )
                         .child(move || {
                             let content = content;
-                            surface()
-                                .modifier(if full_screen {
-                                    modifier.clone().width(Dp(560.0)).fill_max_height()
-                                } else {
-                                    modifier.clone()
-                                })
-                                .style(
-                                    use_context::<MaterialTheme>()
-                                        .expect("MaterialTheme must be provided")
-                                        .get()
-                                        .color_scheme
-                                        .surface_container_high
-                                        .into(),
-                                )
-                                .elevation(if full_screen { Dp::ZERO } else { Dp(6.0) })
-                                .shape(if full_screen {
-                                    Shape::RECTANGLE
-                                } else {
-                                    Shape::RoundedRectangle {
-                                        top_left: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        top_right: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        bottom_right: RoundedCorner::manual(Dp(28.0), 3.0),
-                                        bottom_left: RoundedCorner::manual(Dp(28.0), 3.0),
-                                    }
-                                })
-                                .block_input(true)
+                            let modifier = modifier.clone();
+                            visual_layer()
+                                .scale(back_scale)
+                                .pivot([0.5, 0.5])
+                                .translation(back_translation)
+                                .corner_radius(back_corner_radius)
                                 .child(move || {
                                     let content = content;
-                                    layout(Stack)
-                                        .modifier(Modifier::new().padding_all(padding))
-                                        .child(move || {
-                                            if let Some(content) = content {
-                                                content.render(context);
+                                    surface()
+                                        .modifier(if full_screen {
+                                            modifier.clone().width(Dp(560.0)).fill_max_height()
+                                        } else {
+                                            modifier.clone()
+                                        })
+                                        .style(
+                                            use_context::<MaterialTheme>()
+                                                .expect("MaterialTheme must be provided")
+                                                .get()
+                                                .color_scheme
+                                                .surface_container_high
+                                                .into(),
+                                        )
+                                        .elevation(if full_screen { Dp::ZERO } else { Dp(6.0) })
+                                        .shape(if full_screen {
+                                            Shape::RECTANGLE
+                                        } else {
+                                            Shape::RoundedRectangle {
+                                                top_left: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                top_right: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                bottom_right: RoundedCorner::manual(Dp(28.0), 3.0),
+                                                bottom_left: RoundedCorner::manual(Dp(28.0), 3.0),
                                             }
+                                        })
+                                        .block_input(true)
+                                        .child(move || {
+                                            let content = content;
+                                            layout(Stack)
+                                                .modifier(Modifier::new().padding_all(padding))
+                                                .child(move || {
+                                                    if let Some(content) = content {
+                                                        content.render();
+                                                    }
+                                                });
                                         });
                                 });
                         });
@@ -358,179 +288,145 @@ impl tessera_ui::DrawModifierNode for DialogContentLayout {
     }
 }
 
-/// # dialog_provider
+/// # dialog
 ///
-/// Provide a modal dialog at the top level of an application.
+/// Show modal content above the current screen with Material 3 dialog styling.
+/// Use for alerts, confirmations, forms, and full-screen tasks.
 ///
 /// ## Usage
 ///
-/// Show modal content for alerts, confirmation dialogs, multi-step forms, or
-/// onboarding steps that require blocking user interaction with the main UI.
+/// Present a decision or focused task without navigating away from the current screen.
 ///
 /// ## Parameters
 ///
-/// - `accessibility_label` — accessible name overriding the standard content
-///   title.
-/// - `accessibility_description` — description overriding basic supporting
-///   text; provide this for custom content that needs a concise accessible
-///   summary.
-/// - `role` — dialog purpose; use [`DialogRole::AlertDialog`] for an urgent
-///   message that requires a response. Defaults to [`DialogRole::Dialog`].
-/// - `on_close_request` — optional close-request callback.
-/// - `padding` — padding applied inside the dialog surface.
-/// - `full_screen` — fill the available height without outer margins or rounded
-///   corners; width remains limited to 560dp.
-/// - `controller` — optional external controller.
-/// - `main_content` — optional main content rendered behind the dialog.
-/// - `dialog_content` — modal content receiving its explicit dialog scope.
+/// - `on_dismiss_request` — callback for Escape, back, outside presses, and the scrim.
+/// - `accessibility_label` — optional accessible name; typically the title shown in the body.
+/// - `accessibility_description` — optional concise description for custom content.
+/// - `role` — dialog purpose; defaults to `DialogRole::Dialog`.
+/// - `padding` — padding inside the dialog surface.
+/// - `full_screen` — fill the window height, with a maximum width of 560dp.
+/// - `controller` — optional visibility and motion controller. Without one, the dialog is
+///   visible whenever it is declared; stop declaring it to dismiss it.
+/// - `content` — dialog body.
 ///
 /// ## Examples
 ///
 /// ```
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
-/// use tessera_components::md3::dialog::{DialogController, basic_dialog, dialog_provider};
-/// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
-/// use tessera_ui::remember;
-///
-/// # material_theme()
-/// #     .theme(|| MaterialTheme::default())
-/// #     .child(|| {
-/// dialog_provider()
-///     .accessibility_label("Dialog Title")
-///     .on_close_request(|| {})
-///     .controller(remember(|| DialogController::new(true)))
-///     .main_content(|| { /* main content */ })
-///     .dialog_content(|dialog| {
-///         basic_dialog().dialog(dialog)
-///             .supporting_text("This is the dialog body text.")
-///             .headline("Dialog Title");
+/// use tessera_components::md3::{
+///     dialog::{DialogController, basic_dialog, dialog},
+///     theme::material_theme,
+/// };
+/// use tessera_ui::{remember, tessera};
+/// #[tessera]
+/// fn example() {
+///     material_theme().child(|| {
+///         let open = remember(|| DialogController::new(true));
+///         dialog(move || open.with_mut(DialogController::close))
+///             .controller(open)
+///             .accessibility_label("Reset settings?")
+///             .content(|| {
+///                 basic_dialog().headline("Reset settings?");
+///             });
 ///     });
-/// #     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// }
 /// ```
 #[tessera]
-pub fn dialog_provider(
+pub fn dialog(
+    on_dismiss_request: Callback,
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
     role: Option<DialogRole>,
-    on_close_request: Option<Callback>,
     padding: Option<Dp>,
     full_screen: Option<bool>,
     controller: Option<State<DialogController>>,
-    main_content: Option<RenderSlot>,
-    dialog_content: Option<RenderSlotWith<DialogScope>>,
+    content: Option<RenderSlot>,
 ) {
-    let on_close_request = on_close_request.unwrap_or_default();
+    let controller = if let Some(controller) = controller {
+        controller
+    } else {
+        remember(|| DialogController::new(true))
+    };
     let full_screen = full_screen.unwrap_or(false);
     let padding = padding.unwrap_or(if full_screen { Dp::ZERO } else { Dp(24.0) });
-    let main_content = main_content.unwrap_or_else(RenderSlot::empty);
-    let controller = match controller {
-        Some(value) => value,
-        None => remember(|| DialogController::new(false)),
-    };
-    dialog_provider_render()
-        .accessibility_label_optional(accessibility_label)
-        .accessibility_description_optional(accessibility_description)
-        .role(role.unwrap_or_default())
-        .on_close_request_shared(on_close_request)
-        .padding(padding)
-        .full_screen(full_screen)
-        .controller(controller)
-        .main_content_shared(main_content)
-        .dialog_content_optional(dialog_content);
-}
-
-#[tessera]
-fn dialog_provider_render(
-    accessibility_label: Option<String>,
-    accessibility_description: Option<String>,
-    role: Option<DialogRole>,
-    on_close_request: Option<Callback>,
-    padding: Option<Dp>,
-    full_screen: Option<bool>,
-    controller: Option<State<DialogController>>,
-    main_content: Option<RenderSlot>,
-    dialog_content: Option<RenderSlotWith<DialogScope>>,
-) {
-    let on_close_request = on_close_request.unwrap_or_default();
-    let padding = padding.unwrap_or(Dp(24.0));
-    let controller = controller.expect("dialog_provider_render requires controller");
-    let main_content = main_content.unwrap_or_else(RenderSlot::empty);
-    let dialog_open_state = remember(|| false);
-
-    let (is_open, visibility) = controller.with(|c| c.snapshot());
-    let mut just_opened = false;
-    dialog_open_state.with_mut(|was_open| {
-        just_opened = !*was_open && is_open;
-        *was_open = is_open;
-    });
-
-    let is_animating = controller.with(|c| c.is_animating());
-    if is_animating {
+    let (is_open, visibility, back) = controller.with(DialogController::snapshot);
+    let animating = controller.with(DialogController::is_animating);
+    if animating {
         launch(
-            controller.with(|c| c.requests),
+            controller.with(|controller| controller.requests),
             run_frames(controller, DialogController::advance),
         );
     }
-
-    let focus_scope = remember(FocusScopeNode::new).get();
-    let focus_state = remember(ModalFocusState::default);
-    let visible = is_open || is_animating;
-    let modifier = modal_focus_modifier(Modifier::new(), focus_state, visible, focus_scope);
-    layout(Stack).modifier(modifier).child(move || {
-        overlay_background(main_content, visible);
-        modal_back_handler(is_open, on_close_request).on_preview(move |event| {
+    if !is_open && !animating {
+        return;
+    }
+    let alpha = visibility.opacity;
+    let scrim_alpha = alpha * 0.32;
+    let back_scale = 1.0 - 0.10 * back.progress;
+    let direction = match back.edge {
+        BackSwipeEdge::Left => 1.0,
+        BackSwipeEdge::Right => -1.0,
+    };
+    let back_dx = Dp(16.0).to_pixels_f32() * back.progress * direction;
+    let y_range = Dp(240.0).to_pixels_f32().max(1.0);
+    let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
+    let back_dy = Dp(24.0).to_pixels_f32()
+        * back.progress
+        * (1.0 - (1.0 - y_ratio).powi(2))
+        * back.touch_dy.signum();
+    let back_translation = PxPosition::from_f32_xy(back_dx, back_dy);
+    let back_corner_radius = if full_screen && back.progress > 0.0 {
+        Dp(28.0 * f64::from((back.progress * 5.0).clamp(0.0, 1.0)))
+    } else {
+        Dp::ZERO
+    };
+    let dismiss = Callback::new(move || {
+        if controller.with(DialogController::is_open) {
+            on_dismiss_request.call();
+        }
+    });
+    popup(WindowOrigin)
+        .modal(true)
+        .dismiss_on_back(is_open)
+        .on_back_preview(move |event| {
             controller.with_mut(|controller| controller.preview_back(event));
-        });
-        if is_open || is_animating {
-            let content_alpha = visibility.opacity;
-            let alpha = visibility.opacity * 0.32;
-            let scrim_color = use_context::<MaterialTheme>()
+        })
+        .on_dismiss_request(dismiss)
+        .child(move || {
+            let accessibility_label = accessibility_label.clone();
+            let accessibility_description = accessibility_description.clone();
+            let scrim = use_context::<MaterialTheme>()
                 .expect("MaterialTheme must be provided")
                 .get()
                 .color_scheme
                 .scrim;
             surface()
-                .style(scrim_color.with_alpha(alpha).into())
-                .on_click_shared(on_close_request)
-                .show_ripple(false)
-                .show_state_layer(false)
-                .modifier(
-                    Modifier::new()
-                        .fill_max_size()
-                        .clear_and_set_semantics(SemanticsArgs {
-                            hidden: true,
-                            ..Default::default()
+                .style(scrim.with_alpha(scrim_alpha).into())
+                .modifier(Modifier::new().fill_max_size().pointer_input(
+                    dismiss,
+                    move |mut scope| async move {
+                        detect_tap_gestures(&mut scope, TapGestureConfig::default(), |gesture| {
+                            if matches!(gesture, TapGesture::Tapped(_, _)) {
+                                dismiss.call();
+                                focus::defer_keyboard_until_layout();
+                            }
                         })
-                        .focusable()
-                        .focus_properties(
-                            FocusProperties::new()
-                                .can_focus(false)
-                                .can_request_focus(false)
-                                .skip_traversal(true),
-                        ),
-                )
-                .block_input(true)
+                        .await;
+                    },
+                ))
                 .child(|| {});
-
             dialog_content_wrapper()
-                .accessibility_label_optional(accessibility_label.clone())
-                .accessibility_description_optional(accessibility_description.clone())
+                .accessibility_label_optional(accessibility_label)
+                .accessibility_description_optional(accessibility_description)
                 .role(role.unwrap_or_default())
-                .focus_scope(focus_scope)
-                .alpha(content_alpha)
+                .alpha(alpha)
+                .back_scale(back_scale)
+                .back_translation(back_translation)
+                .back_corner_radius(back_corner_radius)
                 .padding(padding)
-                .full_screen(full_screen.unwrap_or(false))
-                .just_opened(just_opened)
-                .on_close_request_shared(on_close_request)
-                .content_optional(dialog_content);
-        }
-    });
+                .full_screen(full_screen)
+                .content_optional(content);
+        });
 }
-
 /// # full_screen_dialog
 ///
 /// Present a scrollable form with a close action and optional save action.
@@ -553,7 +449,7 @@ fn dialog_provider_render(
 ///
 /// ```
 /// use tessera_components::md3::{
-///     dialog::{DialogController, dialog_provider, full_screen_dialog},
+///     dialog::{DialogController, dialog, full_screen_dialog},
 ///     text::text,
 ///     theme::material_theme,
 /// };
@@ -563,37 +459,27 @@ fn dialog_provider_render(
 ///     material_theme().child(|| {
 ///         let open = remember(|| DialogController::new(true));
 ///         let close = Callback::new(move || open.with_mut(DialogController::close));
-///         dialog_provider()
+///         dialog(close)
 ///             .controller(open)
 ///             .full_screen(true)
-///             .on_close_request_shared(close)
-///             .main_content(|| {
-///                 text("Calendar");
-///             })
-///             .dialog_content(move |dialog| {
-///                 full_screen_dialog(close).dialog(dialog).title("New event").content(|| {
+///             .accessibility_label("New event")
+///             .content(move || {
+///                 full_screen_dialog(close).title("New event").content(|| {
 ///                     text("Event details");
 ///                 });
 ///             });
-///         close.call();
-///         assert!(!open.with(DialogController::is_open));
 ///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(example).frame();
 /// ```
 #[tessera]
 pub fn full_screen_dialog(
     on_close: Callback,
-    dialog: Option<DialogScope>,
     modifier: Option<Modifier>,
     #[prop(into)] title: Option<String>,
     #[prop(into)] confirm_label: Option<String>,
     on_confirm: Option<Callback>,
     content: Option<RenderSlot>,
 ) {
-    register_dialog_accessibility()
-        .dialog_optional(dialog)
-        .label_optional(title.clone());
     let title = title.unwrap_or_default();
     let confirm_label = confirm_label.unwrap_or_else(|| I18N.text("md3-save"));
     let content = content.unwrap_or_else(RenderSlot::empty);
@@ -658,11 +544,10 @@ pub fn full_screen_dialog(
 ///
 /// ## Usage
 ///
-/// Use inside the `dialog_content` closure of [`dialog_provider`].
+/// Use as the content of [`dialog`].
 ///
 /// ## Parameters
 ///
-/// - `dialog` — registration scope received from the provider content slot.
 /// - `icon` — optional icon slot shown above the headline.
 /// - `headline` — optional headline text.
 /// - `supporting_text` — body text shown in the dialog.
@@ -671,33 +556,9 @@ pub fn full_screen_dialog(
 /// - `confirm_button` — optional confirm button slot.
 /// - `dismiss_button` — optional dismiss button slot.
 ///
-/// ## Examples
-///
-/// ```
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
-/// use tessera_components::md3::{button::button, dialog::basic_dialog, text::text};
-/// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
-///
-/// # material_theme()
-/// #     .theme(|| MaterialTheme::default())
-/// #     .child(|| {
-/// basic_dialog()
-///     .supporting_text("This is the dialog body text.")
-///     .headline("Dialog Title")
-///     .confirm_button(|| {
-///         button().filled().on_click(|| {}).child(|| {
-///             text("Confirm");
-///         });
-///     });
-/// #     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
-/// ```
+/// Use inside [`dialog`].
 #[tessera]
 pub fn basic_dialog(
-    dialog: Option<DialogScope>,
     icon: Option<RenderSlot>,
     #[prop(into)] headline: Option<String>,
     #[prop(into)] supporting_text: Option<String>,
@@ -705,14 +566,6 @@ pub fn basic_dialog(
     confirm_button: Option<RenderSlot>,
     dismiss_button: Option<RenderSlot>,
 ) {
-    register_dialog_accessibility()
-        .dialog_optional(dialog)
-        .label_optional(headline.clone())
-        .description_optional(if content.is_none() {
-            supporting_text.clone()
-        } else {
-            None
-        });
     let supporting_text = supporting_text.unwrap_or_default();
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")

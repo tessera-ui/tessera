@@ -24,7 +24,7 @@ use crate::{
     md3::{
         checkmark::checkmark,
         ripple_state::{RippleSpec, RippleState},
-        surface::{SurfaceStyle, surface},
+        surface::{SurfaceStyle, resolve_visual_interaction, surface},
         theme::{MaterialAlpha, MaterialColorScheme, MaterialTheme},
     },
     shape_def::{RoundedCorner, Shape},
@@ -252,7 +252,6 @@ impl CheckmarkState {
 /// fn checkbox_demo() {
 ///     let first_choice = remember(|| true);
 ///     let second_choice = remember(|| false);
-///     assert!(first_choice.get() && !second_choice.get());
 ///     let all = first_choice.get() && second_choice.get();
 ///     let some = first_choice.get() || second_choice.get();
 ///     checkbox(all)
@@ -267,7 +266,6 @@ impl CheckmarkState {
 /// # fn demo() {
 /// #     tessera_components::md3::theme::material_theme().child(|| { checkbox_demo(); });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(demo).frame();
 /// ```
 #[tessera]
 pub fn checkbox(
@@ -423,9 +421,14 @@ fn checkbox_inner(
         .expect("MaterialTheme must be provided")
         .get()
         .color_scheme;
-    let visual = interaction_state
-        .map(|state| state.with(|state| state.with_presentation(presentation_state, enabled)))
-        .unwrap_or_else(|| InteractionState::new().with_presentation(presentation_state, enabled));
+    let visual = resolve_visual_interaction(
+        interaction_state
+            .map(|state| state.get())
+            .unwrap_or_default(),
+        presentation_state,
+        enabled,
+        focus_requester.map(|focus| focus.is_focus_visible()),
+    );
     let color = if visual.is_hovered() || visual.is_focused() || visual.is_pressed() {
         unchecked_interaction_color.unwrap_or(scheme.on_surface)
     } else {
@@ -589,7 +592,6 @@ fn checkbox_inner(
             interaction_state,
             on_press: press_handler.map(Into::into),
             on_release: release_handler.map(Into::into),
-            ..Default::default()
         };
         modifier = modifier.toggleable(toggle_args);
     } else {

@@ -166,7 +166,6 @@ fn clamp_px(value: Px, min: Px, max: Option<Px>) -> Px {
     Px(value.0.max(min.0).min(clamped_max.0))
 }
 
-/// Internal runtime state for the tab row.
 #[derive(Clone, PartialEq)]
 struct TabsController {
     density: f64,
@@ -430,55 +429,29 @@ impl TabBuilder {
     where
         F: Fn() -> Output + 'static,
     {
-        self.props.configure_deferred("title_slot", move |props| {
-            props.title_slot = Some(RenderSlot::new(title))
-        });
-        let value = None;
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        let value = None;
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot_deferred(move || Some(RenderSlot::new(title)))
+            .set_label_text(None)
+            .set_label_icon(None)
     }
 
     /// Set a shared custom title slot for the tab and clear built-in label
     /// state.
     pub fn title_shared(&self, title: impl Into<RenderSlot> + 'static) -> Self {
-        self.props.configure_deferred("title_slot", move |props| {
-            props.title_slot = Some(title.into())
-        });
-        let value = None;
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        let value = None;
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot_deferred(move || Some(title.into()))
+            .set_label_text(None)
+            .set_label_icon(None)
     }
 
     /// Set the built-in Material text label for the tab and clear any custom
     /// title slot.
     pub fn label(&self, label: impl Into<String>) -> Self {
-        let value = None;
-        self.props
-            .configure("title_slot", move |props| props.title_slot = value);
-        let value = Some(label.into());
-        self.props
-            .configure("label_text", move |props| props.label_text = value);
-        Self { props: self.props }
+        self.set_title_slot(None).set_label_text(Some(label.into()))
     }
 
     /// Set the built-in Material icon for the tab and clear any custom title
     /// slot.
     pub fn icon(&self, icon: impl Into<Painter>) -> Self {
-        let value = None;
-        self.props
-            .configure("title_slot", move |props| props.title_slot = value);
-        let value = Some(icon.into());
-        self.props
-            .configure("label_icon", move |props| props.label_icon = value);
-        Self { props: self.props }
+        self.set_title_slot(None).set_label_icon(Some(icon.into()))
     }
 
     /// Set the built-in Material label and icon for the tab.
@@ -506,28 +479,6 @@ impl TabBuilder {
 /// - `icon` — built-in Material icon for the tab.
 /// - `accessibility_label` — accessible name override. Authors must provide a
 ///   nonempty name for icon-only tabs and non-text custom titles.
-///
-/// ## Examples
-///
-/// ```
-/// use tessera_components::md3::tabs::{tab, tabs};
-/// use tessera_components::md3::text::text;
-/// use tessera_ui::{remember, tessera};
-/// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
-///
-/// #[tessera]
-/// fn demo() {
-/// #     material_theme()
-/// #         .theme(|| MaterialTheme::default())
-/// #         .child(|| {
-///     let selected = remember(|| 0usize);
-///     tabs(selected.get()).on_select(move |index| selected.set(index)).content(move |row| {
-///         tab(row)
-///             .label("Home");
-///     });
-/// #         });
-/// }
-/// ```
 #[tessera]
 pub fn tab(
     row: TabRow,
@@ -559,9 +510,8 @@ pub fn tab(
     });
     let enabled = composition.enabled && enabled.unwrap_or(true);
     let interaction = remember(InteractionState::new);
-    let interacting = interaction.with(|interaction| {
-        interaction.is_hovered() || interaction.is_focused() || interaction.is_pressed()
-    });
+    let interacting = focus_requester.is_focus_visible()
+        || interaction.with(|interaction| interaction.is_hovered() || interaction.is_pressed());
     let activate = Callback::new(move || {
         let index = controller.with(|controller| {
             controller
@@ -1228,15 +1178,13 @@ impl tessera_ui::DrawModifierNode for TabsLayout {
 /// use tessera_components::md3::{
 ///     tabs::{tab, tabs},
 ///     text::text,
+///     theme::material_theme,
 /// };
 /// use tessera_ui::{remember, tessera};
-/// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 ///
 /// #[tessera]
 /// fn demo() {
-/// #     material_theme()
-/// #         .theme(|| MaterialTheme::default())
-/// #         .child(|| {
+///     material_theme().child(|| {
 ///     let selected = remember(|| 1usize);
 ///     let active_tab = selected.get();
 ///
@@ -1252,7 +1200,7 @@ impl tessera_ui::DrawModifierNode for TabsLayout {
 ///     } else {
 ///         text("Content for Hotel");
 ///     }
-/// #         });
+///     });
 /// }
 /// ```
 #[tessera]
@@ -1751,14 +1699,9 @@ mod tests {
         // Three equal tabs span the 300px viewport, so the middle tab covers
         // x in [100, 200] and its center is at x = 150.
         let position = PxPosition::new(Px::new(150), Px::new(24));
-        // Move the pointer over the middle tab first. This rebuilds that tab
-        // in isolation inside `lazy_column`; a per-instance self-assigned index
-        // must still resolve to the middle tab after the click.
         session.pointer_move(tessera_ui::MOUSE_POINTER_ID, position);
         session.frames(1);
         session.click_at(position);
-        // With the regression the shared counter keeps growing, so the click
-        // selects the last tab and this probe never appears.
         session.frames(37).node("hotels-active").exists();
     }
 }

@@ -10,9 +10,12 @@ use tessera_ui::{
     remember, tessera,
 };
 
-use crate::pipelines::text::{
-    command::{TextCommand, TextConstraint},
-    pipeline::{TextData, TextFormat, TextMeasureInfo, perceptual::PerceptualTextCommand},
+use crate::pipelines::{
+    perceptual_fill::PerceptualFillCommand,
+    text::{
+        command::{TextCommand, TextConstraint},
+        pipeline::{TextData, TextFormat, TextMeasureInfo, perceptual::PerceptualTextCommand},
+    },
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,8 +48,9 @@ pub(crate) fn text_node(
     };
     // A draw-only rebuild can reuse measurement and its glyph buffer.
     let shaped = remember(|| Arc::new(Mutex::new(None))).get();
+    let font_family = metrics.family;
     layout(TextLayout {
-        text: content,
+        text: content.clone(),
         single_line,
         perceptual,
         metrics,
@@ -54,6 +58,8 @@ pub(crate) fn text_node(
     })
     .draw(TextDraw {
         color,
+        text: content,
+        font_family,
         shaped,
         perceptual,
         underline,
@@ -188,6 +194,8 @@ impl tessera_ui::LayoutPolicy for TextLayout {
 #[derive(Clone)]
 struct TextDraw {
     color: Color,
+    text: Arc<str>,
+    font_family: Option<&'static str>,
     shaped: Arc<Mutex<Option<CachedText>>>,
     perceptual: bool,
     underline: Option<(Dp, Dp)>,
@@ -198,6 +206,8 @@ impl PartialEq for TextDraw {
         self.color == other.color
             && self.underline == other.underline
             && self.perceptual == other.perceptual
+            && self.font_family == other.font_family
+            && self.text == other.text
             && Arc::ptr_eq(&self.shaped, &other.shaped)
     }
 }
@@ -216,6 +226,7 @@ impl tessera_ui::DrawModifierNode for TextDraw {
             .filter(|cached| cached.fonts.is_some())
             .map(|cached| cached.data.clone())
         else {
+            let _ = crate::fonts::prepare(&self.text, self.font_family);
             return;
         };
         text_data.set_color(self.color);
@@ -229,8 +240,9 @@ impl tessera_ui::DrawModifierNode for TextDraw {
                     (top + thickness.to_pixels_f32().round().max(1.0)).min(size.height.to_f32());
                 if info.line_count == 1 && end_x > 0.0 && top >= 0.0 && top < bottom {
                     let dp = |px: f32| Dp::from_pixels_f64(px as f64);
-                    metadata.fragment_mut().push_draw_command(
-                        crate::pipelines::perceptual_fill::PerceptualFillCommand {
+                    metadata
+                        .fragment_mut()
+                        .push_draw_command(PerceptualFillCommand {
                             color: self.color,
                             radii: [Dp::ZERO; 2],
                             insets: [
@@ -246,8 +258,7 @@ impl tessera_ui::DrawModifierNode for TextDraw {
                             line: None,
                             outline_width: Dp::ZERO,
                             snap_to_pixels: false,
-                        },
-                    );
+                        });
                 }
             }
         }

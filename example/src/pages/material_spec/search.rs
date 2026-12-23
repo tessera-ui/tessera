@@ -243,24 +243,20 @@ fn configuration_layout(full_screen: bool, divided: bool) {
                     [
                         (
                             "v0",
-                            I18N.text(
-                                &(if full_screen {
-                                    "ui-full-screen-layout"
-                                } else {
-                                    "ui-docked-layout"
-                                }),
-                            )
+                            I18N.text(if full_screen {
+                                "ui-full-screen-layout"
+                            } else {
+                                "ui-docked-layout"
+                            })
                             .into(),
                         ),
                         (
                             "v1",
-                            I18N.text(
-                                &(if divided {
-                                    "ui-divided-baseline"
-                                } else {
-                                    "ui-contained"
-                                }),
-                            )
+                            I18N.text(if divided {
+                                "ui-divided-baseline"
+                            } else {
+                                "ui-contained"
+                            })
                             .into(),
                         ),
                     ],
@@ -270,7 +266,7 @@ fn configuration_layout(full_screen: bool, divided: bool) {
                 gap(Dp(8.0));
                 prose(I18N.format(
                     "ui-opened-message-value",
-                    [("v0", I18N.text(&opened.get()).into())],
+                    [("v0", I18N.text(opened.get()).into())],
                 ));
             }
         });
@@ -332,9 +328,9 @@ fn email_results(
                         .format(
                             "ui-value-value-value-to-eli",
                             [
-                                ("v0", I18N.text(&sender).into()),
-                                ("v1", I18N.text(&subject).into()),
-                                ("v2", I18N.text(&preview).into()),
+                                ("v0", I18N.text(sender).into()),
+                                ("v1", I18N.text(subject).into()),
+                                ("v2", I18N.text(preview).into()),
                             ],
                         )
                         .to_lowercase()
@@ -685,7 +681,7 @@ fn bar_example(kind: usize) {
                         boxed()
                             .alignment(Alignment::Center)
                             .modifier(Modifier::new().size(Dp(48.0), Dp(48.0)))
-                            .children(|| avatar());
+                            .children(avatar);
                     }
                 });
         });
@@ -878,7 +874,7 @@ fn anatomy_bar(geometry: State<Geometry>, active: bool) {
                                 boxed()
                                     .alignment(Alignment::Center)
                                     .modifier(Modifier::new().size(Dp(48.0), Dp(48.0)))
-                                    .children(|| avatar());
+                                    .children(avatar);
                             }
                         });
                 });
@@ -1209,11 +1205,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn search_anatomy_keeps_two_full_trailing_targets_and_centered_input() {
         let mut renderer = UiTest::new()
             .viewport(400, 100)
-            .rendered(crate::TestPipelines)
             .content(trailing_targets_fixture);
         renderer.frames(4);
         let tree = renderer.accessibility_snapshot().unwrap();
@@ -1244,12 +1238,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn live_search_filters_real_input_and_result_activation_preserves_query() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 500)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(600, 500).content(fixture);
         renderer.frames(3);
         assert!(
             renderer
@@ -1335,12 +1325,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn search_anatomy_keeps_six_callouts_and_adapts_phone_geometry() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 800)
-            .rendered(crate::TestPipelines)
-            .content(anatomy_fixture);
+        let mut renderer = UiTest::new().viewport(900, 800).content(anatomy_fixture);
         renderer.frames(6);
         let bounds = |renderer: &UiTest, label: &str| {
             renderer

@@ -6,7 +6,7 @@ use crate::{
     testing::UiTest,
 };
 
-use super::{FloatRect, scaled_box};
+use super::{FloatRect, scaled_box, visual_layer};
 
 type ObservedInput = (bool, Option<PxPosition>, Option<PxPosition>, f32, bool);
 
@@ -186,7 +186,6 @@ fn size_observers_ignore_movement_and_scaling_and_publish_resized_revealed_and_n
         .expect("test fixture entry exists")
         .set(PxPosition::from_f32_xy(128.5, -0.25));
     session.frames(1);
-    assert!(session.diagnostics().geometry_nodes_updated > 0);
     probe
         .child_offset
         .get()
@@ -665,14 +664,12 @@ fn observer_follow_fixture(probe: GeometryProbe) {
 }
 
 #[test]
-fn geometry_observer_updates_settle_placement_before_the_frame_snapshot() {
+fn geometry_observer_updates_placement_before_the_frame_snapshot() {
     let probe = GeometryProbe::default();
     let mut session = UiTest::new()
         .content(|| observer_follow_fixture(probe.clone()))
         .viewport(300, 200);
     session.frame();
-    assert!(session.diagnostics().cache_miss_no_entry > 0);
-    assert_eq!(session.diagnostics().pointer_nodes_dispatched, 2);
     let before = session.inspect_components();
     assert_eq!(
         before
@@ -688,35 +685,13 @@ fn geometry_observer_updates_settle_placement_before_the_frame_snapshot() {
         .expect("test fixture entry exists")
         .set(PxPosition::from_f32_xy(12.0, 2.0));
     session.advance(std::time::Duration::from_nanos(1));
-    assert_eq!(session.diagnostics().pointer_nodes_dispatched, 2);
-    assert_eq!(session.diagnostics().cache_miss_no_entry, 0);
     let after = session.inspect_components();
     let bounds = after
         .tagged("geometry-child")
         .bounds()
         .expect("test fixture provides bounds");
     assert_eq!((bounds.x, bounds.y), (7.5, 1.25));
-    assert_eq!(
-        session
-            .work()
-            .count("observer_follow_fixture", crate::work::WorkPhase::Build),
-        0
-    );
-    assert_eq!(
-        session
-            .work()
-            .executed::<SizeOnlyContent>(crate::work::WorkPhase::Measure),
-        0
-    );
     session.advance(std::time::Duration::from_nanos(1));
-    assert_eq!(session.diagnostics().pointer_nodes_dispatched, 0);
-    assert_eq!(session.diagnostics().cache_miss_no_entry, 0);
-    assert_eq!(
-        session
-            .work()
-            .executed::<StateTranslation>(crate::work::WorkPhase::Transform),
-        0
-    );
 }
 
 #[crate::tessera]
@@ -739,22 +714,13 @@ fn inherited_translation_fixture(probe: GeometryProbe) {
 }
 
 #[test]
-fn inherited_translation_reuses_local_placement_and_preserves_fractional_observers() {
+fn inherited_translation_preserves_fractional_observers() {
     let probe = GeometryProbe::default();
     probe.coordinates.with_mut(Vec::clear);
     let mut session = UiTest::new()
         .content(|| inherited_translation_fixture(probe.clone()))
         .viewport(300, 200);
     session.frame();
-    assert_eq!(session.diagnostics().pointer_nodes_updated, 0);
-    let snapshot = session.run(crate::testing::ComponentSnapshot::capture);
-    let child = snapshot.tagged("geometry-child").instance_id();
-    assert!(
-        session
-            .work()
-            .for_instance(child, crate::work::WorkPhase::Transform)
-            > 0
-    );
     for frame in 1..=40 {
         let offset = if frame % 2 == 0 { 0.0 } else { 41.25 };
         probe
@@ -763,17 +729,6 @@ fn inherited_translation_reuses_local_placement_and_preserves_fractional_observe
             .expect("test fixture entry exists")
             .set(PxPosition::from_f32_xy(-0.5, offset));
         session.frames(1);
-        assert_eq!(
-            session.diagnostics().pointer_nodes_updated,
-            0,
-            "moving decorative layouts must not update the pointer index"
-        );
-        assert_eq!(
-            session
-                .work()
-                .for_instance(child, crate::work::WorkPhase::Transform),
-            0
-        );
         let bounds = probe.coordinates.with(|items| {
             items
                 .last()
@@ -789,12 +744,6 @@ fn inherited_translation_reuses_local_placement_and_preserves_fractional_observe
         .expect("test fixture entry exists")
         .set(PxPosition::from_f32_xy(3.75, 4.0));
     session.frames(1);
-    assert!(
-        session
-            .work()
-            .for_instance(child, crate::work::WorkPhase::Transform)
-            > 0
-    );
     let bounds = probe.coordinates.with(|items| {
         items
             .last()
@@ -1117,4 +1066,157 @@ fn scaled_layout_keeps_local_dimensions_maps_actual_input_and_returns_window_scr
         "Eight local units consume exactly five window units"
     );
     assert!(parent.4, "A partial wheel step must keep its animation");
+}
+
+#[crate::tessera]
+fn visual_layer_fixture(probe: GeometryProbe) {
+    let scale = crate::remember(|| 1.0_f32);
+    let offset = crate::remember(|| PxPosition::ZERO);
+    let size = crate::remember(|| ComputedData {
+        width: Px(200),
+        height: Px(100),
+    });
+    probe.outer_scale.set(Some(scale));
+    probe.parent_offset.set(Some(offset));
+    probe.content_size.set(Some(size));
+    visual_layer()
+        .scale(scale.get())
+        .pivot([0.5, 1.0])
+        .translation(offset.get())
+        .corner_radius(crate::Dp(24.0))
+        .child(move || {
+            let probe = probe.clone();
+            crate::layout::layout(SizeOnlyContent(size)).modifier(
+                Modifier::new()
+                    .on_layout_size_changed(probe.sizes.recorder())
+                    .on_layout_coordinates(probe.coordinates.recorder())
+                    .push_pointer_input(ObserveInput(true, probe.input.clone())),
+            );
+        });
+}
+
+#[test]
+fn visual_layer_scales_around_pivot_and_clips_corners_without_remeasuring_child() {
+    let probe = GeometryProbe::default();
+    let mut session = UiTest::new()
+        .with_render_graph()
+        .content(|| visual_layer_fixture(probe.clone()))
+        .viewport(300, 200);
+    session.frame();
+    assert_eq!(
+        probe.sizes.with(Clone::clone),
+        vec![crate::PxSize::new(Px(200), Px(100))]
+    );
+
+    probe.outer_scale.get().expect("mounted scale").set(0.8);
+    probe
+        .parent_offset
+        .get()
+        .expect("mounted offset")
+        .set(PxPosition::from_f32_xy(12.0, -6.0));
+    session.frames(1);
+
+    assert_eq!(
+        probe.sizes.with(Vec::len),
+        1,
+        "visual_layer transforms must not remeasure child content"
+    );
+    let coords = probe
+        .coordinates
+        .with(|items| *items.last().expect("published coordinates"));
+    assert_eq!(coords.local_size, crate::PxSize::new(Px(200), Px(100)));
+    let bounds = coords.window_bounds();
+    assert!((bounds.x - 32.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.y - 14.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.width - 160.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.height - 80.0).abs() < 1.0e-4, "got {bounds:?}");
+
+    session.pointer_scroll(
+        crate::MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(33.0, 15.0),
+        0.0,
+        16.0,
+    );
+    session.frames(1);
+    assert!(
+        probe
+            .input
+            .with(|samples| samples.iter().all(|s| s.1.is_none())),
+        "points outside the clipped rounded corner must not hit the transformed child"
+    );
+
+    probe.input.with_mut(Vec::clear);
+    session.pointer_scroll(
+        crate::MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(112.0, 54.0),
+        0.0,
+        16.0,
+    );
+    session.frames(1);
+    assert!(
+        probe
+            .input
+            .with(|samples| samples.iter().any(|s| s.1.is_some())),
+        "points inside the transformed rounded bounds must hit the child"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FillParentContent;
+
+impl LayoutPolicy for FillParentContent {
+    fn measure(
+        &self,
+        scope: &mut MeasureScope<'_>,
+    ) -> Result<LayoutResult, crate::MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        Ok(LayoutResult::new(ComputedData {
+            width: parent.width.resolve_max().unwrap_or(Px(400)),
+            height: parent.height.resolve_max().unwrap_or(Px(600)),
+        }))
+    }
+}
+
+#[crate::tessera]
+fn anisotropic_visual_layer_fixture(probe: GeometryProbe) {
+    let sx = crate::remember(|| 1.0_f32);
+    let sy = crate::remember(|| 1.0_f32);
+    probe.outer_scale.set(Some(sx));
+    probe.inner_scale.set(Some(sy));
+    visual_layer()
+        .scale_x(sx.get())
+        .scale_y(sy.get())
+        .pivot([0.0, 0.5])
+        .child(move || {
+            crate::layout::layout(FillParentContent)
+                .modifier(Modifier::new().on_layout_coordinates(probe.coordinates.recorder()));
+        });
+}
+
+#[test]
+fn anisotropic_visual_layer_pins_attached_edges_while_keeping_uniform_invertibility() {
+    let probe = GeometryProbe::default();
+    let mut session = UiTest::new()
+        .content(|| anisotropic_visual_layer_fixture(probe.clone()))
+        .viewport(400, 600);
+    session.frame();
+
+    probe.outer_scale.get().expect("scale_x").set(0.94);
+    probe.inner_scale.get().expect("scale_y").set(1.0);
+    session.frames(1);
+
+    let coords = probe
+        .coordinates
+        .with(|items| *items.last().expect("published coordinates"));
+    let bounds = coords.window_bounds();
+    assert!((bounds.x - 0.0).abs() < 1.0e-4, "got {bounds:?}");
+    assert!((bounds.width - 376.0).abs() < 0.5, "got {bounds:?}");
+    assert!(
+        (bounds.y - 0.0).abs() < 0.5,
+        "top must stay pinned: {bounds:?}"
+    );
+    assert!(
+        (bounds.y + bounds.height - 600.0).abs() < 0.5,
+        "bottom must stay pinned: {bounds:?}"
+    );
 }

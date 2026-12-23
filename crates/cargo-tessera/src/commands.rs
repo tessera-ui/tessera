@@ -106,8 +106,12 @@ pub(super) fn build_tessera_ui_features(
     profiling_output: Option<&Path>,
     profiling_ipc: Option<&str>,
     debug_dirty_overlay: bool,
+    headless: bool,
 ) -> Vec<String> {
     let mut features = Vec::new();
+    if headless {
+        features.push("tessera-ui/headless".to_string());
+    }
     if profiling_output.is_some() || profiling_ipc.is_some() {
         features.push("tessera-ui/profiling".to_string());
     }
@@ -131,5 +135,35 @@ pub(super) fn configure_tessera_ui_features(
     }
     if let Some(name) = profiling_ipc {
         cmd.env("TESSERA_PROFILING_IPC", name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::build_tessera_ui_features;
+
+    #[test]
+    fn headless_build_enables_the_tessera_ui_headless_feature() {
+        assert_eq!(
+            build_tessera_ui_features(None, None, false, true),
+            ["tessera-ui/headless"]
+        );
+        assert!(build_tessera_ui_features(None, None, false, false).is_empty());
+    }
+
+    #[test]
+    fn headless_build_keeps_other_tessera_ui_feature_overrides() {
+        let features =
+            build_tessera_ui_features(Some(Path::new("profile.jsonl")), None, true, true);
+        assert_eq!(
+            features,
+            [
+                "tessera-ui/headless",
+                "tessera-ui/profiling",
+                "tessera-ui/debug-dirty-overlay"
+            ]
+        );
     }
 }

@@ -672,6 +672,7 @@ fn run() -> Result<()> {
                     bin.as_deref(),
                     profiling_output.as_deref(),
                     debug_dirty_overlay,
+                    false,
                     asset_backend.map(AssetBackendArg::to_backend),
                 )?;
             }

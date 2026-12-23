@@ -25,7 +25,6 @@ md3-diagnostics = []
 tessera-components.workspace = true
 tessera-foundation.workspace = true
 tessera-i18n.workspace = true
-tessera-platform.workspace = true
 tessera-shard.workspace = true
 tessera-ui = { workspace = true, features = ["headless"] }
 

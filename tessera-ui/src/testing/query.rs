@@ -87,17 +87,16 @@ impl ComponentSnapshot {
         TesseraRuntime::with(|runtime| {
             let tree = runtime.component_tree.tree();
             let metadata = runtime.component_tree.metadatas();
-            let nodes = tree
-                .get_node_id_at(NonZero::<usize>::MIN)
-                .into_iter()
-                .flat_map(|root| root.descendants(tree))
-                .map(|id| {
-                    let node = tree.get(id).expect("snapshot component").get();
+            let mut nodes = Vec::with_capacity(tree.len());
+            if let Some(root) = tree.get_node_id_at(NonZero::<usize>::MIN) {
+                for id in root.descendants(tree) {
+                    let entry = tree.get(id).expect("snapshot component");
+                    let node = entry.get();
                     let data = metadata.get(&id);
                     let coordinates = data.and_then(|data| {
                         let size = data.computed_data?;
                         let origin = data.abs_position?;
-                        let transform = data.local_to_window.unwrap_or_else(|| {
+                        let transform = data.local_to_window().unwrap_or_else(|| {
                             LocalToWindow::new(1.0, origin).expect("finite placed origin")
                         });
                         Some(LayoutCoordinates {
@@ -105,20 +104,20 @@ impl ComponentSnapshot {
                             local_to_window: transform,
                         })
                     });
-                    ComponentSnapshotNode {
+                    nodes.push(ComponentSnapshotNode {
                         id,
-                        parent: id.ancestors(tree).nth(1),
+                        parent: entry.parent(),
                         instance: node.instance_logic_id,
                         name: node.fn_name,
                         coordinates,
                         semantics: data.and_then(|data| {
-                            data.accessibility
+                            data.accessibility()
                                 .as_ref()
                                 .map(|semantics| semantics.snapshot())
                         }),
-                    }
-                })
-                .collect();
+                    });
+                }
+            }
             Self {
                 nodes,
                 session: crate::RuntimeSession::current()

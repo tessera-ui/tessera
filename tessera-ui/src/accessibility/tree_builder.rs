@@ -13,7 +13,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::{
     accessibility::{AccessibilityId, StoredSemantics},
     component_tree::{
-        ComponentNodeMetaDatas, ComponentNodeTree, ComputedData, NodeRole, sibling_index,
+        ComponentNodeMetaDatas, ComponentNodeTree, ComputedData, NodeRole, blocked_by_modal,
+        layer_ancestors, layer_order_prefix, sibling_index,
     },
     focus::{FocusOwner, bind_focus_owner},
     px::PxPosition,
@@ -41,16 +42,77 @@ pub(crate) struct AccessibilityIndex {
     root_label: Option<String>,
     last_focus: Option<AccessKitNodeId>,
     changed: HashSet<ComponentNodeId>,
+    previous_changed_count: usize,
     geometry_changed: HashSet<ComponentNodeId>,
     removed: HashSet<ComponentNodeId>,
+    /// The modal popup outside of which semantics are hidden.
+    modal: Option<ComponentNodeId>,
     #[cfg(test)]
     ancestor_visits: usize,
 }
 
 impl AccessibilityIndex {
+    pub(crate) fn set_modal(
+        &mut self,
+        tree: &ComponentNodeTree,
+        root: ComponentNodeId,
+        modal: Option<ComponentNodeId>,
+    ) {
+        if self.modal == modal {
+            return;
+        }
+        self.modal = modal;
+        if self.root.is_some() {
+            let removed = &self.removed;
+            self.changed.extend(
+                root.descendants(tree)
+                    .filter(|id| !removed.contains(id) && !tree[*id].is_removed()),
+            );
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn invalidate_geometry(&mut self, changed: &HashSet<ComponentNodeId>) {
         if self.root.is_some() {
             self.geometry_changed.extend(changed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.root.is_some()
+    }
+
+    pub(crate) fn invalidate_geometry_slice(
+        &mut self,
+        changed: &[ComponentNodeId],
+        root: ComponentNodeId,
+        metadatas: &ComponentNodeMetaDatas,
+    ) {
+        if self.root.is_none() {
+            return;
+        }
+        let has_components = !self.components.is_empty();
+        for &id in changed {
+            if id == root
+                || (has_components && self.components.contains_key(&id))
+                || metadatas
+                    .get(&id)
+                    .is_some_and(|node| node.accessibility().is_some())
+            {
+                self.geometry_changed.insert(id);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_changed_slice(&mut self, changed: &[ComponentNodeId]) {
+        if self.root.is_none() {
+            return;
+        }
+        for &id in changed {
+            if self.components.contains_key(&id) {
+                self.changed.insert(id);
+            }
         }
     }
 
@@ -81,8 +143,12 @@ impl AccessibilityIndex {
                 self.removed.insert(*id);
             }
         }
-        self.changed
-            .extend(changed.iter().filter(|id| !removed.contains(id)).copied());
+        if removed.is_empty() {
+            self.changed.extend(changed.iter().copied());
+        } else {
+            self.changed
+                .extend(changed.iter().filter(|id| !removed.contains(id)).copied());
+        }
     }
 
     pub(crate) fn update(
@@ -104,7 +170,7 @@ impl AccessibilityIndex {
                     *id == root
                         || metadatas
                             .get(id)
-                            .is_some_and(|node| node.accessibility.is_some())
+                            .is_some_and(|node| node.accessibility().is_some())
                 })
                 .collect()
         };
@@ -117,7 +183,7 @@ impl AccessibilityIndex {
                 if id == root
                     || metadatas
                         .get(&id)
-                        .is_some_and(|node| node.accessibility.is_some())
+                        .is_some_and(|node| node.accessibility().is_some())
                 {
                     changed.insert(id);
                 }
@@ -155,7 +221,7 @@ impl AccessibilityIndex {
                     .and_then(Option::as_ref);
                 let semantics = metadatas
                     .get(&id)
-                    .and_then(|node| node.accessibility.as_ref())
+                    .and_then(|node| node.accessibility())
                     .map(StoredSemantics::descendant_context);
                 let context_changed = match (previous, semantics) {
                     (None, None) => false,
@@ -182,9 +248,7 @@ impl AccessibilityIndex {
                 continue;
             };
             let key = AccessKitNodeId(component.get().instance_key);
-            let semantics = metadatas
-                .get(&id)
-                .and_then(|node| node.accessibility.as_ref());
+            let semantics = metadatas.get(&id).and_then(|node| node.accessibility());
             if id != root && semantics.is_none() {
                 if self.components.remove(&id).is_some() {
                     self.remove(key, &mut child_changes);
@@ -205,7 +269,10 @@ impl AccessibilityIndex {
             let mut visible = true;
             let mut path = Vec::new();
             let mut skip_composition_order = false;
-            for ancestor in id.ancestors(tree) {
+            if id != root && blocked_by_modal(tree, self.modal, id) {
+                visible = false;
+            }
+            for ancestor in layer_ancestors(tree, id) {
                 #[cfg(test)]
                 {
                     self.ancestor_visits += 1;
@@ -229,9 +296,7 @@ impl AccessibilityIndex {
                 } else if !skip_composition_order {
                     path.push(sibling_index(ancestor, tree));
                 }
-                if let Some(semantics) =
-                    metadata.and_then(|metadata| metadata.accessibility.as_ref())
-                {
+                if let Some(semantics) = metadata.and_then(|metadata| metadata.accessibility()) {
                     let (traverses, hint) = semantics.descendant_context();
                     tooltip = tooltip.or(hint);
                     if ancestor != id {
@@ -245,6 +310,9 @@ impl AccessibilityIndex {
                 }
             }
             path.reverse();
+            let mut layered = layer_order_prefix(tree, id).to_vec();
+            layered.append(&mut path);
+            let path = layered;
             if id != root && parent.is_none() {
                 parent = Some(AccessKitNodeId(tree[root].get().instance_key));
             }
@@ -317,10 +385,10 @@ impl AccessibilityIndex {
                 continue;
             };
             let (parent, path) = (entry.parent, entry.order.clone());
-            if let Some(parent) = parent.filter(|parent| child_changes.contains(parent)) {
-                if let Some(entry) = self.nodes.get_mut(&parent) {
-                    entry.children.insert(path, *key);
-                }
+            if let Some(parent) = parent.filter(|parent| child_changes.contains(parent))
+                && let Some(entry) = self.nodes.get_mut(&parent)
+            {
+                entry.children.insert(path, *key);
             }
         }
         for parent in child_changes {
@@ -333,7 +401,19 @@ impl AccessibilityIndex {
             }
         }
         self.root = Some(AccessKitNodeId(tree[root].get().instance_key));
-        changed.len() + geometry_updated
+        let changed_count = changed.len();
+        let updated = changed_count + geometry_updated;
+        // Retain large journal capacity only when similar-sized updates recur.
+        let recent_count = changed_count.min(std::mem::replace(
+            &mut self.previous_changed_count,
+            changed_count,
+        ));
+        let capacity_limit = recent_count.max(64).saturating_mul(2);
+        if self.changed.is_empty() && changed.capacity() <= capacity_limit {
+            changed.clear();
+            self.changed = changed;
+        }
+        updated
     }
 
     fn remove(&mut self, key: AccessKitNodeId, changed: &mut HashSet<AccessKitNodeId>) {
@@ -443,10 +523,7 @@ fn build_node(
     inherited_tooltip: Option<&str>,
 ) -> Option<(Node, bool)> {
     let metadata = metadatas.get(&node_id)?;
-    let accessibility_node = metadata
-        .accessibility
-        .as_ref()
-        .map(StoredSemantics::snapshot);
+    let accessibility_node = metadata.accessibility().map(StoredSemantics::snapshot);
     let tooltip_description = accessibility_node.as_ref().and_then(|node| {
         (node.focusable && node.description.is_none())
             .then(|| inherited_tooltip.map(str::to_owned))
@@ -631,11 +708,10 @@ fn semantic_bounds(
 ) -> Option<Rect> {
     let metadata = metadatas.get(&node_id)?;
     let scale = metadata
-        .local_to_window
+        .local_to_window()
         .map_or(1.0, |transform| transform.scale());
     let bounds = match metadata
-        .accessibility
-        .as_ref()
+        .accessibility()
         .and_then(StoredSemantics::extended)
         .and_then(|node| node.bounds_padding)
     {
@@ -647,7 +723,7 @@ fn semantic_bounds(
         ),
         None => rect_from_geometry(metadata.abs_position, metadata.computed_data, scale),
     }?;
-    Some(if metadata.accessibility.is_some() {
+    Some(if metadata.accessibility().is_some() {
         clipped_shape_bounds(bounds, node_id, tree, metadatas)
     } else {
         bounds
@@ -692,7 +768,7 @@ fn clipped_shape_bounds(
             y1: bounds.y1.min(clip.y1).max(y0),
         }
     };
-    if let Some(clip) = metadata.event_clip_bounds {
+    if let Some(clip) = metadata.event_clip_bounds() {
         bounds = intersect(
             bounds,
             Rect {
@@ -703,14 +779,14 @@ fn clipped_shape_bounds(
             },
         );
     }
-    for ancestor in node_id.ancestors(tree) {
+    for ancestor in layer_ancestors(tree, node_id) {
         let Some(metadata) = metadatas.get(&ancestor) else {
             continue;
         };
         let (Some(clip), Some(origin)) = (metadata.clip_region(), metadata.abs_position) else {
             continue;
         };
-        let transform = metadata.local_to_window.unwrap_or_else(|| {
+        let transform = metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
         });
         let origin = transform.map_point(clip.position);
@@ -771,14 +847,17 @@ pub fn dispatch_action(
     else {
         return false;
     };
-    for ancestor in target.ancestors(tree) {
+    if blocked_by_modal(tree, focus_owner.modal_root(), target) {
+        return false;
+    }
+    for ancestor in layer_ancestors(tree, target) {
         let metadata = metadatas.get(&ancestor);
         if tree[ancestor].get().role == NodeRole::Layout
             && metadata.is_none_or(|metadata| metadata.abs_position.is_none())
         {
             return false;
         }
-        if let Some(semantics) = metadata.and_then(|metadata| metadata.accessibility.as_ref())
+        if let Some(semantics) = metadata.and_then(|metadata| metadata.accessibility())
             && (semantics.extended().is_some_and(|node| node.hidden)
                 || (ancestor != target && !semantics.descendant_context().0))
         {
@@ -790,8 +869,7 @@ pub fn dispatch_action(
         let eligible = metadatas.get(&target).is_some_and(|metadata| {
             metadata.abs_position.is_some()
                 && metadata
-                    .accessibility
-                    .as_ref()
+                    .accessibility()
                     .and_then(StoredSemantics::extended)
                     .is_some_and(|node| node.focusable && !node.disabled && !node.hidden)
         });
@@ -805,7 +883,7 @@ pub fn dispatch_action(
     }
 
     if let Some(metadata) = metadatas.get(&target)
-        && let Some(handler) = &metadata.accessibility_action_handler
+        && let Some(handler) = metadata.accessibility_action_handler()
     {
         let _focus_owner_guard = bind_focus_owner(focus_owner);
         handler(action_request.action);
@@ -835,12 +913,11 @@ mod tests {
     ) {
         let metadata = metadatas.get_mut(&id).expect("semantic fixture");
         let mut node = metadata
-            .accessibility
-            .as_ref()
+            .accessibility()
             .expect("semantic fixture")
             .snapshot();
         edit(&mut node);
-        StoredSemantics::write(&mut metadata.accessibility, node);
+        metadata.set_accessibility_semantics(Some(node));
     }
 
     fn append_node(
@@ -1056,7 +1133,7 @@ mod tests {
         metadatas
             .get_mut(&parent)
             .expect("test fixture entry exists")
-            .accessibility = None;
+            .set_accessibility_semantics(None);
         index.invalidate(&[parent].into_iter().collect(), &HashSet::default());
         index.update(&tree, &metadatas, root);
         let delta = index
@@ -1528,16 +1605,16 @@ mod tests {
         metadatas
             .get_mut(&slider)
             .expect("test fixture entry exists")
-            .accessibility_action_handler = Some(Box::new(move |action| {
-            assert_eq!(action, Action::Increment);
-            observed.with_mut(|calls| *calls += 1);
-        }));
+            .set_accessibility_action_handler(Some(Box::new(move |action| {
+                assert_eq!(action, Action::Increment);
+                observed.with_mut(|calls| *calls += 1);
+            })));
         metadatas
             .get_mut(&decoration)
             .expect("test fixture entry exists")
-            .accessibility_action_handler = Some(Box::new(|_| {
-            panic!("an arena index must not receive another control's action")
-        }));
+            .set_accessibility_action_handler(Some(Box::new(|_| {
+                panic!("an arena index must not receive another control's action")
+            })));
         let mut focus_owner = FocusOwner::new();
         let request = || accesskit::ActionRequest {
             action: Action::Increment,
@@ -1727,10 +1804,10 @@ mod tests {
         metadatas
             .get_mut(&target)
             .expect("test fixture entry exists")
-            .accessibility_action_handler = Some(Box::new(move |action| {
-            assert_eq!(action, Action::Click);
-            observed.with_mut(|calls| *calls += 1);
-        }));
+            .set_accessibility_action_handler(Some(Box::new(move |action| {
+                assert_eq!(action, Action::Click);
+                observed.with_mut(|calls| *calls += 1);
+            })));
         let mut owner = FocusOwner::new();
         let request = || accesskit::ActionRequest {
             action: Action::Click,
@@ -1813,15 +1890,16 @@ mod tests {
         tree[target]
             .get_mut()
             .interaction_mut()
-            .focus_requester_binding = Some(requester);
+            .focus_requester_bindings
+            .push(requester);
         tree[target].get_mut().interaction_mut().focus_registration =
             Some(FocusRegistration::target(FocusNode::new()));
         metadatas
             .get_mut(&target)
             .expect("semantic fixture")
-            .accessibility_action_handler = Some(Box::new(|_| {
-            panic!("a focus action must not activate a control");
-        }));
+            .set_accessibility_action_handler(Some(Box::new(|_| {
+                panic!("a focus action must not activate a control");
+            })));
         let mut owner = FocusOwner::new();
         owner.sync_from_component_tree(root, &tree);
         owner.sync_layout_from_component_tree(&tree, &metadatas);

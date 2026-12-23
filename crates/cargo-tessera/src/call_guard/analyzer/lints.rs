@@ -92,6 +92,123 @@ impl<'db> CallAnalyzer<'db> {
         })
     }
 
+    pub(super) fn untracked_render_slot(&self, closure: &ast::ClosureExpr) -> Option<Diagnostic> {
+        if !self.is_render_slot_closure(closure) {
+            return None;
+        }
+        let source = self.sema.original_range(closure.syntax());
+        let file_id = source.file_id.file_id(self.db);
+        if !self.local_files.contains(&file_id) {
+            return None;
+        }
+        let expanded: Vec<ast::ClosureExpr> = self
+            .sema
+            .descend_node_into_attributes(closure.clone())
+            .into_iter()
+            .collect();
+        let candidates: Vec<ast::ClosureExpr> = if expanded.is_empty() {
+            vec![closure.clone()]
+        } else {
+            expanded
+        };
+
+        let mut captured_names = Vec::new();
+        for candidate in &candidates {
+            let expr = ast::Expr::ClosureExpr(candidate.clone());
+            let Some(ty) = self.sema.type_of_expr(&expr).map(|info| info.original) else {
+                continue;
+            };
+            let Some(hir_closure) = ty.as_closure() else {
+                continue;
+            };
+            for capture in hir_closure.captured_items(self.db) {
+                let name =
+                    capture.display_place_source_code(self.db, source.file_id.edition(self.db));
+                if !captured_names.contains(&name) {
+                    captured_names.push(name);
+                }
+            }
+        }
+        if captured_names.is_empty() {
+            return None;
+        }
+        let captures_list = captured_names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(Diagnostic {
+            code: DiagnosticCode::Lint(Lint::UntrackedRenderSlot),
+            severity: cargo_metadata::diagnostic::DiagnosticLevel::Warning,
+            file_id,
+            range: source.range,
+            message: "render-slot closure has untracked captures and will fall back to conservative invalidation".into(),
+            label: format!("untracked capture(s): {captures_list}"),
+            help: "construct this RenderSlot directly inside a `#[tessera]` component (avoiding hidden macro bindings or external helper functions) so captures can be compared via `PartialEq`".into(),
+            notes: vec!["untracked captures remain functionally correct, but prevent skipping unchanged slot rebuilds".into()],
+            suggestions: Vec::new(),
+            boundary: None,
+        })
+    }
+
+    pub(super) fn untracked_render_slot_arg(&self, expr: &ast::Expr) -> Option<Diagnostic> {
+        if matches!(expr, ast::Expr::ClosureExpr(_)) {
+            return None;
+        }
+        let source = self.sema.original_range(expr.syntax());
+        let file_id = source.file_id.file_id(self.db);
+        if !self.local_files.contains(&file_id) {
+            return None;
+        }
+        let expanded: Vec<ast::Expr> = self
+            .sema
+            .descend_node_into_attributes(expr.clone())
+            .into_iter()
+            .collect();
+        let candidates: Vec<ast::Expr> = if expanded.is_empty() {
+            vec![expr.clone()]
+        } else {
+            expanded
+        };
+
+        let mut captured_names = Vec::new();
+        for candidate in &candidates {
+            let Some(ty) = self.sema.type_of_expr(candidate).map(|info| info.original) else {
+                continue;
+            };
+            let Some(hir_closure) = ty.as_closure() else {
+                continue;
+            };
+            for capture in hir_closure.captured_items(self.db) {
+                let name =
+                    capture.display_place_source_code(self.db, source.file_id.edition(self.db));
+                if !captured_names.contains(&name) {
+                    captured_names.push(name);
+                }
+            }
+        }
+        if captured_names.is_empty() {
+            return None;
+        }
+        let captures_list = captured_names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(Diagnostic {
+            code: DiagnosticCode::Lint(Lint::UntrackedRenderSlot),
+            severity: cargo_metadata::diagnostic::DiagnosticLevel::Warning,
+            file_id,
+            range: source.range,
+            message: "render-slot closure value has untracked captures and will fall back to conservative invalidation".into(),
+            label: format!("closure value carries untracked capture(s): {captures_list}"),
+            help: "pass the closure inline or wrap it with `RenderSlot::new(move || ...)` inside a `#[tessera]` component so captures are tracked".into(),
+            notes: vec!["untracked captures remain functionally correct, but prevent skipping unchanged slot rebuilds".into()],
+            suggestions: Vec::new(),
+            boundary: None,
+        })
+    }
+
     pub(super) fn redundant_render_slot(&self, closure: &ast::ClosureExpr) -> Option<Diagnostic> {
         let statements = closure.syntax().parent().and_then(ast::StmtList::cast)?;
         if statements.tail_expr()?.syntax() != closure.syntax() {
@@ -184,8 +301,6 @@ impl<'db> CallAnalyzer<'db> {
         })
     }
 
-    /// Reports `remember` or `retain` states captured by a `ModelStore::model`
-    /// initializer: storing them in the model does not transfer ownership.
     pub(super) fn remembered_state_in_model(
         &self,
         call: &ast::MethodCallExpr,
@@ -270,9 +385,6 @@ impl<'db> CallAnalyzer<'db> {
             .collect()
     }
 
-    /// Reports private imports that bind a Tessera modifier extension trait to
-    /// a name that nothing else can mention. Only the trait's methods are
-    /// needed, so `as _` keeps the module namespace free.
     pub(super) fn named_modifier_ext_imports(&self, file: &SyntaxNode) -> Vec<Diagnostic> {
         file.descendants()
             .filter_map(ast::Use::cast)
@@ -318,9 +430,7 @@ impl<'db> CallAnalyzer<'db> {
         let mut pending = module.children(self.db).collect::<Vec<_>>();
         while let Some(child) = pending.pop() {
             pending.extend(child.children(self.db));
-            let Some(child_file) = child.definition_source_file_id(self.db).file_id() else {
-                return None;
-            };
+            let child_file = child.definition_source_file_id(self.db).file_id()?;
             let child_file = child_file.file_id(self.db);
             if child_file != file_id
                 && mentions_name(
@@ -400,7 +510,7 @@ impl<'db> CallAnalyzer<'db> {
         let snapshot = self.db.file_text(file_id);
         let text = snapshot.text(self.db);
         if text[u32::from(inner.range.start()) as usize..u32::from(inner.range.end()) as usize]
-            != content.text().to_string()
+            != content.text()
         {
             return None;
         }

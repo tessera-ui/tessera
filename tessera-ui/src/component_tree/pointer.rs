@@ -1,12 +1,6 @@
-//! Pointer targeting and ordered input delivery.
-//!
-//! ## Usage
-//!
-//! Route mouse, touch, and hover interactions to placed controls.
-
 use std::{
     cell::{Cell, RefCell},
-    sync::Arc,
+    rc::Rc,
 };
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -15,15 +9,40 @@ use crate::{NodeId, PxPosition, PxSize, modifier::OrderedModifierAction, time::I
 
 use super::{
     ComponentNodeMetaDatas, ComponentNodeTree, NodeRole, PointerDispatchPlan, PointerNodePlan,
-    bounds_hit_path, record_frame_stage, resolve_node_input_context,
+    blocked_by_modal, bounds_hit_path, record_frame_stage, resolve_node_input_context,
 };
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
+use crate::{PxRect, render_graph::PlatformViewInputBlocker};
 
 const CELL_SIZE: f32 = 256.0;
 const MAX_CELLS: usize = 256;
 
 struct Entry {
-    plan: Arc<PointerNodePlan>,
+    plan: Rc<PointerNodePlan>,
     order: Vec<usize>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    bounds: PxRect,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    blocks_native_input: bool,
     coverage: Coverage,
 }
 
@@ -56,6 +75,8 @@ impl Coverage {
     }
 }
 
+type HitCache = HashMap<(u32, u32), Rc<[NodeId]>>;
+
 #[derive(Default)]
 pub(super) struct PointerIndex {
     eligible: HashSet<NodeId>,
@@ -63,10 +84,13 @@ pub(super) struct PointerIndex {
     cells: HashMap<(i32, i32), HashSet<NodeId>>,
     oversized: HashSet<NodeId>,
     pending: HashSet<NodeId>,
-    hovered: HashSet<NodeId>,
+    hovered: Rc<[NodeId]>,
     changed: HashSet<NodeId>,
     removed: HashSet<NodeId>,
-    hit_cache: RefCell<HashMap<(u32, u32), HashSet<NodeId>>>,
+    updates_scratch: Vec<NodeId>,
+    hit_cache: RefCell<HitCache>,
+    modal: Option<NodeId>,
+    popups: Vec<NodeId>,
     pub(super) hit_candidates: Cell<u64>,
     grid_additions: usize,
     grid_removals: usize,
@@ -80,23 +104,95 @@ fn cell(position: PxPosition) -> (i32, i32) {
 }
 
 impl PointerIndex {
-    pub(super) fn begin_dispatch(&self) {
+    #[inline]
+    pub(super) fn has_no_hover_or_pending(&self) -> bool {
+        self.hovered.is_empty() && self.pending.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn clear_idle_dispatch_cache(&mut self) {
+        if !self.hit_cache.get_mut().is_empty() {
+            self.hit_cache.get_mut().clear();
+        }
+        self.hit_candidates.set(0);
+    }
+
+    pub(super) fn begin_dispatch(&mut self, modal: Option<NodeId>, popups: &[NodeId]) {
+        self.modal = modal;
+        self.popups.clear();
+        self.popups.extend_from_slice(popups);
         self.hit_cache.borrow_mut().clear();
         self.hit_candidates.set(0);
     }
+
+    /// Whether `position` lies outside `popup` and every popup it declares.
+    pub(super) fn is_outside_popup(
+        tree: &ComponentNodeTree,
+        metadatas: &ComponentNodeMetaDatas,
+        popups: &[NodeId],
+        popup: NodeId,
+        position: PxPosition,
+    ) -> bool {
+        !popups.iter().any(|&candidate| {
+            candidate.ancestors(tree).any(|id| id == popup)
+                && popup_contains(metadatas, candidate, position)
+        })
+    }
+}
+
+fn popup_contains(metadatas: &ComponentNodeMetaDatas, popup: NodeId, position: PxPosition) -> bool {
+    metadatas.get(&popup).is_some_and(|metadata| {
+        metadata.abs_position.is_some()
+            && metadata
+                .local_to_window()
+                .zip(metadata.computed_data)
+                .is_some_and(|(transform, size)| {
+                    transform
+                        .map_rect(crate::FloatRect::from_position_size(
+                            PxPosition::ZERO,
+                            PxSize::new(size.width, size.height),
+                        ))
+                        .contains(position)
+                })
+    })
+}
+
+/// Whether a modal popup, or the topmost popup under `position`, hides
+/// `node_id` from pointer input at that position.
+pub(super) fn pointer_occluded(
+    tree: &ComponentNodeTree,
+    metadatas: &ComponentNodeMetaDatas,
+    modal: Option<NodeId>,
+    popups: &[NodeId],
+    node_id: NodeId,
+    position: PxPosition,
+) -> bool {
+    blocked_by_modal(tree, modal, node_id)
+        || popups
+            .iter()
+            .rev()
+            .find(|&&popup| popup_contains(metadatas, popup, position))
+            .is_some_and(|&popup| !node_id.ancestors(tree).any(|id| id == popup))
+}
+
+impl PointerIndex {
     pub(super) fn invalidate(
         &mut self,
         tree: &ComponentNodeTree,
         changed: &HashSet<NodeId>,
         removed: &HashSet<NodeId>,
     ) {
-        self.changed.extend(
-            changed
-                .iter()
-                .copied()
-                .filter(|id| self.eligible.contains(id) || has_pointer_input(tree, *id)),
-        );
-        self.removed.extend(removed);
+        if !changed.is_empty() {
+            let has_eligible = !self.eligible.is_empty();
+            for &id in changed {
+                if (has_eligible && self.eligible.contains(&id)) || has_pointer_input(tree, id) {
+                    self.changed.insert(id);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.removed.extend(removed);
+        }
     }
 
     pub(super) fn update(
@@ -106,43 +202,56 @@ impl PointerIndex {
     ) -> usize {
         self.grid_additions = 0;
         self.grid_removals = 0;
+        if self.removed.is_empty()
+            && self.changed.is_empty()
+            && (self.eligible.is_empty() || metadatas.geometry_changed.is_empty())
+        {
+            return 0;
+        }
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
-        let removed = std::mem::take(&mut self.removed);
-        let structural = std::mem::take(&mut self.changed);
+        let mut removed = std::mem::take(&mut self.removed);
+        let mut structural = std::mem::take(&mut self.changed);
+        let mut updates = std::mem::take(&mut self.updates_scratch);
+        updates.clear();
         let geometry = &metadatas.geometry_changed;
         // Retire removals before registering current structural nodes.
         // A tree reset can reuse identities present in both journals.
         for &id in &removed {
             self.eligible.remove(&id);
             self.remove(id);
-            self.hovered.remove(&id);
             self.pending.remove(&id);
         }
-        let mut updates = HashSet::default();
+        if !removed.is_empty() && self.hovered.iter().any(|id| removed.contains(id)) {
+            self.hovered = self
+                .hovered
+                .iter()
+                .copied()
+                .filter(|id| !removed.contains(id))
+                .collect();
+        }
         for &id in &structural {
             if has_pointer_input(tree, id) {
                 self.eligible.insert(id);
-                updates.insert(id);
+                updates.push(id);
             } else if self.eligible.remove(&id) {
                 self.remove(id);
             }
         }
+        let has_structural = !structural.is_empty();
         if self.eligible.len() < geometry.len() {
-            updates.extend(
-                self.eligible
-                    .iter()
-                    .filter(|id| geometry.contains(id))
-                    .copied(),
-            );
+            for &id in &self.eligible {
+                if geometry.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                    updates.push(id);
+                }
+            }
         } else {
-            updates.extend(
-                geometry
-                    .iter()
-                    .filter(|id| self.eligible.contains(id))
-                    .copied(),
-            );
+            for &id in geometry {
+                if self.eligible.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                    updates.push(id);
+                }
+            }
         }
         if tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::TRACE) {
             let mut structural_nodes = HashMap::default();
@@ -180,6 +289,14 @@ impl PointerIndex {
                 continue;
             }
             let raw_input = node.interaction().has_pointer_handlers();
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))]
+            let blocks_native_input = raw_input || node.modifier.has_pointer_input();
             let Some(metadata) = metadatas.get(&id) else {
                 self.remove(id);
                 continue;
@@ -209,10 +326,10 @@ impl PointerIndex {
                 continue;
             };
             let plan = if let Some(mut plan) = retained_plan {
-                Arc::make_mut(&mut plan).context = context;
+                Rc::make_mut(&mut plan).context = context;
                 plan
             } else {
-                Arc::new(PointerNodePlan {
+                Rc::new(PointerNodePlan {
                     context,
                     modifier: node.modifier.clone(),
                 })
@@ -292,19 +409,28 @@ impl PointerIndex {
                 Coverage::Grid(CellRange { min, max })
             };
             self.update_coverage(id, previous_coverage, coverage);
-            let path = retained_order.unwrap_or_else(|| {
-                let mut path: Vec<_> = id
-                    .ancestors(tree)
-                    .map(|id| super::sibling_index(id, tree))
-                    .collect();
-                path.reverse();
-                path
-            });
+            let path = retained_order.unwrap_or_else(|| super::layer_order_path(tree, id));
             self.entries.insert(
                 id,
                 Entry {
                     plan,
                     order: path,
+                    #[cfg(any(
+                        target_os = "android",
+                        target_os = "ios",
+                        target_os = "macos",
+                        target_os = "windows",
+                        target_os = "linux"
+                    ))]
+                    bounds,
+                    #[cfg(any(
+                        target_os = "android",
+                        target_os = "ios",
+                        target_os = "macos",
+                        target_os = "windows",
+                        target_os = "linux"
+                    ))]
+                    blocks_native_input,
                     coverage,
                 },
             );
@@ -314,7 +440,18 @@ impl PointerIndex {
         }
         record_frame_stage(&mut stage_timer, "pointer_index");
         tracing::debug!(target: "tessera_ui::frame_cost", additions = self.grid_additions, removals = self.grid_removals, "pointer_grid_changes");
-        updates.len()
+        let update_count = updates.len();
+        updates.clear();
+        self.updates_scratch = updates;
+        removed.clear();
+        if self.removed.is_empty() {
+            self.removed = removed;
+        }
+        structural.clear();
+        if self.changed.is_empty() {
+            self.changed = structural;
+        }
+        update_count
     }
 
     fn remove(&mut self, id: NodeId) -> Option<Entry> {
@@ -362,15 +499,19 @@ impl PointerIndex {
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
         position: Option<PxPosition>,
-    ) -> HashSet<NodeId> {
+    ) -> Rc<[NodeId]> {
         let Some(position) = position else {
-            return HashSet::default();
+            thread_local! {
+                static EMPTY_HITS: Rc<[NodeId]> = Rc::from([]);
+            }
+            return EMPTY_HITS.with(Rc::clone);
         };
         let key = (position.x.to_bits(), position.y.to_bits());
         if let Some(hits) = self.hit_cache.borrow().get(&key) {
-            return hits.clone();
+            return Rc::clone(hits);
         }
-        let hits: HashSet<_> = self
+        // Grid cells and `oversized` are disjoint sets of unique node IDs.
+        let hits: Rc<[NodeId]> = self
             .cells
             .get(&cell(position))
             .into_iter()
@@ -380,9 +521,10 @@ impl PointerIndex {
             .filter(|&id| {
                 self.hit_candidates.set(self.hit_candidates.get() + 1);
                 bounds_hit_path(id, tree, metadatas, position).is_some()
+                    && !pointer_occluded(tree, metadatas, self.modal, &self.popups, id, position)
             })
             .collect();
-        self.hit_cache.borrow_mut().insert(key, hits.clone());
+        self.hit_cache.borrow_mut().insert(key, Rc::clone(&hits));
         hits
     }
 
@@ -391,7 +533,7 @@ impl PointerIndex {
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
         position: Option<PxPosition>,
-    ) -> HashSet<NodeId> {
+    ) -> Rc<[NodeId]> {
         self.hits(tree, metadatas, position)
     }
 
@@ -408,8 +550,7 @@ impl PointerIndex {
         else {
             return Vec::new();
         };
-        let mut path: Vec<_> = leaf
-            .ancestors(tree)
+        let mut path: Vec<_> = super::layer_ancestors(tree, leaf)
             .filter(|id| {
                 tree.get(*id)
                     .is_some_and(|node| node.get().role == NodeRole::Layout)
@@ -422,6 +563,35 @@ impl PointerIndex {
         path
     }
 
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    pub(super) fn platform_view_input_blockers(
+        &self,
+        views: &[(u64, Vec<usize>)],
+    ) -> Vec<PlatformViewInputBlocker> {
+        views
+            .iter()
+            .flat_map(|(id, view_order)| {
+                self.entries
+                    .values()
+                    .filter(move |entry| {
+                        entry.blocks_native_input
+                            && entry.coverage != Coverage::Hidden
+                            && entry.order.as_slice() >= view_order.as_slice()
+                    })
+                    .map(move |entry| PlatformViewInputBlocker {
+                        id: *id,
+                        bounds: entry.bounds,
+                    })
+            })
+            .collect()
+    }
+
     pub(super) fn plan(
         &mut self,
         tree: &ComponentNodeTree,
@@ -431,8 +601,9 @@ impl PointerIndex {
     ) -> PointerDispatchPlan {
         let hovered = self.hits(tree, metadatas, position);
         let mut selected = std::mem::take(&mut self.pending);
-        selected.extend(std::mem::replace(&mut self.hovered, hovered.clone()));
-        selected.extend(hovered);
+        let previous_hovered = std::mem::replace(&mut self.hovered, Rc::clone(&hovered));
+        selected.extend(previous_hovered.iter().copied());
+        selected.extend(hovered.iter().copied());
         selected.extend(paths);
         let mut preorder: Vec<_> = selected
             .into_iter()
@@ -456,7 +627,10 @@ fn has_pointer_input(tree: &ComponentNodeTree, id: NodeId) -> bool {
         .is_some_and(|node| {
             let node = node.get();
             node.role == NodeRole::Layout
-                && (node.interaction().has_pointer_handlers() || node.modifier.has_pointer_input())
+                && (node
+                    .interaction_opt()
+                    .is_some_and(|interaction| interaction.has_pointer_handlers())
+                    || node.modifier.has_pointer_input())
         })
 }
 
@@ -558,6 +732,7 @@ mod tests {
 
     #[derive(Clone, Default, PartialEq)]
     struct AsyncPointerProbe {
+        detector_starts: crate::testing::TestProbe<usize>,
         pressed: crate::testing::TestProbe<bool>,
         consumed: crate::testing::TestProbe<bool>,
         parent_pressed: crate::testing::TestProbe<bool>,
@@ -575,6 +750,7 @@ mod tests {
                 .pointer_input_once(move |mut scope| {
                     let probe = probe.clone();
                     async move {
+                        probe.detector_starts.with_mut(|count| *count += 1);
                         loop {
                             let Some(mut down) = scope
                                 .await_first_down(
@@ -641,6 +817,99 @@ mod tests {
         assert!(probe.pressed.get());
         assert!(probe.consumed.get());
         assert!(!probe.parent_pressed.get());
+    }
+
+    #[test]
+    fn asynchronous_pointer_detector_hover_does_not_leave_pending_dispatch_work() {
+        let probe = AsyncPointerProbe::default();
+        let mut session = UiTest::new()
+            .content(|| async_pointer_control(probe.clone()))
+            .viewport(80, 80);
+        session.frame();
+        session.pointer_move(crate::MOUSE_POINTER_ID, PxPosition::new(Px(20), Px(20)));
+        session.frame();
+        assert!(
+            !session.run(crate::dispatcher::has_pending),
+            "hovering a pointer_input node must not leave pending dispatch work"
+        );
+        // Subsequent idle frame with cursor still inside the node must also stay quiet.
+        session.frame();
+        assert!(
+            !session.run(crate::dispatcher::has_pending),
+            "resting cursor on a pointer_input node must not schedule continuous redraws"
+        );
+    }
+
+    #[test]
+    fn density_recomposition_keeps_pointer_targets_and_detectors_live() {
+        let probe = AsyncPointerProbe::default();
+        let mut session = UiTest::new()
+            .content(|| async_pointer_control(probe.clone()))
+            .viewport(160, 160)
+            .scale_factor(2.625);
+        let position = PxPosition::new(Px(20), Px(20));
+        session.frame();
+        session.click_at(position);
+        assert!(probe.pressed.get());
+
+        for density in [2.375, 2.625] {
+            session.run(|| crate::dp::set_scale_factor(density));
+            session.frame();
+            probe.pressed.set(false);
+            probe.consumed.set(false);
+            session.click_at(position);
+            assert!(probe.pressed.get(), "no press at density {density}");
+            assert!(probe.consumed.get(), "press was not consumed at {density}");
+            assert!(!probe.parent_pressed.get());
+            assert_eq!(probe.detector_starts.get(), 1);
+        }
+    }
+
+    #[tessera]
+    fn removable_pointer_detector(
+        attachment: crate::testing::TestProbe<Option<State<bool>>>,
+        cancelled: crate::testing::TestProbe<bool>,
+    ) {
+        struct ObserveCancellation(crate::testing::TestProbe<bool>);
+
+        impl Drop for ObserveCancellation {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let attached = remember(|| true);
+        attachment.set(Some(attached));
+        let size = remember(|| ComputedData {
+            width: Px(80),
+            height: Px(80),
+        });
+        let modifier = if attached.get() {
+            Modifier::new().pointer_input_once(move |_| {
+                let cancellation = ObserveCancellation(cancelled.clone());
+                async move {
+                    let _cancellation = cancellation;
+                    std::future::pending::<()>().await;
+                }
+            })
+        } else {
+            Modifier::new()
+        };
+        layout(ControlSize(size)).modifier(modifier);
+    }
+
+    #[test]
+    fn removing_pointer_modifier_cancels_its_detector_without_unmounting_layout() {
+        let attachment = crate::testing::TestProbe::default();
+        let cancelled = crate::testing::TestProbe::default();
+        let mut session = UiTest::new()
+            .viewport(80, 80)
+            .content(|| removable_pointer_detector(attachment.clone(), cancelled.clone()));
+        session.frames(2);
+        assert!(!cancelled.get());
+        attachment.get().unwrap().set(false);
+        session.frames(1);
+        assert!(cancelled.get());
     }
 
     #[test]

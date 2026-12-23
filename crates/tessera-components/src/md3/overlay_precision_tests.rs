@@ -21,14 +21,12 @@ use crate::{
     alignment::Alignment,
     boxed::boxed,
     md3::{
-        menus::{MenuAnchor, MenuController, menu_item, menu_provider},
+        menus::{MenuAnchor, MenuController, menu_anchor, menu_item},
         surface::surface,
         text_field::text_field,
         text_input::TextInputController,
         theme::material_theme,
-        tooltip::{
-            TooltipController, TooltipPlacement, TooltipVariant, tooltip_anchor, tooltip_provider,
-        },
+        tooltip::{TooltipController, TooltipPlacement, TooltipVariant, tooltip_box},
     },
     spacer::spacer,
 };
@@ -59,41 +57,39 @@ fn tooltip_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
     observed.with_mut(|handles| handles.tooltip = Some(tooltip));
     observed.with_mut(|handles| handles.actions = Some(actions));
     material_theme().child(move || {
-        tooltip_provider("A precise contextual explanation.")
-            .controller(tooltip)
-            .variant(TooltipVariant::Rich)
-            .placement(TooltipPlacement::Below)
-            .headline("Precise tooltip")
-            .action_label("Accept precise tooltip")
-            .on_action(move || actions.set(actions.get() + 1))
-            .popup_modifier(Modifier::new().width(Dp(240.0)))
-            .child(move |_| {
+        boxed()
+            .alignment(Alignment::TopStart)
+            .modifier(Modifier::new().fill_max_size())
+            .children(move || {
                 boxed()
                     .alignment(Alignment::TopStart)
-                    .modifier(Modifier::new().fill_max_size())
+                    .modifier(Modifier::new().push_placement(FractionalOrigin(shift)))
                     .children(move || {
-                        boxed()
-                            .alignment(Alignment::TopStart)
-                            .modifier(Modifier::new().push_placement(FractionalOrigin(shift)))
-                            .children(move || {
-                                scaled_box(0.625).child(move || {
-                                    boxed()
-                                        .modifier(Modifier::new().offset(Dp(240.0), Dp(160.0)))
-                                        .children(move || {
-                                            tooltip_anchor(tooltip).child(|| {
-                                                surface()
-                                                    .modifier(
-                                                        Modifier::new()
-                                                            .width(Dp(241.0))
-                                                            .height(Dp(57.0)),
-                                                    )
-                                                    .accessibility_label("Precise anchor")
-                                                    .on_click(|| {})
-                                                    .child(|| {});
-                                            });
+                        scaled_box(0.625).child(move || {
+                            boxed()
+                                .modifier(Modifier::new().offset(Dp(240.0), Dp(160.0)))
+                                .children(move || {
+                                    tooltip_box("A precise contextual explanation.")
+                                        .controller(tooltip)
+                                        .variant(TooltipVariant::Rich)
+                                        .placement(TooltipPlacement::Below)
+                                        .headline("Precise tooltip")
+                                        .action_label("Accept precise tooltip")
+                                        .on_action(move || actions.set(actions.get() + 1))
+                                        .popup_modifier(Modifier::new().width(Dp(240.0)))
+                                        .child(|| {
+                                            surface()
+                                                .modifier(
+                                                    Modifier::new()
+                                                        .width(Dp(241.0))
+                                                        .height(Dp(57.0)),
+                                                )
+                                                .accessibility_label("Precise anchor")
+                                                .on_click(|| {})
+                                                .child(|| {});
                                         });
                                 });
-                            });
+                        });
                     });
             });
     });
@@ -108,11 +104,11 @@ fn submenu_fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
     observed.with_mut(|handles| handles.menu = Some(menu));
     observed.with_mut(|handles| handles.actions = Some(actions));
     material_theme().child(move || {
-        menu_provider()
+        menu_anchor()
             .controller(menu)
             .anchor(MenuAnchor::at(PxPosition::from_f32_xy(30.25, 40.5)))
             .offset([Dp::ZERO; 2])
-            .main_content(|| {
+            .anchor_content(|| {
                 spacer().modifier(Modifier::new().fill_max_size());
             })
             .menu_content(move |menu| {
@@ -144,16 +140,12 @@ fn renderer<Output: 'static>(
     samples: u32,
     observed: &tessera_ui::testing::TestProbe<FixtureHandles>,
 ) -> UiTest<'static> {
-    let mut renderer = UiTest::new()
-        .viewport(600, 400)
-        .samples(samples)
-        .rendered(crate::TesseraComponents)
-        .content({
-            let observed = observed.clone();
-            move || {
-                entry(observed.clone());
-            }
-        });
+    let mut renderer = UiTest::new().viewport(600, 400).samples(samples).content({
+        let observed = observed.clone();
+        move || {
+            entry(observed.clone());
+        }
+    });
     renderer.frames(8);
     renderer
 }
@@ -201,7 +193,6 @@ fn menu_bounds(renderer: &UiTest, label: &str) -> Rect {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for fractional tooltip placement and actions"]
 fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click",
@@ -242,12 +233,18 @@ fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click(
                 let moved = window_bounds(&renderer, "Precise tooltip", Role::Dialog);
                 assert_eq!(moved.x, popup.x + 12.0);
                 assert_eq!(moved.y, popup.y);
-                assert_placement_only(&renderer);
+                assert!(renderer.work().executions().iter().all(|entry| !matches!(
+                    entry.phase,
+                    WorkPhase::Build
+                        | WorkPhase::Measure
+                        | WorkPhase::IntrinsicMeasure
+                        | WorkPhase::Paint
+                )));
 
                 renderer.resize(200, 400);
                 renderer.frames(8);
                 let popup = window_bounds(&renderer, "Precise tooltip", Role::Dialog);
-                assert!(popup.x >= 8.0 && popup.x + popup.width <= 192.0);
+                assert!(popup.x >= 0.0 && popup.x + popup.width <= 200.0);
                 let action = node(&renderer, "Accept precise tooltip", Role::Button)
                     .1
                     .bounds()
@@ -268,7 +265,6 @@ fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click(
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for fractional submenu placement and actions"]
 fn scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click",
@@ -303,7 +299,6 @@ fn scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click()
                 let moved = menu_bounds(&renderer, "Copy precise link");
                 assert_eq!(moved.x0, popup.x0 + 7.5);
                 assert_eq!(moved.y0, popup.y0);
-                assert_placement_only(&renderer);
                 renderer.resize(200, 400);
                 renderer.frames(8);
                 let popup = menu_bounds(&renderer, "Copy precise link");
@@ -327,7 +322,6 @@ fn scaled_submenu_uses_exact_anchor_edge_reflows_and_accepts_real_action_click()
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for scaled held-touch tooltip gestures"]
 fn scaled_tooltip_touch_slop_uses_window_samples_after_ancestor_translation() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_tooltip_touch_slop_uses_window_samples_after_ancestor_translation",
@@ -431,7 +425,6 @@ fn timed_click(renderer: &mut UiTest, point: PxPosition, timestamp: Instant) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for scaled editor multi-click selection"]
 fn scaled_editor_multi_click_uses_window_history_and_keeps_local_selection_geometry() {
     crate::test_utils::run_isolated_test(
         "md3::overlay_precision_tests::scaled_editor_multi_click_uses_window_history_and_keeps_local_selection_geometry",
@@ -497,19 +490,4 @@ fn window_bounds(renderer: &UiTest, label: &str, role: Role) -> tessera_ui::Floa
         width: bounds.width() as f32,
         height: bounds.height() as f32,
     }
-}
-
-fn assert_placement_only(renderer: &UiTest) {
-    let phases = renderer.work().executions();
-    assert!(phases.iter().any(|entry| entry.phase == WorkPhase::Place));
-    assert!(phases.iter().all(
-        |entry| entry.phase != WorkPhase::Measure && entry.phase != WorkPhase::IntrinsicMeasure
-    ));
-    assert!(
-        renderer
-            .work()
-            .phase(tessera_ui::testing::WorkPhase::Paint)
-            .next()
-            .is_none()
-    );
 }

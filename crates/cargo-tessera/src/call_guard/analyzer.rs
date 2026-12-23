@@ -44,6 +44,8 @@ const RENDER_SLOT_TYPE_PATH: &str = "tessera_ui::prop::RenderSlot";
 const RENDER_SLOT_WITH_TYPE_PATH: &str = "tessera_ui::prop::RenderSlotWith";
 const PUBLIC_RENDER_SLOT_TYPE_PATH: &str = "tessera_ui::RenderSlot";
 const PUBLIC_RENDER_SLOT_WITH_TYPE_PATH: &str = "tessera_ui::RenderSlotWith";
+const CALLBACK_TYPE_PATH: &str = "tessera_ui::prop::Callback";
+const CALLBACK_WITH_TYPE_PATH: &str = "tessera_ui::prop::CallbackWith";
 const ENTRY_POINT_TYPE_PATH: &str = "tessera_ui::entry_point::EntryPoint";
 const PUBLIC_ENTRY_POINT_TYPE_PATH: &str = "tessera_ui::EntryPoint";
 const REMEMBER_PATH: &str = "tessera_ui::runtime::remember";
@@ -67,14 +69,13 @@ const PUBLIC_USE_ROUTER_PATH: &str = "tessera_shard::use_router";
 const KEY_PATH: &str = "tessera_ui::runtime::key";
 const LAYOUT_PATH: &str = "tessera_ui::layout::layout";
 const GROUP_PATH: &str = "tessera_ui::layout::group";
+const POPUP_PATH: &str = "tessera_ui::popup::popup";
 const PUBLIC_KEY_PATH: &str = "tessera_ui::key";
 const RUNTIME_MODULE_PATH_PREFIX: &str = "tessera_ui::runtime::";
 const RENDER_SLOT_NEW_PATH: &str = "tessera_ui::prop::RenderSlot::new";
 const RENDER_SLOT_WITH_NEW_PATH: &str = "tessera_ui::prop::RenderSlotWith::new";
 const PUBLIC_RENDER_SLOT_NEW_PATH: &str = "tessera_ui::RenderSlot::new";
 const PUBLIC_RENDER_SLOT_WITH_NEW_PATH: &str = "tessera_ui::RenderSlotWith::new";
-const MODIFIER_TYPE_PATH: &str = "tessera_ui::modifier::Modifier";
-const PUBLIC_MODIFIER_TYPE_PATH: &str = "tessera_ui::Modifier";
 const ENTRY_POINT_NEW_PATH: &str = "tessera_ui::entry_point::EntryPoint::new";
 const PUBLIC_ENTRY_POINT_NEW_PATH: &str = "tessera_ui::EntryPoint::new";
 const CORE_OPTION_TYPE_PATH: &str = "core::option::Option";
@@ -174,7 +175,6 @@ impl<'db> CallAnalyzer<'db> {
         Ok(())
     }
 
-    /// Checks one selected file and returns its diagnostics.
     pub(crate) fn check_file(
         &mut self,
         file_id: FileId,
@@ -394,6 +394,15 @@ impl<'db> CallAnalyzer<'db> {
 
         for param in param_list.params() {
             if self.param_skips_setter(&param) {
+                if let (Some(type_path), Some(name)) = (&type_path, param_name(&param)) {
+                    let methods = self
+                        .index
+                        .pending_property_helper_methods_by_type_path
+                        .entry(type_path.clone())
+                        .or_default();
+                    methods.insert(format!("set_{name}_deferred"));
+                    methods.insert(format!("append_{name}"));
+                }
                 continue;
             }
             let Some(name) = param_name(&param) else {
@@ -741,6 +750,9 @@ impl<'db> CallAnalyzer<'db> {
         {
             self.diagnostics.push(diagnostic);
         }
+        if let Some(diagnostic) = self.untracked_render_slot(&closure) {
+            self.diagnostics.push(diagnostic);
+        }
         if let Some(call) = ast::CallExpr::cast(body.syntax().clone()) {
             self.analyze_call(call, color, false);
         } else if let Some(call) = ast::MethodCallExpr::cast(body.syntax().clone()) {
@@ -783,6 +795,15 @@ impl<'db> CallAnalyzer<'db> {
         allow_entry_point_new: bool,
     ) {
         self.check_model_state(&call);
+        if let Some(arg_list) = call.arg_list() {
+            for (index, arg) in arg_list.args().enumerate() {
+                if self.call_takes_render_slot_at(&call, index)
+                    && let Some(diagnostic) = self.untracked_render_slot_arg(&arg)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         let Some(target) = self.resolve_call_target(&call) else {
             return;
         };
@@ -814,6 +835,16 @@ impl<'db> CallAnalyzer<'db> {
         let function = self
             .method_call_variants(&call)
             .find_map(|call| self.sema.resolve_method_call(&call));
+        if let Some(arg_list) = call.arg_list() {
+            for (index, arg) in arg_list.args().enumerate() {
+                if (self.method_call_takes_render_slot_setter_at(&call, index)
+                    || self.method_call_takes_render_slot_closure_at(&call, index))
+                    && let Some(diagnostic) = self.untracked_render_slot_arg(&arg)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         if let Some(function) = function {
             let diagnostics = self.remembered_state_in_model(&call, function);
             self.diagnostics.extend(diagnostics);
@@ -928,7 +959,9 @@ impl<'db> CallAnalyzer<'db> {
 
     fn is_free_function(&self, function: &ast::Fn) -> bool {
         function.syntax().parent().is_some_and(|parent| {
-            ast::SourceFile::can_cast(parent.kind()) || ast::ItemList::can_cast(parent.kind())
+            ast::SourceFile::can_cast(parent.kind())
+                || ast::ItemList::can_cast(parent.kind())
+                || ast::StmtList::can_cast(parent.kind())
         })
     }
 
@@ -1018,6 +1051,7 @@ impl<'db> CallAnalyzer<'db> {
             KEY_PATH | PUBLIC_KEY_PATH => Some(TesseraRuntimeApi::Key),
             LAYOUT_PATH => Some(TesseraRuntimeApi::Layout),
             GROUP_PATH => Some(TesseraRuntimeApi::Group),
+            POPUP_PATH => Some(TesseraRuntimeApi::Popup),
             path => {
                 let name = path.rsplit("::").next().unwrap_or(path);
                 if path.starts_with(RUNTIME_MODULE_PATH_PREFIX) && is_internal_runtime_name(name) {
@@ -1045,22 +1079,36 @@ impl<'db> CallAnalyzer<'db> {
         let name = function.name(self.db).as_str().to_string();
         match name.as_str() {
             "new" if self.is_entry_point_method(function) => Some(TesseraRuntimeApi::EntryPointNew),
-            "new" if self.is_render_slot_method(function, RENDER_SLOT_TYPE_PATH) => {
+            "new" if self.is_method_of_type(function, CALLBACK_TYPE_PATH) => {
+                Some(TesseraRuntimeApi::CallbackNew)
+            }
+            "new" if self.is_method_of_type(function, CALLBACK_WITH_TYPE_PATH) => {
+                Some(TesseraRuntimeApi::CallbackWithNew)
+            }
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, RENDER_SLOT_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotNew)
             }
-            "new" if self.is_render_slot_method(function, PUBLIC_RENDER_SLOT_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotNew)
             }
-            "new" if self.is_render_slot_method(function, RENDER_SLOT_WITH_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, RENDER_SLOT_WITH_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotWithNew)
             }
-            "new" if self.is_render_slot_method(function, PUBLIC_RENDER_SLOT_WITH_TYPE_PATH) => {
+            "new" | "__from_captured"
+                if self.is_method_of_type(function, PUBLIC_RENDER_SLOT_WITH_TYPE_PATH) =>
+            {
                 Some(TesseraRuntimeApi::RenderSlotWithNew)
             }
             "render"
                 if [RENDER_SLOT_TYPE_PATH, PUBLIC_RENDER_SLOT_TYPE_PATH]
                     .iter()
-                    .any(|path| self.is_render_slot_method(function, path)) =>
+                    .any(|path| self.is_method_of_type(function, path)) =>
             {
                 Some(TesseraRuntimeApi::RenderSlotRender)
             }
@@ -1070,7 +1118,7 @@ impl<'db> CallAnalyzer<'db> {
                     PUBLIC_RENDER_SLOT_WITH_TYPE_PATH,
                 ]
                 .iter()
-                .any(|path| self.is_render_slot_method(function, path)) =>
+                .any(|path| self.is_method_of_type(function, path)) =>
             {
                 Some(TesseraRuntimeApi::RenderSlotWithRender)
             }
@@ -1091,7 +1139,7 @@ impl<'db> CallAnalyzer<'db> {
             .contains_range(source.value.syntax().text_range())
     }
 
-    fn is_render_slot_method(&self, function: Function, expected_type_path: &str) -> bool {
+    fn is_method_of_type(&self, function: Function, expected_type_path: &str) -> bool {
         let Some(assoc_item) = function.as_assoc_item(self.db) else {
             return false;
         };
@@ -1176,8 +1224,8 @@ impl<'db> CallAnalyzer<'db> {
             if ast::ClosureExpr::can_cast(node.kind()) {
                 return None;
             }
-            if let Some(block) = ast::BlockExpr::cast(node.clone()) {
-                if block.async_token().is_some()
+            if let Some(block) = ast::BlockExpr::cast(node.clone())
+                && (block.async_token().is_some()
                     || block.gen_token().is_some()
                     || block.const_token().is_some()
                     || block
@@ -1185,19 +1233,16 @@ impl<'db> CallAnalyzer<'db> {
                         .and_then(|list| list.tail_expr())
                         .is_none_or(|tail| {
                             !tail.syntax().text_range().contains_range(closure_range)
-                        })
-                {
-                    return None;
-                }
+                        }))
+            {
+                return None;
             }
             if let Some(call) = ast::CallExpr::cast(node.clone()) {
-                let Some(index) = call.arg_list().and_then(|arg_list| {
+                let index = call.arg_list().and_then(|arg_list| {
                     arg_list
                         .args()
                         .position(|arg| arg.syntax().text_range().contains_range(closure_range))
-                }) else {
-                    return None;
-                };
+                })?;
                 if index == 0 && self.call_is_box_constructor(&call) {
                     current = node.parent();
                     continue;
@@ -1210,20 +1255,17 @@ impl<'db> CallAnalyzer<'db> {
                     .then_some(Carrier::Content);
             }
             if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
-                let Some(index) = call.arg_list().and_then(|arg_list| {
+                let index = call.arg_list().and_then(|arg_list| {
                     arg_list
                         .args()
                         .position(|arg| arg.syntax().text_range().contains_range(closure_range))
-                }) else {
-                    return None;
-                };
+                })?;
                 if self.method_call_is_build_entry_at(&call, index) {
                     return Some(Carrier::Root);
                 }
                 return (self.method_call_takes_render_slot_setter_at(&call, index)
                     || self.method_call_takes_render_slot_closure_at(&call, index)
-                    || self.method_call_takes_pending_property_at(&call, index)
-                    || self.method_call_takes_pointer_input_detector_at(&call, index))
+                    || self.method_call_takes_pending_property_at(&call, index))
                 .then_some(Carrier::Content);
             }
             current = node.parent();
@@ -1232,24 +1274,85 @@ impl<'db> CallAnalyzer<'db> {
         None
     }
 
-    fn call_takes_tessera_carrier_closure_at(&self, call: &ast::CallExpr, index: usize) -> bool {
-        if self.call_resolves_to(call, |function| {
-            self.pointer_input_detector_index(function)
-                .is_some_and(|parameter| index == parameter + 1)
-        }) {
-            return true;
+    pub(super) fn is_render_slot_closure(&self, closure: &ast::ClosureExpr) -> bool {
+        let closure_range = closure.syntax().text_range();
+        let mut current = closure.syntax().parent();
+        while let Some(node) = current {
+            if let Some(call) = ast::CallExpr::cast(node.clone()) {
+                let Some(index) = call.arg_list().and_then(|arg_list| {
+                    arg_list
+                        .args()
+                        .position(|arg| arg.syntax().text_range().contains_range(closure_range))
+                }) else {
+                    return false;
+                };
+                return self.call_takes_render_slot_at(&call, index);
+            }
+            if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+                let Some(index) = call.arg_list().and_then(|arg_list| {
+                    arg_list
+                        .args()
+                        .position(|arg| arg.syntax().text_range().contains_range(closure_range))
+                }) else {
+                    return false;
+                };
+                return self.method_call_takes_render_slot_setter_at(&call, index)
+                    || self.method_call_takes_render_slot_closure_at(&call, index);
+            }
+            current = node.parent();
         }
-        if index == 0 && self.call_is_build_entry(&call) {
-            return true;
-        }
+        false
+    }
+
+    fn call_takes_render_slot_at(&self, call: &ast::CallExpr, index: usize) -> bool {
         match self.resolve_call_target(call) {
             Some(CallTarget::Resolved {
+                path,
                 kind:
                     CallKind::RuntimeApi(
                         TesseraRuntimeApi::RenderSlotNew | TesseraRuntimeApi::RenderSlotWithNew,
                     ),
-                ..
-            }) => index == 0,
+            }) => {
+                if path.ends_with("::__from_captured") {
+                    index == 1
+                        || (index == 0
+                            && call.arg_list().is_some_and(|args| args.args().count() == 1))
+                } else {
+                    index == 0
+                }
+            }
+            Some(CallTarget::Resolved {
+                path,
+                kind: CallKind::TesseraFunction,
+            }) => self
+                .index
+                .render_slot_constructor_indexes_by_function_path
+                .get(&path)
+                .is_some_and(|indexes| indexes.contains(&index)),
+            _ => false,
+        }
+    }
+
+    fn call_takes_tessera_carrier_closure_at(&self, call: &ast::CallExpr, index: usize) -> bool {
+        if index == 0 && self.call_is_build_entry(call) {
+            return true;
+        }
+        match self.resolve_call_target(call) {
+            Some(CallTarget::Resolved {
+                path,
+                kind:
+                    CallKind::RuntimeApi(
+                        TesseraRuntimeApi::RenderSlotNew | TesseraRuntimeApi::RenderSlotWithNew,
+                    ),
+            }) => {
+                if path.ends_with("::__from_captured") {
+                    index == 1
+                        || (index == 0
+                            && call.arg_list().is_some_and(|args| args.args().count() == 1))
+                } else {
+                    index == 0
+                }
+            }
             Some(CallTarget::Resolved {
                 kind:
                     CallKind::RuntimeApi(TesseraRuntimeApi::ProvideContext | TesseraRuntimeApi::Key),
@@ -1272,7 +1375,7 @@ impl<'db> CallAnalyzer<'db> {
         call: &ast::MethodCallExpr,
         index: usize,
     ) -> bool {
-        index == 1
+        if index == 1
             && self.method_call_variants(call).any(|call| {
                 self.sema
                     .resolve_method_call(&call)
@@ -1280,37 +1383,34 @@ impl<'db> CallAnalyzer<'db> {
                         matches!(
                             function.name(self.db).as_str(),
                             "append" | "configure_deferred"
-                        ) && self.is_render_slot_method(
+                        ) && self.is_method_of_type(
                             function,
                             "tessera_ui::component_call::ComponentCall",
                         )
                     })
             })
-    }
-
-    fn method_call_takes_pointer_input_detector_at(
-        &self,
-        call: &ast::MethodCallExpr,
-        index: usize,
-    ) -> bool {
-        self.method_call_variants(call).any(|call| {
-            self.sema
-                .resolve_method_call(&call)
-                .is_some_and(|function| self.pointer_input_detector_index(function) == Some(index))
-        })
-    }
-
-    fn pointer_input_detector_index(&self, function: Function) -> Option<usize> {
-        if !self.is_render_slot_method(function, MODIFIER_TYPE_PATH)
-            && !self.is_render_slot_method(function, PUBLIC_MODIFIER_TYPE_PATH)
         {
-            return None;
+            return true;
         }
-        match function.name(self.db).as_str() {
-            "pointer_input" => Some(1),
-            "pointer_input_once" => Some(0),
-            _ => None,
+        if index != 0 {
+            return false;
         }
+        let Some(name) = call.name_ref() else {
+            return false;
+        };
+        let name = name.text();
+        self.method_call_variants(call).any(|variant| {
+            let receiver = variant
+                .receiver()
+                .and_then(|receiver| self.receiver_type_key(&receiver));
+            let implementation = self.method_call_implementing_type_key(&variant);
+            receiver.into_iter().chain(implementation).any(|path| {
+                self.index
+                    .pending_property_helper_methods_by_type_path
+                    .get(&path)
+                    .is_some_and(|methods| methods.contains(name))
+            })
+        })
     }
 
     fn call_resolves_to(&self, call: &ast::CallExpr, matches: impl Fn(Function) -> bool) -> bool {
@@ -1339,7 +1439,7 @@ impl<'db> CallAnalyzer<'db> {
             function.name(self.db).as_str() == "new"
                 && ["alloc::boxed::Box", "std::boxed::Box"]
                     .iter()
-                    .any(|path| self.is_render_slot_method(function, path))
+                    .any(|path| self.is_method_of_type(function, path))
         })
     }
 
@@ -1348,12 +1448,11 @@ impl<'db> CallAnalyzer<'db> {
             let name = function.name(self.db);
             (name.as_str() == "new"
                 && (self.is_entry_point_method(function)
-                    || self
-                        .is_render_slot_method(function, "tessera_ui::headless::HeadlessRenderer")))
+                    || self.is_method_of_type(function, "tessera_ui::headless::HeadlessRenderer")))
                 || (matches!(
                     name.as_str(),
                     "run" | "run_with_config" | "run_web_with_config"
-                ) && self.is_render_slot_method(function, "tessera_ui::renderer::Renderer"))
+                ) && self.is_method_of_type(function, "tessera_ui::renderer::Renderer"))
         })
     }
 
@@ -1364,7 +1463,7 @@ impl<'db> CallAnalyzer<'db> {
                     .resolve_method_call(&call)
                     .is_some_and(|function| {
                         function.name(self.db).as_str() == "content"
-                            && self.is_render_slot_method(function, "tessera_ui::testing::UiTest")
+                            && self.is_method_of_type(function, "tessera_ui::testing::UiTest")
                     })
             })
     }
@@ -1427,6 +1526,9 @@ impl<'db> CallAnalyzer<'db> {
         name: &str,
         index: usize,
     ) -> bool {
+        if let Some(orig) = name.strip_prefix("__tessera_captured_") {
+            return index == 1 && self.setter_accepts_render_slot_at(receiver_type_path, orig, 0);
+        }
         self.index
             .render_slot_setter_indexes_by_type_path
             .get(receiver_type_path)
@@ -1509,6 +1611,7 @@ impl<'db> CallAnalyzer<'db> {
                 | "use_router"
                 | "key"
         ) || self.index.tessera_function_names.contains(last)
+            || Self::is_callback_constructor_path(path)
             || Self::is_render_slot_constructor_path(path)
             || Self::is_entry_point_constructor_path(path)
             || is_internal_runtime_name(last)
@@ -1516,6 +1619,18 @@ impl<'db> CallAnalyzer<'db> {
 
     fn is_semantically_relevant_unresolved_method(&self, path: &str) -> bool {
         Self::is_render_slot_constructor_path(path) || Self::is_entry_point_constructor_path(path)
+    }
+
+    fn is_callback_constructor_path(path: &str) -> bool {
+        matches!(
+            path,
+            "Callback::new"
+                | "CallbackWith::new"
+                | "tessera_ui::Callback::new"
+                | "tessera_ui::CallbackWith::new"
+                | "tessera_ui::prop::Callback::new"
+                | "tessera_ui::prop::CallbackWith::new"
+        )
     }
 
     fn is_render_slot_constructor_path(path: &str) -> bool {
@@ -1668,7 +1783,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::super::{CheckOptions, types::CallAnalyzer, workspace};
+    use super::super::{CheckOptions, ErrorCode, types::CallAnalyzer, workspace};
 
     #[test]
     fn dependency_components_and_slots_are_indexed_without_unrelated_members() {
@@ -1774,51 +1889,124 @@ fn plain() { foreign_component(); }
     }
 
     #[test]
-    fn pointer_input_detector_closures_are_tessera_colored() {
+    fn untracked_render_slot_lint_flags_fallback_captures_only() {
         with_analyzer(
             r#"
-use tessera_ui::{DownRequirement, Modifier, PointerEventPass, PressKeyEventType};
+use tessera_ui::RenderSlot;
+
+#[tessera_ui::tessera]
+fn box_host(child: Option<RenderSlot>) {
+    if let Some(child) = child {
+        child.render();
+    }
+}
+
+fn plain_helper(value: u32) -> RenderSlot {
+    RenderSlot::new(move || {
+        let _x = value + 1;
+    })
+}
+
+#[tessera_ui::tessera]
+fn caller(value: u32) {
+    // Capture-free closure: no warning.
+    box_host().child(|| {});
+    // Rewritten by #[tessera] into RenderSlot::__from_captured: no warning.
+    let _tracked = RenderSlot::new(move || {
+        let _x = value + 1;
+    });
+    // Closure stored in a variable before passing to a slot setter: warns.
+    let stored = move || {
+        let _x = value + 1;
+    };
+    box_host().child(stored);
+}
+"#,
+            |analyzer| {
+                let all: Vec<_> = analyzer
+                    .diagnostics
+                    .iter()
+                    .map(|d| (d.code, d.message.as_str(), d.label.as_str()))
+                    .collect();
+                let untracked: Vec<_> = analyzer
+                    .diagnostics
+                    .iter()
+                    .filter(|d| {
+                        d.code
+                            == super::super::error_codes::DiagnosticCode::Lint(
+                                super::super::error_codes::Lint::UntrackedRenderSlot,
+                            )
+                    })
+                    .map(|d| d.label.as_str())
+                    .collect();
+                assert_eq!(untracked.len(), 2, "all={all:?} untracked={untracked:?}");
+                assert!(untracked.iter().all(|label| label.contains("value")));
+            },
+        );
+    }
+
+    #[test]
+    fn pointer_input_detectors_cannot_compose_or_create_remembered_state() {
+        with_analyzer(
+            r#"
+use tessera_ui::{DownRequirement, Modifier, PointerEventPass, PressKeyEventType, remember};
 
 #[tessera_ui::tessera]
 fn child() {}
 
-fn plain_modifier() {
-    let _modifier = Modifier::new().pointer_input_once(|mut scope| async move {
+#[tessera_ui::tessera]
+fn host() {
+    let state = remember(|| false);
+    child();
+
+    let _modifier = Modifier::new().pointer_input_once(move |mut scope| async move {
         let _ = scope.await_first_down(
             PointerEventPass::Main,
             Some(PressKeyEventType::Left),
             DownRequirement::Unconsumed,
         ).await;
+        state.set(true);
         child();
     });
-    let _keyed = Modifier::new().pointer_input(1u8, |_| async { child(); });
-    let _qualified = Modifier::pointer_input_once(Modifier::new(), |_| async { child(); });
-    let _qualified_keyed = Modifier::pointer_input(Modifier::new(), 1u8, |_| async { child(); });
-    let _action = Modifier::new().pointer_input_once(|_| async {
-        let action = || action_child();
-        action();
+    let _keyed = Modifier::new().pointer_input(1u8, |_| {
+        let _state = remember(|| false);
+        async {}
     });
-}
-
-#[tessera_ui::tessera]
-fn action_child() {}
-#[tessera_ui::tessera]
-fn unrelated_child() {}
-struct Other;
-impl Other { fn pointer_input_once(&self, _: impl Fn()) {} }
-fn unrelated_method() {
-    Other.pointer_input_once(|| { unrelated_child(); });
+    let _qualified = Modifier::pointer_input_once(Modifier::new(), |_| async { child(); });
+    let _qualified_keyed = Modifier::pointer_input(Modifier::new(), 1u8, |_| async {
+        let _state = remember(|| false);
+    });
 }
 "#,
             |analyzer| {
-                let messages = analyzer
+                let diagnostics: Vec<_> = analyzer
                     .diagnostics
                     .iter()
-                    .map(|diagnostic| diagnostic.message.clone())
-                    .collect::<Vec<_>>();
-                assert_eq!(messages.len(), 2, "{messages:?}");
-                assert_contains(&messages, "action_child");
-                assert_contains(&messages, "unrelated_child");
+                    .map(|d| (d.code, d.message.as_str()))
+                    .collect();
+                let component_call = ErrorCode::ComponentCall.into();
+                let runtime_call = ErrorCode::RuntimeCall.into();
+                assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+                assert_eq!(
+                    diagnostics
+                        .iter()
+                        .filter(
+                            |(code, message)| *code == component_call && message.contains("child")
+                        )
+                        .count(),
+                    2,
+                    "{diagnostics:?}"
+                );
+                assert_eq!(
+                    diagnostics
+                        .iter()
+                        .filter(
+                            |(code, message)| *code == runtime_call && message.contains("remember")
+                        )
+                        .count(),
+                    2,
+                    "{diagnostics:?}"
+                );
             },
         );
     }
@@ -1951,7 +2139,7 @@ pub fn root() {
     });
     required_host(1, {
         let content = RenderSlotWith::new(|_: ()| child());
-        move |value| content.render({ let _ = value; () })
+        move |value| content.render({ let _x = value + 1; () })
     });
 }
 
@@ -2120,6 +2308,39 @@ fn themed() {
     }
 
     #[test]
+    fn callback_constructors_require_a_build_context() {
+        let diagnostics = diagnostics_for(
+            r#"
+use tessera_ui::{Callback, CallbackWith as Action};
+
+struct CallbackWith;
+impl CallbackWith {
+    fn new(_: impl Fn(u32)) -> Self { Self }
+}
+
+fn helper() {
+    let _ = Action::<u32>::new(|_| {});
+    let _ = CallbackWith::new(|_| {});
+    Callback::noop().call();
+    let _ = Action::<u32, u32>::identity();
+}
+
+#[tessera_ui::tessera]
+fn root() {
+    let action = Callback::new(|| {
+        Callback::new(|| {}).call();
+    });
+    let _ = Action::<u32>::new(move |_| action.call());
+}
+"#,
+        );
+
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert_contains(&diagnostics, "(Callback::new)");
+        assert_contains(&diagnostics, "(CallbackWith::new)");
+    }
+
+    #[test]
     fn ordinary_closures_and_indirect_wrappers_stay_plain() {
         let diagnostics = diagnostics_for(
             r#"
@@ -2201,7 +2422,6 @@ fn test_functions_are_plain() { child(); }
         assert_contains(&diagnostics, "EntryPoint::new");
         assert_eq!(count_containing(&diagnostics, "RenderSlot::render"), 4);
         assert_eq!(count_containing(&diagnostics, "RenderSlotWith::render"), 4);
-        assert_contains(&diagnostics, "remember");
         assert!(
             count_containing(&diagnostics, "remember") >= 2,
             "initializer factories stay plain: {diagnostics:?}"
@@ -2469,7 +2689,7 @@ fn cfg_fragment(value: usize) {
     { native::helper(); }
     #[cfg(any())]
     { missing::control(); }
-    let _ = value;
+    let _x = value + 1;
     });
 }
 
@@ -2893,34 +3113,75 @@ pub trait ModifierExt {}
         inspect: impl FnOnce(&mut CallAnalyzer<'_>) -> T,
     ) -> T {
         let project = FixtureProject::new(source);
-        let workspace = workspace::load_workspace_from(&options, project.root())
+        let mut workspace = workspace::load_workspace_from(&options, project.root())
             .expect("fixture workspace should load");
+        let plan =
+            super::super::plan::Plan::resolve_at(&options, project.root()).expect("fixture plan");
+        let job_spec = plan
+            .jobs
+            .iter()
+            .find(|job| job.name == "fixture")
+            .expect("fixture job");
+        let crates = workspace::relevant_crates(
+            workspace.host.raw_database(),
+            &workspace.vfs,
+            &job_spec.target_roots,
+        )
+        .expect("fixture crates");
+        let workers = super::super::worker_count(options.jobs).unwrap_or(1);
+        let mut cache = super::super::cache::Cache::new(&workspace, &plan, &options);
+        cache.precompute_inputs(&workspace, &crates);
+        let pruned = workspace::prune_non_essential_crates(&mut workspace, &crates);
+        super::super::warmup::prime(
+            workspace.host.raw_database(),
+            &crates.iter().copied().collect::<Vec<_>>(),
+            workers,
+        );
+        let (job, metadata_files, has_unresolved) = {
+            let db = workspace.host.raw_database();
+            ra_ap_hir::attach_db(db, || {
+                cache
+                    .index(&workspace, &crates, workers)
+                    .expect("fixture index");
+                let (job, _) = cache
+                    .job(&workspace, job_spec, 0, &options)
+                    .expect("fixture job");
+                let job = cache
+                    .analysis_job(&workspace, &job)
+                    .expect("fixture job files");
+                let metadata_files: std::collections::HashSet<_> = job
+                    .call_index
+                    .inactive_code_ranges
+                    .keys()
+                    .copied()
+                    .collect();
+                let mut analyzer = CallAnalyzer::from_index(
+                    db,
+                    &workspace.vfs,
+                    job.files.clone(),
+                    job.call_index.clone(),
+                );
+                analyzer.metadata_files = metadata_files.clone();
+                analyzer.display_root = project.root().to_path_buf();
+                analyzer
+                    .check_files(&super::LintOptions::default())
+                    .expect("fixture should analyze");
+                let has_unresolved = analyzer.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code.error_code() == Some(ErrorCode::UnresolvedCall)
+                });
+                (job, metadata_files, has_unresolved)
+            })
+        };
+        if has_unresolved && !pruned.is_empty() {
+            workspace::restore_pruned_crates(&mut workspace, pruned);
+            super::super::warmup::prime(
+                workspace.host.raw_database(),
+                &crates.iter().copied().collect::<Vec<_>>(),
+                workers,
+            );
+        }
         let db = workspace.host.raw_database();
-
         ra_ap_hir::attach_db(db, || {
-            let plan = super::super::plan::Plan::resolve_at(&options, project.root())
-                .expect("fixture plan");
-            let job = plan
-                .jobs
-                .iter()
-                .find(|job| job.name == "fixture")
-                .expect("fixture job");
-            let crates = workspace::relevant_crates(db, &workspace.vfs, &job.target_roots)
-                .expect("fixture crates");
-            let mut cache = super::super::cache::Cache::new(&workspace, &plan, &options);
-            cache.index(&workspace, &crates, 1).expect("fixture index");
-            let (job, _) = cache
-                .job(&workspace, job, 0, &options)
-                .expect("fixture job");
-            let job = cache
-                .analysis_job(&workspace, &job)
-                .expect("fixture job files");
-            let metadata_files = job
-                .call_index
-                .inactive_code_ranges
-                .keys()
-                .copied()
-                .collect();
             let mut analyzer =
                 CallAnalyzer::from_index(db, &workspace.vfs, job.files, job.call_index);
             analyzer.metadata_files = metadata_files;
@@ -3050,5 +3311,29 @@ pub trait ModifierExt {}
 
     fn toml_path(path: &Path) -> String {
         path.display().to_string().replace('\\', "\\\\")
+    }
+    #[test]
+    fn recognizes_local_tessera_function_inside_plain_function() {
+        let source = r#"
+use tessera_ui::remember;
+
+fn outer() {
+    #[tessera_ui::tessera]
+    fn local_component() {
+        let _ = remember(|| 1usize);
+    }
+}
+"#;
+        with_analyzer(source, |analyzer| {
+            let diagnostics = analyzer
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                diagnostics.is_empty(),
+                "local #[tessera] function should be recognized as a Tessera build context: {diagnostics:?}"
+            );
+        });
     }
 }

@@ -11,21 +11,15 @@ use crate::{
         drawer::{ErasedDrawContext, ErasedDrawPreparationContext},
     },
     render_graph::{DrawGeometry, RenderGraph},
-    render_pass::{ClipOps, ComputePlanItem, DrawOrClip, RenderPassGraph, RenderPassPlan},
+    render_pass::{ClipOps, ComputePlanItem, DrawOrClip, RenderPassGraph, RenderPassRef},
     time::Instant,
 };
 
 use super::*;
 
-/// Scene pixels available to draws that sample the scene.
-enum SceneState {
-    /// Draws sample a copy of the offscreen target.
-    Offscreen,
-    /// A compute pass filtered the scene inside `rect`.
-    Filtered {
-        texture: ScratchTexture,
-        rect: PxRect,
-    },
+struct FilteredScene {
+    texture: ScratchTexture,
+    rect: PxRect,
 }
 
 struct RenderPassParams<'a, 'commands> {
@@ -36,7 +30,7 @@ struct RenderPassParams<'a, 'commands> {
     damage: PxRect,
     encoder: &'a mut wgpu::CommandEncoder,
     write_target: &'a wgpu::TextureView,
-    commands_in_pass: &'a mut SmallVec<[DrawOrClip<'commands>; 32]>,
+    commands_in_pass: &'a [DrawOrClip<'commands>],
     scene: Option<(&'a wgpu::TextureView, PxRect)>,
     drawer: &'a mut Drawer,
     graphics: &'a crate::render::GraphicsDevice,
@@ -92,36 +86,114 @@ struct SubmitBatchParams<'a, 'b> {
     damage: PxRect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderSurfaceOutcome {
+    Presented,
+    Retry,
+    Occluded,
+    Dropped,
+}
+
 impl RenderCore {
-    /// Renders the frame and presents it to the window surface, or keeps it in
-    /// the offscreen copy when the core has no surface.
+    #[cfg(all(feature = "headless", not(target_family = "wasm")))]
+    pub(crate) fn invalidate_previous_graph(&mut self) {
+        self.previous_graph = None;
+    }
+
     pub(crate) fn render(
         &mut self,
         graph: RenderGraph,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-    ) {
+    ) -> RenderSurfaceOutcome {
         if self.surface.is_none() {
-            let render_start = Instant::now();
             let output_view = self.offscreen_copy().clone();
             self.render_into_view(
                 graph,
                 &output_view,
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
-                render_start,
                 std::time::Duration::ZERO,
             );
-            return;
+            return RenderSurfaceOutcome::Presented;
         }
 
-        let render_start = Instant::now();
         self.last_render_breakdown = None;
+        #[cfg(target_os = "android")]
+        let android_host = self
+            .android_platform_view_host
+            .clone()
+            .filter(|host| graph.has_platform_views() || host.has_composition());
+        #[cfg(target_os = "android")]
+        let android_slot = if let (Some(host), Some(window)) = (&android_host, &self.window) {
+            let Some(slot) = host.next_slice_slot(window) else {
+                return RenderSurfaceOutcome::Retry;
+            };
+            slot
+        } else {
+            0
+        };
+        #[cfg(target_os = "android")]
+        if let Some(host) = android_host.as_ref() {
+            self.render_android_transaction(
+                host,
+                android_slot,
+                graph,
+                #[cfg(feature = "debug-dirty-overlay")]
+                dirty_overlay_rects,
+            );
+            return RenderSurfaceOutcome::Presented;
+        }
         let acquire_start = Instant::now();
+        #[cfg(target_os = "ios")]
+        let ios_host = self
+            .ios_platform_views
+            .clone()
+            .filter(|_| graph.has_platform_views() || self.ios_composition_active);
+        #[cfg(target_os = "macos")]
+        let macos_host = self
+            .macos_platform_views
+            .clone()
+            .filter(|_| graph.has_platform_views() || self.macos_composition_active);
+        #[cfg(target_os = "windows")]
+        let windows_host = self
+            .windows_platform_views
+            .clone()
+            .filter(|_| graph.has_platform_views() || self.windows_composition_active);
+        #[cfg(target_os = "linux")]
+        let linux_host = self
+            .linux_platform_views
+            .clone()
+            .filter(|_| graph.has_platform_views() || self.linux_composition_active);
+        #[cfg(target_family = "wasm")]
+        let web_host = self.web_platform_views.clone();
         let (output_frame, reconfigure_after_present) = {
             let surface = self
                 .surface
                 .as_ref()
                 .expect("surface presence checked above");
+            #[cfg(target_os = "ios")]
+            if self.ios_platform_views.is_some() {
+                // WGPU reads this flag when acquiring a drawable, not when presenting it.
+                // SAFETY: The live surface owns the layer; changing its presentation flag
+                // on the UIKit thread does not change WGPU's configuration or ownership.
+                let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+                    .expect("UIKit platform views require a Metal surface");
+                let layer = metal.render_layer().lock();
+                let transactional = ios_host.is_some();
+                if layer.presentsWithTransaction() != transactional {
+                    layer.setPresentsWithTransaction(transactional);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if self.macos_platform_views.is_some() {
+                let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+                    .expect("AppKit platform views require a Metal surface");
+                let layer = metal.render_layer().lock();
+                let transactional = macos_host.is_some();
+                if layer.presentsWithTransaction() != transactional {
+                    layer.setPresentsWithTransaction(transactional);
+                }
+            }
             match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
                 wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -130,29 +202,306 @@ impl RenderCore {
                 }
                 wgpu::CurrentSurfaceTexture::Timeout => {
                     warn!("Surface timeout. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Occluded => {
                     warn!("Surface occluded. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Occluded;
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     debug!("Surface outdated, reconfiguring...");
                     self.resize_surface();
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     warn!("Surface lost, recreating surface...");
                     self.recreate_surface();
-                    return;
+                    return RenderSurfaceOutcome::Retry;
                 }
                 wgpu::CurrentSurfaceTexture::Validation => {
                     error!("Surface validation error. Frame will be dropped.");
-                    return;
+                    return RenderSurfaceOutcome::Dropped;
                 }
             }
         };
         let acquire = acquire_start.elapsed();
+        #[cfg(target_os = "ios")]
+        let (graph, ios_transaction) = if let Some(host) = ios_host {
+            use crate::ios::platform_views::IosCompositionTransaction;
+
+            let main_thread =
+                objc2::MainThreadMarker::new().expect("iOS rendering must run on the main thread");
+            let transaction = IosCompositionTransaction::begin();
+            let mut placements = Vec::new();
+            let mut blockers = Vec::new();
+            let mut overlays_after = Vec::new();
+            let graph = if graph.has_platform_views() {
+                let slices = graph.platform_view_slices();
+                let overlays = slices.overlays_after();
+                if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                    warn!("Tessera cannot sample across a native platform-view boundary");
+                    graph
+                } else if let Err(error) = self.ensure_ios_slice_surfaces(overlays.len()) {
+                    warn!(%error, "Failed to initialize Core Animation scene slices");
+                    graph
+                } else {
+                    let frames: Option<Vec<_>> = self.ios_slice_surfaces[..overlays.len()]
+                        .iter()
+                        .map(|target| acquire_scene_slice(&target.surface))
+                        .collect();
+                    let Some(frames) = frames else {
+                        warn!("Dropping incomplete Core Animation platform-view frame");
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        return RenderSurfaceOutcome::Retry;
+                    };
+                    for (frame, &index) in frames.into_iter().zip(&overlays) {
+                        self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+                    }
+                    placements = slices.views;
+                    overlays_after = overlays;
+                    blockers.extend_from_slice(graph.platform_input_blockers());
+                    self.previous_graph = None;
+                    slices.draws[0].render_graph()
+                }
+            } else {
+                graph
+            };
+            let scale = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor()) as f32;
+            host.borrow_mut().apply_composition(
+                &placements,
+                &blockers,
+                &overlays_after,
+                &self.ios_compositor_layers(),
+                [
+                    self.config.width as f32 / scale,
+                    self.config.height as f32 / scale,
+                ],
+                main_thread,
+            );
+            self.ios_composition_active = !placements.is_empty();
+            (graph, Some(transaction))
+        } else {
+            (graph, None)
+        };
+        #[cfg(target_os = "macos")]
+        let (graph, macos_transaction) = if let Some(host) = macos_host {
+            let transaction = crate::macos_platform_views::MacosCompositionTransaction::begin();
+            let mut placements = Vec::new();
+            let mut blockers = Vec::new();
+            let mut overlays_after = Vec::new();
+            let graph = if graph.has_platform_views() {
+                let slices = graph.platform_view_slices();
+                let overlays = slices.overlays_after();
+                if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                    warn!("Tessera cannot sample across a native platform-view boundary");
+                    graph
+                } else if let Err(error) = self.ensure_macos_slice_surfaces(overlays.len()) {
+                    warn!(%error, "Failed to initialize Core Animation scene slices");
+                    graph
+                } else {
+                    let frames: Option<Vec<_>> = self.macos_slice_surfaces[..overlays.len()]
+                        .iter()
+                        .map(|target| acquire_scene_slice(&target.surface))
+                        .collect();
+                    let Some(frames) = frames else {
+                        warn!("Dropping incomplete AppKit platform-view frame");
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        return RenderSurfaceOutcome::Retry;
+                    };
+                    for (frame, &index) in frames.into_iter().zip(&overlays) {
+                        self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+                    }
+                    placements = slices.views;
+                    blockers.extend_from_slice(graph.platform_input_blockers());
+                    overlays_after = overlays;
+                    self.previous_graph = None;
+                    slices.draws[0].render_graph()
+                }
+            } else {
+                graph
+            };
+            let main_thread = objc2::MainThreadMarker::new()
+                .expect("macOS rendering must run on the main thread");
+            host.borrow_mut().apply_composition(
+                &placements,
+                &blockers,
+                &overlays_after,
+                &self.macos_compositor_layers(),
+                [self.config.width as f32, self.config.height as f32],
+                main_thread,
+            );
+            self.macos_composition_active = !placements.is_empty();
+            (graph, Some(transaction))
+        } else {
+            (graph, None)
+        };
+        #[cfg(target_os = "windows")]
+        let graph = if let Some(host) = windows_host.as_ref() {
+            let mut placements = Vec::new();
+            let mut blockers = Vec::new();
+            let mut overlays_after = Vec::new();
+            let graph = if graph.has_platform_views() {
+                let slices = graph.platform_view_slices();
+                let overlays = slices.overlays_after();
+                if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                    warn!("Tessera cannot sample across a native platform-view boundary");
+                    graph
+                } else if let Err(error) = self.ensure_windows_slice_surfaces(overlays.len()) {
+                    warn!(%error, "Failed to initialize DirectComposition scene slices");
+                    graph
+                } else {
+                    let frames: Option<Vec<_>> = self.windows_slice_surfaces[..overlays.len()]
+                        .iter()
+                        .map(|target| acquire_scene_slice(&target.surface))
+                        .collect();
+                    let Some(frames) = frames else {
+                        warn!("Dropping incomplete DirectComposition platform-view frame");
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        return RenderSurfaceOutcome::Retry;
+                    };
+                    for (frame, &index) in frames.into_iter().zip(&overlays) {
+                        self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+                    }
+                    placements = slices.views;
+                    blockers.extend_from_slice(graph.platform_input_blockers());
+                    overlays_after = overlays;
+                    self.previous_graph = None;
+                    slices.draws[0].render_graph()
+                }
+            } else {
+                graph
+            };
+            if let Err(error) = host.borrow_mut().apply_composition(
+                &placements,
+                &blockers,
+                &overlays_after,
+                [self.config.width, self.config.height],
+            ) {
+                warn!(%error, "Failed to apply DirectComposition view order");
+            }
+            self.windows_composition_active = !placements.is_empty();
+            graph
+        } else {
+            graph
+        };
+        #[cfg(target_os = "linux")]
+        let graph = if let Some(host) = linux_host.as_ref() {
+            let scale = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor());
+            let mut placements = Vec::new();
+            let mut blockers = Vec::new();
+            let mut overlays_after = Vec::new();
+            let mut overlay_input_regions = Vec::new();
+            let graph = if graph.has_platform_views() {
+                let slices = graph.platform_view_slices();
+                let overlays = slices.overlays_after();
+                if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                    warn!("Tessera cannot sample across a native platform-view boundary");
+                    graph
+                } else if let Err(error) = self.ensure_linux_slice_surfaces(overlays.len(), scale) {
+                    warn!(%error, "Failed to prepare Linux scene slices");
+                    graph
+                } else {
+                    let frames: Option<Vec<_>> = self.linux_slice_surfaces[..overlays.len()]
+                        .iter()
+                        .map(|surface| acquire_scene_slice(surface))
+                        .collect();
+                    let Some(frames) = frames else {
+                        warn!("Dropping incomplete Linux platform-view frame");
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        return RenderSurfaceOutcome::Retry;
+                    };
+                    for (frame, &index) in frames.into_iter().zip(&overlays) {
+                        self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+                    }
+                    placements = slices.views;
+                    blockers.extend_from_slice(graph.platform_input_blockers());
+                    overlays_after = overlays;
+                    overlay_input_regions = overlays_after
+                        .iter()
+                        .map(|&index| slices.draws[index + 1].coverage_bounds())
+                        .collect();
+                    self.previous_graph = None;
+                    slices.draws[0].render_graph()
+                }
+            } else {
+                graph
+            };
+            host.borrow_mut().apply_composition(
+                &placements,
+                &blockers,
+                &overlays_after,
+                &overlay_input_regions,
+                [self.config.width, self.config.height],
+                scale,
+            );
+            self.linux_composition_active = !placements.is_empty();
+            graph
+        } else {
+            graph
+        };
+        #[cfg(target_family = "wasm")]
+        let graph = if let Some(host) = web_host.as_ref() {
+            let scale = self
+                .window
+                .as_ref()
+                .map_or(1.0, |window| window.scale_factor());
+            let mut placements = Vec::new();
+            let mut overlays_after = Vec::new();
+            let graph = if graph.has_platform_views() {
+                let slices = graph.platform_view_slices();
+                let overlays = slices.overlays_after();
+                if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                    warn!("Tessera cannot sample across a DOM platform-view boundary");
+                    graph
+                } else if let Err(error) = self.ensure_web_slice_surfaces(overlays.len()) {
+                    warn!(%error, "Failed to prepare Web scene slices");
+                    graph
+                } else {
+                    let frames: Option<Vec<_>> = self.web_slice_surfaces[..overlays.len()]
+                        .iter()
+                        .map(|surface| acquire_scene_slice(surface))
+                        .collect();
+                    let Some(frames) = frames else {
+                        warn!("Dropping incomplete Web platform-view frame");
+                        return RenderSurfaceOutcome::Retry;
+                    };
+                    for (frame, &index) in frames.into_iter().zip(&overlays) {
+                        self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+                    }
+                    placements = slices.views;
+                    overlays_after = overlays;
+                    self.previous_graph = None;
+                    slices.draws[0].render_graph()
+                }
+            } else {
+                graph
+            };
+            if let Err(error) = host.borrow_mut().apply_composition(
+                &placements,
+                &overlays_after,
+                [self.config.width, self.config.height],
+                scale,
+            ) {
+                warn!(%error, "Failed to apply Web DOM scene order");
+            }
+            graph
+        } else {
+            graph
+        };
         let output_view = output_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -162,18 +511,194 @@ impl RenderCore {
             &output_view,
             #[cfg(feature = "debug-dirty-overlay")]
             dirty_overlay_rects,
-            render_start,
             acquire,
         );
 
         let present_start = Instant::now();
         self.queue.present(output_frame);
+        #[cfg(target_os = "ios")]
+        drop(ios_transaction);
+        #[cfg(target_os = "macos")]
+        drop(macos_transaction);
+        #[cfg(target_os = "windows")]
+        if let Some(host) = &self.windows_platform_views {
+            if let Err(error) = host.borrow().commit() {
+                warn!(%error, "Failed to commit DirectComposition frame");
+            }
+        }
         if reconfigure_after_present {
             self.resize_surface();
         }
         if let Some(breakdown) = self.last_render_breakdown.as_mut() {
             breakdown.present = present_start.elapsed();
         }
+        RenderSurfaceOutcome::Presented
+    }
+
+    #[cfg(target_os = "android")]
+    fn render_android_transaction(
+        &mut self,
+        host: &crate::android::platform_views::PlatformViewHost,
+        slot: usize,
+        graph: RenderGraph,
+        #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
+    ) {
+        let slices = graph
+            .has_platform_views()
+            .then(|| graph.platform_view_slices());
+        let slices = slices.filter(|slices| {
+            if slices.draws.iter().any(|slice| slice.samples_native_scene) {
+                warn!("Tessera cannot sample across a native platform-view boundary");
+                return false;
+            }
+            true
+        });
+        let overlays = slices
+            .as_ref()
+            .map_or_else(Vec::new, |slices| slices.overlays_after());
+        let count = 1 + overlays.len();
+        let acquire_start = Instant::now();
+        if let Err(error) = self.ensure_android_slice_surfaces(count) {
+            warn!(%error, "Failed to initialize Android scene slice surfaces");
+            return;
+        }
+        if self.android_egl.is_some() {
+            let mut graphs = overlays
+                .iter()
+                .map(|&index| {
+                    slices.as_ref().expect("populated overlay").draws[index + 1].render_graph()
+                })
+                .collect::<Vec<_>>();
+            graphs.push(
+                slices
+                    .as_ref()
+                    .map_or_else(|| graph.clone(), |slices| slices.draws[0].render_graph()),
+            );
+            if let Err(error) = self.render_android_egl(
+                slot,
+                graphs,
+                #[cfg(feature = "debug-dirty-overlay")]
+                dirty_overlay_rects,
+                acquire_start.elapsed(),
+            ) {
+                warn!(%error, "Failed to present Android EGL scene slices");
+                return;
+            }
+            let (views, blockers) = slices.as_ref().map_or((&[][..], &[][..]), |slices| {
+                (slices.views.as_slice(), graph.platform_input_blockers())
+            });
+            host.update(views, blockers, &overlays, slot);
+            return;
+        }
+        let frames: Option<Vec<_>> = self.android_slice_surfaces[..count]
+            .iter()
+            .map(|slots| match &slots[slot].output {
+                AndroidSliceOutput::Wgpu(surface) => acquire_scene_slice(surface),
+                AndroidSliceOutput::Egl(_) => unreachable!("EGL slices are already handled"),
+            })
+            .collect();
+        let Some(frames) = frames else {
+            warn!("Dropping incomplete Android platform-view frame");
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        };
+        let acquire = acquire_start.elapsed();
+        let mut frames = frames.into_iter();
+        let base = frames
+            .next()
+            .expect("the compositor always has a base slice");
+        let base_graph = if let Some(slices) = &slices {
+            for (frame, &index) in frames.zip(&overlays) {
+                self.present_scene_slice(frame, slices.draws[index + 1].render_graph());
+            }
+            self.previous_graph = None;
+            slices.draws[0].render_graph()
+        } else {
+            graph.clone()
+        };
+        self.render_into_view(
+            base_graph,
+            &base
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+            #[cfg(feature = "debug-dirty-overlay")]
+            dirty_overlay_rects,
+            acquire,
+        );
+        self.queue.present(base);
+        let (views, blockers) = slices.as_ref().map_or((&[][..], &[][..]), |slices| {
+            (slices.views.as_slice(), graph.platform_input_blockers())
+        });
+        host.update(views, blockers, &overlays, slot);
+    }
+
+    #[cfg(target_os = "android")]
+    fn render_android_egl(
+        &mut self,
+        slot: usize,
+        graphs: Vec<RenderGraph>,
+        #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
+        acquire: std::time::Duration,
+    ) -> Result<(), String> {
+        self.android_egl
+            .as_ref()
+            .expect("EGL presentation enabled")
+            .wait_before_rendering();
+        let count = graphs.len();
+        // Render the base last, just as on the WGPU path, for retained frame bookkeeping.
+        for (index, graph) in (1..count).chain([0]).zip(graphs) {
+            let AndroidSliceOutput::Egl(surface) = &self.android_slice_surfaces[index][slot].output
+            else {
+                unreachable!("EGL scene requires EGL surfaces");
+            };
+            let view = surface
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.previous_graph = None;
+            self.render_into_view(
+                graph,
+                &view,
+                #[cfg(feature = "debug-dirty-overlay")]
+                if index == 0 { dirty_overlay_rects } else { &[] },
+                acquire,
+            );
+        }
+        let surfaces = self.android_slice_surfaces[..count]
+            .iter()
+            .map(|slots| match &slots[slot].output {
+                AndroidSliceOutput::Egl(surface) => surface,
+                AndroidSliceOutput::Wgpu(_) => unreachable!("EGL scene requires EGL surfaces"),
+            })
+            .collect::<Vec<_>>();
+        self.android_egl
+            .as_ref()
+            .expect("EGL presentation enabled")
+            .present(&surfaces)
+    }
+
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_family = "wasm"
+    ))]
+    fn present_scene_slice(&mut self, output_frame: wgpu::SurfaceTexture, graph: RenderGraph) {
+        let output_view = output_frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.previous_graph = None;
+        self.render_into_view(
+            graph,
+            &output_view,
+            #[cfg(feature = "debug-dirty-overlay")]
+            &[],
+            std::time::Duration::ZERO,
+        );
+        self.queue.present(output_frame);
     }
 
     fn render_into_view(
@@ -181,7 +706,6 @@ impl RenderCore {
         graph: RenderGraph,
         output_view: &wgpu::TextureView,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
-        render_start: Instant,
         acquire: std::time::Duration,
     ) {
         let current_frame = self.frame_index;
@@ -214,7 +738,23 @@ impl RenderCore {
             .intersection(&target_rect)
             .unwrap_or(PxRect::ZERO);
         let local_graph = local_graph.as_ref().filter(|_| !full_redraw);
-        let mut passes = if damage.width > Px::ZERO && damage.height > Px::ZERO {
+        #[cfg(not(feature = "debug-dirty-overlay"))]
+        if self.surface.is_none()
+            && !full_redraw
+            && (damage.width <= Px::ZERO || damage.height <= Px::ZERO)
+        {
+            self.frame_index = self.frame_index.wrapping_add(1);
+            self.previous_graph = Some(graph);
+            self.last_render_breakdown = Some(RenderTimingBreakdown {
+                acquire,
+                build_passes: build_start.elapsed(),
+                encode: std::time::Duration::ZERO,
+                submit: std::time::Duration::ZERO,
+                present: std::time::Duration::ZERO,
+            });
+            return;
+        }
+        let mut pass_graph = if damage.width > Px::ZERO && damage.height > Px::ZERO {
             RenderPassGraph::build(
                 local_graph.unwrap_or(&graph).ordered_ops(
                     self.previous_graph
@@ -224,15 +764,14 @@ impl RenderCore {
                 texture_size,
                 (!full_redraw).then_some(damage),
             )
-            .into_passes()
         } else {
-            Vec::new()
+            RenderPassGraph::default()
         };
-        self.initialize_used_pipelines(&passes);
+        self.initialize_used_pipelines(&pass_graph);
         self.pipelines.clipper.prepare(
             &self.device,
             &self.queue,
-            &mut passes,
+            pass_graph.draws_mut(),
             [
                 self.draw_config.width as f32,
                 self.draw_config.height as f32,
@@ -249,7 +788,12 @@ impl RenderCore {
         let encode_start = Instant::now();
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         if let Some(timing) = &mut self.gpu_timing {
-            timing.begin(&self.device, &mut encoder, passes.len(), current_frame);
+            timing.begin(
+                &self.device,
+                &mut encoder,
+                pass_graph.passes().len(),
+                current_frame,
+            );
         }
 
         let mut state = RenderCoreFrameState {
@@ -263,10 +807,13 @@ impl RenderCore {
         };
         // Sampling must see this frame's empty scene, not the retained predecessor.
         let clear_before_sampling = full_redraw
-            && passes.first().is_none_or(|pass| match pass {
-                RenderPassPlan::Compute(_) => true,
-                RenderPassPlan::Draw { reads_scene, .. } => *reads_scene,
-            });
+            && pass_graph
+                .iter_passes()
+                .next()
+                .is_none_or(|pass| match pass {
+                    RenderPassRef::Compute(_) => true,
+                    RenderPassRef::Draw { reads_scene, .. } => reads_scene,
+                });
         if (!full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
             || clear_before_sampling
         {
@@ -299,6 +846,9 @@ impl RenderCore {
                 pass.set_pipeline(&state.blit.clear_pipeline);
                 set_scissor_rect_from_pxrect(&mut pass, damage);
                 pass.draw(0..3, 0..1);
+                if state.targets.msaa_view.is_some() {
+                    set_scissor_rect_from_pxrect(&mut pass, target_rect);
+                }
             }
         }
         state.pipelines.drawer.pipeline_registry.begin_all_frames(
@@ -308,27 +858,27 @@ impl RenderCore {
             state.graphics,
         );
 
-        let mut scene = SceneState::Offscreen;
+        let mut filtered_scene = None;
         let mut scene_written = !full_redraw || clear_before_sampling;
         let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
-        for mut pass in passes {
+        for pass in pass_graph.iter_passes() {
             let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
             Self::execute_render_pass(
                 &mut state,
                 &mut encoder,
-                &mut scene,
+                &mut filtered_scene,
                 &mut scene_written,
-                &mut pass,
+                pass,
                 &mut clip_stack,
                 damage,
             );
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             if let Some(timing) = &mut self.gpu_timing {
-                timing.mark(&mut encoder, || match &pass {
-                    RenderPassPlan::Draw { reads_scene, .. } => {
+                timing.mark(&mut encoder, || match pass {
+                    RenderPassRef::Draw { reads_scene, .. } => {
                         format!("Draw reads_scene={reads_scene}")
                     }
-                    RenderPassPlan::Compute(_) => "Compute".to_owned(),
+                    RenderPassRef::Compute(_) => "Compute".to_owned(),
                 });
             }
             if let Some(timing) = timing {
@@ -339,7 +889,7 @@ impl RenderCore {
                 );
             }
         }
-        drop(scene);
+        drop(filtered_scene);
 
         RenderCore::blit_to_view(BlitParams {
             encoder: &mut encoder,
@@ -404,7 +954,6 @@ impl RenderCore {
             encode,
             submit,
             present: std::time::Duration::ZERO,
-            total: render_start.elapsed(),
         });
     }
 
@@ -507,28 +1056,28 @@ impl RenderCore {
     fn execute_render_pass(
         state: &mut RenderCoreFrameState<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &mut SceneState,
+        filtered_scene: &mut Option<FilteredScene>,
         scene_written: &mut bool,
-        pass: &mut RenderPassPlan<'_>,
+        pass: RenderPassRef<'_, '_>,
         clip_stack: &mut SmallVec<[PxRect; 16]>,
         damage: PxRect,
     ) {
         match pass {
-            RenderPassPlan::Compute(items) => {
-                if let Some(filtered) = Self::filter_scene(state, encoder, std::mem::take(items)) {
-                    *scene = filtered;
+            RenderPassRef::Compute(items) => {
+                if let Some(filtered) = Self::filter_scene(state, encoder, items) {
+                    *filtered_scene = Some(filtered);
                 }
             }
-            RenderPassPlan::Draw { draws, reads_scene } => {
+            RenderPassRef::Draw { draws, reads_scene } => {
                 if draws.is_empty() {
                     return;
                 }
                 let target_size = state.target_size();
                 let sample_copy;
-                let sampled = if *reads_scene {
-                    Some(match &*scene {
-                        SceneState::Filtered { texture, rect } => (&**texture, *rect),
-                        SceneState::Offscreen => {
+                let sampled = if reads_scene {
+                    Some(match filtered_scene.as_ref() {
+                        Some(FilteredScene { texture, rect }) => (&**texture, *rect),
+                        None => {
                             let rect =
                                 scene_sampling_rect(draws, target_size).unwrap_or_else(|| {
                                     PxRect::from_position_size(PxPosition::ZERO, target_size)
@@ -559,12 +1108,12 @@ impl RenderCore {
                     clip_stack,
                 });
                 *scene_written = true;
-                *scene = SceneState::Offscreen;
+                *filtered_scene = None;
             }
         }
     }
 
-    fn initialize_used_pipelines(&mut self, passes: &[RenderPassPlan<'_>]) {
+    fn initialize_used_pipelines(&mut self, pass_graph: &RenderPassGraph<'_>) {
         if self.pipeline_factories.is_empty() {
             return;
         }
@@ -577,21 +1126,13 @@ impl RenderCore {
                 }
             }
         };
-        for pass in passes {
-            match pass {
-                RenderPassPlan::Draw { draws, .. } => {
-                    for op in draws {
-                        if let DrawOrClip::Draw(draw) = op {
-                            initialize((PipelineKind::Draw, draw.type_id));
-                        }
-                    }
-                }
-                RenderPassPlan::Compute(items) => {
-                    for item in items {
-                        initialize((PipelineKind::Compute, item.command.as_any().type_id()));
-                    }
-                }
+        for op in pass_graph.draws() {
+            if let DrawOrClip::Draw(draw) = op {
+                initialize((PipelineKind::Draw, draw.type_id));
             }
+        }
+        for item in pass_graph.computes() {
+            initialize((PipelineKind::Compute, item.command.as_any().type_id()));
         }
     }
 
@@ -637,8 +1178,8 @@ impl RenderCore {
     fn filter_scene(
         state: &mut RenderCoreFrameState<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        items: Vec<ComputePlanItem<'_>>,
-    ) -> Option<SceneState> {
+        items: &[ComputePlanItem<'_>],
+    ) -> Option<FilteredScene> {
         let target_size = state.target_size();
         let region = items
             .iter()
@@ -680,8 +1221,9 @@ impl RenderCore {
             ..rect
         };
         let items: Vec<ComputePlanItem<'_>> = items
-            .into_iter()
+            .iter()
             .map(|item| ComputePlanItem {
+                command: item.command,
                 geometry: DrawGeometry::new(
                     item.geometry.local_size,
                     LocalToWindow::new(
@@ -692,7 +1234,6 @@ impl RenderCore {
                 ),
                 target_rect: translate(item.target_rect),
                 sampling_rect: translate(item.sampling_rect),
-                ..item
             })
             .collect();
         let extent = wgpu::Extent3d {
@@ -755,7 +1296,7 @@ impl RenderCore {
             index = cursor;
         }
 
-        Some(SceneState::Filtered {
+        Some(FilteredScene {
             texture: front,
             rect: region,
         })
@@ -856,6 +1397,22 @@ impl RenderCore {
             set_scissor_rect_from_pxrect(&mut rpass, clamped);
             rpass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm"
+))]
+fn acquire_scene_slice(surface: &wgpu::Surface<'_>) -> Option<wgpu::SurfaceTexture> {
+    match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+        _ => None,
     }
 }
 
@@ -1025,9 +1582,16 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
     if !buffer.is_empty() {
         flush!();
     }
+    // WGPU's GLES resolve is a framebuffer blit. GL scissor can otherwise leave
+    // stale pixels outside the final batch in the single-sample target.
+    if resolve_target.is_some() {
+        set_scissor_rect_from_pxrect(
+            &mut rpass,
+            PxRect::from_position_size(PxPosition::ZERO, target_size),
+        );
+    }
 
     drop(buffer);
-    commands_in_pass.clear();
     let record_us = timing.map(|start| start.elapsed().as_micros());
     let finalize_start = timing.map(|_| Instant::now());
     drop(rpass);

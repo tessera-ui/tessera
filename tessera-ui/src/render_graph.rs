@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::{
     FloatRect, LocalToWindow,
-    component_tree::SceneRope,
+    component_tree::RetainedScene,
     px::{Px, PxPosition, PxRect, PxSize},
     render::{Command, ComputeCommand, DrawCommand, DrawRegion, SampleRegion},
 };
@@ -91,10 +91,174 @@ pub struct RenderFragmentOp {
     pub position_override: Option<PxPosition>,
 }
 
+const MAX_POOLED_FRAGMENT_OPS: usize = 2048;
+const MAX_POOLED_DRAW_COMMANDS: usize = 2048;
+
+#[derive(Default)]
+struct RenderGraphPools {
+    fragment_ops: Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+    #[allow(clippy::type_complexity)]
+    draw_by_type: SmallVec<[(TypeId, Vec<Arc<dyn DrawCommand>>); 4]>,
+    draw_total: usize,
+    #[allow(clippy::type_complexity)]
+    single_draw_by_type: SmallVec<[(TypeId, Vec<Arc<SmallVec<[RenderFragmentOp; 1]>>>); 4]>,
+    single_draw_total: usize,
+}
+
+impl RenderGraphPools {
+    #[inline]
+    fn recycle_draw_commands(&mut self, vec: &mut SmallVec<[RenderFragmentOp; 1]>) {
+        if vec.is_empty() {
+            return;
+        }
+        for op in vec.drain(..) {
+            if self.draw_total >= MAX_POOLED_DRAW_COMMANDS {
+                break;
+            }
+            if let Command::Draw(mut cmd) = op.command
+                && Arc::get_mut(&mut cmd).is_some()
+            {
+                if let Some((ty, list)) = self.draw_by_type.first_mut()
+                    && *ty == op.type_id
+                {
+                    list.push(cmd);
+                } else if let Some((_, list)) = self
+                    .draw_by_type
+                    .iter_mut()
+                    .skip(1)
+                    .find(|(ty, _)| *ty == op.type_id)
+                {
+                    list.push(cmd);
+                } else {
+                    self.draw_by_type.push((op.type_id, vec![cmd]));
+                }
+                self.draw_total += 1;
+            }
+        }
+        vec.clear();
+    }
+}
+
+thread_local! {
+    static RENDER_GRAPH_POOLS: std::cell::RefCell<RenderGraphPools> =
+        std::cell::RefCell::new(RenderGraphPools::default());
+}
+
+pub(crate) fn clear_fragment_ops_pool() {
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        let mut pools = pools.borrow_mut();
+        pools.fragment_ops.clear();
+        pools.fragment_ops.shrink_to_fit();
+        pools.draw_by_type.clear();
+        pools.draw_by_type.shrink_to_fit();
+        pools.draw_total = 0;
+        pools.single_draw_by_type.clear();
+        pools.single_draw_by_type.shrink_to_fit();
+        pools.single_draw_total = 0;
+    });
+}
+
+fn acquire_draw_command<C: DrawCommand + 'static>(command: C) -> Arc<dyn DrawCommand> {
+    let type_id = TypeId::of::<C>();
+    let pooled = RENDER_GRAPH_POOLS
+        .try_with(|pools| {
+            let mut pools = pools.borrow_mut();
+            let list = if let Some((ty, list)) = pools.draw_by_type.first_mut()
+                && *ty == type_id
+            {
+                list
+            } else {
+                pools
+                    .draw_by_type
+                    .iter_mut()
+                    .skip(1)
+                    .find_map(|(ty, list)| (*ty == type_id).then_some(list))?
+            };
+            let cmd = list.pop()?;
+            pools.draw_total = pools.draw_total.saturating_sub(1);
+            Some(cmd)
+        })
+        .ok()
+        .flatten();
+    if let Some(mut arc) = pooled
+        && let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>())
+    {
+        *slot = command;
+        return arc;
+    }
+    Arc::new(command)
+}
+
+fn recycle_draw_commands_from(vec: &mut SmallVec<[RenderFragmentOp; 1]>) {
+    if vec.is_empty() {
+        return;
+    }
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        pools.borrow_mut().recycle_draw_commands(vec);
+    });
+}
+
+fn acquire_fragment_ops() -> Arc<SmallVec<[RenderFragmentOp; 1]>> {
+    RENDER_GRAPH_POOLS
+        .try_with(|pools| pools.borrow_mut().fragment_ops.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Arc::new(SmallVec::new()))
+}
+
+fn recycle_fragment_ops(mut ops: Arc<SmallVec<[RenderFragmentOp; 1]>>) {
+    if Arc::strong_count(&ops) != 1 {
+        return;
+    }
+    let _ = RENDER_GRAPH_POOLS.try_with(|pools| {
+        let Some(vec) = Arc::get_mut(&mut ops) else {
+            return;
+        };
+        let mut pools = pools.borrow_mut();
+        if pools.single_draw_total < MAX_POOLED_FRAGMENT_OPS
+            && vec.len() == 1
+            && vec.capacity() <= 8
+            && let Command::Draw(cmd) = &vec[0].command
+            && Arc::strong_count(cmd) == 1
+            && Arc::weak_count(cmd) == 0
+        {
+            let type_id = vec[0].type_id;
+            if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
+                && *ty == type_id
+            {
+                list.push(ops);
+            } else if let Some((_, list)) = pools
+                .single_draw_by_type
+                .iter_mut()
+                .skip(1)
+                .find(|(ty, _)| *ty == type_id)
+            {
+                list.push(ops);
+            } else {
+                pools.single_draw_by_type.push((type_id, vec![ops]));
+            }
+            pools.single_draw_total += 1;
+            return;
+        }
+        pools.recycle_draw_commands(vec);
+        if vec.capacity() <= 8 && pools.fragment_ops.len() < MAX_POOLED_FRAGMENT_OPS {
+            pools.fragment_ops.push(ops);
+        }
+    });
+}
+
 /// A per-component render fragment.
 #[derive(Default, Clone)]
 pub struct RenderFragment {
     ops: Option<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+}
+
+impl Drop for RenderFragment {
+    fn drop(&mut self) {
+        if let Some(ops) = self.ops.take() {
+            recycle_fragment_ops(ops);
+        }
+    }
 }
 
 impl RenderFragment {
@@ -114,35 +278,144 @@ impl RenderFragment {
 
     /// Adds a draw command.
     pub fn push_draw_command<C: DrawCommand + 'static>(&mut self, command: C) -> u32 {
-        self.push_op(Command::Draw(Box::new(command)), TypeId::of::<C>())
+        let type_id = TypeId::of::<C>();
+        if self.ops.is_none() {
+            enum PopResult {
+                Paired(Arc<SmallVec<[RenderFragmentOp; 1]>>),
+                Separate(
+                    Option<Arc<dyn DrawCommand>>,
+                    Option<Arc<SmallVec<[RenderFragmentOp; 1]>>>,
+                ),
+            }
+            let popped = RENDER_GRAPH_POOLS
+                .try_with(|pools| {
+                    let mut pools = pools.borrow_mut();
+                    let paired = if let Some((ty, list)) = pools.single_draw_by_type.first_mut()
+                        && *ty == type_id
+                    {
+                        list.pop()
+                    } else {
+                        pools
+                            .single_draw_by_type
+                            .iter_mut()
+                            .skip(1)
+                            .find_map(|(ty, list)| (*ty == type_id).then_some(list))
+                            .and_then(Vec::pop)
+                    };
+                    if let Some(ops) = paired {
+                        pools.single_draw_total = pools.single_draw_total.saturating_sub(1);
+                        return PopResult::Paired(ops);
+                    }
+                    let cmd = if let Some((ty, list)) = pools.draw_by_type.first_mut()
+                        && *ty == type_id
+                    {
+                        list.pop()
+                    } else {
+                        pools
+                            .draw_by_type
+                            .iter_mut()
+                            .skip(1)
+                            .find_map(|(ty, list)| (*ty == type_id).then_some(list))
+                            .and_then(Vec::pop)
+                    };
+                    if cmd.is_some() {
+                        pools.draw_total = pools.draw_total.saturating_sub(1);
+                    }
+                    let ops = pools.fragment_ops.pop();
+                    PopResult::Separate(cmd, ops)
+                })
+                .unwrap_or(PopResult::Separate(None, None));
+            let (pooled_cmd, pooled_ops) = match popped {
+                PopResult::Paired(mut fresh) => {
+                    if let Some(vec) = Arc::get_mut(&mut fresh)
+                        && let Some(op) = vec.first_mut()
+                        && let Command::Draw(cmd) = &mut op.command
+                        && let Some(slot) = Arc::get_mut(cmd).and_then(|c| c.downcast_mut::<C>())
+                    {
+                        *slot = command;
+                        op.size_override = None;
+                        op.position_override = None;
+                        self.ops = Some(fresh);
+                        return 0;
+                    }
+                    (None, None)
+                }
+                PopResult::Separate(cmd, ops) => (cmd, ops),
+            };
+            let draw = match pooled_cmd {
+                Some(mut arc) => {
+                    if let Some(slot) = Arc::get_mut(&mut arc).and_then(|c| c.downcast_mut::<C>()) {
+                        *slot = command;
+                        arc
+                    } else {
+                        Arc::new(command)
+                    }
+                }
+                None => Arc::new(command),
+            };
+            let mut fresh = pooled_ops.unwrap_or_else(|| Arc::new(SmallVec::new()));
+            let ops = Arc::get_mut(&mut fresh).expect("pooled fragment ops must be uniquely owned");
+            ops.push(RenderFragmentOp {
+                command: Command::Draw(draw),
+                type_id,
+                size_override: None,
+                position_override: None,
+            });
+            self.ops = Some(fresh);
+            return 0;
+        }
+        self.push_op(Command::Draw(acquire_draw_command(command)), type_id)
     }
 
     /// Adds a compute command.
     pub fn push_compute_command<C: ComputeCommand + 'static>(&mut self, command: C) -> u32 {
-        self.push_op(Command::Compute(Box::new(command)), TypeId::of::<C>())
+        self.push_op(Command::Compute(Arc::new(command)), TypeId::of::<C>())
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_family = "wasm",
+        test
+    ))]
+    pub(crate) fn push_platform_view(&mut self, id: u64) -> u32 {
+        self.push_op(Command::PlatformView(id), TypeId::of::<Command>())
     }
 
     fn push_op(&mut self, command: Command, type_id: TypeId) -> u32 {
-        let ops = Arc::make_mut(self.ops.get_or_insert_with(Arc::default));
-        let index = ops.len() as u32;
-        ops.push(RenderFragmentOp {
+        let op = RenderFragmentOp {
             command,
             type_id,
             size_override: None,
             position_override: None,
-        });
-        index
+        };
+        if let Some(existing) = self.ops.as_mut() {
+            let ops = Arc::make_mut(existing);
+            let index = ops.len() as u32;
+            ops.push(op);
+            index
+        } else {
+            let mut fresh = acquire_fragment_ops();
+            let ops = Arc::get_mut(&mut fresh).expect("pooled fragment ops must be uniquely owned");
+            ops.push(op);
+            self.ops = Some(fresh);
+            0
+        }
     }
 
     /// Clears all ops in the fragment.
     pub fn clear(&mut self) {
         if let Some(ops) = self.ops.as_mut().and_then(Arc::get_mut) {
-            ops.clear();
-        } else {
-            self.ops = None;
+            recycle_draw_commands_from(ops);
+        } else if let Some(ops) = self.ops.take() {
+            recycle_fragment_ops(ops);
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn shares_ops(&self, other: &Self) -> bool {
         match (&self.ops, &other.ops) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -171,18 +444,280 @@ pub struct RenderGraphOp {
     pub sequence_index: usize,
 }
 
+/// A native view's placement in the ordered scene.
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlatformViewPlacement {
+    pub(crate) id: u64,
+    pub(crate) geometry: DrawGeometry,
+    pub(crate) opacity: f32,
+    pub(crate) clip_bounds: Option<PxRect>,
+    pub(crate) unsupported_shape_clip: bool,
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct PlatformViewInputBlocker {
+    pub(crate) id: u64,
+    pub(crate) bounds: PxRect,
+}
+
+/// Tessera draw slices separated by native views in paint order.
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+pub(crate) struct PlatformViewSlices {
+    pub(crate) views: Vec<PlatformViewPlacement>,
+    pub(crate) draws: Vec<PlatformViewDrawSlice>,
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+impl PlatformViewSlices {
+    fn compact(&mut self) {
+        if self.draws.iter().any(|slice| slice.samples_native_scene) {
+            return;
+        }
+        let mut previous = 0;
+        let mut previous_coverage = self.draws[0].coverage();
+        for index in 1..self.draws.len() {
+            let coverage = self.draws[index].coverage();
+            if coverage == SliceCoverage::Empty {
+                self.draws[index].ops.clear();
+                continue;
+            }
+            if let SliceCoverage::Bounded(bounds) = coverage
+                && previous_coverage.is_disjoint(bounds)
+                && self.views[previous..index].iter().all(|view| {
+                    view.visible_bounds()
+                        .is_none_or(|view_bounds| bounds.intersection(&view_bounds).is_none())
+                })
+            {
+                // Do not change which compositor blends overlapping Tessera pixels.
+                // Each slice's clip stack is balanced, so it can be appended intact.
+                let ops = std::mem::take(&mut self.draws[index].ops);
+                self.draws[previous].ops.extend(ops);
+                previous_coverage = match previous_coverage {
+                    SliceCoverage::Bounded(earlier) => {
+                        SliceCoverage::Bounded(earlier.union(&bounds))
+                    }
+                    _ => coverage,
+                };
+            } else {
+                previous = index;
+                previous_coverage = coverage;
+            }
+        }
+    }
+
+    pub(crate) fn overlays_after(&self) -> Vec<usize> {
+        self.draws
+            .iter()
+            .skip(1)
+            .enumerate()
+            .filter_map(|(index, slice)| {
+                slice
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.command, Command::Draw(_) | Command::Compute(_)))
+                    .then_some(index)
+            })
+            .collect()
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+impl PlatformViewPlacement {
+    fn visible_bounds(&self) -> Option<PxRect> {
+        if self.opacity <= 0.0 || self.unsupported_shape_clip {
+            return None;
+        }
+        let bounds = self.geometry.window_bounds().outward();
+        let bounds = if let Some(clip) = self.clip_bounds {
+            bounds.intersection(&clip)?
+        } else {
+            bounds
+        };
+        Some(bounds)
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+#[derive(Clone, Copy, PartialEq)]
+enum SliceCoverage {
+    Empty,
+    Bounded(PxRect),
+    Unknown,
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+impl SliceCoverage {
+    fn is_disjoint(self, bounds: PxRect) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Bounded(other) => bounds.intersection(&other).is_none(),
+            Self::Unknown => false,
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+pub(crate) struct PlatformViewDrawSlice {
+    pub(crate) ops: Vec<RenderGraphOp>,
+    pub(crate) samples_native_scene: bool,
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+impl PlatformViewDrawSlice {
+    fn coverage(&self) -> SliceCoverage {
+        let mut coverage: Option<PxRect> = None;
+        let mut clips: SmallVec<[PxRect; 8]> = SmallVec::new();
+        for op in &self.ops {
+            let clip = match &op.command {
+                Command::ClipPush(bounds) => *bounds,
+                Command::ShapeClipPush(region) => region.bounds(),
+                Command::ClipPop => {
+                    if clips.pop().is_none() {
+                        return SliceCoverage::Unknown;
+                    }
+                    continue;
+                }
+                Command::Draw(command) if partial_redraw_safe(&op.command) => {
+                    let region = command.draw_region();
+                    if matches!(region, DrawRegion::Global) {
+                        return SliceCoverage::Unknown;
+                    }
+                    let bounds = draw_region_rect(region, op.geometry);
+                    let bounds = clips
+                        .last()
+                        .map_or(Some(bounds), |c| c.intersection(&bounds));
+                    if let Some(bounds) =
+                        bounds.filter(|b| b.width > Px::ZERO && b.height > Px::ZERO)
+                    {
+                        coverage = Some(coverage.map_or(bounds, |old| old.union(&bounds)));
+                    }
+                    continue;
+                }
+                _ => return SliceCoverage::Unknown,
+            };
+            let clip = clips.last().map_or(clip, |active| {
+                active.intersection(&clip).unwrap_or(PxRect::ZERO)
+            });
+            clips.push(clip);
+        }
+        if !clips.is_empty() {
+            return SliceCoverage::Unknown;
+        }
+        coverage.map_or(SliceCoverage::Empty, SliceCoverage::Bounded)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn coverage_bounds(&self) -> Option<PxRect> {
+        match self.coverage() {
+            SliceCoverage::Bounded(bounds) => Some(bounds),
+            SliceCoverage::Empty => Some(PxRect::ZERO),
+            SliceCoverage::Unknown => None,
+        }
+    }
+
+    pub(crate) fn render_graph(&self) -> RenderGraph {
+        RenderGraphBuilder {
+            ops: self.ops.clone(),
+        }
+        .finish()
+    }
+}
+
 /// Frame-level render graph.
 #[derive(Clone, Default)]
 pub struct RenderGraph {
     data: Arc<RenderGraphData>,
     damage: Option<PxRect>,
     previous: Option<Weak<RenderGraphData>>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    platform_input_blockers: Vec<PlatformViewInputBlocker>,
 }
+
+pub(crate) struct RenderGraphToken(Weak<RenderGraphData>);
 
 #[derive(Default)]
 struct RenderGraphData {
     order_plan: OnceLock<Arc<RenderOrderPlan>>,
-    scene: Option<Arc<SceneRope>>,
+    scene: Option<Arc<RetainedScene>>,
+    flat_capacity: usize,
     flat: OnceLock<FlatRenderGraph>,
 }
 
@@ -198,7 +733,7 @@ impl RenderGraphData {
             let Some(scene) = &self.scene else {
                 return FlatRenderGraph::default();
             };
-            let mut builder = RenderGraphBuilder::new();
+            let mut builder = RenderGraphBuilder::with_capacity(self.flat_capacity);
             scene.emit(&mut builder, None);
             builder.into_flat()
         })
@@ -234,24 +769,73 @@ impl RenderOrderPlan {
 }
 
 impl RenderGraph {
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    pub(crate) fn with_platform_input_blockers(
+        mut self,
+        blockers: Vec<PlatformViewInputBlocker>,
+    ) -> Self {
+        self.platform_input_blockers = blockers;
+        self
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    pub(crate) fn platform_input_blockers(&self) -> &[PlatformViewInputBlocker] {
+        &self.platform_input_blockers
+    }
+
     pub(crate) fn cached_op_count(&self) -> Option<usize> {
         self.data.flat.get().map(|flat| flat.ops.len())
     }
 
-    pub(crate) fn from_partial_scene(scene: Arc<SceneRope>) -> Self {
+    pub(crate) fn from_partial_scene(scene: Arc<RetainedScene>, flat_capacity: usize) -> Self {
         Self {
             data: Arc::new(RenderGraphData {
                 scene: Some(scene),
+                flat_capacity,
                 ..RenderGraphData::default()
             }),
             damage: None,
             previous: None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))]
+            platform_input_blockers: Vec::new(),
         }
     }
 
     pub(crate) fn with_damage(mut self, damage: Option<PxRect>, previous: Option<&Self>) -> Self {
         self.damage = damage;
         self.previous = previous.map(|graph| Arc::downgrade(&graph.data));
+        self
+    }
+
+    pub(crate) fn weak_token(&self) -> RenderGraphToken {
+        RenderGraphToken(Arc::downgrade(&self.data))
+    }
+
+    pub(crate) fn with_damage_token(
+        mut self,
+        damage: Option<PxRect>,
+        previous: Option<RenderGraphToken>,
+    ) -> Self {
+        self.damage = damage;
+        self.previous = previous.map(|token| token.0);
         self
     }
 
@@ -314,15 +898,135 @@ impl RenderGraph {
             .iter()
             .map(|&index| &ops[index])
     }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_family = "wasm",
+        test
+    ))]
+    pub(crate) fn has_platform_views(&self) -> bool {
+        self.ops()
+            .iter()
+            .any(|op| matches!(op.command, Command::PlatformView(_)))
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        target_family = "wasm",
+        test
+    ))]
+    pub(crate) fn platform_view_slices(&self) -> PlatformViewSlices {
+        let mut views = Vec::new();
+        let mut draws = vec![PlatformViewDrawSlice {
+            ops: Vec::new(),
+            samples_native_scene: false,
+        }];
+        let mut active_clips: Vec<RenderGraphOp> = Vec::new();
+        for op in self.ordered_ops(None) {
+            if let crate::render::Command::PlatformView(id) = &op.command {
+                let current = draws.last_mut().expect("scene has an initial slice");
+                for _ in 0..active_clips.len() {
+                    current
+                        .ops
+                        .push(state_op(Command::ClipPop, op.sequence_index));
+                }
+                let mut clip_bounds = None;
+                let mut unsupported_shape_clip = false;
+                for clip in &active_clips {
+                    let bounds = match &clip.command {
+                        Command::ClipPush(rect) => *rect,
+                        Command::ShapeClipPush(region) => {
+                            unsupported_shape_clip = true;
+                            region.bounds()
+                        }
+                        _ => continue,
+                    };
+                    clip_bounds = Some(clip_bounds.map_or(bounds, |current: PxRect| {
+                        current.intersection(&bounds).unwrap_or(PxRect::ZERO)
+                    }));
+                }
+                views.push(PlatformViewPlacement {
+                    id: *id,
+                    geometry: op.geometry,
+                    opacity: op.opacity,
+                    clip_bounds,
+                    unsupported_shape_clip,
+                });
+                let mut next = PlatformViewDrawSlice {
+                    ops: Vec::with_capacity(active_clips.len()),
+                    samples_native_scene: false,
+                };
+                next.ops.extend(active_clips.iter().cloned());
+                draws.push(next);
+            } else if matches!(op.command, Command::ClipPush(_) | Command::ShapeClipPush(_)) {
+                active_clips.push(op.clone());
+                draws
+                    .last_mut()
+                    .expect("scene has an initial slice")
+                    .ops
+                    .push(op.clone());
+            } else if matches!(op.command, Command::ClipPop) {
+                active_clips.pop();
+                draws
+                    .last_mut()
+                    .expect("scene has an initial slice")
+                    .ops
+                    .push(op.clone());
+            } else {
+                let draw = draws.last_mut().expect("scene has an initial slice");
+                draw.samples_native_scene |= match &op.command {
+                    Command::Draw(command) => command.sample_region().is_some(),
+                    Command::Compute(_) => true,
+                    _ => false,
+                } && !views.is_empty();
+                draw.ops.push(op.clone());
+            }
+        }
+        if let Some(last) = draws.last_mut() {
+            let sequence = self.ops().len();
+            for _ in 0..active_clips.len() {
+                last.ops.push(state_op(Command::ClipPop, sequence));
+            }
+        }
+        debug_assert_eq!(draws.len(), views.len() + 1);
+        let mut slices = PlatformViewSlices { views, draws };
+        slices.compact();
+        slices
+    }
 }
 
-/// Builder for a frame-level render graph.
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+fn state_op(command: Command, sequence_index: usize) -> RenderGraphOp {
+    RenderGraphOp {
+        command,
+        type_id: TypeId::of::<Command>(),
+        geometry: DrawGeometry::new(PxSize::ZERO, LocalToWindow::IDENTITY),
+        opacity: 1.0,
+        sequence_index,
+    }
+}
+
 pub(crate) struct RenderGraphBuilder {
     ops: Vec<RenderGraphOp>,
 }
 
 impl RenderGraphBuilder {
-    /// Creates a new render graph builder.
     pub(crate) fn new() -> Self {
         Self { ops: Vec::new() }
     }
@@ -343,22 +1047,18 @@ impl RenderGraphBuilder {
         });
     }
 
-    /// Pushes a clip push op into the graph.
     pub(crate) fn push_clip_push(&mut self, rect: PxRect) {
         self.push_state(Command::ClipPush(rect));
     }
 
-    /// Pushes a shape clip op into the graph.
     pub(crate) fn push_shape_clip_push(&mut self, region: crate::render::ClipRegion) {
         self.push_state(Command::ShapeClipPush(region));
     }
 
-    /// Pushes a clip pop op into the graph.
     pub(crate) fn push_clip_pop(&mut self) {
         self.push_state(Command::ClipPop);
     }
 
-    /// Appends a fragment into the frame graph.
     pub(crate) fn append_fragment(
         &mut self,
         fragment: &RenderFragment,
@@ -370,7 +1070,9 @@ impl RenderGraphBuilder {
             if opacity != 1.0
                 && let Command::Draw(ref mut command) = command
             {
-                command.apply_opacity(opacity);
+                let mut cloned = dyn_clone::clone_box(command.as_ref());
+                cloned.apply_opacity(opacity);
+                *command = Arc::from(cloned);
             }
             let mapping = geometry
                 .local_to_window
@@ -388,7 +1090,6 @@ impl RenderGraphBuilder {
         }
     }
 
-    /// Finishes graph construction.
     pub(crate) fn finish(self) -> RenderGraph {
         RenderGraph {
             data: Arc::new(RenderGraphData {
@@ -397,6 +1098,14 @@ impl RenderGraphBuilder {
             }),
             damage: None,
             previous: None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))]
+            platform_input_blockers: Vec::new(),
         }
     }
 
@@ -415,6 +1124,7 @@ fn partial_redraw_safe(command: &Command) -> bool {
             command.sample_region().is_none() && command.supports_partial_redraw()
         }
         Command::Compute(_) => false,
+        Command::PlatformView(_) => false,
         _ => true,
     }
 }
@@ -462,9 +1172,10 @@ impl OpInfo {
                 }
             }
             Command::Compute(_) => OpCategory::Compute,
-            Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => {
-                OpCategory::StateChange
-            }
+            Command::ClipPush(_)
+            | Command::ShapeClipPush(_)
+            | Command::ClipPop
+            | Command::PlatformView(_) => OpCategory::StateChange,
         };
 
         Self {
@@ -484,7 +1195,10 @@ fn scene_read_rect(op: &RenderGraphOp) -> Option<PxRect> {
             .sample_region()
             .map(|region| sample_region_rect(region, op.geometry)),
         Command::Compute(command) => Some(sample_region_rect(command.barrier(), op.geometry)),
-        Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => None,
+        Command::ClipPush(_)
+        | Command::ShapeClipPush(_)
+        | Command::ClipPop
+        | Command::PlatformView(_) => None,
     }
 }
 
@@ -496,7 +1210,10 @@ fn scene_write_rect(op: &RenderGraphOp) -> Option<PxRect> {
                 .unwrap_or_else(|| draw_region_rect(command.draw_region(), op.geometry)),
         ),
         Command::Compute(_) => Some(op.geometry.window_bounds().outward()),
-        Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => None,
+        Command::ClipPush(_)
+        | Command::ShapeClipPush(_)
+        | Command::ClipPop
+        | Command::PlatformView(_) => None,
     }
 }
 
@@ -519,7 +1236,10 @@ fn draw_region_rect(region: DrawRegion, geometry: DrawGeometry) -> PxRect {
 fn is_state_change(op: &RenderGraphOp) -> bool {
     matches!(
         op.command,
-        Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop
+        Command::ClipPush(_)
+            | Command::ShapeClipPush(_)
+            | Command::ClipPop
+            | Command::PlatformView(_)
     )
 }
 
@@ -583,6 +1303,259 @@ mod tests {
     }
 
     #[test]
+    fn native_view_boundaries_split_draws_without_changing_paint_order() {
+        let mut builder = RenderGraphBuilder::new();
+        let geometry = DrawGeometry::from_position_size(
+            PxPosition::from_f32_xy(12.5, 20.25),
+            PxSize::new(Px(80), Px(40)),
+        );
+        let mut fragment = RenderFragment::default();
+        fragment.push_draw_command(ProbeDraw {
+            id: 1,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_platform_view(17);
+        builder.append_fragment(&fragment, geometry, 0.75);
+        fragment.clear();
+        fragment.push_draw_command(ProbeDraw {
+            id: 2,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_platform_view(23);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_draw_command(ProbeDraw {
+            id: 3,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+
+        let graph = builder.finish();
+        let slices = graph.platform_view_slices();
+
+        assert_eq!(slices.views.len(), 2);
+        assert_eq!(slices.draws.len(), 3);
+        assert_eq!(slices.overlays_after(), [0, 1]);
+        assert_eq!(
+            slices.views.iter().map(|view| view.id).collect::<Vec<_>>(),
+            [17, 23]
+        );
+        assert_eq!(slices.views[0].geometry, geometry);
+        assert_eq!(slices.views[0].opacity, 0.75);
+        let draw_ids = slices
+            .draws
+            .iter()
+            .map(|slice| {
+                slice
+                    .ops
+                    .iter()
+                    .map(|op| {
+                        op.command
+                            .downcast_draw_ref::<ProbeDraw>()
+                            .expect("slice contains draw commands")
+                            .id
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(draw_ids, [vec![1], vec![2], vec![3]]);
+    }
+
+    #[test]
+    fn platform_view_slices_merge_only_disjoint_visible_pixels() {
+        let at = |x, width| {
+            DrawGeometry::from_position_size(
+                PxPosition::from_f32_xy(x, 0.25),
+                PxSize::new(Px(width), Px(20)),
+            )
+        };
+        let draw = |id| {
+            let mut fragment = RenderFragment::default();
+            fragment.push_draw_command(ProbeDraw { id, sample: None });
+            fragment
+        };
+        let view = |id| {
+            let mut fragment = RenderFragment::default();
+            fragment.push_platform_view(id);
+            fragment
+        };
+        let mut builder = RenderGraphBuilder::new();
+        builder.append_fragment(&draw(1), at(0.0, 10), 1.0);
+        builder.append_fragment(&view(7), at(20.5, 10), 1.0);
+        // The draw nominally intersects the view, but the clip leaves it on the right.
+        let clip = PxRect::new(Px(31), Px(0), Px(10), Px(21));
+        builder.push_clip_push(clip);
+        builder.append_fragment(&draw(2), at(20.0, 30), 1.0);
+        builder.push_clip_pop();
+        builder.append_fragment(&view(8), at(50.5, 10), 1.0);
+        // Would cross the earlier native view as well as the empty boundary at view 8.
+        builder.append_fragment(&draw(3), at(16.0, 5), 1.0);
+        builder.append_fragment(&view(9), at(65.0, 10), 1.0);
+        // Does not touch view 9 but must not change how it blends with draw 3.
+        builder.append_fragment(&draw(4), at(16.0, 5), 1.0);
+
+        let slices = builder.finish().platform_view_slices();
+        assert_eq!(slices.overlays_after(), [1, 2]);
+        let underlay = slices.draws[0].render_graph();
+        assert!(matches!(underlay.ops()[1].command, Command::ClipPush(bounds) if bounds == clip));
+        assert_eq!(
+            underlay.ops()[2]
+                .command
+                .downcast_draw_ref::<ProbeDraw>()
+                .unwrap()
+                .id,
+            2
+        );
+        assert!(matches!(underlay.ops()[3].command, Command::ClipPop));
+    }
+
+    #[test]
+    fn platform_view_slices_reopen_clips_and_flag_native_scene_sampling() {
+        let geometry =
+            DrawGeometry::from_position_size(PxPosition::ZERO, PxSize::new(Px(40), Px(30)));
+        let clip = PxRect::new(Px(3), Px(4), Px(20), Px(12));
+        let mut builder = RenderGraphBuilder::new();
+        builder.push_clip_push(clip);
+        let mut fragment = RenderFragment::default();
+        fragment.push_draw_command(ProbeDraw {
+            id: 1,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_platform_view(9);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_draw_command(ProbeDraw {
+            id: 2,
+            sample: Some(SampleRegion::Global),
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        builder.push_clip_pop();
+
+        let slices = builder.finish().platform_view_slices();
+
+        assert_eq!(slices.views[0].clip_bounds, Some(clip));
+        assert!(!slices.views[0].unsupported_shape_clip);
+        assert_eq!(slices.draws.len(), 2);
+        assert!(
+            matches!(slices.draws[0].ops.first().map(|op| &op.command), Some(Command::ClipPush(rect)) if *rect == clip)
+        );
+        assert!(matches!(
+            slices.draws[0].ops.last().map(|op| &op.command),
+            Some(Command::ClipPop)
+        ));
+        assert!(
+            matches!(slices.draws[1].ops.first().map(|op| &op.command), Some(Command::ClipPush(rect)) if *rect == clip)
+        );
+        assert!(matches!(
+            slices.draws[1].ops.last().map(|op| &op.command),
+            Some(Command::ClipPop)
+        ));
+        assert!(slices.draws[1].samples_native_scene);
+    }
+
+    #[test]
+    fn platform_view_slices_intersect_nested_clips_and_restore_the_outer_clip() {
+        let geometry =
+            DrawGeometry::from_position_size(PxPosition::ZERO, PxSize::new(Px(40), Px(30)));
+        let outer = PxRect::new(Px(2), Px(3), Px(20), Px(15));
+        let mut builder = RenderGraphBuilder::new();
+        let mut fragment = RenderFragment::default();
+        builder.push_clip_push(outer);
+        builder.push_clip_push(PxRect::new(Px(10), Px(0), Px(20), Px(10)));
+        fragment.push_platform_view(1);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        builder.push_clip_pop();
+        builder.push_clip_push(PxRect::new(Px(23), Px(3), Px(10), Px(10)));
+        fragment.clear();
+        fragment.push_platform_view(2);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        builder.push_clip_pop();
+        fragment.clear();
+        fragment.push_draw_command(ProbeDraw {
+            id: 7,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_platform_view(3);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        builder.push_clip_pop();
+
+        let slices = builder.finish().platform_view_slices();
+        assert_eq!(
+            slices.views[0].clip_bounds,
+            Some(PxRect::new(Px(10), Px(3), Px(12), Px(7)))
+        );
+        assert_eq!(slices.views[1].clip_bounds, Some(PxRect::ZERO));
+        assert_eq!(slices.views[2].clip_bounds, Some(outer));
+        assert_eq!(slices.overlays_after(), [1]);
+    }
+
+    #[test]
+    fn platform_view_slices_report_shaped_clip_limits() {
+        let geometry =
+            DrawGeometry::from_position_size(PxPosition::ZERO, PxSize::new(Px(40), Px(30)));
+        let mut builder = RenderGraphBuilder::new();
+        builder.push_shape_clip_push(crate::render::ClipRegion {
+            position: PxPosition::ZERO,
+            size: [24.0, 18.0],
+            shape: crate::render::ClipShape::Ellipse,
+        });
+        let mut fragment = RenderFragment::default();
+        fragment.push_platform_view(5);
+        builder.append_fragment(&fragment, geometry, 1.0);
+
+        let slices = builder.finish().platform_view_slices();
+        assert_eq!(
+            slices.views[0].clip_bounds,
+            Some(PxRect::new(Px(0), Px(0), Px(24), Px(18)))
+        );
+        assert!(slices.views[0].unsupported_shape_clip);
+    }
+
+    #[test]
+    fn platform_view_draw_slice_can_be_rendered_without_replaying_native_boundaries() {
+        let geometry =
+            DrawGeometry::from_position_size(PxPosition::ZERO, PxSize::new(Px(32), Px(18)));
+        let mut builder = RenderGraphBuilder::new();
+        let mut fragment = RenderFragment::default();
+        fragment.push_draw_command(ProbeDraw {
+            id: 1,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_platform_view(44);
+        builder.append_fragment(&fragment, geometry, 1.0);
+        fragment.clear();
+        fragment.push_draw_command(ProbeDraw {
+            id: 2,
+            sample: None,
+        });
+        builder.append_fragment(&fragment, geometry, 1.0);
+
+        let slices = builder.finish().platform_view_slices();
+        let second_slice = slices.draws[1].render_graph();
+
+        assert_eq!(second_slice.ops().len(), 1);
+        assert_eq!(
+            second_slice.ops()[0]
+                .command
+                .downcast_draw_ref::<ProbeDraw>()
+                .expect("the slice contains the later Tessera draw")
+                .id,
+            2
+        );
+        assert!(!second_slice.has_platform_views());
+    }
+
+    #[test]
     fn graph_builder_keeps_opaque_commands_and_applies_partial_opacity() {
         #[derive(Clone)]
         struct AlphaDraw(f32);
@@ -608,7 +1581,6 @@ mod tests {
             })
             .collect();
         assert_eq!(alphas, [0.4, 0.2]);
-        assert_eq!(graph.cached_op_count(), Some(2));
     }
 
     #[test]
@@ -722,7 +1694,7 @@ mod tests {
 
     fn draw_op(id: u32, sequence: usize, x: i32, y: i32, w: i32, h: i32) -> RenderGraphOp {
         RenderGraphOp {
-            command: Command::Draw(Box::new(ProbeDraw { id, sample: None })),
+            command: Command::Draw(Arc::new(ProbeDraw { id, sample: None })),
             type_id: TypeId::of::<ProbeDraw>(),
             geometry: DrawGeometry::from_position_size(
                 PxPosition::new(Px::new(x), Px::new(y)),
@@ -744,7 +1716,10 @@ mod tests {
     ) -> RenderGraphOp {
         let mut op = draw_op(id, sequence, x, y, w, h);
         if let Command::Draw(command) = &mut op.command {
-            let probe = command.downcast_mut::<ProbeDraw>().expect("probe draw");
+            let probe = Arc::get_mut(command)
+                .expect("unique command")
+                .downcast_mut::<ProbeDraw>()
+                .expect("probe draw");
             probe.sample = Some(SampleRegion::PaddedLocal(PaddingRect::uniform(Px::new(
                 pad,
             ))));

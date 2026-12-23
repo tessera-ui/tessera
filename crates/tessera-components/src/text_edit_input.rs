@@ -1,8 +1,7 @@
-use glyphon::Action as GlyphonAction;
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, ComputedData,
     CursorEventContent, Dp, ImeInput, ImeInputModifierNode, ImeRequest, KeyboardInput,
-    KeyboardInputModifierNode, Modifier, PressKeyEventType, Px, PxPosition, PxSize,
+    KeyboardInputModifierNode, KeyboardType, Modifier, PressKeyEventType, Px, PxPosition, PxSize,
     SemanticsModifierNode, State,
     accesskit::{Action, Role},
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
@@ -11,11 +10,12 @@ use tessera_ui::{
 };
 
 use crate::{
+    pipelines::text::editor::{TextEditAction, TextEditMotion},
     pos_misc::is_position_inside_bounds,
-    text_edit_core::{
-        ClickType, ImeEditResult, PlannedImeEvent, RectDef, TextEditorController, TextSelection,
-    },
+    text_edit_core::{ClickType, PlannedImeEvent, RectDef, TextEditorController},
 };
+
+const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct TextEditInput {
@@ -194,7 +194,7 @@ async fn run_text_edit_pointer_input(
         }
     }
     let _lease = SelectionLease(controller);
-    let mut active: Option<(tessera_ui::PointerId, PxPosition, ClickType, bool)> = None;
+    let mut active: Option<tessera_ui::PointerId> = None;
     loop {
         let event = scope
             .await_pointer_event(tessera_ui::PointerEventPass::Main)
@@ -204,15 +204,11 @@ async fn run_text_edit_pointer_input(
         }
         let cursor = event.cursor_position;
         let mut pressed = false;
-        let inside = cursor.is_some_and(|position| {
-            is_position_inside_bounds(
-                ComputedData {
-                    width: event.size.width,
-                    height: event.size.height,
-                },
-                position,
-            )
-        });
+        let bounds = ComputedData {
+            width: event.size.width,
+            height: event.size.height,
+        };
+        let inside = cursor.is_some_and(|position| is_position_inside_bounds(bounds, position));
         for mut change in event.changes.iter().cloned() {
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left)
@@ -222,85 +218,43 @@ async fn run_text_edit_pointer_input(
                     if !controller.with(|s| s.focus_handler().is_focused()) {
                         controller.with(|s| *s.focus_handler()).request_focus();
                     }
-                    let position = click_selection_pointer_position(
-                        cursor,
-                        &args,
-                        &controller,
-                        ComputedData {
-                            width: event.size.width,
-                            height: event.size.height,
-                        },
-                    );
+                    let position = click_selection_pointer_position(cursor, &args, bounds);
                     let window = change
                         .position()
                         .unwrap_or_else(|| event.local_to_window.map_point(cursor));
                     let kind =
                         controller.with_mut(|s| s.handle_click(position, window, change.timestamp));
-                    match kind {
-                        ClickType::Single if event.key_modifiers.shift_key() => {
-                            controller.with_mut(|s| s.extend_selection_to_point(position));
-                        }
-                        ClickType::Single => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::Click {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
-                        ClickType::Double => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::DoubleClick {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
-                        ClickType::Triple => controller.with_mut(|s| {
-                            s.apply_pointer_action(GlyphonAction::TripleClick {
-                                x: position.x_px().0,
-                                y: position.y_px().0,
-                            });
-                        }),
+                    if kind == ClickType::Single && event.key_modifiers.shift_key() {
+                        controller.with_mut(|s| {
+                            s.extend_selection_to_point(position);
+                        });
+                    } else {
+                        controller.with_mut(|s| {
+                            s.click_at_point(kind, position);
+                        });
                     }
                     controller.with_mut(|s| s.start_drag(kind));
                     pressed = true;
-                    active = Some((change.pointer_id, position, kind, true));
+                    active = Some(change.pointer_id);
                     change.consume();
                 }
                 CursorEventContent::Moved(_) if controller.with(|s| s.is_dragging()) => {
-                    if let (Some(cursor), Some((pointer, _, _, _))) = (cursor, active)
+                    if let (Some(cursor), Some(pointer)) = (cursor, active)
                         && pointer == change.pointer_id
                     {
-                        let target = drag_selection_pointer_position(
-                            cursor,
-                            &args,
-                            &controller,
-                            ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            },
-                        );
+                        let target = drag_selection_pointer_position(cursor, &args, bounds);
                         auto_scroll_drag_selection(&target, &controller);
-                        let target = drag_selection_pointer_position(
-                            cursor,
-                            &args,
-                            &controller,
-                            ComputedData {
-                                width: event.size.width,
-                                height: event.size.height,
-                            },
-                        );
-                        if controller.with(|s| s.last_click_position()) != Some(target.position) {
+                        let target = drag_selection_pointer_position(cursor, &args, bounds);
+                        if controller.with(|s| s.would_drag_change_selection(target.position)) {
                             controller.with_mut(|s| {
-                                s.apply_pointer_action(GlyphonAction::Drag {
-                                    x: target.position.x_px().0,
-                                    y: target.position.y_px().0,
-                                });
-                                s.update_last_click_position(target.position);
+                                s.drag_to_point(target.position);
                             });
                         }
                         change.consume();
                     }
                 }
                 CursorEventContent::Released(_) | CursorEventContent::Cancelled(_)
-                    if active.is_some_and(|(pointer, _, _, _)| pointer == change.pointer_id) =>
+                    if active == Some(change.pointer_id) =>
                 {
                     controller.with_mut(|s| s.stop_drag());
                     active = None;
@@ -343,14 +297,7 @@ async fn run_text_edit_pointer_input(
             event.block_cursor();
         }
         if args.enabled && !args.read_only && focused {
-            let request = current_ime_request(
-                &args,
-                &controller,
-                ComputedData {
-                    width: event.size.width,
-                    height: event.size.height,
-                },
-            );
+            let request = current_ime_request(&args, &controller, bounds);
             if pressed {
                 event.show_ime(request);
             } else {
@@ -363,10 +310,9 @@ async fn run_text_edit_pointer_input(
 fn click_selection_pointer_position(
     cursor_pos: PxPosition,
     args: &TextEditInput,
-    controller: &State<TextEditorController>,
     size: ComputedData,
 ) -> PxPosition {
-    drag_selection_pointer_position(cursor_pos, args, controller, size).position
+    drag_selection_pointer_position(cursor_pos, args, size).position
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -379,31 +325,15 @@ struct DragSelectionPointerPosition {
 fn drag_selection_pointer_position(
     cursor_pos: PxPosition,
     args: &TextEditInput,
-    controller: &State<TextEditorController>,
     size: ComputedData,
 ) -> DragSelectionPointerPosition {
-    let (horizontal_scroll, vertical_scroll) = controller.with(|s| {
-        (
-            Px(s.scroll_controller().horizontal().round() as i32),
-            Px(s.scroll_controller().vertical().round() as i32),
-        )
-    });
-    let text_origin = args.content_insets.origin();
-    drag_selection_pointer_position_with_scroll(
-        cursor_pos,
-        size,
-        text_origin,
-        horizontal_scroll,
-        vertical_scroll,
-    )
+    drag_selection_pointer_position_in_viewport(cursor_pos, size, args.content_insets.origin())
 }
 
-fn drag_selection_pointer_position_with_scroll(
+fn drag_selection_pointer_position_in_viewport(
     cursor_pos: PxPosition,
     size: ComputedData,
     text_origin: PxPosition,
-    horizontal_scroll: Px,
-    vertical_scroll: Px,
 ) -> DragSelectionPointerPosition {
     let viewport_size = text_viewport_size_from_origin(size, text_origin);
     let viewport_width = viewport_size.width.0 as f32;
@@ -428,10 +358,7 @@ fn drag_selection_pointer_position_with_scroll(
     let clamped_y = text_relative_y.clamp(0.0, viewport_height);
 
     DragSelectionPointerPosition {
-        position: PxPosition::from_f32_xy(
-            clamped_x + horizontal_scroll.0 as f32,
-            clamped_y + vertical_scroll.0 as f32,
-        ),
+        position: PxPosition::from_f32_xy(clamped_x, clamped_y),
         overflow_x,
         overflow_y,
     }
@@ -474,7 +401,7 @@ fn handle_editor_escape(
     {
         return false;
     }
-    controller.apply_action_with_pipeline(GlyphonAction::Escape, on_change, input_transform);
+    controller.apply_action_with_pipeline(TextEditAction::Escape, on_change, input_transform);
     true
 }
 
@@ -489,7 +416,20 @@ fn handle_text_input_keyboard(
         return;
     }
 
-    let is_ctrl = input.key_modifiers.control_key() || input.key_modifiers.super_key();
+    let before_edit = controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        )
+    });
+
+    let is_macos = cfg!(target_os = "macos");
+    let is_ctrl = if is_macos {
+        input.key_modifiers.super_key()
+    } else {
+        input.key_modifiers.control_key() || input.key_modifiers.super_key()
+    };
     let is_shift = input.key_modifiers.shift_key();
     let mut all_actions = Vec::new();
     let mut should_block_keyboard = false;
@@ -505,8 +445,12 @@ fn handle_text_input_keyboard(
         {
             match behavior {
                 SingleLineKeyBehavior::Submit => {
-                    if args.on_submit != Callback::noop() {
+                    if controller.with(|c| c.composition().is_some()) {
+                        should_block_keyboard = true;
+                    } else if args.on_submit != Callback::noop() {
                         args.on_submit.call();
+                        should_block_keyboard = true;
+                    } else if args.single_line {
                         should_block_keyboard = true;
                     }
                 }
@@ -536,7 +480,11 @@ fn handle_text_input_keyboard(
                 ClipboardShortcutBehavior::Paste => {
                     if !args.read_only {
                         controller.with_mut(|s| {
-                            s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
+                            s.paste_from_clipboard_with_pipeline(
+                                None,
+                                *on_change,
+                                *input_transform,
+                            );
                         });
                     }
                 }
@@ -546,9 +494,12 @@ fn handle_text_input_keyboard(
             continue;
         }
 
-        if let Some(motion) =
-            deletion_motion_for_key(is_ctrl, key_event.state, &key_event.logical_key)
-        {
+        if let Some(motion) = deletion_motion_for_platform(
+            input.key_modifiers,
+            key_event.state,
+            &key_event.logical_key,
+            is_macos,
+        ) {
             should_block_keyboard = true;
             if !args.read_only {
                 controller.with_mut(|s| {
@@ -559,48 +510,61 @@ fn handle_text_input_keyboard(
         }
 
         should_block_keyboard = true;
-        let shortcut = if let winit::keyboard::Key::Character(s) = &key_event.logical_key {
-            if is_ctrl && key_event.state == winit::event::ElementState::Pressed {
-                Some(s.to_lowercase())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        match shortcut.as_deref() {
-            Some("a") => {
-                controller.with_mut(|s| s.select_all());
-                continue;
-            }
-            Some("c") => {
-                controller.with(|s| {
-                    s.copy_selection_to_clipboard();
-                });
-                continue;
-            }
-            Some("x") => {
-                if !args.read_only {
-                    controller.with_mut(|s| {
-                        s.cut_selection_with_pipeline(*on_change, *input_transform);
+        if let Some(command) = editor_shortcut_for_platform(
+            input.key_modifiers,
+            key_event.state,
+            &key_event.logical_key,
+            is_macos,
+        ) {
+            match command {
+                EditorShortcutCommand::SelectAll => {
+                    controller.with_mut(|s| s.select_all());
+                }
+                EditorShortcutCommand::Copy => {
+                    controller.with(|s| {
+                        s.copy_selection_to_clipboard();
                     });
                 }
-                continue;
-            }
-            Some("v") => {
-                if !args.read_only {
-                    controller.with_mut(|s| {
-                        s.paste_from_clipboard_with_pipeline(*on_change, *input_transform);
-                    });
+                EditorShortcutCommand::Cut => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.cut_selection_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
                 }
-                continue;
+                EditorShortcutCommand::Paste => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.paste_from_clipboard_with_pipeline(
+                                None,
+                                *on_change,
+                                *input_transform,
+                            );
+                        });
+                    }
+                }
+                EditorShortcutCommand::Undo => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.undo_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
+                }
+                EditorShortcutCommand::Redo => {
+                    if !args.read_only {
+                        controller.with_mut(|s| {
+                            s.redo_with_pipeline(*on_change, *input_transform);
+                        });
+                    }
+                }
             }
-            _ => {}
+            continue;
         }
 
         controller.with_mut(|s| {
-            if let Some(actions) = s.map_key_event_to_action(key_event, input.key_modifiers) {
+            if let Some(actions) =
+                s.map_key_event_to_action_for_platform(key_event, input.key_modifiers, is_macos)
+            {
                 all_actions.extend(actions);
             }
         });
@@ -614,8 +578,19 @@ fn handle_text_input_keyboard(
         }
     }
 
+    let computed_data = input.computed_data;
+    if controller.with(|c| {
+        (
+            c.text_layout_version(),
+            c.selection(),
+            c.composition().map(|comp| comp.range.clone()),
+        ) != before_edit
+    }) {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     if !args.read_only && controller.with(|s| s.focus_handler().is_focused()) {
-        let computed_data = input.computed_data;
         input
             .ime_session()
             .update(current_ime_request(args, controller, computed_data));
@@ -636,10 +611,23 @@ fn handle_text_input_ime(
     if !args.enabled || !controller.with(|s| s.focus_handler().is_focused()) {
         return;
     }
+    let computed_data = input.computed_data;
     if args.read_only {
+        maybe_request_outer_caret_reveal(args, controller, computed_data);
         input.block_ime();
         return;
     }
+
+    let had_events = !input.ime_events.is_empty();
+    let before_edit = had_events.then(|| {
+        controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            )
+        })
+    });
 
     for event in input.ime_events.drain(..) {
         if !controller.with(|controller| controller.focus_handler().is_focused()) {
@@ -655,6 +643,7 @@ fn handle_text_input_ime(
             _ => None,
         };
         if let Some(direction) = direction {
+            controller.with_mut(|c| c.clear_composition());
             tessera_ui::focus::request_move_focus(direction);
             break;
         }
@@ -669,24 +658,60 @@ fn handle_text_input_ime(
                 }
             }
             PlannedImeEvent::Edit(plan) => {
-                let result = replace_text_range_with_selection(
-                    controller,
-                    plan.replacement_range.clone(),
-                    &plan.replacement_text,
-                    plan.selection.clone(),
-                    *on_change,
-                    *input_transform,
-                );
-                controller.with_mut(|c| c.commit_ime_edit(&plan, &result));
+                controller.with_mut(|c| {
+                    c.apply_ime_edit_with_pipeline(&plan, *on_change, *input_transform);
+                });
             }
         }
     }
 
-    let computed_data = input.computed_data;
+    if let Some(before) = before_edit
+        && controller.with(|c| {
+            (
+                c.text_layout_version(),
+                c.selection(),
+                c.composition().map(|comp| comp.range.clone()),
+            ) != before
+        })
+    {
+        controller.with(|c| c.request_outer_caret_reveal());
+    }
+    maybe_request_outer_caret_reveal(args, controller, computed_data);
+
     input
         .ime_session()
         .update(current_ime_request(args, controller, computed_data));
     input.block_ime();
+}
+
+fn maybe_request_outer_caret_reveal(
+    args: &TextEditInput,
+    controller: &State<TextEditorController>,
+    computed_data: ComputedData,
+) {
+    let (focus, caret_rect) =
+        controller.with(|c| (*c.focus_handler(), c.take_pending_outer_caret_reveal_rect()));
+    if !focus.is_focused() {
+        return;
+    }
+    let Some(caret_rect) = caret_rect else {
+        return;
+    };
+    let origin = args.content_insets.origin();
+    let origin_x = Px::saturating_from_f32(origin.x);
+    let origin_y = Px::saturating_from_f32(origin.y);
+    let margin = OUTER_CARET_REVEAL_MARGIN_DP.to_px();
+    let raw_x = origin_x + caret_rect.x;
+    let raw_w = caret_rect.width.max(Px(2));
+    let clamped_left = raw_x.max(Px::ZERO).min(computed_data.width);
+    let clamped_right = (raw_x + raw_w).max(clamped_left).min(computed_data.width);
+    let reveal_rect = tessera_ui::PxRect::new(
+        clamped_left,
+        origin_y + caret_rect.y - margin,
+        (clamped_right - clamped_left).max(Px(1)),
+        (caret_rect.height + margin * 2).max(Px(1)),
+    );
+    focus.request_reveal_rect(reveal_rect);
 }
 
 fn current_ime_request(
@@ -718,6 +743,13 @@ fn current_ime_request(
                 winit::event::ImeAction::Newline
             },
         })
+        .with_keyboard_type(if args.is_secure {
+            KeyboardType::Password
+        } else {
+            KeyboardType::Text
+        })
+        .with_auto_correct(!args.is_secure)
+        .with_multiline(!args.single_line)
 }
 
 fn build_ime_request(
@@ -746,21 +778,98 @@ enum ClipboardShortcutBehavior {
     Paste,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorShortcutCommand {
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    Redo,
+}
+
+fn editor_shortcut_for_platform(
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<EditorShortcutCommand> {
+    if key_state != winit::event::ElementState::Pressed || modifiers.alt_key() {
+        return None;
+    }
+    let primary = if is_macos {
+        modifiers.super_key() && !modifiers.control_key()
+    } else {
+        modifiers.control_key() || modifiers.super_key()
+    };
+    if !primary {
+        return None;
+    }
+    let winit::keyboard::Key::Character(s) = logical_key else {
+        return None;
+    };
+    let is_shift = modifiers.shift_key();
+    match s.to_lowercase().as_str() {
+        "a" if !is_shift => Some(EditorShortcutCommand::SelectAll),
+        "c" if !is_shift => Some(EditorShortcutCommand::Copy),
+        "x" if !is_shift => Some(EditorShortcutCommand::Cut),
+        "v" if !is_shift => Some(EditorShortcutCommand::Paste),
+        "z" if is_shift => Some(EditorShortcutCommand::Redo),
+        "z" => Some(EditorShortcutCommand::Undo),
+        "y" if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
+        _ => None,
+    }
+}
+
+fn deletion_motion_for_platform(
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<TextEditMotion> {
+    if key_state != winit::event::ElementState::Pressed {
+        return None;
+    }
+    if is_macos {
+        if modifiers.super_key() {
+            return match logical_key {
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
+                    Some(TextEditMotion::Home)
+                }
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
+                    Some(TextEditMotion::End)
+                }
+                _ => None,
+            };
+        }
+        return deletion_motion_for_key(
+            modifiers.alt_key() || modifiers.control_key(),
+            key_state,
+            logical_key,
+        );
+    }
+    deletion_motion_for_key(
+        modifiers.control_key() || modifiers.super_key(),
+        key_state,
+        logical_key,
+    )
+}
+
 fn deletion_motion_for_key(
     is_ctrl: bool,
     key_state: winit::event::ElementState,
     logical_key: &winit::keyboard::Key,
-) -> Option<glyphon::cosmic_text::Motion> {
+) -> Option<TextEditMotion> {
     if !is_ctrl || key_state != winit::event::ElementState::Pressed {
         return None;
     }
 
     match logical_key {
         winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
-            Some(glyphon::cosmic_text::Motion::LeftWord)
+            Some(TextEditMotion::LeftWord)
         }
         winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
-            Some(glyphon::cosmic_text::Motion::RightWord)
+            Some(TextEditMotion::RightWord)
         }
         _ => None,
     }
@@ -812,30 +921,11 @@ fn single_line_key_behavior(
 
 fn handle_action(
     state: &State<TextEditorController>,
-    action: GlyphonAction,
+    action: TextEditAction,
     on_change: CallbackWith<String, String>,
     input_transform: Option<CallbackWith<String, String>>,
 ) {
     state.with_mut(|c| c.apply_action_with_pipeline(action, on_change, input_transform));
-}
-
-fn replace_text_range_with_selection(
-    state: &State<TextEditorController>,
-    range: std::ops::Range<usize>,
-    replacement: &str,
-    selection: TextSelection,
-    on_change: CallbackWith<String, String>,
-    input_transform: Option<CallbackWith<String, String>>,
-) -> ImeEditResult {
-    state.with_mut(|c| {
-        c.replace_text_range_with_pipeline(
-            range,
-            replacement,
-            selection,
-            on_change,
-            input_transform,
-        )
-    })
 }
 
 struct TextInputSemanticsModifierNode {
@@ -853,13 +943,13 @@ impl SemanticsModifierNode for TextInputSemanticsModifierNode {
     }
 }
 
-fn is_editing_action(action: &GlyphonAction) -> bool {
+fn is_editing_action(action: &TextEditAction) -> bool {
     matches!(
         action,
-        GlyphonAction::Insert(_)
-            | GlyphonAction::Backspace
-            | GlyphonAction::Delete
-            | GlyphonAction::Enter
+        TextEditAction::Insert(_)
+            | TextEditAction::Backspace
+            | TextEditAction::Delete
+            | TextEditAction::Enter
     )
 }
 

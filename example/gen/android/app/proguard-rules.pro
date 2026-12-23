@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Tessera's Rust accesskit adapter looks up GameActivity.mSurfaceView and its
+# nested InputEnabledSurfaceView type through JNI names.
+-keep class com.google.androidgamesdk.** { *; }
+-keep class com.tessera.** { *; }

@@ -9,6 +9,7 @@ use std::{
 };
 
 use futures_util::future::{Either, select};
+use rustc_hash::FxHashMap;
 
 use crate::{
     CursorEventContent, Modifier, PointerChange, PointerEventPass, PointerId, PointerInput,
@@ -110,7 +111,7 @@ impl PointerEvent {
 struct PointerDispatchCommands {
     block_cursor: Cell<bool>,
     drag_window: Cell<bool>,
-    scroll_remainders: RefCell<std::collections::HashMap<PointerId, crate::ScrollEventContent>>,
+    scroll_remainders: RefCell<FxHashMap<PointerId, crate::ScrollEventContent>>,
     ime_request: RefCell<Option<(crate::ImeRequest, bool)>>,
 }
 
@@ -185,6 +186,15 @@ pub enum GestureEnd {
     Cancelled,
 }
 
+/// Result of [`PointerInputScope::await_pointer_event_or_frame`].
+#[derive(Clone, Debug)]
+pub enum PointerWait {
+    /// A pointer event arrived first.
+    Event(PointerEvent),
+    /// The frame clock advanced first, at this frame time.
+    Frame(crate::time::Instant),
+}
+
 /// Result of waiting for a long press.
 #[derive(Clone, Debug)]
 pub enum LongPressResult {
@@ -213,9 +223,12 @@ impl PointerEventQueue {
             return;
         }
         *self.event.borrow_mut() = Some(event);
-        if let Some(waker) = self.waiter.borrow_mut().take() {
-            waker.wake();
-        }
+        // The caller polls the owning pointer-input task synchronously via
+        // `async_dispatch::poll_now` immediately after publishing; waking the
+        // waker here would leave a stale ready entry in `DispatchQueue` and
+        // schedule a redundant redraw on every frame while the cursor hovers
+        // a pointer-input node.
+        self.waiter.borrow_mut().take();
     }
 
     fn cancel(&self) {
@@ -247,6 +260,20 @@ impl PointerInputScope {
             pass,
         }
         .await
+    }
+
+    /// Waits for the next event in `pass`, or for the next frame if none
+    /// arrives first. Use it while a gesture keeps acting without new input,
+    /// such as auto-scrolling a drag selection held past an edge.
+    pub async fn await_pointer_event_or_frame(&mut self, pass: PointerEventPass) -> PointerWait {
+        let event = AwaitPointerEvent {
+            queue: self.queue.clone(),
+            pass,
+        };
+        match select(Box::pin(event), next_frame()).await {
+            Either::Left((event, _)) => PointerWait::Event(event),
+            Either::Right((now, _)) => PointerWait::Frame(now),
+        }
     }
 
     /// Waits for a press matching `button` and `requirement`.
@@ -514,6 +541,15 @@ struct PointerInputRuntime<K> {
     task: Rc<RefCell<Option<crate::Task>>>,
 }
 
+impl<K> Drop for PointerInputRuntime<K> {
+    fn drop(&mut self) {
+        // The build slot owns the detector. Its materialized nodes can detach
+        // during a full tree rebuild while the same slot is still in use.
+        self.queue.cancel();
+        self.task.borrow_mut().take();
+    }
+}
+
 impl<K: PartialEq> PointerInputRuntime<K> {
     fn restart<F, Fut>(&mut self, key: K, detector: &F)
     where
@@ -669,10 +705,5 @@ impl PointerInputModifierNode for PointerInputTask {
                 ime.update(request);
             }
         }
-    }
-
-    fn on_detach(&self, _context: crate::modifier::ModifierNodeContext) {
-        self.queue.cancel();
-        self.task.borrow_mut().take();
     }
 }

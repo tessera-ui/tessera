@@ -71,7 +71,6 @@ fn fixture(observed: tessera_ui::testing::TestProbe<FixtureHandles>) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for responsive scroll extent publication"]
 fn wheel_bottom_is_clamped_during_resize_before_further_input() {
     crate::test_utils::run_isolated_test(
         "md3::scrollable::extent_tests::wheel_bottom_is_clamped_during_resize_before_further_input",
@@ -79,7 +78,6 @@ fn wheel_bottom_is_clamped_during_resize_before_further_input() {
             let observed = tessera_ui::testing::TestProbe::default();
             let mut renderer = UiTest::new()
                 .viewport(1024, 800)
-                .rendered(crate::TesseraComponents)
                 .content(|| fixture(observed.clone()));
             renderer.frames(12);
             let scroll = observed.get().scroll.expect("Scrollable controller");
@@ -135,4 +133,170 @@ fn scene_coordinates(renderer: &UiTest) -> LayoutCoordinates {
         .expect("native scene")
         .layout_coordinates()
         .expect("native scene geometry")
+}
+
+#[tessera]
+fn overlay_ime_insets_inner_page(use_overlay_virtual_viewport: bool, loose_height: bool) {
+    let list_controller = remember(crate::md3::lazy_list::LazyListController::new);
+    let viewport_controller = remember(ScrollableController::new);
+    boxed()
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .window_insets_padding(tessera_ui::WindowInsets::Ime),
+        )
+        .alignment(Alignment::TopStart)
+        .children(move || {
+            let list_modifier = if loose_height {
+                Modifier::new().fill_max_width()
+            } else {
+                Modifier::new().fill_max_size()
+            };
+            if use_overlay_virtual_viewport {
+                // Directly exercise mobile `ScrollBarLayout::Overlay` with `apply_child_offset(false)`
+                // and a child whose initial/shrunken height is smaller than the growing container.
+                super::scrollable()
+                    .modifier(list_modifier)
+                    .vertical(true)
+                    .horizontal(false)
+                    .apply_child_offset(false)
+                    .scrollbar_layout(super::ScrollBarLayout::Overlay)
+                    .scrollbar_behavior(super::ScrollBarBehavior::AutoHide)
+                    .controller(viewport_controller)
+                    .child(move || {
+                        let visible_h =
+                            viewport_controller.with_untracked(|c| c.visible_size().height);
+                        let reported_h = if visible_h > Px::ZERO {
+                            visible_h
+                        } else {
+                            Px(640)
+                        };
+                        column()
+                            .modifier(
+                                Modifier::new()
+                                    .fill_max_width()
+                                    .height(Dp::from(reported_h)),
+                            )
+                            .children(|| {
+                                spacer().modifier(
+                                    Modifier::new().fill_max_width().height(Dp(48.0)).semantics(
+                                        tessera_foundation::modifier::SemanticsArgs {
+                                            test_tag: Some("overlay-top-header".into()),
+                                            ..Default::default()
+                                        },
+                                    ),
+                                );
+                            });
+                    });
+            } else {
+                crate::md3::lazy_list::lazy_column()
+                    .modifier(list_modifier)
+                    .controller(list_controller)
+                    .viewport_controller(viewport_controller)
+                    .estimated_item_size(Dp(84.0))
+                    .content_padding(Dp(20.0))
+                    .item_spacing(Dp(16.0))
+                    .items(20, |idx| {
+                        spacer().modifier(
+                            Modifier::new().fill_max_width().height(Dp(72.0)).semantics(
+                                tessera_foundation::modifier::SemanticsArgs {
+                                    test_tag: Some(format!("ime-list-item-{idx}")),
+                                    ..Default::default()
+                                },
+                            ),
+                        );
+                    });
+            }
+        });
+}
+
+#[tessera]
+fn overlay_ime_insets_scaffold_shell(
+    use_overlay_virtual_viewport: bool,
+    loose_height: bool,
+    rebuilds: tessera_ui::testing::TestProbe<usize>,
+) {
+    let ime_visible = tessera_ui::WindowInsets::Ime.get().bottom > Dp::ZERO;
+    material_theme().child(move || {
+        crate::md3::scaffold::scaffold()
+            .bottom_bar(move || {
+                if !ime_visible {
+                    spacer().modifier(Modifier::new().fill_max_width().height(Dp(88.0)));
+                } else {
+                    spacer().modifier(Modifier::new().height(Dp::ZERO));
+                }
+            })
+            .content(move || {
+                let rebuilds = rebuilds.clone();
+                crate::md3::surface::surface()
+                    .modifier(Modifier::new().fill_max_size())
+                    .child(move || {
+                        rebuilds.with_mut(|n| *n += 1);
+                        overlay_ime_insets_inner_page(use_overlay_virtual_viewport, loose_height);
+                    });
+            });
+    });
+}
+
+#[test]
+fn overlay_scrollable_and_lazy_column_stay_top_anchored_across_ime_open_and_back_dismiss() {
+    for (use_overlay_virtual_viewport, loose_height) in
+        [(true, false), (false, false), (false, true)]
+    {
+        let rebuilds = tessera_ui::testing::TestProbe::<usize>::default();
+        let rp = rebuilds.clone();
+        let mut session = UiTest::new().viewport(400, 800).content(move || {
+            overlay_ime_insets_scaffold_shell(
+                use_overlay_virtual_viewport,
+                loose_height,
+                rp.clone(),
+            );
+        });
+        let tag = if use_overlay_virtual_viewport {
+            "overlay-top-header"
+        } else {
+            "ime-list-item-0"
+        };
+        let expected_y = if use_overlay_virtual_viewport { 0 } else { 20 };
+
+        // 1. Initial mount (IME = 0, bottom_bar = 88dp -> content container = 712px):
+        // Top item must sit at exact top origin without any BottomEnd initial offset.
+        let initial = session.frame();
+        initial.node(tag).y(expected_y);
+
+        // 2. First intermediate frame of Android IME slide-up (`ime = 12dp < bottom_bar 88dp`):
+        // Hiding bottom_bar expands outer container to 788px (> 712px). Top item must not twitch downward!
+        session.run(|| {
+            tessera_ui::WindowInsetsController::current().set(
+                tessera_ui::Insets::default(),
+                tessera_ui::Insets::bottom(Dp(12.0)),
+            );
+        });
+        let mid_open = session.frame();
+        mid_open.node(tag).y(expected_y);
+
+        // 3. Full IME open (`ime = 340dp` -> available height shrinks to 460px):
+        session.run(|| {
+            tessera_ui::WindowInsetsController::current().set(
+                tessera_ui::Insets::default(),
+                tessera_ui::Insets::bottom(Dp(340.0)),
+            );
+        });
+        let ime_open = session.frames(2);
+        ime_open.node(tag).y(expected_y);
+
+        // 4. System Back dismisses IME (`ime = 0`, bottom_bar = 88dp returns -> container grows 460px -> 712px):
+        // Must NEVER teleport downward, and lazy_column must re-expose bottom items up to 712px!
+        session.run(|| {
+            tessera_ui::WindowInsetsController::current()
+                .set(tessera_ui::Insets::default(), tessera_ui::Insets::default());
+        });
+        let after_back = session.frames(2);
+        after_back.node(tag).y(expected_y);
+        if !use_overlay_virtual_viewport {
+            // Item 7 sits at 20 + 7 * (72 + 16) = 636..708px, which was clipped while IME=340dp (460px)
+            // and must immediately become visible again once IME closes back to 712px.
+            after_back.node("ime-list-item-7").exists();
+        }
+    }
 }

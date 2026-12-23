@@ -11,8 +11,7 @@ use tessera_components::{
         icon_button::icon_button,
         material_icons::filled,
         side_sheet::{
-            SideSheetController, SideSheetPosition, modal_side_sheet_provider,
-            standard_side_sheet_provider,
+            SideSheetController, SideSheetPosition, modal_side_sheet, standard_side_sheet,
         },
         text::text,
         theme::MaterialTheme,
@@ -59,8 +58,6 @@ impl FilterLabels {
     }
 }
 
-/// Live modal side sheet state owned by the app root while the article is
-/// mounted or remounted.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LiveSideSheetSession {
     open: State<SideSheetController>,
@@ -99,33 +96,16 @@ pub(crate) fn live_side_sheet_host(
     if !session.route_active() && session.open.with(SideSheetController::is_open) {
         session.open.with_mut(SideSheetController::close);
     }
-    let modal = RenderSlot::new(move || {
-        live_modal(
-            session.open,
-            session.filters,
-            session.notice,
-            RenderSlot::new(move || {
-                main_content.render(session);
-            }),
-        );
-    });
-    modal.render();
+    main_content.render(session);
+    live_modal(session.open, session.filters, session.notice);
 }
 
 #[tessera]
-fn live_modal(
-    open: State<SideSheetController>,
-    filters: State<[bool; 5]>,
-    notice: State<String>,
-    main_content: RenderSlot,
-) {
-    modal_side_sheet_provider()
+fn live_modal(open: State<SideSheetController>, filters: State<[bool; 5]>, notice: State<String>) {
+    modal_side_sheet(open)
         .position(SideSheetPosition::End)
         .content_padding(Dp::ZERO)
         .accessibility_label(I18N.text("ui-filters"))
-        .controller(open)
-        .on_close_request(move || open.with_mut(SideSheetController::close))
-        .main_content_shared(main_content)
         .side_sheet_content(move || {
             sheet_content(open, filters, notice);
         });
@@ -151,10 +131,9 @@ pub(super) fn side_sheets_spec(
             .session_optional(session)
             .route_optional(route.clone());
     });
-    if root.is_some() {
-        content.render();
-    } else {
-        live_modal(open, filters, notice, content);
+    content.render();
+    if root.is_none() {
+        live_modal(open, filters, notice);
     }
 }
 
@@ -625,7 +604,7 @@ fn tokens() {
                 button()
                     .text()
                     .accessibility_label(
-                        I18N.format("ui-value-tokens", [("v0", I18N.text(&group).into())]),
+                        I18N.format("ui-value-tokens", [("v0", I18N.text(group).into())]),
                     )
                     .modifier(Modifier::new().fill_max_width())
                     .on_click(move || expanded.with_mut(|state| state[index] = !state[index]))
@@ -671,7 +650,7 @@ fn token_group(#[prop(into)] group: String) {
                 "ui-value-value-format-31",
                 [
                     ("v0", I18N.text(&group).into()),
-                    ("v1", I18N.text(&section).into()),
+                    ("v1", I18N.text(section).into()),
                 ],
             ))
             .style(type_style(14.0, 20.0))
@@ -739,7 +718,7 @@ fn variant_specs(modal: bool) {
             gap(Dp(24.0));
             legend(figures::anatomy_legend(modal));
             gap(Dp(56.0));
-            subheading(I18N.format("ui-value-side-sheet-color", [("v0", I18N.text(&name).into())]));
+            subheading(I18N.format("ui-value-side-sheet-color", [("v0", I18N.text(name).into())]));
             gap(Dp(16.0));
             prose(
                 "ui-color-values-are-implemented-through-design-tokens-for-design-this-means-working-with-colo",
@@ -751,7 +730,7 @@ fn variant_specs(modal: bool) {
             gap(Dp(16.0));
             legend(figures::color_legend(modal));
             gap(Dp(56.0));
-            subheading(I18N.format("ui-value-side-sheet-measurements", [("v0", I18N.text(&name).into())]));
+            subheading(I18N.format("ui-value-side-sheet-measurements", [("v0", I18N.text(name).into())]));
             gap(Dp(24.0));
             figures::measurement_figure(modal);
             gap(Dp(16.0));
@@ -983,7 +962,7 @@ fn standard_demo(open: State<SideSheetController>) {
                 .clip_shape(Shape::rounded_rectangle(Dp(20.0))),
         )
         .children(move || {
-            standard_side_sheet_provider()
+            standard_side_sheet()
                 .position(SideSheetPosition::End)
                 .accessibility_label(I18N.text("ui-information"))
                 .controller(open)

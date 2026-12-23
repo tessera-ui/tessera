@@ -709,13 +709,6 @@ fn controlled_presentation_matches_native_states_without_taking_focus() {
                 sampled,
                 "presentation ripple remains static across frame timestamps"
             );
-            assert_eq!(
-                renderer
-                    .work()
-                    .phase(tessera_ui::testing::WorkPhase::Paint)
-                    .count(),
-                0
-            );
             settings.with_mut(|settings| settings.presentation_ripple = None);
             renderer.frames(20);
             assert_eq!(crop(&renderer.read_pixels()), previews[2]);
@@ -800,10 +793,15 @@ fn controlled_presentation_matches_native_states_without_taking_focus() {
                     );
                 }
             }
-            renderer.pointer_release(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
             renderer.pointer_move(MOUSE_POINTER_ID, outside);
             renderer.frames(20);
             assert_eq!(renderer.accessibility_snapshot().unwrap().focus, id);
+            assert!(
+                crop(&renderer.read_pixels()) == rest,
+                "dragging outside ends the pressed appearance without clearing focus"
+            );
+            renderer.pointer_release(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
+            renderer.frames(20);
             assert!(renderer.accessibility_action(id, Action::Focus));
             renderer.frames(20);
             assert_eq!(

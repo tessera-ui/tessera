@@ -82,7 +82,6 @@ fn check_edits() {
     let output = probe.clone();
     let mut renderer = UiTest::new()
         .viewport(480, 240)
-        .rendered(crate::TesseraComponents)
         .content(move || fixture(output.clone()));
     renderer.frames(4);
     let editor = probe.editor.get().expect("editor");
@@ -194,10 +193,68 @@ fn check_edits() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn focused_edits_keep_ime_ownership_and_acknowledge_clipboard_writes() {
     crate::test_utils::run_isolated_test(
         "md3::text_input::clipboard_tests::focused_edits_keep_ime_ownership_and_acknowledge_clipboard_writes",
         check_edits,
     );
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct PasteHookProbe {
+    editor: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+    intercept: tessera_ui::testing::TestProbe<Option<State<bool>>>,
+    pasted: tessera_ui::testing::TestProbe<Vec<String>>,
+}
+
+#[tessera]
+fn paste_hook_fixture(probe: PasteHookProbe) {
+    let editor = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+    let intercept = remember(|| true);
+    probe.editor.set(Some(editor));
+    probe.intercept.set(Some(intercept));
+    let pasted = probe.pasted.clone();
+    material_theme().child(move || {
+        let pasted = pasted.clone();
+        text_input()
+            .controller(editor)
+            .single_line(true)
+            .on_paste(move |payload| {
+                if let crate::md3::text_input::PasteContent::Text(value) = payload {
+                    pasted.with_mut(|items| items.push(value));
+                }
+                intercept.get()
+            })
+            .on_change(|value| value);
+    });
+}
+
+#[test]
+fn on_paste_callback_consumes_or_falls_back_on_clipboard_action_paste() {
+    let probe = PasteHookProbe::default();
+    let fixture_probe = probe.clone();
+    let mut session = UiTest::new()
+        .viewport(320, 120)
+        .content(move || paste_hook_fixture(fixture_probe.clone()));
+    session.frames(3);
+    let editor = probe.editor.get().expect("editor");
+    let intercept = probe.intercept.get().expect("intercept state");
+    editor.with(|c| c.request_focus());
+    editor.with_mut(|c| c.set_text_with_cursor("base:", 5));
+    session.frames(2);
+
+    request_clipboard_action(ClipboardAction::Paste("blocked".into()), |_| {});
+    session.frames(2);
+    assert_eq!(probe.pasted.get(), vec!["blocked".to_string()]);
+    assert_eq!(editor.with(|c| c.text()), "base:");
+
+    intercept.set(false);
+    session.frames(1);
+    request_clipboard_action(ClipboardAction::Paste("allowed".into()), |_| {});
+    session.frames(2);
+    assert_eq!(
+        probe.pasted.get(),
+        vec!["blocked".to_string(), "allowed".to_string()]
+    );
+    assert_eq!(editor.with(|c| c.text()), "base:allowed");
 }

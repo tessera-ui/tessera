@@ -479,6 +479,11 @@ pub(crate) fn attachment_changed() {
         {
             return;
         }
+        if connection.is_some() {
+            crate::session::with_runtime_globals(|globals| {
+                globals.has_nested_scroll_owners.set(true);
+            });
+        }
         let previous = dependencies.owners.insert(owner, connection);
         let parent_provider = nearest_above(anchor, false).0;
         for provider in [Some(owner), parent_provider] {

@@ -1,3 +1,9 @@
+## [v1.0.1] - 2026-11-24
+
+- Reduce the size of the application icon source stored during asset generation.
+
+[v1.0.1]: https://github.com/tessera-ui/tessera/compare/tessera-build-v1.0.0...tessera-build-v1.0.1
+
 ## [v1.0.0] - 2026-11-16
 
 ### Breaking changes
@@ -55,10 +61,5 @@
   each locale is parsed on first lookup.
 - `prepare_assets` and `resolve_resource_dirs` for tools that package assets
   and watch resource directories.
-
-### Fixed
-
-- Build scripts no longer rerun on every build when no configuration file
-  exists.
 
 [Compare with previous release](https://github.com/tessera-ui/tessera/compare/tessera-build-v0.1.0...tessera-build-v1.0.0)

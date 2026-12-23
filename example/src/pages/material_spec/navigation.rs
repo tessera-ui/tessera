@@ -16,7 +16,7 @@ use tessera_components::{
         material_icons::{filled, outlined},
         navigation_bar::{NavigationBarIconPosition, navigation_bar, navigation_bar_item},
         navigation_rail::{navigation_rail, navigation_rail_item},
-        side_sheet::{SideSheetController, SideSheetPosition, modal_side_sheet_provider},
+        side_sheet::{SideSheetController, SideSheetPosition, modal_side_sheet},
         text::text,
         theme::{MaterialTheme, material_theme},
     },
@@ -203,7 +203,7 @@ fn sample(
                 "ui-value-destination-value",
                 [
                     ("v0", I18N.text(&caption).into()),
-                    ("v1", I18N.text(&(NAMES[selected.get()])).into()),
+                    ("v1", I18N.text(NAMES[selected.get()]).into()),
                 ],
             ))
             .style(type_style(14.0, 20.0));
@@ -421,8 +421,8 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                             label: Some(I18N.format(
                                 "ui-value-value-color-roles",
                                 [
-                                    ("v0", I18N.text(&mode).into()),
-                                    ("v1", I18N.text(&context).into()),
+                                    ("v0", I18N.text(mode).into()),
+                                    ("v1", I18N.text(context).into()),
                                 ],
                             )),
                             ..Default::default()
@@ -454,8 +454,8 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                                                 .accessibility_label(I18N.format(
                                                     "ui-value-value-menu",
                                                     [
-                                                        ("v0", I18N.text(&mode).into()),
-                                                        ("v1", I18N.text(&context).into()),
+                                                        ("v0", I18N.text(mode).into()),
+                                                        ("v1", I18N.text(context).into()),
                                                     ],
                                                 ))
                                                 .on_click(move || expanded.set(!expanded.get()));
@@ -472,8 +472,8 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                                                 .accessibility_label(I18N.format(
                                                     "ui-value-value-compose",
                                                     [
-                                                        ("v0", I18N.text(&mode).into()),
-                                                        ("v1", I18N.text(&context).into()),
+                                                        ("v0", I18N.text(mode).into()),
+                                                        ("v1", I18N.text(context).into()),
                                                     ],
                                                 ))
                                                 .on_click(move || actions.set(actions.get() + 1));
@@ -487,8 +487,8 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                                                 .accessibility_description(I18N.format(
                                                     "ui-value-value-destination-value",
                                                     [
-                                                        ("v0", I18N.text(&mode).into()),
-                                                        ("v1", I18N.text(&context).into()),
+                                                        ("v0", I18N.text(mode).into()),
+                                                        ("v1", I18N.text(context).into()),
                                                         ("v2", (index + 1).into()),
                                                     ],
                                                 ))
@@ -522,7 +522,7 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                                                 .accessibility_description(I18N.format(
                                                     "ui-value-bar-destination-value",
                                                     [
-                                                        ("v0", I18N.text(&mode).into()),
+                                                        ("v0", I18N.text(mode).into()),
                                                         ("v1", (index + 1).into()),
                                                     ],
                                                 ))
@@ -556,8 +556,8 @@ fn color_specimen(rail: bool, initially_expanded: bool, dark: bool, backdrop: Co
                 text(I18N.format(
                     "ui-value-value-compositions-value",
                     [
-                        ("v0", I18N.text(&mode).into()),
-                        ("v1", I18N.text(&context).into()),
+                        ("v0", I18N.text(mode).into()),
+                        ("v1", I18N.text(context).into()),
                         ("v2", (actions.get()).into()),
                     ],
                 ))
@@ -1040,7 +1040,7 @@ fn baseline_destination(
                             [
                                 (
                                     "v0",
-                                    I18N.text(&(if rail { "ui-rail-7098" } else { "ui-bar" }))
+                                    I18N.text(if rail { "ui-rail-7098" } else { "ui-bar" })
                                         .into(),
                                 ),
                                 ("v1", (index + 1).into()),
@@ -1689,32 +1689,28 @@ fn modal_rail() {
     let open = remember(|| SideSheetController::new(false));
     let selected = remember(|| 0usize);
     let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
-    modal_side_sheet_provider()
+    column()
+        .modifier(
+            Modifier::new()
+                .fill_max_width()
+                .height(Dp(480.0))
+                .background_with_shape(scheme.surface, Shape::rounded_rectangle(Dp(24.0)))
+                .padding_all(Dp(24.0)),
+        )
+        .children(move || {
+            icon_button()
+                .standard()
+                .icon(filled::MENU_SVG)
+                .accessibility_label(I18N.text("ui-open-modal-expanded-rail"))
+                .on_click(move || open.with_mut(SideSheetController::open));
+            gap(Dp(24.0));
+            text(I18N.text(NAMES[selected.get()])).style(type_style(24.0, 32.0));
+            text(I18N.text("ui-select-the-menu-to-reveal-navigation-over-this-page"))
+                .style(type_style(16.0, 24.0));
+        });
+    modal_side_sheet(open)
         .position(SideSheetPosition::Start)
-        .controller(open)
         .accessibility_label(I18N.text("ui-expanded-navigation-rail"))
-        .on_close_request(move || open.with_mut(SideSheetController::close))
-        .main_content(move || {
-            column()
-                .modifier(
-                    Modifier::new()
-                        .fill_max_width()
-                        .height(Dp(480.0))
-                        .background_with_shape(scheme.surface, Shape::rounded_rectangle(Dp(24.0)))
-                        .padding_all(Dp(24.0)),
-                )
-                .children(move || {
-                    icon_button()
-                        .standard()
-                        .icon(filled::MENU_SVG)
-                        .accessibility_label(I18N.text("ui-open-modal-expanded-rail"))
-                        .on_click(move || open.with_mut(SideSheetController::open));
-                    gap(Dp(24.0));
-                    text(I18N.text(NAMES[selected.get()])).style(type_style(24.0, 32.0));
-                    text(I18N.text("ui-select-the-menu-to-reveal-navigation-over-this-page"))
-                        .style(type_style(16.0, 24.0));
-                });
-        })
         .side_sheet_content(move || {
             navigation_rail()
                 .expanded(true)

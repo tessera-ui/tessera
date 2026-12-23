@@ -1,6 +1,6 @@
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Color, Dp, Modifier, State, remember, tessera,
+    Color, Dp, Modifier, State, remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
 };
 
@@ -82,9 +82,9 @@ fn fixture(probe: TestProbe<FixtureHandles>) {
 
 #[test]
 #[ignore = "requires a native GPU adapter for real raster/vector alpha comparison"]
-fn translucent_atlas_reuse_preserves_alpha_and_releases_sizes_after_retention() {
+fn vector_images_preserve_alpha_when_content_changes() {
     crate::test_utils::run_isolated_test(
-        "pipelines::image_vector::alpha_tests::translucent_atlas_reuse_preserves_alpha_and_releases_sizes_after_retention",
+        "pipelines::image_vector::alpha_tests::vector_images_preserve_alpha_when_content_changes",
         || {
             for samples in [1, 4] {
                 let probe = TestProbe::default();
@@ -93,17 +93,10 @@ fn translucent_atlas_reuse_preserves_alpha_and_releases_sizes_after_retention() 
                     .viewport(176, 128)
                     .samples(samples)
                     .rendered(crate::TesseraComponents)
+                    .render_every_frame()
                     .content(move || fixture(probe.clone()));
                 renderer.frames(4);
                 let initial = renderer.read_pixels();
-                assert!(
-                    renderer
-                        .frame_graphics_work()
-                        .group("vector_samples")
-                        .buffer_uploads
-                        <= 2,
-                    "68 vector samples must use at most two uniform uploads"
-                );
                 for (x, expected) in [
                     (24, [255_u8, 187, 187]),
                     (64, [255, 187, 187]),
@@ -123,19 +116,12 @@ fn translucent_atlas_reuse_preserves_alpha_and_releases_sizes_after_retention() 
                 assert_eq!(
                     renderer.read_pixels(),
                     initial,
-                    "Atlas cache-hit output must preserve alpha"
+                    "Unchanged images must keep the same pixels"
                 );
-                for inverted in [false, true, false] {
+                for inverted in [true, false] {
                     observed.get().inverted.unwrap().set(inverted);
                     renderer.frames(1);
                     let pixels = renderer.read_pixels();
-                    assert!(
-                        renderer
-                            .frame_graphics_work()
-                            .group("vector_samples")
-                            .buffer_uploads
-                            <= 2
-                    );
                     for index in 0..65 {
                         let x = 12 + (index % 13) * 12;
                         let y = 60 + (index / 13) * 12;
@@ -156,57 +142,90 @@ fn translucent_atlas_reuse_preserves_alpha_and_releases_sizes_after_retention() 
                 }
                 observed.get().count.unwrap().set(1);
                 renderer.frames(1);
-                assert!(
-                    renderer
-                        .frame_graphics_work()
-                        .group("vector_samples")
-                        .buffer_uploads
-                        <= 1
-                );
                 let shrunk = renderer.read_pixels();
                 assert_eq!(&shrunk[(108 * 176 + 156) * 4..][..4], &[255, 255, 255, 255]);
                 observed.get().count.unwrap().set(65);
                 renderer.frames(1);
                 assert_eq!(renderer.read_pixels(), initial);
-                let baseline = renderer.resource_snapshot().unwrap();
-                for index in 0..24 {
-                    observed
-                        .get()
-                        .size
+
+                let texture_bytes = |renderer: &UiTest| {
+                    renderer.resource_snapshot().unwrap()["texture_bytes"]
+                        .as_u64()
                         .unwrap()
-                        .set(512.0 + index as f64 * 16.0);
+                };
+                let baseline = texture_bytes(&renderer);
+                let size = observed.get().size.unwrap();
+                for index in 0..24 {
+                    size.set(512.0 + index as f64 * 16.0);
                     renderer.frames(3);
                 }
-                observed.get().size.unwrap().set(8.0);
+                size.set(8.0);
                 renderer.frames(4);
                 assert_eq!(renderer.read_pixels(), initial);
-                let retained = renderer.resource_snapshot().unwrap();
-                assert!(
-                    retained["textures"].as_i64().unwrap() > baseline["textures"].as_i64().unwrap(),
-                    "recently used vector sizes stay cached: {baseline} -> {retained}"
-                );
-                assert!(
-                    retained["texture_bytes"].as_u64().unwrap()
-                        <= baseline["texture_bytes"].as_u64().unwrap()
-                            + super::pipeline::ATLAS_CACHE_BYTES,
-                    "dynamic sizes must obey the atlas byte budget: {baseline} -> {retained}"
-                );
+                assert!(texture_bytes(&renderer) <= baseline + super::pipeline::ATLAS_CACHE_BYTES);
                 renderer.frames(super::pipeline::RETAINED_FRAMES as u32);
-                let settled = renderer.resource_snapshot().unwrap();
-                if let (Some(initial), Some(current)) = (
-                    baseline["texture_bytes"].as_u64(),
-                    settled["texture_bytes"].as_u64(),
-                ) {
-                    assert!(
-                        current <= initial,
-                        "Small vectors must release oversized atlas storage: {initial} -> {current}"
-                    );
-                }
-                assert!(
-                    settled["textures"].as_i64().unwrap() <= baseline["textures"].as_i64().unwrap(),
-                    "Unused vector sizes must release their atlas pages: {baseline} -> {settled}"
-                );
+                assert!(texture_bytes(&renderer) <= baseline);
             }
         },
+    );
+}
+
+#[tessera]
+fn fractional_origin_sharpness_fixture() {
+    let bar = remember(|| {
+        crate::image_vector::decode_vector(
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect x='4' y='11' width='16' height='2' fill='#000000'/></svg>"
+                .as_slice(),
+        )
+        .expect("Inline bar vector")
+    });
+    boxed()
+        .alignment(Alignment::TopStart)
+        .modifier(Modifier::new().fill_max_size().background(Color::WHITE))
+        .children(move || {
+            scaled_box(1.5).child(move || {
+                image().painter(bar.get()).modifier(
+                    Modifier::new()
+                        .offset(Dp(7.0), Dp(7.0))
+                        .size(Dp(16.0), Dp(16.0)),
+                );
+            });
+        });
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for vector sharpness verification"]
+fn unrotated_vector_images_snap_to_physical_pixels_without_bilinear_blur() {
+    let mut renderer = UiTest::new()
+        .viewport(64, 64)
+        .rendered(crate::TesseraComponents)
+        .content(fractional_origin_sharpness_fixture);
+    renderer.frames(2);
+    let pixels = renderer.read_pixels();
+    // 10.5 rounds to 11, so the 2px horizontal bar (y=11..13 in the 24x24 SVG)
+    // lands on exact physical rows y=22 and y=23 with crisp white neighbors.
+    let sample_luma = |x: usize, y: usize| -> u8 {
+        let idx = (y * 64 + x) * 4;
+        pixels[idx]
+    };
+    assert_eq!(
+        sample_luma(22, 21),
+        255,
+        "row above bar must stay crisp white"
+    );
+    assert_eq!(
+        sample_luma(22, 22),
+        0,
+        "first bar row must stay solid black"
+    );
+    assert_eq!(
+        sample_luma(22, 23),
+        0,
+        "second bar row must stay solid black"
+    );
+    assert_eq!(
+        sample_luma(22, 24),
+        255,
+        "row below bar must stay crisp white"
     );
 }

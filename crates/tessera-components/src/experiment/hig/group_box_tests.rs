@@ -169,15 +169,17 @@ fn constrained_and_collapsed_groups_bound_content_and_restore_input() {
     assert_eq!(controls.count.get(), 1);
 }
 
+#[tessera]
+fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
+    scaled_box(1.25).child(move || fixture(probe.clone()));
+}
+
 fn check_scaled_geometry() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(640, 320)
         .scale_factor(1.5)
-        .content(|| {
-            let probe = probe.clone();
-            scaled_box(1.25).child(move || fixture(probe.clone()));
-        });
+        .content(|| scaled_fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().unwrap();
     let bounds = ui.accessibility_node("Increment count").1.bounds().unwrap();

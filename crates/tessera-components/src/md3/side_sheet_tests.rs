@@ -1,9 +1,3 @@
-//! Intrinsic side-sheet host geometry regressions.
-//!
-//! ## Usage
-//!
-//! Keep modal and standard supporting panels usable inside scrolling content.
-
 use std::time::Duration;
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
@@ -24,9 +18,7 @@ use crate::{
     },
 };
 
-use super::{
-    SideSheetController, SideSheetPosition, modal_side_sheet_provider, standard_side_sheet_provider,
-};
+use super::{SideSheetController, SideSheetPosition, modal_side_sheet, standard_side_sheet};
 
 #[derive(Clone, Default)]
 struct FixtureOutput {
@@ -73,14 +65,13 @@ fn fixture(
                     });
                 });
                 if modal {
-                    modal_side_sheet_provider()
-                        .controller(open)
+                    main.render();
+                    modal_side_sheet(open)
                         .position(position)
                         .on_close_request(move || open.with_mut(SideSheetController::close))
-                        .main_content_shared(main)
                         .side_sheet_content_shared(sheet);
                 } else {
-                    standard_side_sheet_provider()
+                    standard_side_sheet()
                         .controller(open)
                         .position(position)
                         .on_close_request(move || open.with_mut(SideSheetController::close))
@@ -108,13 +99,19 @@ fn intrinsic_hosts_bound_side_sheets_and_keep_destinations_separate_and_scrims_c
                         let snapshot = session.advance(Duration::from_millis(1_000));
                         snapshot.node("host").size(width, 480);
                         let sheet = snapshot.node("sheet").bounds();
-                        assert_eq!(sheet.width.0, width.min(400) - 48);
+                        let expected_sheet_width = if modal { 352 } else { width.min(400) - 48 };
+                        assert_eq!(sheet.width.0, expected_sheet_width);
                         assert_eq!(
-                            sheet.height.0, 432,
-                            "sheet height must come from its measured host"
+                            sheet.height.0,
+                            if modal { 552 } else { 432 },
+                            "modal sheets use window bounds; standard sheets use their host"
                         );
                         let expected_x = if position == SideSheetPosition::End {
-                            (width - 400).max(0) + 24
+                            if modal {
+                                424
+                            } else {
+                                (width - 400).max(0) + 24
+                            }
                         } else {
                             24
                         };
@@ -143,7 +140,7 @@ fn intrinsic_hosts_bound_side_sheets_and_keep_destinations_separate_and_scrims_c
                                     .open
                                     .expect("mounted sheet visibility")
                                     .with(SideSheetController::is_open),
-                                "the full measured host must have a dismissible scrim"
+                                "the area outside the sheet must have a dismissible scrim"
                             );
                         }
                     }
@@ -156,33 +153,124 @@ fn intrinsic_hosts_bound_side_sheets_and_keep_destinations_separate_and_scrims_c
 #[test]
 fn modal_sheet_previews_back_without_closing_until_commit() {
     let output = tessera_ui::testing::TestProbe::default();
-    let mut session =
-        UiTest::new().content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
-    let initial = session.frame().node("sheet").bounds();
+    let mut session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
+    session.frame();
+    session.advance(Duration::from_millis(1_000));
+    let initial = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("sheet bounds");
     let open = output.get().open.expect("mounted sheet");
-    session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+
+    session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Right));
     session.dispatch_system_back(SystemBackEvent::Progress {
-        progress: 0.5,
-        edge: BackSwipeEdge::Left,
+        progress: 0.25,
+        edge: BackSwipeEdge::Right,
     });
-    let preview = session
-        .advance(Duration::from_millis(16))
-        .node("sheet")
-        .bounds();
-    assert!(preview.x < initial.x);
-    assert_eq!(preview.width, initial.width);
+    session.advance(Duration::from_millis(16));
+    let mid_preview = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("mid preview bounds");
+    session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 1.0,
+        edge: BackSwipeEdge::Right,
+    });
+    session.advance(Duration::from_millis(16));
+    let full_preview = session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("full preview bounds");
+
+    let initial_right = initial.x + initial.width;
+    let mid_retract = initial_right - (mid_preview.x + mid_preview.width);
+    let full_retract = initial_right - (full_preview.x + full_preview.width);
+    assert!(
+        full_retract >= 20.0 && full_retract <= 26.0,
+        "full side-sheet back preview must stay bounded near 24dp instead of sliding off-screen: initial={initial:?}, full={full_preview:?}"
+    );
+    assert!(
+        mid_retract / full_retract > 0.65,
+        "25% raw progress must follow the decelerating predictive back curve: mid={mid_retract}, full={full_retract}"
+    );
+    assert!(full_preview.y > initial.y + 12.0);
     assert!(session.run(|| open.with(SideSheetController::is_open)));
 
     session.dispatch_system_back(SystemBackEvent::Cancelled);
-    session.advance(Duration::from_millis(16));
-    session.advance(Duration::from_millis(16));
+    session.frames(24);
     let restored = session
-        .advance(Duration::from_millis(952))
-        .node("sheet")
-        .bounds();
-    assert_eq!(restored, initial);
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("restored bounds");
+    assert!((restored.x - initial.x).abs() < 0.5);
+    assert!((restored.y - initial.y).abs() < 0.5);
+    assert!((restored.width - initial.width).abs() < 0.5);
+    assert!((restored.height - initial.height).abs() < 0.5);
     session.dispatch_system_back(SystemBackEvent::Committed);
     assert!(!session.run(|| open.with(SideSheetController::is_open)));
+}
+
+#[test]
+fn attached_edge_back_pins_vertical_edges_and_standard_side_sheet_closes_on_system_back() {
+    // 1. Attached edge (Start + Left) pins top and bottom edges while shrinking width.
+    let output = tessera_ui::testing::TestProbe::default();
+    let mut modal_session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((true, SideSheetPosition::Start, 600), output.clone()));
+    modal_session.frame();
+    modal_session.advance(Duration::from_millis(1_000));
+    let initial = modal_session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("sheet bounds");
+    modal_session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+    modal_session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 1.0,
+        edge: BackSwipeEdge::Left,
+    });
+    modal_session.advance(Duration::from_millis(16));
+    let attached_preview = modal_session
+        .inspect_components()
+        .tagged("sheet")
+        .bounds()
+        .expect("attached preview bounds");
+    assert!(
+        attached_preview.width < initial.width - 18.0,
+        "attached-edge swipe must horizontally squish sheet: initial={initial:?}, preview={attached_preview:?}"
+    );
+    assert!(
+        (attached_preview.y - initial.y).abs() < 1.5
+            && ((attached_preview.y + attached_preview.height) - (initial.y + initial.height))
+                .abs()
+                < 1.5,
+        "attached-edge swipe must keep top and bottom vertically docked: initial={initial:?}, preview={attached_preview:?}"
+    );
+
+    // 2. Standard side sheet intercepts system back and closes instead of leaking back to host.
+    let std_output = tessera_ui::testing::TestProbe::default();
+    let mut std_session = UiTest::new()
+        .viewport(800, 600)
+        .content(|| fixture((false, SideSheetPosition::End, 600), std_output.clone()));
+    std_session.frame();
+    std_session.advance(Duration::from_millis(1_000));
+    let std_open = std_output.get().open.expect("mounted standard sheet");
+    assert!(std_session.run(|| std_open.with(SideSheetController::is_open)));
+    std_session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Right));
+    std_session.dispatch_system_back(SystemBackEvent::Progress {
+        progress: 0.5,
+        edge: BackSwipeEdge::Right,
+    });
+    std_session.advance(Duration::from_millis(16));
+    assert!(std_session.run(|| std_open.with(SideSheetController::is_open)));
+    std_session.dispatch_system_back(SystemBackEvent::Committed);
+    assert!(!std_session.run(|| std_open.with(SideSheetController::is_open)));
 }
 
 #[tessera]
@@ -200,17 +288,17 @@ fn configured_fixture(
             .modifier(Modifier::new().fill_max_size())
             .children(move || {
                 boxed()
-                    .modifier(tag("configured-host").size(Dp(f64::from(width)), Dp(480.0)))
+                    .modifier(
+                        tag("configured-host")
+                            .size(Dp(f64::from(width)), Dp(480.0))
+                            .clip_to_bounds(),
+                    )
                     .children(move || {
-                        modal_side_sheet_provider()
-                            .controller(open)
+                        modal_side_sheet(open)
                             .position(SideSheetPosition::Start)
                             .max_width(dimensions.with(|value| value.0))
                             .content_padding(dimensions.with(|value| value.1))
                             .on_close_request(move || open.with_mut(SideSheetController::close))
-                            .main_content(|| {
-                                boxed().modifier(Modifier::new().fill_max_size());
-                            })
                             .side_sheet_content(|| {
                                 column()
                                     .modifier(
@@ -245,20 +333,20 @@ fn configured_modal_width_and_padding_remeasure_the_actual_sheet_and_preserve_sc
                 initial.node("configured-host").size(width, 480);
                 initial
                     .node("configured-sheet")
-                    .size(width.min(360), 480)
+                    .size(360, 600)
                     .position(0, 0);
                 initial
                     .node("configured-destination")
-                    .size(width.min(360) - 24, 56)
+                    .size(336, 56)
                     .position(12, 12);
                 let dimensions = output.get().dimensions.expect("mounted sheet dimensions");
                 dimensions.with_mut(|value| value.0 = Dp(300.0));
                 let resized = session.frames(1);
-                resized.node("configured-sheet").size(300, 480);
+                resized.node("configured-sheet").size(300, 600);
                 resized.node("configured-destination").size(276, 56);
                 dimensions.with_mut(|value| value.1 = Dp(16.0));
                 let padded = session.frames(1);
-                padded.node("configured-sheet").rect(16, 16, 268, 448);
+                padded.node("configured-sheet").rect(16, 16, 268, 568);
                 padded.node("configured-destination").rect(28, 28, 244, 56);
                 if width == 600 {
                     dimensions.set((Dp(360.0), Dp::ZERO));
@@ -303,11 +391,11 @@ fn configured_modal_dimensions_keep_nonfinite_and_negative_inputs_out_of_constra
             for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 dimensions.set((Dp(value), Dp(value)));
                 let snapshot = session.frames(1);
-                snapshot.node("configured-sheet").rect(24, 24, 352, 432);
+                snapshot.node("configured-sheet").rect(24, 24, 352, 552);
             }
             dimensions.set((Dp(360.0), Dp(-16.0)));
             let snapshot = session.frames(1);
-            snapshot.node("configured-sheet").rect(0, 0, 360, 480);
+            snapshot.node("configured-sheet").rect(0, 0, 360, 600);
         },
     );
 }

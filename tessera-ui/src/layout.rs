@@ -6,9 +6,11 @@
 
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
     hash::{Hash, Hasher},
 };
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::{
     ComputedData, Constraint, MeasurementError, ParentConstraint, Px, RenderSlot,
@@ -32,6 +34,340 @@ pub(crate) struct ChildMeasure {
     pub consumed_insets: crate::Insets,
 }
 
+const MAX_POOLED_MEASURED_MAPS: usize = 8;
+const MAX_POOLED_PLACEMENTS_VECS: usize = 8;
+const MAX_POOLED_PLACEMENTS_CAP: usize = 512;
+
+thread_local! {
+    static MEASURED_MAP_POOL: std::cell::RefCell<Vec<FxHashMap<crate::NodeId, ChildMeasure>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PLACEMENTS_POOL: std::cell::RefCell<Vec<Vec<(u64, PxPosition)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static MEASURED_VEC_POOL: std::cell::RefCell<Vec<Vec<(crate::NodeId, ChildMeasure)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_measured_map_pool() {
+    let _ = MEASURED_MAP_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+    let _ = PLACEMENTS_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+    let _ = MEASURED_VEC_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+}
+
+pub(crate) fn acquire_placements(capacity: usize) -> Vec<(u64, PxPosition)> {
+    if capacity == 0 {
+        return Vec::new();
+    }
+    if let Some(mut vec) = PLACEMENTS_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        vec.clear();
+        if vec.capacity() < capacity {
+            vec.reserve(capacity);
+        }
+        return vec;
+    }
+    Vec::with_capacity(capacity)
+}
+
+pub(crate) fn recycle_placements(mut vec: Vec<(u64, PxPosition)>) {
+    if vec.capacity() > 0 && vec.capacity() <= MAX_POOLED_PLACEMENTS_CAP {
+        vec.clear();
+        let _ = PLACEMENTS_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_PLACEMENTS_VECS {
+                pool.push(vec);
+            }
+        });
+    }
+}
+
+fn acquire_measured_map(capacity_hint: usize) -> FxHashMap<crate::NodeId, ChildMeasure> {
+    if let Some(mut map) = MEASURED_MAP_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        if map.capacity() < capacity_hint {
+            map.reserve(capacity_hint - map.len());
+        }
+        return map;
+    }
+    FxHashMap::with_capacity_and_hasher(capacity_hint.max(8), Default::default())
+}
+
+fn recycle_measured_map(mut map: FxHashMap<crate::NodeId, ChildMeasure>) {
+    if map.capacity() <= 1024 {
+        map.clear();
+        let _ = MEASURED_MAP_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_MEASURED_MAPS {
+                pool.push(map);
+            }
+        });
+    }
+}
+
+fn acquire_measured_vec(capacity_hint: usize) -> Vec<(crate::NodeId, ChildMeasure)> {
+    if let Some(mut vec) = MEASURED_VEC_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        if vec.capacity() < capacity_hint {
+            vec.reserve(capacity_hint - vec.len());
+        }
+        return vec;
+    }
+    Vec::with_capacity(capacity_hint.max(8))
+}
+
+fn recycle_measured_vec(mut vec: Vec<(crate::NodeId, ChildMeasure)>) {
+    if vec.capacity() > 0 && vec.capacity() <= 1024 {
+        vec.clear();
+        let _ = MEASURED_VEC_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_MEASURED_MAPS {
+                pool.push(vec);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Default)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum MeasuredChildren {
+    #[default]
+    Empty,
+    Small(SmallVec<[(crate::NodeId, ChildMeasure); 4]>),
+    Ordered(Vec<(crate::NodeId, ChildMeasure)>),
+    Map(FxHashMap<crate::NodeId, ChildMeasure>),
+}
+
+impl Drop for MeasuredChildren {
+    fn drop(&mut self) {
+        match self {
+            Self::Ordered(vec) => recycle_measured_vec(std::mem::take(vec)),
+            Self::Map(map) => recycle_measured_map(std::mem::take(map)),
+            Self::Empty | Self::Small(_) => {}
+        }
+    }
+}
+
+impl MeasuredChildren {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Small(entries) => entries.is_empty(),
+            Self::Ordered(entries) => entries.is_empty(),
+            Self::Map(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_next_sequential(
+        &self,
+        children_ids: &[crate::NodeId],
+        id: crate::NodeId,
+    ) -> bool {
+        let idx = match self {
+            Self::Empty => 0,
+            Self::Small(entries) => entries.len(),
+            Self::Ordered(entries) => entries.len(),
+            Self::Map(_) => return false,
+        };
+        children_ids.get(idx) == Some(&id)
+    }
+
+    #[inline]
+    pub(crate) fn push_sequential(
+        &mut self,
+        id: crate::NodeId,
+        value: ChildMeasure,
+        capacity_hint: usize,
+    ) {
+        match self {
+            Self::Empty => {
+                if capacity_hint > 4 {
+                    let mut vec = acquire_measured_vec(capacity_hint);
+                    vec.push((id, value));
+                    *self = Self::Ordered(vec);
+                } else {
+                    let mut entries = SmallVec::new();
+                    entries.push((id, value));
+                    *self = Self::Small(entries);
+                }
+            }
+            Self::Small(entries) => {
+                if entries.len() < 4 {
+                    entries.push((id, value));
+                } else {
+                    let mut vec = acquire_measured_vec(capacity_hint.max(entries.len() + 1));
+                    vec.extend(entries.drain(..));
+                    vec.push((id, value));
+                    *self = Self::Ordered(vec);
+                }
+            }
+            Self::Ordered(entries) => {
+                entries.push((id, value));
+            }
+            Self::Map(map) => {
+                map.insert(id, value);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_at_index(&self, index: usize, id: &crate::NodeId) -> Option<&ChildMeasure> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => {
+                if let Some((k, v)) = entries.get(index)
+                    && *k == *id
+                {
+                    return Some(v);
+                }
+                entries
+                    .iter()
+                    .find_map(|(key, value)| (*key == *id).then_some(value))
+            }
+            Self::Ordered(entries) => {
+                if let Some((k, v)) = entries.get(index)
+                    && *k == *id
+                {
+                    return Some(v);
+                }
+                entries
+                    .iter()
+                    .find_map(|(key, value)| (*key == *id).then_some(value))
+            }
+            Self::Map(map) => map.get(id),
+        }
+    }
+
+    pub(crate) fn get(&self, id: &crate::NodeId) -> Option<&ChildMeasure> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => entries
+                .iter()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Ordered(entries) => entries
+                .iter()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Map(map) => map.get(id),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, id: &crate::NodeId) -> Option<&mut ChildMeasure> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => entries
+                .iter_mut()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Ordered(entries) => entries
+                .iter_mut()
+                .find_map(|(key, value)| (*key == *id).then_some(value)),
+            Self::Map(map) => map.get_mut(id),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: crate::NodeId, value: ChildMeasure) {
+        self.insert_with_hint(id, value, 8);
+    }
+
+    pub(crate) fn insert_with_hint(
+        &mut self,
+        id: crate::NodeId,
+        value: ChildMeasure,
+        capacity_hint: usize,
+    ) {
+        match self {
+            Self::Empty => {
+                let mut entries = SmallVec::new();
+                entries.push((id, value));
+                *self = Self::Small(entries);
+            }
+            Self::Small(entries) => {
+                if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| *key == id) {
+                    *existing = value;
+                    return;
+                }
+                if entries.len() < 4 {
+                    entries.push((id, value));
+                } else {
+                    let mut map = acquire_measured_map(capacity_hint);
+                    for (k, v) in entries.drain(..) {
+                        map.insert(k, v);
+                    }
+                    map.insert(id, value);
+                    *self = Self::Map(map);
+                }
+            }
+            Self::Ordered(entries) => {
+                let mut map = acquire_measured_map(capacity_hint.max(entries.len() + 1));
+                let mut taken = std::mem::take(entries);
+                for (k, v) in taken.drain(..) {
+                    map.insert(k, v);
+                }
+                recycle_measured_vec(taken);
+                map.insert(id, value);
+                *self = Self::Map(map);
+            }
+            Self::Map(map) => {
+                map.insert(id, value);
+            }
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, mut other: Self) {
+        match &mut other {
+            Self::Empty => {}
+            Self::Small(entries) => {
+                for (id, value) in entries.drain(..) {
+                    self.insert(id, value);
+                }
+            }
+            Self::Ordered(entries) => {
+                let mut taken = std::mem::take(entries);
+                for (id, value) in taken.drain(..) {
+                    self.insert(id, value);
+                }
+                recycle_measured_vec(taken);
+            }
+            Self::Map(map) => {
+                let mut taken = std::mem::take(map);
+                for (id, value) in taken.drain() {
+                    self.insert(id, value);
+                }
+                recycle_measured_map(taken);
+            }
+        }
+    }
+}
+
+impl FromIterator<(crate::NodeId, ChildMeasure)> for MeasuredChildren {
+    fn from_iter<T: IntoIterator<Item = (crate::NodeId, ChildMeasure)>>(iter: T) -> Self {
+        let mut out = Self::Empty;
+        for (id, value) in iter {
+            out.insert(id, value);
+        }
+        out
+    }
+}
+
 pub(crate) struct ChildProbe {
     consumed_insets: crate::Insets,
     constraint: Constraint,
@@ -44,8 +380,8 @@ pub struct LayoutInput<'a> {
     parent_constraint: ParentConstraint<'a>,
     children_ids: &'a [crate::NodeId],
     layout_ctx: Option<&'a LayoutContext<'a>>,
-    measured_children: HashMap<crate::NodeId, ChildMeasure>,
-    probes: HashMap<crate::NodeId, ChildProbe>,
+    measured_children: MeasuredChildren,
+    probes: rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: bool,
 }
 
@@ -210,36 +546,14 @@ pub struct MeasureScope<'a> {
     tree: &'a ComponentNodeTree,
     metadatas: &'a mut ComponentNodeMetaDatas,
     layout_ctx: Option<&'a LayoutContext<'a>>,
-    measured_children: &'a mut HashMap<crate::NodeId, ChildMeasure>,
-    probes: &'a mut HashMap<crate::NodeId, ChildProbe>,
+    measured_children: &'a mut MeasuredChildren,
+    probes: &'a mut rustc_hash::FxHashMap<crate::NodeId, ChildProbe>,
     intrinsic_dependencies: &'a mut bool,
     parent_constraint: ParentConstraint<'a>,
     children_ids: &'a [crate::NodeId],
 }
 
 impl<'a> MeasureScope<'a> {
-    pub(crate) fn new(
-        tree: &'a ComponentNodeTree,
-        metadatas: &'a mut ComponentNodeMetaDatas,
-        layout_ctx: Option<&'a LayoutContext<'a>>,
-        measured_children: &'a mut HashMap<crate::NodeId, ChildMeasure>,
-        probes: &'a mut HashMap<crate::NodeId, ChildProbe>,
-        intrinsic_dependencies: &'a mut bool,
-        parent_constraint: ParentConstraint<'a>,
-        children_ids: &'a [crate::NodeId],
-    ) -> Self {
-        Self {
-            tree,
-            metadatas,
-            layout_ctx,
-            measured_children,
-            probes,
-            intrinsic_dependencies,
-            parent_constraint,
-            children_ids,
-        }
-    }
-
     /// Returns the inherited constraint.
     pub const fn parent_constraint(&self) -> ParentConstraint<'a> {
         self.parent_constraint
@@ -264,7 +578,8 @@ impl<'a> MeasureScope<'a> {
 
     /// Returns copyable child identities. Measurement borrows this scope by
     /// child index so metadata stays uniquely borrowed for each call.
-    pub fn children(&self) -> Vec<LayoutChild> {
+    /// Iterates direct layout children without allocating a `Vec`.
+    pub fn children_iter(&self) -> impl ExactSizeIterator<Item = LayoutChild> + '_ {
         self.children_ids
             .iter()
             .enumerate()
@@ -291,7 +606,11 @@ impl<'a> MeasureScope<'a> {
                     index,
                 }
             })
-            .collect()
+    }
+
+    /// Returns direct layout children in declaration order.
+    pub fn children(&self) -> Vec<LayoutChild> {
+        self.children_iter().collect()
     }
 
     pub(crate) fn measure_at(
@@ -322,18 +641,34 @@ impl<'a> MeasureScope<'a> {
         let consumed_insets = self
             .layout_ctx
             .map_or_else(Default::default, |context| context.consumed_insets.get());
-        if let Some(probe) = self.probes.get(&node_id) {
-            if probe.constraint == *constraint && probe.consumed_insets == consumed_insets {
-                let size = probe.size;
-                if record {
-                    self.record_measure(node_id, *constraint, size);
-                }
-                return Ok(MeasuredChild {
-                    instance_key,
-                    width: size.width,
-                    height: size.height,
-                });
+        if !self.probes.is_empty()
+            && let Some(probe) = self.probes.get(&node_id)
+            && probe.constraint == *constraint
+            && probe.consumed_insets == consumed_insets
+        {
+            let size = probe.size;
+            if record {
+                self.record_measure(node_id, *constraint, size);
             }
+            return Ok(MeasuredChild {
+                instance_key,
+                width: size.width,
+                height: size.height,
+            });
+        }
+        if !self
+            .measured_children
+            .is_next_sequential(self.children_ids, node_id)
+            && let Some(prev) = self.measured_children.get(&node_id)
+            && prev.constraint == *constraint
+            && prev.consumed_insets == consumed_insets
+        {
+            let size = prev.size;
+            return Ok(MeasuredChild {
+                instance_key,
+                width: size.width,
+                height: size.height,
+            });
         }
 
         let size = measure_node(
@@ -343,16 +678,20 @@ impl<'a> MeasureScope<'a> {
             self.metadatas,
             self.layout_ctx,
         )?;
-        self.probes.insert(
-            node_id,
-            ChildProbe {
-                consumed_insets,
-                constraint: *constraint,
-                size,
-            },
-        );
         if record {
+            if !self.probes.is_empty() {
+                self.probes.remove(&node_id);
+            }
             self.record_measure(node_id, *constraint, size);
+        } else {
+            self.probes.insert(
+                node_id,
+                ChildProbe {
+                    consumed_insets,
+                    constraint: *constraint,
+                    size,
+                },
+            );
         }
         Ok(MeasuredChild {
             instance_key,
@@ -370,7 +709,21 @@ impl<'a> MeasureScope<'a> {
         let consumed_insets = self
             .layout_ctx
             .map_or_else(Default::default, |context| context.consumed_insets.get());
-        if let Some(entry) = self.measured_children.get_mut(&node_id) {
+        if self
+            .measured_children
+            .is_next_sequential(self.children_ids, node_id)
+        {
+            self.measured_children.push_sequential(
+                node_id,
+                ChildMeasure {
+                    consumed_insets,
+                    constraint,
+                    size,
+                    consistent: true,
+                },
+                self.children_ids.len(),
+            );
+        } else if let Some(entry) = self.measured_children.get_mut(&node_id) {
             let consistent = entry.consistent
                 && entry.constraint == constraint
                 && entry.size == size
@@ -380,7 +733,7 @@ impl<'a> MeasureScope<'a> {
             entry.consistent = consistent;
             entry.consumed_insets = consumed_insets;
         } else {
-            self.measured_children.insert(
+            self.measured_children.insert_with_hint(
                 node_id,
                 ChildMeasure {
                     consumed_insets,
@@ -388,6 +741,7 @@ impl<'a> MeasureScope<'a> {
                     size,
                     consistent: true,
                 },
+                self.children_ids.len(),
             );
         }
     }
@@ -398,7 +752,7 @@ pub struct PlacementScope<'a> {
     tree: &'a ComponentNodeTree,
     parent_constraint: ParentConstraint<'a>,
     children_ids: &'a [crate::NodeId],
-    child_sizes: &'a HashMap<crate::NodeId, ComputedData>,
+    child_measures: &'a [(u64, ChildMeasure)],
     size: ComputedData,
 }
 
@@ -407,14 +761,14 @@ impl<'a> PlacementScope<'a> {
         tree: &'a ComponentNodeTree,
         parent_constraint: ParentConstraint<'a>,
         children_ids: &'a [crate::NodeId],
-        child_sizes: &'a HashMap<crate::NodeId, ComputedData>,
+        child_measures: &'a [(u64, ChildMeasure)],
         size: ComputedData,
     ) -> Self {
         Self {
             tree,
             parent_constraint,
             children_ids,
-            child_sizes,
+            child_measures,
             size,
         }
     }
@@ -425,26 +779,27 @@ impl<'a> PlacementScope<'a> {
     }
 
     /// Returns the direct child layout nodes of the current node.
-    pub fn children(&self) -> Vec<PlacementChild<'_>> {
+    /// Returns the number of direct layout children.
+    pub fn child_count(&self) -> usize {
+        self.children_ids.len()
+    }
+
+    /// Iterates direct layout children without allocating a `Vec`.
+    pub fn children_iter(&self) -> impl ExactSizeIterator<Item = PlacementChild<'_>> + '_ {
         self.children_ids
             .iter()
-            .map(|&node_id| {
-                let node = self
-                    .tree
-                    .get(node_id)
-                    .expect("Direct child layout node must exist");
-                PlacementChild {
-                    node_id,
-                    instance_key: node.get().instance_key,
-                    tree: self.tree,
-                    size: self
-                        .child_sizes
-                        .get(&node_id)
-                        .copied()
-                        .expect("Placement child size must exist for a direct child layout node"),
-                }
+            .zip(self.child_measures.iter())
+            .map(|(&node_id, &(instance_key, measure))| PlacementChild {
+                node_id,
+                instance_key,
+                tree: self.tree,
+                size: measure.size,
             })
-            .collect()
+    }
+
+    /// Returns direct layout children in declaration order.
+    pub fn children(&self) -> Vec<PlacementChild<'_>> {
+        self.children_iter().collect()
     }
 
     /// Returns the cached size of the current node.
@@ -485,8 +840,8 @@ impl<'a> LayoutInput<'a> {
             parent_constraint,
             children_ids,
             layout_ctx,
-            measured_children: HashMap::new(),
-            probes: HashMap::new(),
+            measured_children: MeasuredChildren::Empty,
+            probes: rustc_hash::FxHashMap::default(),
             intrinsic_dependencies: false,
         }
     }
@@ -501,7 +856,7 @@ impl<'a> LayoutInput<'a> {
         self.layout_ctx.is_some_and(|context| context.intrinsic)
     }
 
-    pub(crate) fn take_measured_children(&mut self) -> HashMap<crate::NodeId, ChildMeasure> {
+    pub(crate) fn take_measured_children(&mut self) -> MeasuredChildren {
         std::mem::take(&mut self.measured_children)
     }
 
@@ -509,41 +864,20 @@ impl<'a> LayoutInput<'a> {
         self.intrinsic_dependencies
     }
 
-    pub(crate) fn extend_measured_children(
-        &mut self,
-        children: HashMap<crate::NodeId, ChildMeasure>,
-    ) {
-        for (child_id, measurement) in children {
-            if let Some(entry) = self.measured_children.get_mut(&child_id) {
-                let consistent = entry.consistent
-                    && entry.constraint == measurement.constraint
-                    && entry.size == measurement.size
-                    && entry.consumed_insets == measurement.consumed_insets
-                    && measurement.consistent;
-                entry.constraint = measurement.constraint;
-                entry.size = measurement.size;
-                entry.consumed_insets = measurement.consumed_insets;
-                entry.consistent = consistent;
-            } else {
-                self.measured_children.insert(child_id, measurement);
-            }
-        }
-    }
-
     pub(crate) fn measure_scope<'s>(
         &'s mut self,
         metadatas: &'s mut ComponentNodeMetaDatas,
     ) -> MeasureScope<'s> {
-        MeasureScope::new(
-            self.tree,
+        MeasureScope {
+            tree: self.tree,
             metadatas,
-            self.layout_ctx,
-            &mut self.measured_children,
-            &mut self.probes,
-            &mut self.intrinsic_dependencies,
-            self.parent_constraint,
-            self.children_ids,
-        )
+            layout_ctx: self.layout_ctx,
+            measured_children: &mut self.measured_children,
+            probes: &mut self.probes,
+            intrinsic_dependencies: &mut self.intrinsic_dependencies,
+            parent_constraint: self.parent_constraint,
+            children_ids: self.children_ids,
+        }
     }
 
     /// Returns the direct child layout nodes of the current node.
@@ -583,6 +917,14 @@ impl LayoutResult {
         Self {
             size,
             placements: Vec::new(),
+        }
+    }
+
+    /// Creates a layout result with pre-allocated placement capacity.
+    pub fn with_capacity(size: ComputedData, capacity: usize) -> Self {
+        Self {
+            size,
+            placements: acquire_placements(capacity),
         }
     }
 
@@ -749,10 +1091,8 @@ impl<'a> RenderInput<'a> {
         self.metadatas
             .get(&self.current_node_id)
             .expect("record metadata")
-            .draw_layout
-            .layers
-            .as_deref()
-            .unwrap_or_default()
+            .draw_layout_layers
+            .as_slice()
     }
 
     pub(crate) fn finish_draw_range(&mut self, start: usize, bounds: DrawLayoutBounds) {
@@ -760,10 +1100,22 @@ impl<'a> RenderInput<'a> {
             .metadatas
             .get_mut(&self.current_node_id)
             .expect("record metadata");
+        if metadata.fragment.ops().len() <= start {
+            return;
+        }
+        let has_position = bounds.position != PxPosition::ZERO;
+        let has_size = metadata.computed_data != Some(bounds.size);
+        if !has_position && !has_size {
+            return;
+        }
         for op in metadata.fragment.ops_mut().iter_mut().skip(start) {
-            op.position_override =
-                Some(bounds.position + op.position_override.unwrap_or(PxPosition::ZERO));
-            op.size_override.get_or_insert(bounds.size.into());
+            if has_position {
+                op.position_override =
+                    Some(bounds.position + op.position_override.unwrap_or(PxPosition::ZERO));
+            }
+            if has_size {
+                op.size_override.get_or_insert(bounds.size.into());
+            }
         }
     }
 }
@@ -828,28 +1180,25 @@ impl RenderMetadataMut<'_> {
     }
 }
 
-/// Type-erased layout node used by the runtime.
 #[doc(hidden)]
 pub(crate) trait LayoutPolicyDyn {
-    /// Returns a typed reference for downcasting.
     fn as_any(&self) -> &dyn Any;
-    /// Measures layout using a type-erased node.
     fn measure_dyn(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError>;
-    /// Recomputes child placements using cached child measurements.
     fn place_dyn(
         &self,
         scope: &PlacementScope<'_>,
         inner: &PlacementResult,
     ) -> Option<PlacementResult>;
-    /// Compares two type-erased nodes for equality.
     fn dyn_eq(&self, other: &dyn LayoutPolicyDyn) -> bool;
-    /// Compares two type-erased nodes for measurement-relevant equality.
     fn dyn_measure_eq(&self, other: &dyn LayoutPolicyDyn) -> bool;
-    /// Compares two type-erased nodes for placement-relevant equality.
     fn dyn_placement_eq(&self, other: &dyn LayoutPolicyDyn) -> bool;
-    /// Reports whether measurement uses an isolated state snapshot.
+    fn child_size_change_invalidates(
+        &self,
+        constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool;
     fn isolate_measurement_state(&self) -> bool;
-    /// Clones a policy for an explicitly stateful measurement snapshot.
     fn clone_box(&self) -> Box<dyn LayoutPolicyDyn>;
 }
 
@@ -898,6 +1247,15 @@ where
             .as_any()
             .downcast_ref::<T>()
             .is_some_and(|other| LayoutPolicy::placement_eq(self, other))
+    }
+
+    fn child_size_change_invalidates(
+        &self,
+        constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool {
+        LayoutPolicy::child_size_change_invalidates(self, constraint, old_size, new_size)
     }
 
     fn isolate_measurement_state(&self) -> bool {
@@ -1012,6 +1370,11 @@ impl DrawModifierHandle {
         self.node.is_some()
     }
 
+    #[inline]
+    pub(crate) fn as_optional_ref(&self) -> Option<&dyn DrawModifierNode> {
+        self.node.as_ref().map(|node| node.node())
+    }
+
     pub(crate) fn concrete_type_id(&self) -> std::any::TypeId {
         self.node
             .as_ref()
@@ -1069,7 +1432,8 @@ where
 /// children with `policy`.
 ///
 /// Each component, slot, or build closure emits at most one node, by calling
-/// either `layout` or [`group`] once; `cargo tessera check` rejects code that
+/// `layout`, [`group`], or [`popup`](crate::popup::popup) once;
+/// `cargo tessera check` rejects code that
 /// could emit more (T0007). Configure the returned node immediately. Content
 /// declared after this call, including [`LayoutNode::child`], is laid out by
 /// this node. Use [`Stack`] to stack children at the origin.
@@ -1080,17 +1444,11 @@ where
 /// # Examples
 ///
 /// ```
-/// use tessera_ui::{
-///     Modifier, NoopDrawModifier, RenderSlot,
-///     layout::{Stack, layout},
-/// };
+/// use tessera_ui::{layout::{Stack, layout}, RenderSlot, tessera};
 ///
-/// #[tessera_ui::tessera]
-/// fn primitive_example(modifier: Modifier, child: RenderSlot) {
-///     layout(Stack)
-///         .draw(NoopDrawModifier)
-///         .modifier(modifier)
-///         .child(child);
+/// #[tessera]
+/// fn overlay(content: RenderSlot) {
+///     layout(Stack).child(content);
 /// }
 /// ```
 pub fn layout<P>(policy: P) -> LayoutNode
@@ -1106,17 +1464,6 @@ where
 ///
 /// Children are measured and placed by the nearest enclosing layout node. Like
 /// [`layout`], it emits the current component's single node.
-///
-/// # Examples
-///
-/// ```
-/// use tessera_ui::{Modifier, layout::group};
-///
-/// #[tessera_ui::tessera]
-/// fn grouped_row(modifier: Modifier) {
-///     group().modifier(modifier).child(|| {});
-/// }
-/// ```
 pub fn group() -> GroupNode {
     emit_node(NodeRole::Group, &Stack);
     GroupNode { _private: () }

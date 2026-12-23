@@ -6,6 +6,8 @@ pub(crate) mod core;
 
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
+#[cfg(target_os = "windows")]
+mod windows_icon;
 
 use std::{
     cell::Cell,
@@ -14,6 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use accesskit::{self, TreeUpdate};
@@ -31,7 +34,8 @@ use crate::{
     ImeRequest, ImeState, PxPosition, ScrollEventContent,
     build_tree::build_component_tree,
     component_tree::{
-        LayoutFrameDiagnostics, WindowDragRequest, WindowRequests, clear_layout_snapshots,
+        ComputeTimings, LayoutFrameDiagnostics, WindowDragRequest, WindowRequests,
+        clear_layout_snapshots,
     },
     context::reset_context_read_dependencies,
     cursor::{
@@ -60,7 +64,15 @@ use crate::{
     time::Instant,
 };
 
-use self::core::{RenderCore, RenderTimingBreakdown};
+use self::core::{RenderCore, RenderSurfaceOutcome};
+
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
+use std::cell::RefCell;
 
 #[cfg(feature = "debug-dirty-overlay")]
 use crate::PxRect;
@@ -100,6 +112,10 @@ use winit::platform::android::{
 enum RendererUserEvent {
     AccessKit(AccessKitEvent),
     RuntimeRedrawWake,
+    #[cfg(target_os = "android")]
+    AndroidInsetsChanged,
+    #[cfg(not(target_family = "wasm"))]
+    RetryInitialReveal,
     #[cfg(target_family = "wasm")]
     WebInitReady(u64),
 }
@@ -113,9 +129,9 @@ impl From<AccessKitEvent> for RendererUserEvent {
 type RenderComputationOutput = (
     RenderGraph,
     WindowRequests,
-    std::time::Duration,
+    Duration,
     LayoutFrameDiagnostics,
-    std::time::Duration,
+    ComputeTimings,
     Option<FocusDirection>,
     bool,
     bool,
@@ -338,7 +354,24 @@ pub struct Renderer<F> {
     accessibility_active: bool,
     event_loop_proxy: Option<winit::event_loop::EventLoopProxy<RendererUserEvent>>,
     #[cfg(target_os = "android")]
+    android_app: AndroidApp,
+    #[cfg(target_os = "android")]
     android_back: Option<crate::android::system_back::BackBridge>,
+    #[cfg(target_os = "android")]
+    _android_insets: Option<crate::android::insets::InsetsBridge>,
+    #[cfg(target_os = "android")]
+    _android_touch_history: Option<crate::android::touch_history::TouchHistoryBridge>,
+    #[cfg(target_os = "android")]
+    android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
+    #[cfg(target_os = "ios")]
+    ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
+    #[cfg(target_os = "macos")]
+    macos_platform_views: Rc<RefCell<crate::macos_platform_views::MacosPlatformViews>>,
+    #[cfg(target_os = "windows")]
+    windows_platform_views:
+        Option<Rc<RefCell<crate::windows_platform_views::WindowsPlatformViews>>>,
+    #[cfg(target_os = "linux")]
+    linux_platform_views: Option<Rc<RefCell<crate::linux_platform_views::LinuxPlatformViews>>>,
     pending_desktop_window_action: Rc<Cell<Option<DesktopWindowAction>>>,
     #[cfg(target_os = "macos")]
     macos_titlebar: macos_titlebar::TitleBarInput,
@@ -347,6 +380,8 @@ pub struct Renderer<F> {
     pending_close_requested: bool,
     resize_in_progress: bool,
     pending_window_size: Option<winit::dpi::PhysicalSize<u32>>,
+    #[cfg(not(target_family = "wasm"))]
+    pending_initial_reveal: bool,
     #[cfg(target_family = "wasm")]
     pending_web_inits: Rc<RefCell<Vec<(u64, RenderCore)>>>,
     #[cfg(target_family = "wasm")]
@@ -416,11 +451,21 @@ where
             pending_desktop_window_action: Rc::default(),
             #[cfg(target_os = "macos")]
             macos_titlebar: macos_titlebar::TitleBarInput::default(),
+            #[cfg(target_os = "ios")]
+            ios_platform_views: Rc::default(),
+            #[cfg(target_os = "macos")]
+            macos_platform_views: Rc::default(),
+            #[cfg(target_os = "windows")]
+            windows_platform_views: None,
+            #[cfg(target_os = "linux")]
+            linux_platform_views: None,
             frame_index: 0,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             #[cfg(target_family = "wasm")]
             pending_web_inits: Rc::new(RefCell::new(Vec::new())),
             #[cfg(target_family = "wasm")]
@@ -487,6 +532,8 @@ where
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             pending_web_inits: Rc::new(RefCell::new(Vec::new())),
             web_init_epoch: 0,
             web_init_in_progress: false,
@@ -533,6 +580,17 @@ where
             &android_app,
             session.run(crate::dispatcher::register_current),
         );
+        let insets_proxy = event_loop_proxy.clone();
+        let android_insets = crate::android::insets::InsetsBridge::new(
+            &android_app,
+            Arc::new(move || {
+                let _ = insets_proxy.send_event(RendererUserEvent::AndroidInsetsChanged);
+            }),
+        );
+        let android_touch_history =
+            crate::android::touch_history::TouchHistoryBridge::new(&android_app);
+        let android_platform_view_host =
+            crate::android::platform_views::PlatformViewHost::new(&android_app);
         let app = None;
         let cursor_state = CursorState::default();
         let keyboard_state = KeyboardState::default();
@@ -553,13 +611,19 @@ where
             accessibility_adapter: None,
             accessibility_active: false,
             event_loop_proxy: Some(event_loop_proxy),
+            android_app,
             android_back,
+            _android_insets: android_insets,
+            _android_touch_history: android_touch_history,
+            android_platform_view_host,
             pending_desktop_window_action: Rc::default(),
             frame_index: 0,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
             resize_in_progress: false,
             pending_window_size: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_initial_reveal: false,
             #[cfg(feature = "profiling")]
             pending_redraw_reasons: BTreeSet::new(),
         };
@@ -593,6 +657,9 @@ struct RenderFrameOutcome {
     accessibility_update: Option<TreeUpdate>,
     request_window_drag: Option<WindowDragRequest>,
     runtime_pending_work: RuntimePendingWork,
+    render_outcome: RenderSurfaceOutcome,
+    #[cfg(target_os = "android")]
+    restart_ime_input: bool,
     #[cfg(feature = "profiling")]
     frame_meta: FrameMeta,
     #[cfg(feature = "debug-dirty-overlay")]
@@ -602,6 +669,8 @@ struct RenderFrameOutcome {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct RendererImeBridgeState {
     current_request: Option<ImeRequest>,
+    wayland_client: Option<u64>,
+    received_native_text_state: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -610,20 +679,61 @@ struct RendererImeBridgeUpdate {
     cursor_area: Option<(PxPosition, PxSize)>,
     text_state: Option<winit::event::ImeTextState>,
     options: Option<winit::window::ImeOptions>,
+    #[cfg(any(target_os = "android", test))]
+    android_editor_info: Option<(i32, i32, i32)>,
+    #[cfg(any(target_os = "ios", test))]
+    ios_traits: Option<crate::component_tree::IosImeTraits>,
     warn_missing_position: bool,
     show_keyboard: bool,
+    restart_ime_input: bool,
     change_cause: winit::event::ImeChangeCause,
 }
 
 impl RendererImeBridgeState {
-    fn sync_window(&mut self, window: &Window, request: Option<crate::ImeRequest>) {
+    fn sync_app(&mut self, app: &RenderCore, request: Option<ImeRequest>) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(host) = app.linux_platform_views() {
+            if TesseraRuntime::with(|runtime| {
+                runtime
+                    .component_tree
+                    .focus_owner()
+                    .active_handle_id()
+                    .is_some()
+            }) {
+                host.borrow_mut().blur_wayland();
+            } else {
+                let native = host.borrow().focused_ime_request();
+                if let Some((client, request)) = native {
+                    return self.sync_window(app.window(), Some(client), request);
+                }
+            }
+        }
+        self.sync_window(app.window(), None, request)
+    }
+
+    fn sync_window(
+        &mut self,
+        window: &Window,
+        wayland_client: Option<u64>,
+        request: Option<ImeRequest>,
+    ) -> bool {
         let ime_was_allowed = self.current_request.is_some();
-        let ime_bridge_update = self.update_request(request);
+        let ime_bridge_update = self.update_request(wayland_client, request);
         if ime_was_allowed && ime_bridge_update.allowed == Some(true) {
             window.set_ime_allowed(false);
         }
+        #[cfg(target_os = "android")]
+        if let Some((input_type, action_id, ime_options)) = ime_bridge_update.android_editor_info {
+            crate::android::insets::set_ime_input_options(true, input_type, action_id, ime_options);
+        } else if ime_bridge_update.allowed == Some(false) {
+            crate::android::insets::set_ime_input_options(false, 0, 0, 0);
+        }
         if let Some(options) = ime_bridge_update.options {
             window.set_ime_options(options);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(traits) = ime_bridge_update.ios_traits {
+            crate::ios::ime::sync_ime_traits(window, traits);
         }
         if let Some(state) = ime_bridge_update.text_state {
             let _ = window.set_ime_text_state(state, ime_bridge_update.change_cause);
@@ -636,9 +746,12 @@ impl RendererImeBridgeState {
         }
         if let Some((position, size)) = ime_bridge_update.cursor_area {
             window.set_ime_cursor_area::<PxPosition, PxSize>(position, size);
+            #[cfg(target_os = "android")]
+            crate::android::insets::set_ime_cursor_area(position, size);
         } else if ime_bridge_update.warn_missing_position {
             warn!("IME request missing position; skipping IME cursor area update");
         }
+        ime_bridge_update.restart_ime_input
     }
 
     #[cfg(test)]
@@ -651,17 +764,26 @@ impl RendererImeBridgeState {
     }
 
     fn receive_event(&mut self, event: &winit::event::Ime) -> Option<crate::focus::FocusHandleId> {
+        if self.wayland_client.is_some() {
+            return None;
+        }
         let request = self.current_request.as_mut()?;
         let client = request.client_id?;
         if let winit::event::Ime::TextState(state) = event {
             // Echoing native edits can restart the input connection and end composition.
             request.text_state.clone_from(state);
+            self.received_native_text_state = true;
         }
         Some(client)
     }
 
-    fn update_request(&mut self, mut request: Option<ImeRequest>) -> RendererImeBridgeUpdate {
-        let change_cause = request
+    fn update_request(
+        &mut self,
+        wayland_client: Option<u64>,
+        mut request: Option<ImeRequest>,
+    ) -> RendererImeBridgeUpdate {
+        let received_native_text_state = std::mem::take(&mut self.received_native_text_state);
+        let mut change_cause = request
             .as_mut()
             .map_or(winit::event::ImeChangeCause::Other, |request| {
                 std::mem::take(&mut request.change_cause)
@@ -671,10 +793,10 @@ impl RendererImeBridgeState {
             .as_mut()
             .is_some_and(|request| std::mem::take(&mut request.show_keyboard));
         let previous = self.current_request.as_ref();
-        let context_changed = previous.map(|request| (request.client_id, request.options))
+        let context_changed = previous.map(|request| (self.wayland_client, request.context_key()))
             != request
                 .as_ref()
-                .map(|request| (request.client_id, request.options));
+                .map(|request| (wayland_client, request.context_key()));
         let allowed = context_changed.then_some(request.is_some());
         let cursor_area = request.as_ref().and_then(|next| {
             let old_area =
@@ -684,29 +806,62 @@ impl RendererImeBridgeState {
                 .then_some(area)
                 .flatten()
         });
+        if !context_changed
+            && received_native_text_state
+            && request
+                .as_ref()
+                .zip(previous)
+                .is_some_and(|(next, old)| old.text_state != next.text_state)
+        {
+            change_cause = winit::event::ImeChangeCause::Other;
+        }
+        let text_or_composition_changed =
+            request.as_ref().zip(previous).is_some_and(|(next, old)| {
+                old.text_state.text != next.text_state.text
+                    || old.text_state.composition != next.text_state.composition
+            });
         let text_state = request
             .as_ref()
             .filter(|next| {
                 context_changed || previous.is_none_or(|old| old.text_state != next.text_state)
             })
             .map(|next| next.text_state.clone());
+        let restart_ime_input = !context_changed
+            && text_or_composition_changed
+            && change_cause == winit::event::ImeChangeCause::Other;
         let options = request
             .as_ref()
             .filter(|_| context_changed)
             .map(|next| next.options);
-        let warn_missing_position = self.current_request != request
+        #[cfg(any(target_os = "android", test))]
+        let android_editor_info = request
+            .as_ref()
+            .filter(|_| context_changed)
+            .map(crate::component_tree::encode_android_ime_editor_info);
+        #[cfg(any(target_os = "ios", test))]
+        let ios_traits = request
+            .as_ref()
+            .filter(|_| context_changed)
+            .map(crate::component_tree::encode_ios_ime_traits);
+        let warn_missing_position = self.current_request != request.clone()
             && request
                 .as_ref()
                 .is_some_and(|request| request.position.is_none());
         self.current_request = request;
+        self.wayland_client = wayland_client;
         RendererImeBridgeUpdate {
             change_cause,
             allowed,
             cursor_area,
             text_state,
             options,
+            #[cfg(any(target_os = "android", test))]
+            android_editor_info,
+            #[cfg(any(target_os = "ios", test))]
+            ios_traits,
             warn_missing_position,
             show_keyboard: show_keyboard && allowed != Some(true),
+            restart_ime_input,
         }
     }
 }
@@ -848,58 +1003,32 @@ where
     }
 
     fn log_frame_stats(
-        build_tree_cost: std::time::Duration,
-        draw_cost: std::time::Duration,
-        render_cost: std::time::Duration,
-        render_breakdown: Option<RenderTimingBreakdown>,
+        build: Duration,
+        layout: Duration,
+        input: Duration,
+        record: Duration,
+        draw: Duration,
     ) {
-        let total = build_tree_cost + draw_cost + render_cost;
-        let fps = 1.0 / total.as_secs_f32();
+        let total = build + layout + input + record + draw;
+        let fps = 1.0 / total.as_secs_f64();
         if fps < 30.0 {
-            if let Some(breakdown) = render_breakdown {
-                warn!(
-                    "Jank detected! Frame statistics:
-Build tree cost: {:?}
-Draw commands cost: {:?}
-Render cost: {:?}
-Total frame cost: {:?}
-Fps: {:.2}
-Render breakdown:
-Acquire: {:?}
-Build passes: {:?}
-Encode: {:?}
-Submit: {:?}
-Present: {:?}
-Render total (core): {:?}
-",
-                    build_tree_cost,
-                    draw_cost,
-                    render_cost,
-                    total,
-                    1.0 / total.as_secs_f32(),
-                    breakdown.acquire,
-                    breakdown.build_passes,
-                    breakdown.encode,
-                    breakdown.submit,
-                    breakdown.present,
-                    breakdown.total,
-                );
-            } else {
-                warn!(
-                    "Jank detected! Frame statistics:
-Build tree cost: {:?}
-Draw commands cost: {:?}
-Render cost: {:?}
-Total frame cost: {:?}
-Fps: {:.2}
-",
-                    build_tree_cost,
-                    draw_cost,
-                    render_cost,
-                    total,
-                    1.0 / total.as_secs_f32()
-                );
-            }
+            let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+            warn!(
+                "Jank detected! Frame statistics:\n\
+                 Build: {:.2} ms\n\
+                 Layout: {:.2} ms\n\
+                 Input: {:.2} ms\n\
+                 Record: {:.2} ms\n\
+                 Draw: {:.2} ms\n\
+                 Fps: {fps:.2}\n\
+                 Total: {:.2} ms",
+                ms(build),
+                ms(layout),
+                ms(input),
+                ms(record),
+                ms(draw),
+                ms(total),
+            );
         }
     }
 
@@ -937,7 +1066,7 @@ Fps: {:.2}
             graph,
             window_requests,
             layout_diagnostics,
-            record_cost,
+            mut timings,
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,
@@ -958,7 +1087,9 @@ Fps: {:.2}
                 crate::component_tree::ComputeMode::Full,
             )
         });
+        let input_timer = Instant::now();
         flush_pending_focus_callbacks();
+        timings.input += input_timer.elapsed();
         crate::component_tree::flush_pending_globally_positioned_callbacks();
         let pending_keyboard_retry = pending_keyboard_retry
             || TesseraRuntime::with(|runtime| runtime.component_tree.has_pending_focus_reveal());
@@ -970,7 +1101,7 @@ Fps: {:.2}
             window_requests,
             draw_cost,
             layout_diagnostics,
-            record_cost,
+            timings,
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,
@@ -1049,7 +1180,7 @@ Fps: {:.2}
     fn perform_render<'a>(
         args: &mut RenderFrameArgs<'a>,
         graph: RenderGraph,
-    ) -> std::time::Duration {
+    ) -> (std::time::Duration, RenderSurfaceOutcome) {
         #[cfg(feature = "profiling")]
         let _profiler_guard =
             ProfilerScopeGuard::new(ProfilerPhase::RenderFrame, None, None, Some("render_frame"));
@@ -1057,14 +1188,14 @@ Fps: {:.2}
 
         // skip actual rendering if window is minimized
         if TesseraRuntime::with(|rt| rt.window_minimized) {
-            return render_timer.elapsed();
+            return (render_timer.elapsed(), RenderSurfaceOutcome::Dropped);
         }
 
         debug!("Rendering draw commands...");
-        args.app.render(graph);
+        let outcome = args.app.render(graph);
         let render_cost = render_timer.elapsed();
         debug!("Rendered to surface in {render_cost:?}");
-        render_cost
+        (render_cost, outcome)
     }
 
     #[cfg(feature = "debug-dirty-overlay")]
@@ -1073,7 +1204,7 @@ Fps: {:.2}
         args: &mut RenderFrameArgs<'a>,
         graph: RenderGraph,
         dirty_overlay_rects: &[PxRect],
-    ) -> std::time::Duration {
+    ) -> (std::time::Duration, RenderSurfaceOutcome) {
         #[cfg(feature = "profiling")]
         let _profiler_guard =
             ProfilerScopeGuard::new(ProfilerPhase::RenderFrame, None, None, Some("render_frame"));
@@ -1081,14 +1212,14 @@ Fps: {:.2}
 
         // skip actual rendering if window is minimized
         if TesseraRuntime::with(|rt| rt.window_minimized) {
-            return render_timer.elapsed();
+            return (render_timer.elapsed(), RenderSurfaceOutcome::Dropped);
         }
 
         debug!("Rendering draw commands...");
-        args.app.render(graph, dirty_overlay_rects);
+        let outcome = args.app.render(graph, dirty_overlay_rects);
         let render_cost = render_timer.elapsed();
         debug!("Rendered to surface in {render_cost:?}");
-        render_cost
+        (render_cost, outcome)
     }
 
     #[instrument(level = "debug", skip(context))]
@@ -1130,7 +1261,7 @@ Fps: {:.2}
             mut window_requests,
             mut draw_cost,
             mut layout_diagnostics,
-            mut record_cost,
+            mut timings,
             mut pending_focus_move_retry,
             mut pending_focus_reveal_retry,
             mut pending_keyboard_retry,
@@ -1159,7 +1290,7 @@ Fps: {:.2}
                 retry_window_requests,
                 retry_draw_cost,
                 retry_layout_diagnostics,
-                retry_record_cost,
+                retry_timings,
                 next_focus_move_retry,
                 next_focus_reveal_retry,
                 next_keyboard_retry,
@@ -1175,7 +1306,9 @@ Fps: {:.2}
             window_requests.settle(retry_window_requests);
             draw_cost += retry_draw_cost;
             layout_diagnostics.accumulate_pass(retry_layout_diagnostics);
-            record_cost += retry_record_cost;
+            timings.record += retry_timings.record;
+            timings.scene += retry_timings.scene;
+            timings.input += retry_timings.input;
             pending_focus_move_retry = next_focus_move_retry;
             pending_focus_reveal_retry = next_focus_reveal_retry;
             pending_keyboard_retry = next_keyboard_retry;
@@ -1192,29 +1325,32 @@ Fps: {:.2}
         }
         prune_persistent_focus_handles();
         #[cfg(not(feature = "profiling"))]
-        let _ = (layout_diagnostics, record_cost);
+        let _ = layout_diagnostics;
         #[cfg(feature = "debug-dirty-overlay")]
         let dirty_overlay_rects =
             Self::collect_dirty_overlay_rects(screen_size, &build_tree_result);
         #[cfg(feature = "debug-dirty-overlay")]
         let overlay_clear_pending = !dirty_overlay_rects.is_empty();
-        let render_cost = Self::perform_render(
+        let (render_cost, render_outcome) = Self::perform_render(
             args,
             new_graph,
             #[cfg(feature = "debug-dirty-overlay")]
             &dirty_overlay_rects,
         );
-        // Log frame statistics
-        let render_breakdown = args.app.last_render_breakdown();
+        let record = timings.record + timings.scene;
+        // The rest of draw-command preparation is layout and geometry work.
+        let layout = draw_cost.saturating_sub(record + timings.input);
         Self::log_frame_stats(
             build_tree_result.duration(),
-            draw_cost,
+            layout,
+            timings.input,
+            record,
             render_cost,
-            render_breakdown,
         );
 
         #[cfg(feature = "profiling")]
         let frame_meta = {
+            let render_breakdown = args.app.last_render_breakdown();
             let render_duration_ns = Some(render_cost.as_nanos());
             let render_acquire_ns = render_breakdown.map(|breakdown| breakdown.acquire.as_nanos());
             let render_build_passes_ns =
@@ -1247,7 +1383,7 @@ Fps: {:.2}
                 render_gpu_ns,
                 build_tree_time_ns: Some(build_tree_result.duration().as_nanos()),
                 draw_time_ns: Some(draw_cost.as_nanos()),
-                record_time_ns: Some(record_cost.as_nanos()),
+                record_time_ns: Some(timings.record.as_nanos()),
                 frame_total_ns: None,
                 layout_diagnostics: Some(layout_diagnostics),
                 nodes,
@@ -1295,8 +1431,11 @@ Fps: {:.2}
             .request_window_drag
             .filter(|_| desktop_window_controls_available());
 
-        args.ime_bridge_state
-            .sync_window(args.app.window(), window_requests.ime_request);
+        let restart_ime_input = args
+            .ime_bridge_state
+            .sync_app(args.app, window_requests.ime_request);
+        #[cfg(not(target_os = "android"))]
+        let _ = restart_ime_input;
 
         // End of frame cleanup
         args.cursor_state.frame_cleanup();
@@ -1309,6 +1448,9 @@ Fps: {:.2}
             accessibility_update,
             request_window_drag,
             runtime_pending_work,
+            render_outcome,
+            #[cfg(target_os = "android")]
+            restart_ime_input,
             #[cfg(feature = "profiling")]
             frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -1348,14 +1490,80 @@ where
         Some(PluginContext::new(
             desktop,
             event_loop.android_app().clone(),
+            self.android_platform_view_host.clone(),
         ))
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
+        let _session = self.session.enter();
+        let desktop = self.desktop_platform_context()?;
+        let scale_factor = desktop.window().scale_factor();
+        let context = PluginContext::new_ios(desktop, self.ios_platform_views.clone());
+        if let (Some(root), Some(main_thread)) = (context.ui_view(), objc2::MainThreadMarker::new())
+        {
+            self.ios_platform_views
+                .borrow_mut()
+                .set_root(root, scale_factor, main_thread);
+        }
+        Some(context)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
+        let _session = self.session.enter();
+        let desktop = self.desktop_platform_context()?;
+        let scale_factor = desktop.window().scale_factor();
+        let context = PluginContext::new_macos(desktop, self.macos_platform_views.clone());
+        if let (Some(root), Some(main_thread)) = (context.ns_view(), objc2::MainThreadMarker::new())
+        {
+            self.macos_platform_views
+                .borrow_mut()
+                .set_root(root, scale_factor, main_thread);
+        }
+        Some(context)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
+        let _session = self.session.enter();
+        let desktop = self.desktop_platform_context()?;
+        Some(PluginContext::new_windows(
+            desktop,
+            self.windows_platform_views.clone(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
+        let _session = self.session.enter();
+        let desktop = self.desktop_platform_context()?;
+        Some(PluginContext::new_linux(
+            desktop,
+            self.linux_platform_views.clone(),
+        ))
+    }
+
+    #[cfg(all(
+        not(target_os = "android"),
+        not(target_os = "ios"),
+        not(target_os = "macos"),
+        not(target_os = "windows"),
+        not(target_os = "linux"),
+        not(target_family = "wasm")
+    ))]
     fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
         let _session = self.session.enter();
         let desktop = self.desktop_platform_context()?;
         Some(PluginContext::new(desktop))
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn plugin_context(&self, _event_loop: &ActiveEventLoop) -> Option<PluginContext> {
+        let _session = self.session.enter();
+        let desktop = self.desktop_platform_context()?;
+        let host = self.app.as_ref()?.web_platform_views();
+        Some(PluginContext::new_web(desktop, host))
     }
 
     fn try_request_redraw(window: &Window, redraw_pending: &AtomicBool) {
@@ -1540,6 +1748,34 @@ where
         self.handle_resized(size);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn reveal_window_if_pending(&mut self) {
+        if !self.pending_initial_reveal {
+            return;
+        }
+        self.pending_initial_reveal = false;
+        if let Some(app) = self.app.as_ref() {
+            let window = app.window();
+            window.set_visible(true);
+            self.update_native_window_shape(window);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn schedule_initial_reveal_retry(&mut self) {
+        if !self.pending_initial_reveal {
+            return;
+        }
+        if let Some(proxy) = self.event_loop_proxy.as_ref()
+            && proxy
+                .send_event(RendererUserEvent::RetryInitialReveal)
+                .is_ok()
+        {
+            return;
+        }
+        self.request_redraw_now();
+    }
+
     fn handle_resized(&mut self, size: winit::dpi::PhysicalSize<u32>) {
         let _session = self.session.enter();
         // Obtain the app inside the method to avoid holding a mutable borrow
@@ -1576,6 +1812,10 @@ where
                 }
             });
             app.resize(size);
+            #[cfg(not(target_family = "wasm"))]
+            if self.pending_initial_reveal {
+                self.schedule_initial_reveal_retry();
+            }
         }
         self.update_native_window_shape(&window);
     }
@@ -1595,6 +1835,57 @@ where
             GestureState::TapCandidate,
         ));
         debug!("Cursor moved to: {}, {}", position.x, position.y);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn route_linux_pointer(
+        &mut self,
+        route: impl FnOnce(&mut crate::linux_platform_views::LinuxPlatformViews) -> (bool, bool),
+    ) -> bool {
+        let Some(host) = self.linux_platform_views.as_ref() else {
+            return false;
+        };
+        let (consumed, native_press) = route(&mut host.borrow_mut());
+        if native_press {
+            crate::focus::clear_focus(true);
+            self.sync_wayland_ime();
+        }
+        consumed
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_wayland_ime(&mut self) {
+        let Some(app) = self.app.as_ref() else {
+            return;
+        };
+        let native = app
+            .linux_platform_views()
+            .and_then(|host| host.borrow().focused_ime_request());
+        if let Some((client, request)) = native {
+            self.ime_bridge_state
+                .sync_window(app.window(), Some(client), request);
+        } else if self.ime_bridge_state.wayland_client.is_some() {
+            self.ime_bridge_state.sync_window(app.window(), None, None);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn route_windows_pointer(
+        &mut self,
+        route: impl FnOnce(
+            &mut crate::windows_platform_views::WindowsPlatformViews,
+        ) -> crate::windows_platform_views::RoutedPointerInput,
+    ) -> bool {
+        let Some(host) = self.windows_platform_views.as_ref() else {
+            return false;
+        };
+        let event = route(&mut host.borrow_mut());
+        let consumed = event.consumed;
+        if event.native_press {
+            crate::focus::clear_focus(true);
+        }
+        event.dispatch();
+        consumed
     }
 
     fn handle_cursor_left(&mut self) {
@@ -1731,31 +2022,49 @@ where
             "Touch event: id {}, phase {:?}, position {:?}",
             touch_event.id, touch_event.phase, pos
         );
+        #[cfg(target_os = "android")]
+        let (historical_samples, hardware_time) =
+            crate::android::touch_history::take_touch_samples(touch_event.id, touch_event.phase);
+        #[cfg(not(target_os = "android"))]
+        let hardware_time: Option<Instant> = None;
+        let event_time = hardware_time.unwrap_or_else(Instant::now);
+
         match touch_event.phase {
             winit::event::TouchPhase::Started => {
                 TesseraRuntime::with_mut(|runtime| {
                     runtime
                         .component_tree
                         .focus_owner_mut()
-                        .record_pointer_press(Instant::now());
+                        .record_pointer_press(event_time);
                 });
-                // Use new touch start handling method
-                self.cursor_state.handle_touch_start(touch_event.id, pos);
+                self.cursor_state
+                    .handle_touch_start_at(touch_event.id, pos, event_time);
             }
             winit::event::TouchPhase::Moved => {
-                // Use new touch move handling method, may generate scroll event
-                if let Some(scroll_event) = self.cursor_state.handle_touch_move(touch_event.id, pos)
+                #[cfg(target_os = "android")]
+                for sample in historical_samples {
+                    if let Some(scroll_event) = self.cursor_state.handle_touch_move_at(
+                        touch_event.id,
+                        sample.position,
+                        sample.timestamp,
+                    ) {
+                        self.cursor_state.push_event(scroll_event);
+                    }
+                }
+                if let Some(scroll_event) =
+                    self.cursor_state
+                        .handle_touch_move_at(touch_event.id, pos, event_time)
                 {
-                    // Scroll event is already added to event queue in
-                    // handle_touch_move
                     self.cursor_state.push_event(scroll_event);
                 }
             }
             winit::event::TouchPhase::Ended => {
-                self.cursor_state.handle_touch_end(touch_event.id);
+                self.cursor_state
+                    .handle_touch_end_at(touch_event.id, event_time);
             }
             winit::event::TouchPhase::Cancelled => {
-                self.cursor_state.handle_touch_cancel(touch_event.id);
+                self.cursor_state
+                    .handle_touch_cancel_at(touch_event.id, event_time);
             }
         }
     }
@@ -1776,6 +2085,8 @@ where
         if self.app.is_none() {
             return;
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.receive_platform_view_focus();
         let modifiers = self.keyboard_state.modifiers();
         let keyboard = self.keyboard_state.take_events();
         let ime = self.ime_state.take_events();
@@ -1802,17 +2113,113 @@ where
             })
         });
         // The next native event must see edits made by this event, before the next frame.
-        self.ime_bridge_state.sync_window(
-            self.app
-                .as_ref()
-                .expect("IME requests follow app creation")
-                .window(),
+        let restart_ime_input = self.ime_bridge_state.sync_app(
+            self.app.as_ref().expect("IME requests follow app creation"),
             request,
         );
+        #[cfg(target_os = "android")]
+        if restart_ime_input {
+            crate::android::insets::restart_ime_input(&self.android_app);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = restart_ime_input;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.send_platform_view_focus();
+    }
+
+    #[cfg(target_os = "android")]
+    fn receive_platform_view_focus(&self) {
+        if let Some(host) = &self.android_platform_view_host {
+            TesseraRuntime::with_mut(|runtime| {
+                host.receive_focus(runtime.component_tree.focus_owner_mut());
+            });
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn send_platform_view_focus(&self) {
+        if let Some(host) = &self.android_platform_view_host {
+            let target = TesseraRuntime::with(|runtime| {
+                runtime.component_tree.focus_owner().native_focus_target()
+            });
+            host.send_focus(target);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn receive_platform_view_focus(&self) {
+        TesseraRuntime::with_mut(|runtime| {
+            self.ios_platform_views
+                .borrow_mut()
+                .sync_focus(runtime.component_tree.focus_owner_mut());
+        });
+    }
+
+    #[cfg(target_os = "ios")]
+    fn send_platform_view_focus(&self) {
+        let target = TesseraRuntime::with(|runtime| {
+            runtime.component_tree.focus_owner().native_focus_target()
+        });
+        if let Some((id, backwards)) = target {
+            let mut responders = self.ios_platform_views.borrow().keyboard_responders(id);
+            if responders.iter().any(|view| view.isFirstResponder()) {
+                return;
+            }
+            if backwards {
+                responders.reverse();
+            }
+            for view in responders {
+                if view.becomeFirstResponder() {
+                    return;
+                }
+            }
+        } else if self.ime_bridge_state.current_request.is_none() {
+            let root = self.ios_platform_views.borrow().keyboard_root();
+            if let Some(root) = root
+                && !root.isFirstResponder()
+            {
+                root.becomeFirstResponder();
+            }
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn try_native_tab(&self, event: &winit::event::KeyEvent) -> bool {
+        use winit::{
+            event::ElementState,
+            keyboard::{Key, NamedKey},
+        };
+
+        let modifiers = self.keyboard_state.modifiers();
+        if event.state != ElementState::Pressed
+            || event.logical_key != Key::Named(NamedKey::Tab)
+            || modifiers.control_key()
+            || modifiers.alt_key()
+            || modifiers.super_key()
+        {
+            return false;
+        }
+        let Some((id, _)) = TesseraRuntime::with(|runtime| {
+            runtime.component_tree.focus_owner().native_focus_target()
+        }) else {
+            return false;
+        };
+        let mut responders = self.ios_platform_views.borrow().keyboard_responders(id);
+        if modifiers.shift_key() {
+            responders.reverse();
+        }
+        let Some(index) = responders.iter().position(|view| view.isFirstResponder()) else {
+            return false;
+        };
+        responders[index + 1..]
+            .iter()
+            .any(|view| view.becomeFirstResponder())
     }
 
     fn handle_redraw_requested(&mut self, event_loop: &ActiveEventLoop) {
         let _session = self.session.enter();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.receive_platform_view_focus();
         self.redraw_request_pending.store(false, Ordering::Release);
         let mut app = match self.app.take() {
             Some(app) => app,
@@ -1833,6 +2240,9 @@ where
             accessibility_update,
             request_window_drag,
             runtime_pending_work,
+            render_outcome,
+            #[cfg(target_os = "android")]
+            restart_ime_input,
             #[cfg(feature = "profiling")]
             mut frame_meta,
             #[cfg(feature = "debug-dirty-overlay")]
@@ -1880,9 +2290,43 @@ where
         }
 
         self.app = Some(app);
+        #[cfg(target_os = "linux")]
+        if let (Some(app), Some(host)) = (&self.app, &self.linux_platform_views)
+            && app.window().has_focus()
+            && host.borrow_mut().apply_wayland_focus_request()
+        {
+            crate::focus::clear_focus(true);
+            self.sync_wayland_ime();
+            self.request_redraw_now();
+        }
+        #[cfg(target_os = "android")]
+        if restart_ime_input {
+            crate::android::insets::restart_ime_input(&self.android_app);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.send_platform_view_focus();
         #[cfg(target_os = "android")]
         if let Some(back) = self.android_back.as_mut() {
             back.set_enabled(crate::system_back::enabled());
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if self.pending_initial_reveal {
+            match render_outcome {
+                RenderSurfaceOutcome::Presented => {
+                    self.reveal_window_if_pending();
+                }
+                RenderSurfaceOutcome::Retry | RenderSurfaceOutcome::Occluded => {
+                    self.schedule_initial_reveal_retry();
+                }
+                RenderSurfaceOutcome::Dropped => {}
+            }
+        } else if render_outcome == RenderSurfaceOutcome::Retry {
+            self.request_redraw_now();
+        }
+        #[cfg(target_family = "wasm")]
+        if render_outcome == RenderSurfaceOutcome::Retry {
+            self.request_redraw_now();
         }
 
         if runtime_pending_work.requires_redraw() {
@@ -1962,6 +2406,10 @@ fn window_drawable_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
     }
 }
 
+fn sync_system_theme(window: &Window) {
+    crate::SystemThemeController::current().set(window.theme().map(crate::SystemTheme::from));
+}
+
 // Resize events may arrive before the asynchronous web render core is ready.
 fn resolve_startup_window_size(
     pending: Option<winit::dpi::PhysicalSize<u32>>,
@@ -1996,6 +2444,9 @@ where
         self.finish_web_initialization(event_loop, self.web_init_epoch);
         // Just return if the app is already created
         if self.app.is_some() {
+            if let Some(app) = self.app.as_ref() {
+                sync_system_theme(app.window());
+            }
             self.install_runtime_redraw_waker();
             #[cfg(feature = "profiling")]
             self.request_redraw_with_reasons(WakeSource::Lifecycle, vec![RedrawReason::Startup]);
@@ -2027,7 +2478,9 @@ where
                     tracing::warn!(%error, "Failed to set application identity");
                 }
             }
-            window_attributes.with_taskbar_icon(self.config.window.icon.clone())
+            window_attributes
+                .with_class_name(windows_icon::WINDOW_CLASS)
+                .with_taskbar_icon(self.config.window.icon.clone())
         };
         #[cfg(any(
             target_os = "linux",
@@ -2081,6 +2534,13 @@ where
             }
         };
 
+        #[cfg(target_os = "windows")]
+        if let Some(icon) = &self.config.window.icon {
+            windows_icon::install_class_icon(&window, icon);
+        }
+
+        sync_system_theme(&window);
+
         // Initialize AccessKit adapter BEFORE showing the window
         if let Some(proxy) = self.event_loop_proxy.clone() {
             self.accessibility_active = false;
@@ -2089,24 +2549,56 @@ where
             ));
         }
 
-        // Now show the window after AccessKit is initialized
-        window.set_visible(true);
-        self.update_native_window_shape(&window);
-
         #[cfg(target_family = "wasm")]
         {
+            window.set_visible(true);
+            self.update_native_window_shape(&window);
             self.begin_web_initialization(window);
             return;
         }
 
         #[cfg(not(target_family = "wasm"))]
         {
+            #[cfg(target_os = "windows")]
+            {
+                self.windows_platform_views =
+                    match crate::windows_platform_views::WindowsPlatformViews::new(&window) {
+                        Ok(host) => Some(Rc::new(RefCell::new(host))),
+                        Err(error) => {
+                            warn!(%error, "Failed to initialize DirectComposition platform views");
+                            None
+                        }
+                    };
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.linux_platform_views =
+                    match crate::linux_platform_views::LinuxPlatformViews::new(&window) {
+                        Ok(host) => Some(Rc::new(RefCell::new(host))),
+                        Err(error) => {
+                            warn!(%error, "Failed to initialize X11 platform views");
+                            None
+                        }
+                    };
+            }
             let mut render_core = pollster::block_on(RenderCore::new(
                 window.clone(),
                 self.config.sample_count,
                 self.config.window.transparent,
                 self.config.max_non_sampler_bindings,
+                #[cfg(target_os = "windows")]
+                self.windows_platform_views.clone(),
             ));
+            #[cfg(target_os = "android")]
+            render_core.set_android_platform_view_host(self.android_platform_view_host.clone());
+            #[cfg(target_os = "ios")]
+            render_core.set_ios_platform_views(self.ios_platform_views.clone());
+            #[cfg(target_os = "macos")]
+            render_core.set_macos_platform_views(self.macos_platform_views.clone());
+            #[cfg(target_os = "windows")]
+            render_core.set_windows_platform_views(self.windows_platform_views.clone());
+            #[cfg(target_os = "linux")]
+            render_core.set_linux_platform_views(self.linux_platform_views.clone());
 
             // Register pipelines
             let mut context = PipelineContext::new(&mut render_core);
@@ -2115,16 +2607,42 @@ where
             }
 
             self.app = Some(render_core);
-            self.apply_pending_window_size();
+            #[cfg(target_os = "android")]
+            TesseraRuntime::with_mut(|runtime| {
+                runtime
+                    .component_tree
+                    .focus_owner_mut()
+                    .set_owner_focused(window.has_focus());
+            });
             self.install_runtime_redraw_waker();
-            #[cfg(feature = "profiling")]
-            self.request_redraw_with_reasons(WakeSource::Lifecycle, vec![RedrawReason::Startup]);
-            #[cfg(not(feature = "profiling"))]
-            self.request_redraw_now();
 
             if let Some(context) = self.plugin_context(event_loop) {
                 let _session = self.session.enter();
                 crate::plugin::plugins_resumed(context);
+            }
+            crate::system_bars::reapply_current();
+
+            self.apply_pending_window_size();
+            self.update_native_window_shape(&window);
+
+            // Defer revealing the window until the first frame is actually
+            // presented so platforms like Windows, macOS, and X11 do not flash
+            // an unrendered or unresized surface on startup, and keep it hidden
+            // while retrying transient surface acquisition failures or waiting
+            // for a non-zero initial window size.
+            self.pending_initial_reveal = true;
+            let initial_size = window_drawable_size(&window);
+            if initial_size.width > 0 && initial_size.height > 0 {
+                #[cfg(feature = "profiling")]
+                {
+                    self.pending_redraw_reasons.insert(RedrawReason::Startup);
+                    submit_wake_meta(WakeMeta {
+                        frame_idx: self.frame_index,
+                        source: WakeSource::Lifecycle,
+                        reasons: vec![RedrawReason::Startup],
+                    });
+                }
+                self.handle_redraw_requested(event_loop);
             }
         }
     }
@@ -2157,6 +2675,10 @@ where
         self.ime_state = ImeState::default();
         self.ime_bridge_state.reset();
         self.resize_in_progress = false;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_initial_reveal = false;
+        }
         self.redraw_request_pending.store(false, Ordering::Release);
         #[cfg(target_family = "wasm")]
         {
@@ -2165,30 +2687,23 @@ where
             self.pending_web_inits.borrow_mut().clear();
         }
 
-        TesseraRuntime::with_mut(|runtime| {
-            runtime.component_tree.reset();
-            runtime.cursor_icon_request = None;
-            runtime.window_minimized = false;
-            runtime.window_size = [0, 0];
-        });
-        clear_layout_snapshots();
-        reset_layout_dirty_tracking();
-        release_retired_replay_snapshots();
-        reset_focus_read_dependencies();
-        reset_render_slot_read_dependencies();
-        reset_state_read_dependencies();
-        reset_context_read_dependencies();
-        reset_build_invalidations();
-        reset_frame_clock();
-        clear_redraw_waker();
-        clear_persistent_focus_handles();
-        crate::runtime::reset_component_slots();
+        // Android can replace its native window surface without ending the UI
+        // session. The next RenderCore starts with no previous render graph.
+        suspend_ui(cfg!(target_os = "android"));
         #[cfg(feature = "profiling")]
         self.pending_redraw_reasons.clear();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let _session = self.session.enter();
+        #[cfg(target_os = "linux")]
+        if self
+            .linux_platform_views
+            .as_ref()
+            .is_some_and(|platform_views| platform_views.borrow_mut().sync_parent_visibility())
+        {
+            self.request_redraw_now();
+        }
         if cfg!(target_os = "ios") && self.redraw_request_pending.load(Ordering::Acquire) {
             // UIKit can coalesce view redraws while the Metal sublayer presents.
             self.handle_redraw_requested(event_loop);
@@ -2239,16 +2754,58 @@ where
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::WindowResized);
             }
+            WindowEvent::Moved(_) => {
+                #[cfg(target_os = "linux")]
+                {
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                #[cfg(target_os = "linux")]
+                {
+                    request_redraw = !occluded;
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = occluded;
+            }
             WindowEvent::CursorMoved {
                 device_id: _,
                 position,
             } => {
+                #[cfg(target_os = "linux")]
+                if self.route_linux_pointer(|host| {
+                    (
+                        host.route_pointer_move(PxPosition::from_f64_arr2([
+                            position.x, position.y,
+                        ])),
+                        false,
+                    )
+                }) {
+                    self.cursor_state.update_position(None);
+                    self.request_redraw_now();
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                if self.route_windows_pointer(|host| {
+                    host.route_cursor_moved(PxPosition::from_f64_arr2([position.x, position.y]))
+                }) {
+                    self.cursor_state.update_position(None);
+                    self.request_redraw_now();
+                    return;
+                }
                 self.handle_cursor_moved(position);
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::CursorMoved);
             }
             WindowEvent::CursorLeft { device_id: _ } => {
+                #[cfg(target_os = "linux")]
+                self.route_linux_pointer(|host| {
+                    host.route_pointer_leave();
+                    (false, false)
+                });
+                #[cfg(target_os = "windows")]
+                self.route_windows_pointer(|host| host.route_cursor_left());
                 self.handle_cursor_left();
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
@@ -2259,6 +2816,23 @@ where
                 state,
                 button,
             } => {
+                #[cfg(target_os = "linux")]
+                if self.route_linux_pointer(|host| host.route_button(button, state)) {
+                    self.request_redraw_now();
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if state == winit::event::ElementState::Pressed
+                    && button == winit::event::MouseButton::Left
+                    && self.ime_bridge_state.wayland_client.is_some()
+                {
+                    self.sync_wayland_ime();
+                }
+                #[cfg(target_os = "windows")]
+                if self.route_windows_pointer(|host| host.route_mouse_button(button, state)) {
+                    self.request_redraw_now();
+                    return;
+                }
                 self.handle_mouse_input(state, button);
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
@@ -2269,12 +2843,38 @@ where
                 delta,
                 phase: _,
             } => {
+                #[cfg(target_os = "linux")]
+                if self.route_linux_pointer(|host| (host.route_wheel(delta), false)) {
+                    self.request_redraw_now();
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                if self.route_windows_pointer(|host| host.route_mouse_wheel(delta)) {
+                    self.request_redraw_now();
+                    return;
+                }
                 self.handle_mouse_wheel(delta);
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::MouseWheel);
             }
             WindowEvent::Touch(touch_event) => {
+                #[cfg(target_os = "linux")]
+                if self.route_linux_pointer(|host| host.route_touch(touch_event)) {
+                    self.request_redraw_now();
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if touch_event.phase == winit::event::TouchPhase::Started
+                    && self.ime_bridge_state.wayland_client.is_some()
+                {
+                    self.sync_wayland_ime();
+                }
+                #[cfg(target_os = "windows")]
+                if self.route_windows_pointer(|host| host.route_touch(touch_event)) {
+                    self.request_redraw_now();
+                    return;
+                }
                 self.handle_touch(touch_event);
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
@@ -2298,6 +2898,23 @@ where
                 redraw_reasons.push(RedrawReason::ScaleFactorChanged);
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(target_os = "linux")]
+                if self
+                    .linux_platform_views
+                    .as_ref()
+                    .is_some_and(|host| host.borrow().route_key(event.clone()))
+                {
+                    self.sync_wayland_ime();
+                    self.request_redraw_now();
+                    return;
+                }
+                #[cfg(target_os = "ios")]
+                {
+                    self.receive_platform_view_focus();
+                    if self.try_native_tab(&event) {
+                        return;
+                    }
+                }
                 self.handle_keyboard_input(event);
                 self.flush_focused_input();
                 request_redraw = true;
@@ -2307,12 +2924,31 @@ where
             WindowEvent::ModifiersChanged(modifiers) => {
                 debug!("Modifiers changed: {modifiers:?}");
                 self.keyboard_state.update_modifiers(modifiers.state());
+                #[cfg(target_os = "windows")]
+                if let Some(host) = &self.windows_platform_views {
+                    host.borrow_mut().set_modifiers(modifiers.state());
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(host) = &self.linux_platform_views {
+                    host.borrow_mut().set_modifiers(modifiers.state());
+                }
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::ModifiersChanged);
             }
             WindowEvent::Ime(ime_event) => {
                 debug!("IME event: {ime_event:?}");
+                #[cfg(target_os = "linux")]
+                if let Some(client) = self.ime_bridge_state.wayland_client {
+                    if self.ime_bridge_state.current_request.is_some()
+                        && let Some(host) = &self.linux_platform_views
+                    {
+                        host.borrow().route_ime(client, ime_event);
+                    }
+                    self.sync_wayland_ime();
+                    self.request_redraw_now();
+                    return;
+                }
                 if let Some(client) = self.ime_bridge_state.receive_event(&ime_event) {
                     self.ime_state.push_event_for(Some(client), ime_event);
                     self.flush_focused_input();
@@ -2322,6 +2958,33 @@ where
                 redraw_reasons.push(RedrawReason::ImeEvent);
             }
             WindowEvent::Focused(focused) => {
+                #[cfg(target_os = "linux")]
+                if !focused && let Some(host) = &self.linux_platform_views {
+                    host.borrow_mut().clear_input();
+                    if self.ime_bridge_state.wayland_client.is_some() {
+                        self.sync_wayland_ime();
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                if !focused
+                    && self
+                        .windows_platform_views
+                        .as_ref()
+                        .is_some_and(|host| !host.borrow().is_foreground())
+                {
+                    self.route_windows_pointer(|host| host.clear_input());
+                }
+                // Android reports the Activity window losing focus even when input
+                // moves to one of this renderer's own windowless view roots.
+                #[cfg(target_os = "android")]
+                if !focused
+                    && self
+                        .android_platform_view_host
+                        .as_ref()
+                        .is_some_and(|host| host.routes_focus_to_embedded_window())
+                {
+                    return;
+                }
                 TesseraRuntime::with_mut(|runtime| {
                     runtime
                         .component_tree
@@ -2336,6 +2999,12 @@ where
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::FocusChanged);
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                crate::SystemThemeController::current().set(Some(crate::SystemTheme::from(theme)));
+                request_redraw = true;
+                #[cfg(feature = "profiling")]
+                redraw_reasons.push(RedrawReason::ThemeChanged);
             }
             WindowEvent::RedrawRequested => {
                 self.handle_redraw_requested(event_loop);
@@ -2354,10 +3023,20 @@ where
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: RendererUserEvent) {
         let _session = self.session.enter();
         use accesskit_winit::WindowEvent as AccessKitWindowEvent;
-        #[cfg(not(target_family = "wasm"))]
-        let _ = event_loop;
-
         match event {
+            #[cfg(not(target_family = "wasm"))]
+            RendererUserEvent::RetryInitialReveal => {
+                if !self.pending_initial_reveal {
+                    return;
+                }
+                let can_render = self.app.as_ref().is_some_and(|app| {
+                    let size = window_drawable_size(app.window());
+                    size.width > 0 && size.height > 0
+                });
+                if can_render {
+                    self.handle_redraw_requested(event_loop);
+                }
+            }
             RendererUserEvent::RuntimeRedrawWake => {
                 // A frame can consume invalidations before their queued wake arrives.
                 let pending = RuntimePendingWork::capture(false);
@@ -2367,6 +3046,10 @@ where
                 #[cfg(feature = "profiling")]
                 self.request_redraw_with_reasons(WakeSource::Runtime, pending.redraw_reasons());
                 #[cfg(not(feature = "profiling"))]
+                self.request_redraw_now();
+            }
+            #[cfg(target_os = "android")]
+            RendererUserEvent::AndroidInsetsChanged => {
                 self.request_redraw_now();
             }
             #[cfg(target_family = "wasm")]
@@ -2414,6 +3097,35 @@ where
     }
 }
 
+fn suspend_ui(retain_composition: bool) {
+    TesseraRuntime::with_mut(|runtime| {
+        if retain_composition {
+            runtime.component_tree.suspend_window_input();
+        } else {
+            runtime.component_tree.reset();
+        }
+        runtime.cursor_icon_request = None;
+        runtime.window_minimized = false;
+        runtime.window_size = [0, 0];
+    });
+    clear_redraw_waker();
+    if retain_composition {
+        flush_pending_focus_callbacks();
+        return;
+    }
+    clear_layout_snapshots();
+    reset_layout_dirty_tracking();
+    release_retired_replay_snapshots();
+    reset_focus_read_dependencies();
+    reset_render_slot_read_dependencies();
+    reset_state_read_dependencies();
+    reset_context_read_dependencies();
+    reset_build_invalidations();
+    reset_frame_clock();
+    clear_persistent_focus_handles();
+    crate::runtime::reset_component_slots();
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2422,19 +3134,48 @@ mod tests {
 
     use crate::{
         FocusRequester, Modifier, PxRect, State,
+        build_tree::build_component_tree,
         component_tree::dispatch_pending_focus_reveal_request,
         focus::flush_pending_focus_callbacks,
         layout::{LayoutResult, MeasureScope, Stack, layout},
         modifier::{FocusModifierExt as _, LayoutPolicy},
         remember,
         runtime::{TesseraRuntime, prune_persistent_focus_handles},
-        testing::UiTest,
+        testing::{TestProbe, UiTest},
     };
 
     use super::{
         RendererImeBridgeState, RendererImeBridgeUpdate, RuntimePendingWork, canvas_physical_size,
-        resolve_startup_window_size,
+        resolve_startup_window_size, suspend_ui,
     };
+
+    #[crate::tessera]
+    fn surface_suspend_fixture(probe: TestProbe<Option<(State<i32>, i32)>>) {
+        let state = remember(|| 1);
+        probe.set(Some((state, state.get())));
+        layout(Stack);
+    }
+
+    #[test]
+    fn surface_suspend_preserves_remembered_state_and_pending_recomposition() {
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let probe = TestProbe::default();
+        let entry = || surface_suspend_fixture(probe.clone());
+
+        build_component_tree(&entry);
+        let (state, rendered) = probe.get().unwrap();
+        assert_eq!(rendered, 1);
+        state.set(2);
+
+        suspend_ui(true);
+        assert!(state.is_alive());
+        crate::runtime::begin_frame_build_invalidations();
+        build_component_tree(&entry);
+        let (resumed_state, rendered) = probe.get().unwrap();
+        assert!(resumed_state == state);
+        assert_eq!(rendered, 2);
+    }
 
     #[derive(Clone, Default, PartialEq)]
     struct FrameEndProbe {
@@ -2618,7 +3359,13 @@ mod tests {
         TesseraRuntime::with_mut(|runtime| {
             let (tree, metadatas, focus_owner) =
                 runtime.component_tree.accessibility_dispatch_context();
-            dispatch_pending_focus_reveal_request(tree, metadatas, focus_owner, false);
+            dispatch_pending_focus_reveal_request(
+                tree,
+                metadatas,
+                focus_owner,
+                false,
+                PxSize::ZERO,
+            );
         });
     }
 
@@ -2648,7 +3395,7 @@ mod tests {
         assert!(fallback.is_focused());
         assert_eq!(probe.events.get(), 1);
 
-        session.advance(Duration::from_nanos(1));
+        crate::runtime::reset_build_invalidations();
         assert!(!crate::runtime::has_pending_build_invalidations());
         assert!(!crate::runtime::has_pending_layout_invalidations());
         assert!(!crate::runtime::has_pending_frame_waiters());
@@ -2663,7 +3410,7 @@ mod tests {
         assert!(RuntimePendingWork::capture(false).requires_redraw());
         assert_eq!(probe.reveals.with(Vec::len), 1);
 
-        dispatch_frame_end_reveal();
+        session.advance(Duration::from_nanos(1));
         assert_eq!(
             probe.reveals.with(|rects| rects.clone()),
             vec![
@@ -2863,7 +3610,7 @@ mod tests {
             Some(3..5),
         );
 
-        let update = bridge.update_request(Some(request.clone()));
+        let update = bridge.update_request(None, Some(request.clone()));
 
         assert_eq!(
             update,
@@ -2872,6 +3619,10 @@ mod tests {
                 cursor_area: Some((PxPosition::new(Px(12), Px(18)), PxSize::new(Px(7), Px(13)))),
                 text_state: Some(request.text_state.clone()),
                 options: Some(request.options),
+                android_editor_info: Some(crate::component_tree::encode_android_ime_editor_info(
+                    &request,
+                )),
+                ios_traits: Some(crate::component_tree::encode_ios_ime_traits(&request)),
                 ..Default::default()
             }
         );
@@ -2889,9 +3640,9 @@ mod tests {
             Some(3..5),
         );
         let mut bridge = RendererImeBridgeState::default();
-        bridge.update_request(Some(request.clone()));
+        bridge.update_request(None, Some(request.clone()));
 
-        let update = bridge.update_request(Some(request.clone()));
+        let update = bridge.update_request(None, Some(request.clone()));
 
         assert_eq!(update, RendererImeBridgeUpdate::default());
         assert_eq!(bridge.request(), Some(&request));
@@ -2906,7 +3657,7 @@ mod tests {
             ime_request: Some(request.clone()),
             ..Default::default()
         });
-        let update = bridge.update_request(requests.ime_request);
+        let update = bridge.update_request(None, requests.ime_request);
         assert_eq!(
             update,
             RendererImeBridgeUpdate {
@@ -2916,7 +3667,7 @@ mod tests {
             }
         );
         assert_eq!(
-            bridge.update_request(Some(request)),
+            bridge.update_request(None, Some(request)),
             RendererImeBridgeUpdate::default()
         );
     }
@@ -2927,16 +3678,19 @@ mod tests {
         let _runtime_scope = _runtime_session.enter();
         let size = PxSize::new(Px(7), Px(13));
         let mut bridge = RendererImeBridgeState::default();
-        bridge.update_request(Some(positioned_request(
-            PxPosition::new(Px(12), Px(18)),
-            size,
-            2..6,
-            Some(3..5),
-        )));
+        bridge.update_request(
+            None,
+            Some(positioned_request(
+                PxPosition::new(Px(12), Px(18)),
+                size,
+                2..6,
+                Some(3..5),
+            )),
+        );
         let next_request =
             positioned_request(PxPosition::new(Px(12), Px(18)), size, 4..8, Some(5..7));
 
-        let update = bridge.update_request(Some(next_request.clone()));
+        let update = bridge.update_request(None, Some(next_request.clone()));
 
         assert_eq!(update.allowed, None);
         assert_eq!(update.cursor_area, None);
@@ -2944,7 +3698,7 @@ mod tests {
         assert_eq!(bridge.request(), Some(&next_request));
         let mut moved = next_request.clone();
         moved.position = Some(PxPosition::new(Px(20), Px(30)));
-        let update = bridge.update_request(Some(moved));
+        let update = bridge.update_request(None, Some(moved));
         assert_eq!(update.allowed, None);
         assert_eq!(update.text_state, None);
         assert_eq!(update.options, None);
@@ -2954,7 +3708,7 @@ mod tests {
         );
         let mut another_client = next_request.clone();
         another_client.client_id = Some(42);
-        let update = bridge.update_request(Some(another_client.clone()));
+        let update = bridge.update_request(None, Some(another_client.clone()));
         assert_eq!(update.allowed, Some(true));
         assert_eq!(
             update.cursor_area,
@@ -2970,11 +3724,11 @@ mod tests {
             Some(42)
         );
         assert_eq!(
-            bridge.update_request(Some(another_client.clone())),
+            bridge.update_request(None, Some(another_client.clone())),
             RendererImeBridgeUpdate::default()
         );
         another_client.text_state.text = "transformed edit".into();
-        let update = bridge.update_request(Some(another_client.clone()));
+        let update = bridge.update_request(None, Some(another_client.clone()));
         assert_eq!(update.text_state, Some(another_client.text_state));
         assert_eq!(update.allowed, None);
     }
@@ -2990,9 +3744,9 @@ mod tests {
             Some(3..5),
         );
         let mut bridge = RendererImeBridgeState::default();
-        bridge.update_request(Some(request));
+        bridge.update_request(None, Some(request));
 
-        let update = bridge.update_request(None);
+        let update = bridge.update_request(None, None);
 
         assert_eq!(
             update,
@@ -3005,5 +3759,149 @@ mod tests {
             }
         );
         assert_eq!(bridge.request(), None);
+    }
+
+    #[test]
+    fn ime_bridge_reopens_when_wayland_focus_moves_between_identical_editors() {
+        let request = positioned_request([12, 18].into(), PxSize::new(Px(7), Px(13)), 2..6, None);
+        let mut bridge = RendererImeBridgeState::default();
+        bridge.update_request(Some(1), Some(request.clone()));
+        assert_eq!(
+            bridge.update_request(Some(1), Some(request.clone())),
+            RendererImeBridgeUpdate::default()
+        );
+
+        let update = bridge.update_request(Some(2), Some(request.clone()));
+        assert_eq!(update.allowed, Some(true));
+        assert_eq!(update.cursor_area, Some(([12, 18].into(), request.size)));
+        assert_eq!(update.text_state, Some(request.text_state));
+
+        assert_eq!(bridge.update_request(Some(2), None).allowed, Some(false));
+        assert_eq!(bridge.update_request(None, None).allowed, None);
+    }
+
+    #[test]
+    fn ime_bridge_flags_restart_input_on_external_or_transformed_text_change() {
+        let mut initial = positioned_request(
+            PxPosition::new(Px(10), Px(16)),
+            PxSize::new(Px(4), Px(20)),
+            0..5,
+            Some(0..5),
+        );
+        initial.text_state.text = "hello".into();
+        initial.client_id = Some(7);
+
+        let mut bridge = RendererImeBridgeState::default();
+        let first = bridge.update_request(None, Some(initial.clone()));
+        assert_eq!(first.allowed, Some(true));
+        assert!(!first.restart_ime_input);
+
+        // Selection-only move with unchanged text and no composition change does not restart IME.
+        let mut selection_only = initial.clone();
+        selection_only.text_state.selection = 2..2;
+        let sel_update = bridge.update_request(None, Some(selection_only.clone()));
+        assert!(!sel_update.restart_ime_input);
+
+        // Programmatic clear (e.g. controller.set_text("") after chat send) requests restart.
+        let mut cleared = selection_only.clone();
+        cleared.text_state.text.clear();
+        cleared.text_state.selection = 0..0;
+        cleared.text_state.composition = None;
+        cleared.change_cause = winit::event::ImeChangeCause::Other;
+        let clear_update = bridge.update_request(None, Some(cleared.clone()));
+        assert_eq!(
+            clear_update.change_cause,
+            winit::event::ImeChangeCause::Other
+        );
+        assert!(clear_update.restart_ime_input);
+
+        // Native Ime::TextState overridden by an app input_transform promotes cause to Other and restarts.
+        let native_incoming = winit::event::ImeTextState {
+            text: "abc".into(),
+            selection: 3..3,
+            composition: Some(0..3),
+        };
+        assert_eq!(
+            bridge.receive_event(&winit::event::Ime::TextState(native_incoming)),
+            Some(7)
+        );
+        let mut transformed = cleared;
+        transformed.text_state.text = "ABC".into();
+        transformed.text_state.selection = 3..3;
+        transformed.text_state.composition = Some(0..3);
+        transformed.change_cause = winit::event::ImeChangeCause::InputMethod;
+        let transform_update = bridge.update_request(None, Some(transformed));
+        assert_eq!(
+            transform_update.change_cause,
+            winit::event::ImeChangeCause::Other
+        );
+        assert!(transform_update.restart_ime_input);
+    }
+
+    #[test]
+    fn ime_bridge_encodes_mobile_keyboard_options_and_restarts_on_option_changes() {
+        use crate::{ImeAction, KeyboardCapitalization, KeyboardType};
+
+        let mut email = positioned_request(
+            PxPosition::new(Px(8), Px(12)),
+            PxSize::new(Px(2), Px(18)),
+            0..0,
+            None,
+        )
+        .with_keyboard_type(KeyboardType::Email)
+        .with_ime_action(ImeAction::Search)
+        .with_auto_correct(false);
+        email.client_id = Some(42);
+
+        let mut bridge = RendererImeBridgeState::default();
+        let first = bridge.update_request(None, Some(email.clone()));
+        assert_eq!(first.allowed, Some(true));
+        // TYPE_CLASS_TEXT (0x1) | TYPE_TEXT_VARIATION_EMAIL_ADDRESS (0x20) | TYPE_TEXT_FLAG_NO_SUGGESTIONS (0x80000)
+        assert_eq!(
+            first.android_editor_info,
+            Some((0x0008_0021, 0x0000_0003, 0x0200_0003))
+        );
+        let ios = first.ios_traits.expect("ios traits populated");
+        assert_eq!(ios.keyboard_type, 7);
+        assert_eq!(ios.return_key_type, 6);
+        assert_eq!(ios.autocapitalization_type, 0);
+        assert_eq!(ios.autocorrection_type, 1);
+        assert!(!ios.secure_text_entry);
+
+        // Unchanged options do not re-emit context updates.
+        let steady = bridge.update_request(None, Some(email.clone()));
+        assert_eq!(steady.allowed, None);
+        assert_eq!(steady.android_editor_info, None);
+        assert_eq!(steady.ios_traits, None);
+
+        // Changing KeyboardType or Capitalization on the same client triggers context refresh.
+        let prose = email
+            .with_keyboard_type(KeyboardType::Text)
+            .with_ime_action(ImeAction::Send)
+            .with_capitalization(KeyboardCapitalization::Sentences)
+            .with_auto_correct(true)
+            .with_multiline(true);
+        let updated = bridge.update_request(None, Some(prose));
+        assert_eq!(updated.allowed, Some(true));
+        // TYPE_CLASS_TEXT (0x1) | CAP_SENTENCES (0x4000) | AUTO_CORRECT (0x8000) | MULTI_LINE (0x20000)
+        assert_eq!(
+            updated.android_editor_info,
+            Some((0x0002_c001, 0x0000_0004, 0x0200_0004))
+        );
+        let ios_prose = updated.ios_traits.expect("ios traits refreshed");
+        assert_eq!(ios_prose.keyboard_type, 0);
+        assert_eq!(ios_prose.return_key_type, 7);
+        assert_eq!(ios_prose.autocapitalization_type, 2);
+        assert_eq!(ios_prose.autocorrection_type, 0);
+
+        // Numeric and Decimal classes never mix TYPE_TEXT_FLAG_* bits into TYPE_CLASS_NUMBER.
+        let decimal = ImeRequest::new(PxSize::new(Px(2), Px(18)))
+            .with_keyboard_type(KeyboardType::Decimal)
+            .with_capitalization(KeyboardCapitalization::Words)
+            .with_auto_correct(true)
+            .with_multiline(true);
+        let (dec_type, _, _) = crate::component_tree::encode_android_ime_editor_info(&decimal);
+        // TYPE_CLASS_NUMBER (0x2) | TYPE_NUMBER_FLAG_SIGNED (0x1000) | TYPE_NUMBER_FLAG_DECIMAL (0x2000)
+        assert_eq!(dec_type, 0x0000_3002);
     }
 }

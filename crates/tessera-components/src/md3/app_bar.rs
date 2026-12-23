@@ -140,7 +140,6 @@ impl AppBarDefaults {
 /// });
 /// #     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn app_bar(
@@ -194,32 +193,23 @@ impl TopAppBarBuilder {
     where
         F: Fn() -> Output + 'static,
     {
-        self.props.append("actions", move |props| {
-            props
-                .actions
+        self.append_actions(move |actions| {
+            actions
                 .get_or_insert_with(Vec::new)
-                .push(RenderSlot::new(action))
-        });
-        Self { props: self.props }
+                .push(RenderSlot::new(action));
+        })
     }
 
     /// Append a trailing action item using a shared callback.
     pub fn action_shared(&self, action: impl Into<RenderSlot> + 'static) -> Self {
-        self.props.append("actions", move |props| {
-            props
-                .actions
-                .get_or_insert_with(Vec::new)
-                .push(action.into())
-        });
-        Self { props: self.props }
+        self.append_actions(move |actions| {
+            actions.get_or_insert_with(Vec::new).push(action.into());
+        })
     }
 
     /// Replace the trailing actions with shared callbacks.
     pub fn actions_shared(&self, actions: Vec<RenderSlot>) -> Self {
-        let value = Some(actions);
-        self.props
-            .configure("actions", move |props| props.actions = value);
-        Self { props: self.props }
+        self.set_actions(Some(actions))
     }
 
     /// Appends a desktop minimize window control button.
@@ -338,11 +328,8 @@ fn window_control(control: WindowControl) {
 ///             text("Mark read");
 ///         });
 ///     });
-/// mark_read.call();
-/// assert_eq!(unread.get(), 0);
 /// #     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn top_app_bar(

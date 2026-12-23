@@ -5,40 +5,44 @@
 //! Use for primary destinations on wide layouts with a collapsible side rail.
 use std::time::Duration;
 
-use tessera_foundation::modifier::{
-    InteractionState, ModifierExt as _, Padding, PointerEventContext, SelectableArgs, SemanticsArgs,
+use tessera_foundation::{
+    modifier::{InteractionState, ModifierExt as _, Padding, PointerEventContext, SelectableArgs},
+    scroll_physics::ScrollVelocityTracker,
 };
 use tessera_ui::{
-    AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, FocusProperties, FocusRequester,
-    FocusScopeNode, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
-    PxSize, RenderSlot, State,
+    AxisConstraint, Callback, Color, ComputedData, Constraint, CursorEventContent, Dp,
+    FocusRequester, FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier,
+    PointerEventPass, PointerInputScope, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
+    State,
     accesskit::Role,
     launch, launch_once,
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
-    provide_context, remember, tessera,
+    popup::{WindowOrigin, popup},
+    provide_context, remember,
+    system_back::BackSwipeEdge,
+    tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{CrossAxisAlignment, MainAxisAlignment},
     animation::{
-        self, Motion, SelectionAnimation, animate_to, run_frames,
-        visibility_motion::{VisibilityMotion, modal_back_handler},
+        self, Motion, SelectionAnimation, animate_to, run_frames, sheet_drag::SheetDrag,
+        visibility_motion::BackPreviewMotion,
     },
     column::column,
     md3::{
         badge::BadgeDefaults,
+        modal_scrim::modal_scrim,
         navigation_bar::interpolate_color,
         ripple_state::{RippleSpec, RippleState},
         surface::{SurfaceStyle, surface},
         text::text,
         theme::{ContentColor, MaterialTheme},
     },
-    modal_focus::{ModalFocusState, modal_focus_modifier},
-    modifier::with_keyboard_input,
-    overlay_semantics::{dialog_semantics, overlay_background},
+    overlay_semantics::dialog_semantics,
     row::row,
     shape_def::{RoundedCorner, Shape},
     spacer::spacer,
@@ -604,7 +608,6 @@ fn navigation_rail_item_view(
         focus_requester: Some(focus),
         on_press: Some(on_press.into()),
         on_release: Some(on_release.into()),
-        ..Default::default()
     };
 
     let modifier = Modifier::new()
@@ -664,24 +667,6 @@ struct NavigationRailItemDefinition {
 ///   notification count.
 /// - `selected` — whether this item is the active destination.
 /// - `on_click` — callback invoked after the item becomes selected.
-///
-/// ## Examples
-///
-/// ```
-/// use tessera_components::md3::navigation_rail::{navigation_rail, navigation_rail_item};
-/// use tessera_ui::{remember, tessera};
-///
-/// #[tessera]
-/// fn demo() {
-///     let selected = remember(|| 0usize);
-///     navigation_rail().content(move |rail| {
-///         navigation_rail_item(rail)
-///             .label("Home")
-///             .selected(selected.get() == 0)
-///             .on_click(move || selected.set(0));
-///     });
-/// }
-/// ```
 #[tessera]
 pub fn navigation_rail_item(
     rail: NavigationRailScope,
@@ -742,18 +727,22 @@ pub fn navigation_rail_item(
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::md3::navigation_rail::{navigation_rail, navigation_rail_item};
+/// use tessera_components::md3::{navigation_rail::{navigation_rail, navigation_rail_item}, theme::material_theme};
 /// use tessera_ui::{remember, tessera};
 ///
 /// #[tessera]
 /// fn demo() {
 ///     let selected = remember(|| 0usize);
-///     navigation_rail().expanded(true).content(move |rail| {
+///     material_theme().child(move || navigation_rail().expanded(true).content(move |rail| {
 ///         navigation_rail_item(rail)
 ///             .label("Home")
 ///             .selected(selected.get() == 0)
 ///             .on_click(move || selected.set(0));
-///     });
+///         navigation_rail_item(rail)
+///             .label("Settings")
+///             .selected(selected.get() == 1)
+///             .on_click(move || selected.set(1));
+///     }));
 /// }
 /// ```
 #[tessera]
@@ -798,21 +787,17 @@ pub fn navigation_rail(
     let modifier = Modifier::new()
         .focus_group(None)
         .focus_traversal_policy(FocusTraversalPolicy::vertical().wrap(true));
-    layout(Stack).modifier(modifier).child({
-        let composition = composition;
-        move || {
-            let composition = composition;
-            surface()
-                .modifier(Modifier::new().fill_max_height().width(container_width))
-                .style(scheme.surface.into())
-                .block_input(true)
-                .child(move || {
-                    navigation_rail_content()
-                        .composition(composition)
-                        .header_optional(header)
-                        .content_optional(content);
-                });
-        }
+    layout(Stack).modifier(modifier).child(move || {
+        surface()
+            .modifier(Modifier::new().fill_max_height().width(container_width))
+            .style(scheme.surface.into())
+            .block_input(true)
+            .child(move || {
+                navigation_rail_content()
+                    .composition(composition)
+                    .header_optional(header)
+                    .content_optional(content);
+            });
     });
 }
 
@@ -853,6 +838,125 @@ fn navigation_rail_content(
         });
 }
 
+async fn modal_rail_drag_detector(
+    mut scope: PointerInputScope,
+    drag: State<SheetDrag>,
+    on_close: Callback,
+) {
+    struct DragLease {
+        drag: State<SheetDrag>,
+        claimed: bool,
+    }
+    impl Drop for DragLease {
+        fn drop(&mut self) {
+            if self.claimed && self.drag.is_alive() {
+                self.drag.with_mut(SheetDrag::settle);
+            }
+        }
+    }
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                tessera_ui::DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(start) = down.position else { continue };
+        let mut previous = start;
+        let mut lease = DragLease {
+            drag,
+            claimed: false,
+        };
+        let mut velocity = ScrollVelocityTracker::new(
+            down.change.timestamp,
+            Duration::from_millis(90),
+            Duration::from_millis(65),
+        );
+        loop {
+            let event = scope.await_pointer_event(PointerEventPass::Initial).await;
+            if event.is_cancelled() {
+                return;
+            }
+            let Some(change) = event
+                .changes
+                .iter()
+                .find(|change| change.pointer_id == down.change.pointer_id)
+            else {
+                continue;
+            };
+            match change.content {
+                CursorEventContent::Cancelled(_) => break,
+                CursorEventContent::Released(_) => {
+                    if lease.claimed && !change.is_consumed() {
+                        lease.claimed = false;
+                        let vx = velocity
+                            .resolve(change.timestamp)
+                            .map(|v| {
+                                event
+                                    .local_to_window
+                                    .inverse_vector(PxPosition::from_f32_xy(v.x, 0.0))
+                                    .x
+                            })
+                            .unwrap_or(0.0);
+                        let should_close = drag.with_mut(|d| {
+                            d.release(
+                                -vx,
+                                EXPANDED_MIN_WIDTH.0 * 0.5,
+                                400.0,
+                                1.0,
+                                EXPANDED_MIN_WIDTH.0,
+                                Some(change.timestamp),
+                            )
+                        });
+                        if should_close {
+                            on_close.call();
+                        }
+                    }
+                    break;
+                }
+                CursorEventContent::Moved(point) => {
+                    let travel = point - start;
+                    let delta = point - previous;
+                    previous = point;
+                    if !lease.claimed
+                        && (travel.x.abs() < Dp(8.0).to_pixels_f32()
+                            || travel.x.abs() <= travel.y.abs()
+                            || travel.x > 0.0)
+                    {
+                        continue;
+                    }
+                    let event = scope.await_pointer_event(PointerEventPass::Main).await;
+                    if event.is_cancelled() {
+                        return;
+                    }
+                    if let Some(mut change) = event.changes.into_iter().find(|change| {
+                        change.pointer_id == down.change.pointer_id && !change.is_consumed()
+                    }) {
+                        let local = event.local_to_window.inverse_vector(delta);
+                        drag.with_mut(|d| {
+                            if !lease.claimed {
+                                d.set_extent(EXPANDED_MIN_WIDTH.0);
+                                d.grab();
+                            }
+                            d.apply_delta(-local.x);
+                        });
+                        lease.claimed = true;
+                        velocity.push_delta(change.timestamp, delta.x, 0.0);
+                        change.consume();
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// # modal_navigation_rail
 ///
 /// Show an expanded navigation rail above page content for space-constrained
@@ -865,10 +969,10 @@ fn navigation_rail_content(
 ///
 /// ## Parameters
 ///
-/// - `is_open` — whether the modal rail is visible; defaults to false.
-/// - `on_close_request` — dismissal callback for the scrim and Escape key.
+/// - `is_open` — whether the modal rail is visible.
+/// - `on_close_request` — dismissal callback for the scrim, unhandled Escape,
+///   and system back.
 /// - `accessibility_label` — accessible name for the modal navigation dialog.
-/// - `main_content` — page content displayed behind the rail.
 /// - `header` — optional menu or action displayed above destinations.
 /// - `content` — expanded destination items; close the rail in their activation
 ///   callbacks.
@@ -886,18 +990,13 @@ fn navigation_rail_content(
 ///
 /// #[tessera]
 /// fn navigation() {
-///     let open = remember(|| false);
+///     let open = remember(|| true);
 ///     let selected = remember(|| 0usize);
 ///     material_theme().child(move || {
-///         modal_navigation_rail()
-///             .is_open(open.get())
+///         assert!(open.get());
+///         modal_navigation_rail(open.get())
 ///             .accessibility_label("Mail navigation")
 ///             .on_close_request(move || open.set(false))
-///             .main_content(move || {
-///                 button().on_click(move || open.set(true)).child(|| {
-///                     text("Open navigation");
-///                 });
-///             })
 ///             .content(move |rail| {
 ///                 navigation_rail_item(rail)
 ///                     .label("Inbox")
@@ -907,169 +1006,114 @@ fn navigation_rail_content(
 ///                         open.set(false);
 ///                     });
 ///             });
+///         button().on_click(move || open.set(true)).child(|| {
+///             text("Open navigation");
+///         });
 ///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(navigation).frame();
 /// ```
 #[tessera]
 pub fn modal_navigation_rail(
-    is_open: Option<bool>,
+    is_open: bool,
     on_close_request: Option<Callback>,
     #[prop(into)] accessibility_label: Option<String>,
-    main_content: Option<RenderSlot>,
     header: Option<RenderSlot>,
     content: Option<tessera_ui::RenderSlotWith<NavigationRailScope>>,
 ) {
-    let is_open = is_open.unwrap_or(false);
-    let on_close_request = on_close_request.unwrap_or_default();
-    let main_content = main_content.unwrap_or_default();
+    let was_open = remember(|| false);
+    let back_motion = remember(BackPreviewMotion::new);
+    let drag_motion = remember(SheetDrag::new);
+    let rail_height_dp = remember(|| 480.0_f64);
+    if was_open.get() != is_open {
+        was_open.set(is_open);
+        back_motion.set(BackPreviewMotion::new());
+        drag_motion.with_mut(SheetDrag::reset);
+    }
+    if !is_open {
+        return;
+    }
+    let back = back_motion.with(BackPreviewMotion::sample);
+    if back.active {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
+    if drag_motion.with(SheetDrag::is_animating) {
+        launch(
+            "modal_rail_drag_settle",
+            run_frames(drag_motion, SheetDrag::advance),
+        );
+    }
+    let drag_dx = -drag_motion.with(SheetDrag::offset);
+    let back_scale_x = 1.0 - (24.0 / EXPANDED_MIN_WIDTH.0) as f32 * back.progress;
+    let back_scale_y = if back.edge == BackSwipeEdge::Left {
+        1.0
+    } else {
+        let h = rail_height_dp.get().max(48.0);
+        1.0 - ((48.0 / h).min(0.15) as f32) * back.progress
+    };
+    let close_cb = on_close_request.unwrap_or_default();
     let scheme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get()
         .color_scheme;
-    let scope = remember(FocusScopeNode::new).get();
-    let focus = remember(ModalFocusState::default);
-    let was_open = remember(|| false);
-    let back_motion = remember(|| VisibilityMotion::new(true, true));
-    let just_opened = is_open && !was_open.get();
-    if was_open.get() != is_open {
-        was_open.set(is_open);
-        back_motion.set(VisibilityMotion::new(true, true));
-    }
-    let back = back_motion.with(VisibilityMotion::sample);
-    if back.active {
-        launch_once(run_frames(back_motion, VisibilityMotion::advance));
-    }
-    let modifier = modal_focus_modifier(Modifier::new(), focus, is_open, scope);
-    tessera_ui::layout::layout(ModalNavigationRailLayout)
-        .modifier(modifier)
+    popup(WindowOrigin)
+        .modal(true)
+        .dismiss_on_outside_press(false)
+        .on_back_preview(move |event| {
+            back_motion.with_mut(|motion| motion.preview_back(event));
+        })
+        .on_dismiss_request(close_cb)
         .child(move || {
-            overlay_background(main_content, is_open);
-            modal_back_handler(is_open, on_close_request).on_preview(move |event| {
-                back_motion.with_mut(|motion| motion.preview_back(event));
-            });
-            if is_open {
-                surface()
-                    .style(scheme.scrim.with_alpha(0.32 * back.opacity).into())
-                    .modifier(
-                        Modifier::new()
-                            .fill_max_size()
-                            .clear_and_set_semantics(SemanticsArgs {
-                                hidden: true,
-                                ..Default::default()
-                            })
-                            .focusable()
-                            .focus_properties(
-                                FocusProperties::new()
-                                    .can_focus(false)
-                                    .can_request_focus(false)
-                                    .skip_traversal(true),
-                            ),
-                    )
-                    .on_click_shared(on_close_request)
-                    .show_ripple(false)
-                    .show_state_layer(false)
-                    .block_input(true)
-                    .child(|| {});
-                let modifier = dialog_semantics(
-                    with_keyboard_input(
-                        Modifier::new()
-                            .focus_scope(Some(scope))
-                            .focus_properties(FocusProperties::new().skip_traversal(true))
-                            .focus_traversal_policy(
-                                FocusTraversalPolicy::linear()
-                                    .wrap(true)
-                                    .tab_navigation(true),
-                            ),
-                        Box::new(move |input: tessera_ui::KeyboardInput<'_>| {
-                            input.keyboard_events.retain(|event| {
-                                !modal_rail_key(event.physical_key, event.state, on_close_request)
-                            });
-                        }),
-                    ),
-                    accessibility_label.clone(),
-                    true,
-                );
-                if just_opened {
-                    scope.request_focus();
-                }
-                surface()
-                    .modifier(
-                        modifier
-                            .fill_max_size()
-                            .offset(Dp(-48.0 * f64::from(1.0 - back.position)), Dp::ZERO)
-                            .alpha(back.opacity),
-                    )
-                    .style(scheme.surface_container_low.into())
-                    .elevation(Dp(1.0))
-                    .shape(Shape::RoundedRectangle {
-                        top_left: RoundedCorner::ZERO,
-                        top_right: RoundedCorner::manual(Dp(16.0), 2.0),
-                        bottom_right: RoundedCorner::manual(Dp(16.0), 2.0),
-                        bottom_left: RoundedCorner::ZERO,
-                    })
-                    .block_input(true)
-                    .child(move || {
-                        navigation_rail_content()
-                            .composition(NavigationRailScope {
-                                icon_position: NavigationRailIconPosition::Start,
-                                indicator_start_width: Dp(
-                                    EXPANDED_MIN_WIDTH.0 - ITEM_HORIZONTAL_PADDING.0 * 2.0
-                                ),
-                                item_min_height: START_ICON_ITEM_MIN_HEIGHT,
-                                item_spacing: ITEM_VERTICAL_SPACING_EXPANDED,
-                            })
-                            .header_optional(header)
-                            .content_optional(content);
-                    });
-            }
+            modal_scrim(scheme.scrim.with_alpha(0.32)).on_dismiss_optional(on_close_request);
+            let modifier = dialog_semantics(Modifier::new(), accessibility_label.clone(), true)
+                .pointer_input((drag_motion, close_cb), move |scope| {
+                    modal_rail_drag_detector(scope, drag_motion, close_cb)
+                })
+                .on_layout_coordinates(move |coords: tessera_ui::LayoutCoordinates| {
+                    if back_motion.with(|m| m.sample().progress > 0.0) {
+                        return;
+                    }
+                    let h = Dp::from_pixels_f64(f64::from(coords.local_size.height.0)).0;
+                    if h > 0.0 && (rail_height_dp.get() - h).abs() > 0.5 {
+                        rail_height_dp.set(h);
+                    }
+                });
+            let header = header.clone();
+            let content = content.clone();
+            visual_layer()
+                .scale_x(back_scale_x)
+                .scale_y(back_scale_y)
+                .translation(PxPosition::from_f32_xy(drag_dx, 0.0))
+                .pivot([0.0, 0.5])
+                .child(move || {
+                    let modifier = modifier.clone();
+                    let header = header.clone();
+                    let content = content.clone();
+                    surface()
+                        .modifier(modifier.width(EXPANDED_MIN_WIDTH).fill_max_height())
+                        .style(scheme.surface_container_low.into())
+                        .elevation(Dp(1.0))
+                        .shape(Shape::RoundedRectangle {
+                            top_left: RoundedCorner::ZERO,
+                            top_right: RoundedCorner::manual(Dp(16.0), 2.0),
+                            bottom_right: RoundedCorner::manual(Dp(16.0), 2.0),
+                            bottom_left: RoundedCorner::ZERO,
+                        })
+                        .block_input(true)
+                        .child(move || {
+                            navigation_rail_content()
+                                .composition(NavigationRailScope {
+                                    icon_position: NavigationRailIconPosition::Start,
+                                    indicator_start_width: Dp(
+                                        EXPANDED_MIN_WIDTH.0 - ITEM_HORIZONTAL_PADDING.0 * 2.0
+                                    ),
+                                    item_min_height: START_ICON_ITEM_MIN_HEIGHT,
+                                    item_spacing: ITEM_VERTICAL_SPACING_EXPANDED,
+                                })
+                                .header_optional(header)
+                                .content_optional(content);
+                        });
+                });
         });
-}
-
-fn modal_rail_key(
-    key: tessera_ui::winit::keyboard::PhysicalKey,
-    state: tessera_ui::winit::event::ElementState,
-    on_close: Callback,
-) -> bool {
-    if state == tessera_ui::winit::event::ElementState::Pressed
-        && key
-            == tessera_ui::winit::keyboard::PhysicalKey::Code(
-                tessera_ui::winit::keyboard::KeyCode::Escape,
-            )
-    {
-        on_close.call();
-        true
-    } else {
-        false
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct ModalNavigationRailLayout;
-
-impl tessera_ui::LayoutPolicy for ModalNavigationRailLayout {
-    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let children = scope.children();
-        let main = children[0];
-        let constraint = scope.parent_constraint().without_min();
-        let main_size = main.measure(scope, &constraint)?;
-        let size = ComputedData {
-            width: scope.parent_constraint().width().clamp(main_size.width),
-            height: scope.parent_constraint().height().clamp(main_size.height),
-        };
-        let mut result = LayoutResult::new(size);
-        result.place_child(main, PxPosition::ZERO);
-        if children.len() > 1 {
-            children[1].measure(scope, &Constraint::exact(size.width, size.height))?;
-            result.place_child(children[1], PxPosition::ZERO);
-            children[2].measure(
-                scope,
-                &Constraint::exact(size.width.min(EXPANDED_MIN_WIDTH.to_px()), size.height),
-            )?;
-            result.place_child(children[2], PxPosition::ZERO);
-        }
-        Ok(result)
-    }
 }
 
 /// Expansion animation state for the navigation rail container.
@@ -1205,10 +1249,6 @@ mod modal_tests {
         MOUSE_POINTER_ID, PressKeyEventType,
         accesskit::{Action, Node, NodeId},
         testing::UiTest,
-        winit::{
-            event::ElementState,
-            keyboard::{KeyCode, PhysicalKey},
-        },
     };
 
     use crate::md3::{button::button, text::text, theme::material_theme};
@@ -1216,30 +1256,24 @@ mod modal_tests {
     use super::*;
 
     #[tessera]
-    fn fixture(
-        output: tessera_ui::testing::TestProbe<Option<(State<bool>, State<usize>, Callback)>>,
-    ) {
+    fn fixture(output: tessera_ui::testing::TestProbe<Option<(State<bool>, State<usize>)>>) {
         let open = remember(|| false);
         let selected = remember(|| 0usize);
-        let close = Callback::new(move || open.set(false));
-        output.set(Some((open, selected, close)));
+        output.set(Some((open, selected)));
         material_theme().child(move || {
-            modal_navigation_rail()
-                .is_open(open.get())
-                .accessibility_label("Mail destinations")
-                .on_close_request_shared(close)
-                .main_content(move || {
-                    column()
-                        .modifier(Modifier::new().size(Dp(600.0), Dp(480.0)))
-                        .children(move || {
-                            button()
-                                .accessibility_label("Open rail")
-                                .on_click(move || open.set(true))
-                                .child(|| {
-                                    text("Open rail");
-                                });
+            column()
+                .modifier(Modifier::new().size(Dp(600.0), Dp(480.0)))
+                .children(move || {
+                    button()
+                        .accessibility_label("Open rail")
+                        .on_click(move || open.set(true))
+                        .child(|| {
+                            text("Open rail");
                         });
-                })
+                });
+            modal_navigation_rail(open.get())
+                .accessibility_label("Mail destinations")
+                .on_close_request(move || open.set(false))
                 .header(move || {
                     button()
                         .accessibility_label("Close rail")
@@ -1280,47 +1314,13 @@ mod modal_tests {
     }
 
     #[test]
-    fn escape_adapter_dismisses_only_pressed_escape() {
-        use tessera_ui::testing::UiTest;
-
-        let output = tessera_ui::testing::TestProbe::default();
-        let mut session = UiTest::new()
-            .content(|| fixture(output.clone()))
-            .viewport(600, 480);
-        session.frame();
-        let open = output.get().expect("mounted modal rail").0;
-        let close = output.get().expect("mounted modal rail").2;
-        open.set(true);
-        assert!(!modal_rail_key(
-            PhysicalKey::Code(KeyCode::Enter),
-            ElementState::Pressed,
-            close
-        ));
-        assert!(open.get());
-        assert!(!modal_rail_key(
-            PhysicalKey::Code(KeyCode::Escape),
-            ElementState::Released,
-            close
-        ));
-        assert!(open.get());
-        assert!(modal_rail_key(
-            PhysicalKey::Code(KeyCode::Escape),
-            ElementState::Pressed,
-            close
-        ));
-        assert!(!open.get());
-    }
-
-    #[test]
-    #[ignore = "Requires a native GPU adapter for modal semantics, input and focus restoration"]
-    fn modal_scrim_destination_and_escape_adapter_restore_origin_without_focus_activation() {
+    fn modal_scrim_destination_and_escape_restore_origin_without_focus_activation() {
         crate::test_utils::run_isolated_test(
-            "md3::navigation_rail::modal_tests::modal_scrim_destination_and_escape_adapter_restore_origin_without_focus_activation",
+            "md3::navigation_rail::modal_tests::modal_scrim_destination_and_escape_restore_origin_without_focus_activation",
             || {
                 let output = tessera_ui::testing::TestProbe::default();
                 let mut renderer = UiTest::new()
                     .viewport(600, 480)
-                    .rendered(crate::TesseraComponents)
                     .content(|| fixture(output.clone()));
                 renderer.frames(4);
                 for dismiss in 0..3 {
@@ -1361,11 +1361,7 @@ mod modal_tests {
                         }
                         1 => action(&mut renderer, saved, Action::Click),
                         _ => {
-                            assert!(modal_rail_key(
-                                PhysicalKey::Code(KeyCode::Escape),
-                                ElementState::Pressed,
-                                output.get().expect("mounted modal rail").2
-                            ));
+                            renderer.press_key(tessera_ui::winit::keyboard::NamedKey::Escape);
                         }
                     }
                     renderer.frames(6);

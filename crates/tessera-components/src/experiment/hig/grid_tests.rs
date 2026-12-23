@@ -17,19 +17,23 @@ fn tile(index: usize) {
     );
 }
 
-fn positions(columns: Vec<GridItem>, width: f64) -> Vec<(i32, i32)> {
-    let mut ui = UiTest::new().viewport(400, 400).content(move || {
-        let columns = columns.clone();
-        column().children(move || {
-            grid(columns.clone())
-                .modifier(Modifier::new().width(Dp(width)))
-                .content(|| {
-                    for index in 0..5 {
-                        tile(index);
-                    }
-                });
-        });
+#[tessera]
+fn fixture(columns: Vec<GridItem>, width: f64) {
+    column().children(move || {
+        grid(columns.clone())
+            .modifier(Modifier::new().width(Dp(width)))
+            .content(|| {
+                for index in 0..5 {
+                    tile(index);
+                }
+            });
     });
+}
+
+fn positions(columns: Vec<GridItem>, width: f64) -> Vec<(i32, i32)> {
+    let mut ui = UiTest::new()
+        .viewport(400, 400)
+        .content(move || fixture(columns.clone(), width));
     let frame = ui.frame();
     (0..5)
         .map(|index| {

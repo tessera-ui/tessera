@@ -49,20 +49,16 @@ fn click(renderer: &mut UiTest, label: &str) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for switch anatomy and configurations"]
 fn switch_figures_preserve_native_parts_numbered_markers_and_independent_scaled_toggles() {
     for configuration in [false, true] {
         let width = if configuration { 676 } else { 1024 };
-        let mut renderer = UiTest::new()
-            .viewport(width, 480)
-            .rendered(crate::TestPipelines)
-            .content(move || {
-                if configuration {
-                    configuration_fixture();
-                } else {
-                    anatomy_fixture();
-                }
-            });
+        let mut renderer = UiTest::new().viewport(width, 480).content(move || {
+            if configuration {
+                configuration_fixture();
+            } else {
+                anatomy_fixture();
+            }
+        });
         renderer.frames(8);
         let group = node(
             &renderer,

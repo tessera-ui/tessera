@@ -1,5 +1,7 @@
 //! Render command definitions for frame graphs
 
+use std::sync::Arc;
+
 use crate::{
     px::{Px, PxRect},
     render::{ComputeCommand, DrawCommand},
@@ -80,9 +82,12 @@ impl SampleRegion {
 /// Unified command enum that can represent either a draw or compute operation.
 pub enum Command {
     /// A graphics rendering command processed by draw pipelines.
-    Draw(Box<dyn DrawCommand>),
+    Draw(Arc<dyn DrawCommand>),
     /// A GPU computation command processed by compute pipelines.
-    Compute(Box<dyn ComputeCommand>),
+    Compute(Arc<dyn ComputeCommand>),
+    /// An embedded native view at this point in scene paint order.
+    #[doc(hidden)]
+    PlatformView(u64),
     /// A command to push a clipping rectangle onto the stack.
     ClipPush(PxRect),
     /// Pushes a shape clip for this subtree.
@@ -107,7 +112,9 @@ impl Command {
             Self::Draw(command) => command.sample_region(),
             // Currently, compute can only be used for after effects,
             Self::Compute(command) => Some(command.barrier()),
-            Self::ClipPush(_) | Self::ShapeClipPush(_) | Self::ClipPop => None, /* Clipping commands do not require barriers */
+            Self::ClipPush(_) | Self::ShapeClipPush(_) | Self::ClipPop | Self::PlatformView(_) => {
+                None
+            }
         }
     }
 }
@@ -115,8 +122,9 @@ impl Command {
 impl Clone for Command {
     fn clone(&self) -> Self {
         match self {
-            Self::Draw(cmd) => Self::Draw(cmd.clone()),
-            Self::Compute(cmd) => Self::Compute(cmd.clone()),
+            Self::Draw(cmd) => Self::Draw(Arc::clone(cmd)),
+            Self::Compute(cmd) => Self::Compute(Arc::clone(cmd)),
+            Self::PlatformView(id) => Self::PlatformView(*id),
             Self::ClipPush(rect) => Self::ClipPush(*rect),
             Self::ShapeClipPush(region) => Self::ShapeClipPush(*region),
             Self::ClipPop => Self::ClipPop,
@@ -127,13 +135,13 @@ impl Clone for Command {
 /// Automatic conversion from boxed draw commands to unified commands.
 impl From<Box<dyn DrawCommand>> for Command {
     fn from(val: Box<dyn DrawCommand>) -> Self {
-        Self::Draw(val)
+        Self::Draw(Arc::from(val))
     }
 }
 
 /// Automatic conversion from boxed compute commands to unified commands.
 impl From<Box<dyn ComputeCommand>> for Command {
     fn from(val: Box<dyn ComputeCommand>) -> Self {
-        Self::Compute(val)
+        Self::Compute(Arc::from(val))
     }
 }

@@ -12,7 +12,6 @@ pub use pipeline::{
 
 pub(crate) use pipeline::{ErasedDrawContext, ErasedDrawPreparationContext};
 
-/// Drawer manages graphics pipelines and processes draw commands.
 #[derive(Default)]
 pub(crate) struct Drawer {
     /// Registry containing all registered graphics pipelines

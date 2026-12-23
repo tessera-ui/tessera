@@ -1,7 +1,44 @@
 use std::{io, path::PathBuf};
 
 fn get_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir()
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        return std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join("AppData").join("Local"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join("Library").join("Caches"));
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        return std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache"));
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        )
+    )))]
+    {
+        None
+    }
 }
 
 /// Initialize a WGPU pipeline cache from disk if available.

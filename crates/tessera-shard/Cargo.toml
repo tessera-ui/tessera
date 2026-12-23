@@ -1,6 +1,6 @@
 [package]
 name = "tessera-shard"
-version = "1.0.0"
+version = "1.0.1"
 description = "Provide easier state access and router for tessera-ui."
 license.workspace = true
 edition.workspace = true
@@ -11,7 +11,6 @@ homepage.workspace = true
 previous-names = ["tessera-ui-shard"]
 
 [dependencies]
-parking_lot.workspace = true
 tessera-macros.workspace = true
 tessera-ui.workspace = true
 

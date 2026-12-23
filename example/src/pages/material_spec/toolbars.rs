@@ -181,7 +181,7 @@ fn toolbar_control(
             .accessibility_label(I18N.text(label))
             .on_click(move || {
                 selected.set(!selected.get());
-                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]));
+                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]));
             })
             .filled_tonal()
             .selected(selected.get())
@@ -209,7 +209,7 @@ fn toolbar_control(
             .icon(vector)
             .accessibility_label(I18N.text(label))
             .on_click(move || {
-                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]));
+                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]));
             })
             .filled();
     } else {
@@ -226,7 +226,7 @@ fn toolbar_control(
             .icon(vector)
             .accessibility_label(I18N.text(label))
             .on_click(move || {
-                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]));
+                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]));
             })
             .standard()
             .content_color(if vibrant {
@@ -364,12 +364,12 @@ fn baseline_figure() {
                                             .icon(vector)
                                             .accessibility_label(I18N.format(
                                                 "ui-baseline-value-format-430",
-                                                [("v0", I18N.text(&label).into())],
+                                                [("v0", I18N.text(label).into())],
                                             ))
                                             .on_click(move || {
                                                 notice.set(I18N.format(
                                                     "ui-baseline-value-activated",
-                                                    [("v0", I18N.text(&label).into())],
+                                                    [("v0", I18N.text(label).into())],
                                                 ))
                                             });
                                     }
@@ -484,13 +484,11 @@ fn figure(variant: Variant, color: ToolbarColorStyle, measurements: bool) {
                                     "ui-toolbar-value-figure",
                                     [(
                                         "v0",
-                                        I18N.text(
-                                            &(if measurements {
-                                                "ui-measurement-7071"
-                                            } else {
-                                                "ui-anatomy-7072"
-                                            }),
-                                        )
+                                        I18N.text(if measurements {
+                                            "ui-measurement-7071"
+                                        } else {
+                                            "ui-anatomy-7072"
+                                        })
                                         .into(),
                                     )],
                                 ),
@@ -1152,8 +1150,7 @@ fn fab_pair(
                     Dp(1.0),
                 ))
                 .on_click(move || {
-                    notice
-                        .set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]))
+                    notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]))
                 })
                 .content(move || {
                     icon()
@@ -1642,7 +1639,7 @@ fn nav_button(next: bool, notice: State<String>, tag: Option<String>) {
             .filled()
             .accessibility_label(I18N.text(label))
             .on_click(move || {
-                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]))
+                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]))
             })
             .child(move || {
                 text(I18N.text(label));
@@ -1653,7 +1650,7 @@ fn nav_button(next: bool, notice: State<String>, tag: Option<String>) {
             .text()
             .accessibility_label(I18N.text(label))
             .on_click(move || {
-                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(&label).into())]))
+                notice.set(I18N.format("ui-value-activated", [("v0", I18N.text(label).into())]))
             })
             .child(move || {
                 text(I18N.text(label));
@@ -2001,7 +1998,7 @@ fn overflow_example() {
                             .on_click(move || {
                                 notice.set(I18N.format(
                                     "ui-value-selected",
-                                    [("v0", I18N.text(&label).into())],
+                                    [("v0", I18N.text(label).into())],
                                 ));
                                 open.set(false);
                             })
@@ -2037,7 +2034,7 @@ fn overflow_example() {
                                         .on_click(move || {
                                             notice.set(I18N.format(
                                                 "ui-value-selected",
-                                                [("v0", I18N.text(&label).into())],
+                                                [("v0", I18N.text(label).into())],
                                             ));
                                             open.set(false);
                                         })
@@ -2152,7 +2149,7 @@ fn bottom_bar(icons: usize, fab: bool, notice: State<String>) {
                             .on_click(move || {
                                 notice.set(I18N.format(
                                     "ui-value-activated",
-                                    [("v0", I18N.text(&label).into())],
+                                    [("v0", I18N.text(label).into())],
                                 ))
                             })
                             .standard();
@@ -3197,24 +3194,20 @@ fn phone_mock(#[prop(into)] title: String, toolbar: MockBar, nav_bar: bool) {
             ("v0", I18N.text(&title).into()),
             (
                 "v1",
-                I18N.text(
-                    &(match toolbar {
-                        MockBar::None => "",
-                        MockBar::Actions => "ui-with-a-floating-toolbar-of-actions",
-                        MockBar::Tabs => "ui-with-a-floating-toolbar-of-local-navigation",
-                    }),
-                )
+                I18N.text(match toolbar {
+                    MockBar::None => "",
+                    MockBar::Actions => "ui-with-a-floating-toolbar-of-actions",
+                    MockBar::Tabs => "ui-with-a-floating-toolbar-of-local-navigation",
+                })
                 .into(),
             ),
             (
                 "v2",
-                I18N.text(
-                    &(if nav_bar {
-                        "ui-above-a-navigation-bar"
-                    } else {
-                        ""
-                    }),
-                )
+                I18N.text(if nav_bar {
+                    "ui-above-a-navigation-bar"
+                } else {
+                    ""
+                })
                 .into(),
             ),
         ],
@@ -3534,12 +3527,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires a native GPU adapter for toolbar actions and focus routing"]
     fn collapsing_toolbar_preserves_toggle_state_without_activating_on_focus() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 360)
-            .rendered(crate::TestPipelines)
-            .content(collapse_fixture);
+        let mut renderer = UiTest::new().viewport(600, 360).content(collapse_fixture);
         renderer.frames(8);
         let (_, toolbar) = action_node(&renderer, "Floating editing actions").unwrap();
         assert_eq!(toolbar.role(), Role::Toolbar);
@@ -3624,31 +3613,41 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Scene {
         Gallery(GalleryKind),
         Placement(Placement),
         Docked(DockedLayout),
     }
 
+    #[tessera]
+    fn toolbar_scene_content(scene: Scene) {
+        column()
+            .modifier(Modifier::new().fill_max_width())
+            .children(move || match scene {
+                Scene::Gallery(kind) => {
+                    gallery(kind);
+                }
+                Scene::Placement(placement) => {
+                    placement_figure(placement);
+                }
+                Scene::Docked(layout) => {
+                    docked_layout_figure(layout);
+                }
+            });
+    }
+
+    #[tessera]
+    fn toolbar_scene(scene: Scene) {
+        material_theme().child(move || {
+            toolbar_scene_content(scene);
+        });
+    }
+
     fn settled(scene: Scene, width: u32, height: u32) -> tessera_ui::testing::LayoutSnapshot {
         let mut session = UiTest::new()
             .content(move || {
-                material_theme().child(move || {
-                    column()
-                        .modifier(Modifier::new().fill_max_width())
-                        .children(move || match scene {
-                            Scene::Gallery(kind) => {
-                                gallery(kind);
-                            }
-                            Scene::Placement(placement) => {
-                                placement_figure(placement);
-                            }
-                            Scene::Docked(layout) => {
-                                docked_layout_figure(layout);
-                            }
-                        });
-                })
+                toolbar_scene(scene);
             })
             .viewport(width, height);
         session.frame();

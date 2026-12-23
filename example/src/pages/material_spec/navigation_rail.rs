@@ -75,29 +75,15 @@ pub(crate) fn live_rail_host(
     if !session.route_active() && open.get() {
         open.set(false);
     }
-    let modal = RenderSlot::new(move || {
-        live_rail_modal(
-            open,
-            selected,
-            RenderSlot::new(move || {
-                main_content.render(session);
-            }),
-        );
-    });
-    modal.render();
+    main_content.render(session);
+    live_rail_modal(open, selected);
 }
 
 #[tessera]
-fn live_rail_modal(
-    modal_open: State<bool>,
-    modal_selected: State<usize>,
-    main_content: RenderSlot,
-) {
-    modal_navigation_rail()
-        .is_open(modal_open.get())
+fn live_rail_modal(modal_open: State<bool>, modal_selected: State<usize>) {
+    modal_navigation_rail(modal_open.get())
         .accessibility_label(I18N.text("ui-mail-rail-navigation"))
         .on_close_request(move || modal_open.set(false))
-        .main_content_shared(main_content)
         .header(move || {
             icon_button()
                 .standard()
@@ -249,10 +235,9 @@ pub(super) fn navigation_rail_spec(
             },
         ]);
     });
-    if root.is_some() {
-        content.render();
-    } else {
-        live_rail_modal(modal_open, modal_selected, content);
+    content.render();
+    if root.is_none() {
+        live_rail_modal(modal_open, modal_selected);
     }
 }
 
@@ -282,8 +267,8 @@ fn format_rail_status(label: &str, selected: usize) -> String {
     I18N.format(
         "ui-value-destination-value",
         [
-            ("v0", I18N.text(&label).into()),
-            ("v1", I18N.text(&name).into()),
+            ("v0", I18N.text(label).into()),
+            ("v1", I18N.text(name).into()),
         ],
     )
 }
@@ -343,7 +328,6 @@ fn card(
         note,
         RenderSlot::new(move || {
             let screen_label = screen_label.clone();
-            let rail = rail.clone();
             let body = RenderSlot::new(move || {
                 let screen = figures::screen(screen_label.clone(), width, Dp(340.0))
                     .trailing(trailing)
@@ -351,7 +335,7 @@ fn card(
                     .bar(bar)
                     .hidden_menu(hidden);
                 if !hidden && bar == 0 {
-                    screen.rail_shared(rail.clone());
+                    screen.rail_shared(rail);
                 }
             });
             if dark {
@@ -729,7 +713,7 @@ fn rail_color_half_content(dark: bool) {
     figures::canvas(
         I18N.format(
             "ui-value-navigation-rail-colors",
-            [("v0", I18N.text(&mode).into())],
+            [("v0", I18N.text(mode).into())],
         ),
         Dp(640.0),
         RenderSlot::new(move || {
@@ -746,16 +730,14 @@ fn rail_color_half_content(dark: bool) {
                             I18N.format(
                                 "ui-value-value-reference-rail",
                                 [
-                                    ("v0", I18N.text(&mode).into()),
+                                    ("v0", I18N.text(mode).into()),
                                     (
                                         "v1",
-                                        I18N.text(
-                                            &(if expanded {
-                                                "ui-expanded-7100"
-                                            } else {
-                                                "ui-collapsed-7101"
-                                            }),
-                                        )
+                                        I18N.text(if expanded {
+                                            "ui-expanded-7100"
+                                        } else {
+                                            "ui-collapsed-7101"
+                                        })
                                         .into(),
                                     ),
                                 ],
@@ -1053,13 +1035,11 @@ fn layout_figure(expanded: bool) {
                                         [
                                             (
                                                 "v0",
-                                                I18N.text(
-                                                    &(if expanded {
-                                                        "ui-expanded-7100"
-                                                    } else {
-                                                        "ui-collapsed-7101"
-                                                    }),
-                                                )
+                                                I18N.text(if expanded {
+                                                    "ui-expanded-7100"
+                                                } else {
+                                                    "ui-collapsed-7101"
+                                                })
                                                 .into(),
                                             ),
                                             ("v1", (index + 1).into()),
@@ -1303,8 +1283,8 @@ fn baseline() {
                     I18N.format(
                         "ui-value-on-value-destination",
                         [
-                            ("v0", I18N.text(&state).into()),
-                            ("v1", I18N.text(&target).into()),
+                            ("v0", I18N.text(state).into()),
+                            ("v1", I18N.text(target).into()),
                         ],
                     )
                 })
@@ -2090,7 +2070,7 @@ fn behavior(
                 });
             text(I18N.format(
                 "ui-current-destination-value",
-                [("v0", I18N.text(&(NAMES[modal_selected.get()])).into())],
+                [("v0", I18N.text(NAMES[modal_selected.get()]).into())],
             ))
             .style(type_style(14.0, 20.0));
         });
@@ -2360,7 +2340,7 @@ fn scrolling_rail_view(
                                     text(I18N.format(
                                         "ui-value-message-value",
                                         [
-                                            ("v0", I18N.text(&(NAMES[selected.get()])).into()),
+                                            ("v0", I18N.text(NAMES[selected.get()]).into()),
                                             ("v1", (index + 1).into()),
                                         ],
                                     ))
@@ -2513,7 +2493,7 @@ fn voicemail_weights() {
                 if active {
                     spacer().modifier(Modifier::new().width(Dp(64.0)));
                 }
-                let mut style = style.clone();
+                let mut style = style;
                 style.font_weight = if active { 600 } else { 400 };
                 column()
                     .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2543,7 +2523,7 @@ fn voicemail_weights() {
                             });
                         gap(Dp(8.0));
                         text(I18N.text("ui-voicemail"))
-                            .style(style.clone())
+                            .style(style)
                             .color(scheme.on_surface);
                     });
             }
@@ -2858,7 +2838,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires a native GPU adapter for gallery semantics and accessibility focus"]
     fn gallery_and_behavior_wrappers_keep_destinations_visible_and_focus_separate_from_selection() {
         use tessera_ui::{accesskit::Action, testing::UiTest};
 
@@ -2872,7 +2851,6 @@ mod tests {
         {
             let mut renderer = UiTest::new()
                 .viewport(600, 600)
-                .rendered(crate::TestPipelines)
                 .content(move || match variant {
                     0 => {
                         gallery_fixture();

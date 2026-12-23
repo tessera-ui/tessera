@@ -13,7 +13,7 @@ use tessera_ui::{Color, Dp, Modifier, modifier::ModifierCapabilityExt as _};
 
 use crate::shape_def::Shape;
 
-use visual::{BackgroundModifierNode, BorderModifierNode};
+use visual::{BackgroundModifierNode, BorderModifierNode, SolidBackgroundModifierNode};
 
 pub(crate) use input::{with_keyboard_input, with_pointer_input};
 
@@ -41,12 +41,19 @@ pub trait ModifierExt {
 
 impl ModifierExt for Modifier {
     fn background(self, color: Color) -> Modifier {
-        self.background_with_shape(color, Shape::RECTANGLE)
+        if color.a <= 0.0 {
+            return self;
+        }
+
+        self.push_draw(SolidBackgroundModifierNode { color })
     }
 
     fn background_with_shape(self, color: Color, shape: Shape) -> Modifier {
         if color.a <= 0.0 {
             return self;
+        }
+        if shape == Shape::RECTANGLE {
+            return self.push_draw(SolidBackgroundModifierNode { color });
         }
 
         self.push_draw(BackgroundModifierNode { color, shape })

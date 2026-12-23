@@ -43,11 +43,11 @@ pub(crate) type FocusHandleId = u128;
 pub(crate) type FocusRequesterId = u128;
 
 fn next_focus_handle_id() -> FocusHandleId {
-    uuid::Uuid::new_v4().as_u128()
+    crate::next_unique_id()
 }
 
 fn next_focus_requester_id() -> FocusRequesterId {
-    uuid::Uuid::new_v4().as_u128()
+    crate::next_unique_id()
 }
 
 fn with_bound_focus_owner<R>(f: impl FnOnce(&FocusOwner) -> R) -> Option<R> {
@@ -479,7 +479,10 @@ pub(crate) enum FocusRegistrationKind {
 pub(crate) struct FocusRegistration {
     pub(crate) id: FocusHandleId,
     pub(crate) kind: FocusRegistrationKind,
+    pub(crate) implicit: bool,
     pub(crate) properties: FocusProperties,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) platform_view: Option<crate::PlatformViewId>,
 }
 
 impl FocusRegistration {
@@ -487,7 +490,10 @@ impl FocusRegistration {
         Self {
             id: node.id,
             kind: FocusRegistrationKind::Target,
+            implicit: false,
             properties: FocusProperties::default(),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
         }
     }
 
@@ -495,7 +501,10 @@ impl FocusRegistration {
         Self {
             id: scope.id,
             kind: FocusRegistrationKind::Scope,
+            implicit: false,
             properties: FocusProperties::default().can_focus(false),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
         }
     }
 
@@ -503,9 +512,25 @@ impl FocusRegistration {
         Self {
             id: group.id,
             kind: FocusRegistrationKind::Group,
+            implicit: false,
             properties: FocusProperties::default()
                 .can_focus(false)
                 .can_request_focus(false),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
+        }
+    }
+
+    pub(crate) fn implicit_group(group: FocusGroupNode) -> Self {
+        Self {
+            id: group.id,
+            kind: FocusRegistrationKind::Group,
+            implicit: true,
+            properties: FocusProperties::default()
+                .can_focus(false)
+                .can_request_focus(false),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
         }
     }
 }
@@ -580,6 +605,14 @@ impl FocusRequester {
         with_focus_owner(|owner| owner.is_requester_focus_visible(self.id))
     }
 
+    /// Requests ancestor scroll containers to reveal a local sub-rectangle of
+    /// the bound target while it currently holds focus.
+    pub fn request_reveal_rect(&self, local_rect: PxRect) {
+        with_focus_owner_mut(|owner| {
+            owner.request_reveal_rect_by_requester(self.id, local_rect.into());
+        });
+    }
+
     /// Returns `true` when this node has captured focus.
     pub fn is_captured(&self) -> bool {
         self.state().is_captured()
@@ -596,10 +629,6 @@ impl Default for FocusRequester {
     }
 }
 
-/// Persistent focus target handle.
-///
-/// This is the low-level target identity used by focus modifiers. Most code
-/// should prefer [`FocusRequester`] and [`crate::modifier::FocusModifierExt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FocusNode {
     id: FocusHandleId,
@@ -820,6 +849,12 @@ pub fn clear_focus(force: bool) {
     });
 }
 
+pub(crate) fn request_active_focus_reveal_on_ime_growth() {
+    with_focus_owner_mut(|owner| {
+        owner.request_active_reveal();
+    });
+}
+
 /// Moves focus in the requested direction.
 pub fn move_focus(direction: FocusDirection) -> bool {
     with_focus_owner_mut(|owner| {
@@ -858,13 +893,15 @@ struct FocusAttachment {
     traversal_order: Option<u64>,
     parent: FocusHandleId,
     scope_parent: FocusHandleId,
+    /// Set while a modal popup that does not contain this handle is shown.
+    blocked: bool,
 }
 
 impl FocusAttachment {
     fn permits_focus(self) -> bool {
         // Requests before layout remain valid. Clipped but placed targets keep
         // a rectangle so keyboard navigation can reveal them.
-        self.traversal_order.is_none() || self.focus_rect.is_some()
+        !self.blocked && (self.traversal_order.is_none() || self.focus_rect.is_some())
     }
 
     fn root_scope() -> Self {
@@ -875,6 +912,7 @@ impl FocusAttachment {
             traversal_order: None,
             parent: ROOT_SCOPE_ID,
             scope_parent: ROOT_SCOPE_ID,
+            blocked: false,
         }
     }
 }
@@ -882,6 +920,7 @@ impl FocusAttachment {
 #[derive(Clone, Copy, Debug)]
 struct FocusTreeNode {
     kind: FocusRegistrationKind,
+    implicit: bool,
     attachment: Option<FocusAttachment>,
     last_parent: FocusHandleId,
     last_scope_parent: FocusHandleId,
@@ -890,12 +929,15 @@ struct FocusTreeNode {
     state: FocusState,
     last_focused_descendant: Option<FocusHandleId>,
     restorer_fallback: Option<FocusRequesterId>,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    platform_view: Option<crate::PlatformViewId>,
 }
 
 impl FocusTreeNode {
     fn new_root_scope() -> Self {
         Self {
             kind: FocusRegistrationKind::Scope,
+            implicit: false,
             attachment: Some(FocusAttachment::root_scope()),
             last_parent: ROOT_SCOPE_ID,
             last_scope_parent: ROOT_SCOPE_ID,
@@ -907,12 +949,15 @@ impl FocusTreeNode {
             state: FocusState::Inactive,
             last_focused_descendant: None,
             restorer_fallback: None,
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
         }
     }
 
     fn new(kind: FocusRegistrationKind) -> Self {
         Self {
             kind,
+            implicit: false,
             attachment: None,
             last_parent: ROOT_SCOPE_ID,
             last_scope_parent: ROOT_SCOPE_ID,
@@ -921,6 +966,8 @@ impl FocusTreeNode {
             state: FocusState::Inactive,
             last_focused_descendant: None,
             restorer_fallback: None,
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            platform_view: None,
         }
     }
 
@@ -966,6 +1013,7 @@ pub(crate) struct FocusNotification {
 #[derive(Clone, Copy, Debug)]
 enum FocusCommand {
     Request(FocusHandleId),
+    RequestRequester(FocusRequesterId),
     Clear(FocusHandleId),
     Capture(FocusHandleId),
     Free(FocusHandleId),
@@ -989,7 +1037,6 @@ enum KeyboardLayoutBarrier {
 type FocusOrderPath = Vec<(u64, usize)>;
 type FocusChildren = BTreeMap<(FocusOrderPath, FocusHandleId), FocusHandleId>;
 
-/// Per-component-tree focus owner.
 #[derive(Default)]
 pub(crate) struct FocusOwner {
     nodes: HashMap<FocusHandleId, FocusTreeNode>,
@@ -1008,8 +1055,14 @@ pub(crate) struct FocusOwner {
     pending: Vec<DeferredFocusCommand>,
     pending_notifications: Vec<FocusNotification>,
     pending_reveal: Option<FocusHandleId>,
+    active_reveal_rect: Option<(FocusHandleId, crate::FloatRect)>,
     pending_navigation: Option<FocusDirection>,
     keyboard_barrier: KeyboardLayoutBarrier,
+    modal_root: Option<NodeId>,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    native_focusable: HashSet<u64>,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    native_entry_backwards: bool,
 }
 
 impl FocusOwner {
@@ -1033,8 +1086,14 @@ impl FocusOwner {
             pending: Vec::new(),
             pending_notifications: Vec::new(),
             pending_reveal: None,
+            active_reveal_rect: None,
             pending_navigation: None,
             keyboard_barrier: KeyboardLayoutBarrier::None,
+            modal_root: None,
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            native_focusable: HashSet::default(),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            native_entry_backwards: false,
         }
     }
 
@@ -1105,12 +1164,86 @@ impl FocusOwner {
         self.active
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn native_focus_target(&self) -> Option<(u64, bool)> {
+        let target = self.nodes.get(&self.active?)?.platform_view?;
+        Some((target.as_raw(), self.native_entry_backwards))
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn sync_native_focus(&mut self, focusable: &[u64], gained: u64, lost: u64) {
+        self.native_focusable.clear();
+        self.native_focusable.extend(focusable.iter().copied());
+        if gained != 0 {
+            let handle = self.nodes.iter().find_map(|(&handle, node)| {
+                (node.platform_view.is_some_and(|id| id.as_raw() == gained)
+                    && self.can_request_focus(handle))
+                .then_some(handle)
+            });
+            if let Some(handle) = handle {
+                self.request_focus(handle);
+                self.commit_pending();
+            }
+        } else if let Some(active) = self.active
+            && self.native_focus_target().is_some_and(|(id, _)| id == lost)
+        {
+            self.clear_focus(active);
+            self.commit_pending();
+        }
+    }
+
     pub(crate) fn has_pending_reveal(&self) -> bool {
         self.pending_reveal.is_some()
     }
 
     pub(crate) fn take_pending_reveal(&mut self) -> Option<FocusHandleId> {
         self.pending_reveal.take()
+    }
+
+    pub(crate) fn reveal_subrect_for(&self, handle_id: FocusHandleId) -> Option<crate::FloatRect> {
+        self.active_reveal_rect
+            .filter(|(id, _)| *id == handle_id)
+            .map(|(_, rect)| rect)
+    }
+
+    pub(crate) fn request_reveal_rect_by_requester(
+        &mut self,
+        id: FocusRequesterId,
+        local_rect: crate::FloatRect,
+    ) {
+        if !self.owner_focused {
+            return;
+        }
+        let Some(mut handle_id) = self.requester_bindings.get(&id).copied() else {
+            return;
+        };
+        if self
+            .nodes
+            .get(&handle_id)
+            .is_some_and(|node| node.is_attached() && node.implicit)
+            && let Some(active) = self.active
+            && self.is_ancestor(handle_id, active)
+        {
+            handle_id = active;
+        }
+        if self.active != Some(handle_id) {
+            return;
+        }
+        self.active_reveal_rect = Some((handle_id, local_rect));
+        self.pending_reveal = Some(handle_id);
+        schedule_runtime_redraw();
+    }
+
+    pub(crate) fn request_active_reveal(&mut self) {
+        if !self.owner_focused {
+            return;
+        }
+        if let Some(active) = self.active {
+            if self.pending_reveal.is_none() {
+                self.pending_reveal = Some(active);
+            }
+            schedule_runtime_redraw();
+        }
     }
 
     pub(crate) fn retain_reveal_retry(&mut self) {
@@ -1124,7 +1257,9 @@ impl FocusOwner {
         for pending in &mut self.pending {
             if matches!(
                 pending.command,
-                FocusCommand::Request(_) | FocusCommand::Restore(_)
+                FocusCommand::Request(_)
+                    | FocusCommand::RequestRequester(_)
+                    | FocusCommand::Restore(_)
             ) {
                 pending.reveal = false;
             }
@@ -1188,6 +1323,13 @@ impl FocusOwner {
                 }
             }
         }
+        let mut implicit_requesters = Vec::new();
+        self.collect_implicit_ancestor_requesters(active, &mut implicit_requesters);
+        for requester in implicit_requesters {
+            for reader in focus_requester_read_subscribers(requester) {
+                record_replay_boundary_invalidation_for_instance_key(reader);
+            }
+        }
     }
 
     pub(crate) fn is_requester_focus_visible(&self, id: FocusRequesterId) -> bool {
@@ -1195,17 +1337,23 @@ impl FocusOwner {
     }
 
     pub(crate) fn state_of_requester(&self, id: FocusRequesterId) -> FocusState {
-        self.requester_bindings
-            .get(&id)
-            .copied()
-            .map(|handle_id| self.state_of(handle_id))
-            .unwrap_or(FocusState::Inactive)
+        let Some(handle_id) = self.requester_bindings.get(&id).copied() else {
+            return FocusState::Inactive;
+        };
+        if self
+            .nodes
+            .get(&handle_id)
+            .is_some_and(|node| node.is_attached() && node.implicit)
+            && let Some(active) = self.active
+            && self.is_ancestor(handle_id, active)
+        {
+            return self.state_of(active);
+        }
+        self.state_of(handle_id)
     }
 
     pub(crate) fn request_focus_by_requester(&mut self, id: FocusRequesterId) {
-        if let Some(handle_id) = self.requester_bindings.get(&id).copied() {
-            self.request_focus(handle_id);
-        }
+        self.execute_or_defer(FocusCommand::RequestRequester(id));
     }
 
     pub(crate) fn clear_focus_by_requester(&mut self, id: FocusRequesterId) {
@@ -1270,6 +1418,7 @@ impl FocusOwner {
             self.active = None;
             self.captured = None;
             self.pending_reveal = None;
+            self.active_reveal_rect = None;
         }
         self.recompute_states();
         self.notify_state_changes(previous_states);
@@ -1284,25 +1433,30 @@ impl FocusOwner {
         if changed.is_empty() && removed.is_empty() {
             return;
         }
-        let previous_states = self.snapshot_live_states();
+        let mut previous_states = None;
+        let mut modified = false;
         let mut requesters = HashMap::default();
-        for &node_id in removed.iter().chain(changed.iter()) {
-            let Some(handle) = self.handles_by_component.remove(&node_id) else {
-                continue;
-            };
-            if let Some(node) = self.nodes.get_mut(&handle) {
-                if let Some(attachment) = node.attachment.take() {
-                    if let Some(children) = self.children_by_parent.get_mut(&attachment.parent) {
-                        if let Some(order) = self.order_paths.get(&handle) {
-                            children.remove(&(order.clone(), handle));
-                        }
-                    }
+        if !self.handles_by_component.is_empty() {
+            for &node_id in removed.iter().chain(changed.iter()) {
+                let Some(handle) = self.handles_by_component.remove(&node_id) else {
+                    continue;
+                };
+                if !modified {
+                    previous_states = Some(self.snapshot_live_states());
+                    modified = true;
                 }
-            }
-            if let Some(bindings) = self.requesters_by_handle.remove(&handle) {
-                for requester in bindings {
-                    let previous = self.requester_bindings.remove(&requester);
-                    requesters.entry(requester).or_insert(previous);
+                if let Some(node) = self.nodes.get_mut(&handle)
+                    && let Some(attachment) = node.attachment.take()
+                    && let Some(children) = self.children_by_parent.get_mut(&attachment.parent)
+                    && let Some(order) = self.order_paths.get(&handle)
+                {
+                    children.remove(&(order.clone(), handle));
+                }
+                if let Some(bindings) = self.requesters_by_handle.remove(&handle) {
+                    for requester in bindings {
+                        let previous = self.requester_bindings.remove(&requester);
+                        requesters.entry(requester).or_insert(previous);
+                    }
                 }
             }
         }
@@ -1311,10 +1465,16 @@ impl FocusOwner {
                 continue;
             };
             let node = node_ref.get();
-            let interaction = node.interaction();
+            let Some(interaction) = node.interaction_opt() else {
+                continue;
+            };
             let Some(registration) = interaction.focus_registration else {
                 continue;
             };
+            if !modified {
+                previous_states = Some(self.snapshot_live_states());
+                modified = true;
+            }
             let mut parent = ROOT_SCOPE_ID;
             let mut scope = ROOT_SCOPE_ID;
             for ancestor in node_id.ancestors(tree).skip(1) {
@@ -1333,6 +1493,11 @@ impl FocusOwner {
                 .entry(registration.id)
                 .or_insert_with(|| FocusTreeNode::new(registration.kind));
             entry.kind = registration.kind;
+            entry.implicit = registration.implicit;
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            {
+                entry.platform_view = registration.platform_view;
+            }
             entry.last_parent = parent;
             entry.last_scope_parent = scope;
             entry.props = registration.properties;
@@ -1351,23 +1516,24 @@ impl FocusOwner {
                 traversal_order: None,
                 parent,
                 scope_parent: scope,
+                blocked: crate::component_tree::blocked_by_modal(tree, self.modal_root, node_id),
             });
             self.handles_by_component.insert(node_id, registration.id);
-            let order: Vec<_> = node_id
-                .ancestors(tree)
-                .filter(|id| tree[*id].parent().is_some())
-                .map(|id| (u64::MAX, sibling_index(id, tree)))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            let mut order = layer_order(tree, node_id);
+            let start = order.len();
+            order.extend(
+                crate::component_tree::layer_ancestors(tree, node_id)
+                    .filter(|id| tree[*id].parent().is_some())
+                    .map(|id| (u64::MAX, sibling_index(id, tree))),
+            );
+            order[start..].reverse();
             self.order_paths.insert(registration.id, order.clone());
             self.children_by_parent
                 .entry(parent)
                 .or_default()
                 .insert((order, registration.id), registration.id);
             self.children_by_parent.entry(registration.id).or_default();
-            if let Some(requester) = interaction.focus_requester_binding {
+            for &requester in &interaction.focus_requester_bindings {
                 let requester = requester.requester_id();
                 let previous = self.requester_bindings.insert(requester, registration.id);
                 requesters.entry(requester).or_insert(previous);
@@ -1377,9 +1543,14 @@ impl FocusOwner {
                     .push(requester);
             }
         }
+        if !modified {
+            return;
+        }
         self.repair_after_sync();
         self.recompute_states();
-        self.notify_state_changes(previous_states);
+        if let Some(previous_states) = previous_states {
+            self.notify_state_changes(previous_states);
+        }
         for (requester, previous) in requesters {
             if self.requester_bindings.get(&requester).copied() == previous {
                 continue;
@@ -1394,7 +1565,7 @@ impl FocusOwner {
         &mut self,
         tree: &ComponentNodeTree,
         metadatas: &ComponentNodeMetaDatas,
-        geometry_changed: &HashSet<NodeId>,
+        geometry_changed: &crate::component_tree::node_map::DenseNodeSet,
         structure_changed: &HashSet<NodeId>,
     ) {
         if (geometry_changed.is_empty() && structure_changed.is_empty())
@@ -1402,14 +1573,33 @@ impl FocusOwner {
         {
             return;
         }
-        for node_id in geometry_changed.union(structure_changed) {
-            let Some(&handle) = self.handles_by_component.get(node_id) else {
-                continue;
-            };
+        let mut order = FocusOrderPath::new();
+        let small_handles =
+            self.handles_by_component.len() < geometry_changed.len() + structure_changed.len();
+        let mut handle_nodes = smallvec::SmallVec::<[(NodeId, FocusHandleId); 8]>::new();
+        if small_handles {
+            for (&node_id, &handle) in &self.handles_by_component {
+                if geometry_changed.contains(&node_id) || structure_changed.contains(&node_id) {
+                    handle_nodes.push((node_id, handle));
+                }
+            }
+        } else {
+            for &node_id in geometry_changed.iter().chain(
+                structure_changed
+                    .iter()
+                    .filter(|id| !geometry_changed.contains(id)),
+            ) {
+                if let Some(&handle) = self.handles_by_component.get(&node_id) {
+                    handle_nodes.push((node_id, handle));
+                }
+            }
+        }
+        for (node_id_val, handle) in handle_nodes {
+            let node_id = &node_id_val;
             let rect = metadatas.get(node_id).and_then(|metadata| {
                 let position = metadata.abs_position?;
                 let size = metadata.computed_data?;
-                let transform = metadata.local_to_window.unwrap_or_else(|| {
+                let transform = metadata.local_to_window().unwrap_or_else(|| {
                     crate::LocalToWindow::new(1.0, position)
                         .expect("unit scale is a valid transform")
                 });
@@ -1435,9 +1625,11 @@ impl FocusOwner {
                     continue;
                 }
             }
-            let mut order = node_id
-                .ancestors(tree)
-                .filter_map(|id| {
+            order.clear();
+            push_layer_order(tree, *node_id, &mut order);
+            let start = order.len();
+            order.extend(
+                crate::component_tree::layer_ancestors(tree, *node_id).filter_map(|id| {
                     let node = tree.get(id)?;
                     node.parent()?;
                     if node.get().role != NodeRole::Layout
@@ -1448,13 +1640,13 @@ impl FocusOwner {
                     Some((
                         metadatas
                             .get(&id)
-                            .and_then(|metadata| metadata.placement_order)
+                            .and_then(|metadata| metadata.placement_order.map(u64::from))
                             .unwrap_or(u64::MAX),
                         sibling_index(id, tree),
                     ))
-                })
-                .collect::<Vec<_>>();
-            order.reverse();
+                }),
+            );
+            order[start..].reverse();
             let order_changed = self.order_paths.get(&handle) != Some(&order);
             if let Some(attachment) = self
                 .nodes
@@ -1474,7 +1666,7 @@ impl FocusOwner {
                 if let Some(previous) = previous_order {
                     children.remove(&(previous, handle));
                 }
-                children.insert((order, handle), handle);
+                children.insert((order.clone(), handle), handle);
             }
         }
         if self.active.is_some_and(|id| {
@@ -1551,6 +1743,7 @@ impl FocusOwner {
             self.active = None;
             self.captured = None;
             self.pending_reveal = None;
+            self.active_reveal_rect = None;
             true
         } else {
             false
@@ -1570,6 +1763,10 @@ impl FocusOwner {
             None => self.resolve_move_target(direction),
         };
         let moved = target.is_some_and(|target| self.set_active(target));
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
+        if moved {
+            self.native_entry_backwards = direction == FocusDirection::Previous;
+        }
         self.recompute_states();
         self.notify_state_changes_from(previous_states, Some(direction));
         moved
@@ -1710,6 +1907,15 @@ impl FocusOwner {
 
         let previous_states = self.snapshot_live_states();
         let mut previous_requester_bindings = HashMap::default();
+        if !removed_requesters.is_empty() {
+            self.pending.retain(|pending| {
+                !matches!(
+                    pending.command,
+                    FocusCommand::RequestRequester(requester_id)
+                        if removed_requesters.contains(&requester_id)
+                )
+            });
+        }
         for requester_id in removed_requesters {
             if let Some(handle) = self.requester_bindings.remove(requester_id) {
                 previous_requester_bindings.insert(*requester_id, handle);
@@ -1752,12 +1958,11 @@ impl FocusOwner {
         }
 
         for handle_id in removed_handles {
-            if let Some(node) = self.nodes.remove(handle_id) {
-                if let Some(children) = self.children_by_parent.get_mut(&node.last_parent) {
-                    if let Some(order) = self.order_paths.get(handle_id) {
-                        children.remove(&(order.clone(), *handle_id));
-                    }
-                }
+            if let Some(node) = self.nodes.remove(handle_id)
+                && let Some(children) = self.children_by_parent.get_mut(&node.last_parent)
+                && let Some(order) = self.order_paths.get(handle_id)
+            {
+                children.remove(&(order.clone(), *handle_id));
             }
             self.children_by_parent.remove(handle_id);
             self.stateful_handles.remove(handle_id);
@@ -1778,7 +1983,10 @@ impl FocusOwner {
 
     fn execute_or_defer(&mut self, command: FocusCommand) {
         self.pending_navigation = None;
-        if matches!(command, FocusCommand::Request(_) | FocusCommand::Restore(_)) {
+        if matches!(
+            command,
+            FocusCommand::Request(_) | FocusCommand::RequestRequester(_) | FocusCommand::Restore(_)
+        ) {
             self.discard_pending_focus_requests();
         }
         if !self.apply_command(command) && self.should_defer_command(command) {
@@ -1786,6 +1994,7 @@ impl FocusOwner {
                 command,
                 reveal: true,
             });
+            schedule_runtime_redraw();
         }
     }
 
@@ -1793,13 +2002,21 @@ impl FocusOwner {
         self.pending.retain(|pending| {
             !matches!(
                 pending.command,
-                FocusCommand::Request(_) | FocusCommand::Restore(_)
+                FocusCommand::Request(_)
+                    | FocusCommand::RequestRequester(_)
+                    | FocusCommand::Restore(_)
             )
         });
     }
 
     fn should_defer_command(&self, command: FocusCommand) -> bool {
         let id = match command {
+            FocusCommand::RequestRequester(requester_id) => {
+                let Some(handle_id) = self.requester_bindings.get(&requester_id).copied() else {
+                    return true;
+                };
+                handle_id
+            }
             FocusCommand::Request(id)
             | FocusCommand::Clear(id)
             | FocusCommand::Capture(id)
@@ -1820,31 +2037,53 @@ impl FocusOwner {
         applied
     }
 
+    fn apply_request_focus(&mut self, id: FocusHandleId) -> bool {
+        if !self.owner_focused {
+            self.suspended = Some(id);
+            return true;
+        }
+        let Some(target) = self.resolve_request_target(id) else {
+            return false;
+        };
+        self.set_active(target)
+    }
+
     fn apply_command_inner(&mut self, command: FocusCommand) -> bool {
         match command {
-            FocusCommand::Request(id) => {
-                if !self.owner_focused {
-                    self.suspended = Some(id);
-                    return true;
-                }
-                let Some(target) = self.resolve_request_target(id) else {
+            FocusCommand::Request(id) => self.apply_request_focus(id),
+            FocusCommand::RequestRequester(requester_id) => {
+                let Some(id) = self.requester_bindings.get(&requester_id).copied() else {
                     return false;
                 };
-                self.set_active(target)
+                self.apply_request_focus(id)
             }
             FocusCommand::Clear(id) => self.clear_active_for(id),
             FocusCommand::Capture(id) => {
-                if self.active == Some(id)
-                    && self.nodes.get(&id).is_some_and(|node| node.is_attached())
+                let is_implicit_ancestor = |owner: &Self, active: FocusHandleId| {
+                    owner.nodes.get(&id).is_some_and(|node| node.implicit)
+                        && owner.is_ancestor(id, active)
+                };
+                if let Some(active) = self.active
+                    && (active == id || is_implicit_ancestor(self, active))
+                    && self
+                        .nodes
+                        .get(&active)
+                        .is_some_and(|node| node.is_attached())
                 {
-                    self.captured = Some(id);
+                    self.captured = Some(active);
                     true
                 } else {
                     false
                 }
             }
             FocusCommand::Free(id) => {
-                if self.captured == Some(id) {
+                let is_implicit_ancestor = |owner: &Self, captured: FocusHandleId| {
+                    owner.nodes.get(&id).is_some_and(|node| node.implicit)
+                        && owner.is_ancestor(id, captured)
+                };
+                if let Some(captured) = self.captured
+                    && (captured == id || is_implicit_ancestor(self, captured))
+                {
                     self.captured = None;
                     true
                 } else {
@@ -1867,11 +2106,16 @@ impl FocusOwner {
         self.discard_pending_focus_requests();
         let changed = self.active != Some(target) || self.captured.is_some_and(|id| id != target);
         self.active = Some(target);
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
+        if changed {
+            self.native_entry_backwards = false;
+        }
         if self.captured.is_some_and(|id| id != target) {
             self.captured = None;
         }
         self.update_scope_restore_chain(target);
         if changed {
+            self.active_reveal_rect = None;
             self.pending_reveal = Some(target);
         }
         changed
@@ -1892,6 +2136,7 @@ impl FocusOwner {
         self.active = None;
         self.captured = None;
         self.pending_reveal = None;
+        self.active_reveal_rect = None;
         true
     }
 
@@ -2441,6 +2686,9 @@ impl FocusOwner {
             if let Some(requesters) = self.requesters_by_handle.get(&id) {
                 changed_requesters.extend(requesters.iter().copied());
             }
+            let mut implicit_requesters = Vec::new();
+            self.collect_implicit_ancestor_requesters(id, &mut implicit_requesters);
+            changed_requesters.extend(implicit_requesters);
         }
 
         for id in events {
@@ -2515,8 +2763,69 @@ impl FocusOwner {
         }
     }
 
+    /// Blocks focus outside `modal`, keeping the previous target for
+    /// restoration.
+    pub(crate) fn set_modal_root(&mut self, tree: &ComponentNodeTree, modal: Option<NodeId>) {
+        if self.modal_root == modal {
+            return;
+        }
+        self.modal_root = modal;
+        let previous_states = self.snapshot_live_states();
+        for (&node_id, handle) in &self.handles_by_component {
+            if let Some(attachment) = self
+                .nodes
+                .get_mut(handle)
+                .and_then(|node| node.attachment.as_mut())
+            {
+                attachment.blocked = crate::component_tree::blocked_by_modal(tree, modal, node_id);
+            }
+        }
+        self.repair_after_sync();
+        self.recompute_states();
+        self.notify_state_changes(previous_states);
+        self.keyboard_barrier = KeyboardLayoutBarrier::Requested;
+    }
+
+    /// Focuses the first traversable target when nothing is focused.
+    pub(crate) fn focus_first_available(&mut self) {
+        if self.active.is_some_and(|id| self.can_request_focus(id)) {
+            return;
+        }
+        if let Some(target) = self
+            .traversable_focus_handles()
+            .into_iter()
+            .find(|id| self.can_request_focus(*id))
+        {
+            self.request_focus(target);
+        }
+    }
+
+    pub(crate) fn modal_root(&self) -> Option<NodeId> {
+        self.modal_root
+    }
+
+    pub(crate) fn active_requestable(&self) -> Option<FocusHandleId> {
+        self.active.filter(|id| self.can_request_focus(*id))
+    }
+
+    /// Restores `target` unless another available target holds focus.
+    pub(crate) fn restore_unless_focused(&mut self, target: FocusHandleId) {
+        if self.active_requestable().is_none()
+            && self.owner_focused
+            && self.can_request_focus(target)
+        {
+            self.request_focus(target);
+        }
+    }
+
     fn can_focus(&self, id: FocusHandleId) -> bool {
         self.nodes.get(&id).is_some_and(|node| {
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            if let Some(view) = node.platform_view
+                && !self.native_focusable.contains(&view.as_raw())
+            {
+                return false;
+            }
             node.attachment.is_some_and(FocusAttachment::permits_focus) && node.props.can_focus
         })
     }
@@ -2546,6 +2855,46 @@ impl FocusOwner {
         }
         false
     }
+
+    fn collect_implicit_ancestor_requesters(
+        &self,
+        descendant: FocusHandleId,
+        out: &mut Vec<FocusRequesterId>,
+    ) {
+        let mut current = self
+            .nodes
+            .get(&descendant)
+            .and_then(|node| node.attachment)
+            .map(|attachment| attachment.parent);
+        while let Some(id) = current {
+            if id == ROOT_SCOPE_ID {
+                break;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.implicit
+                && let Some(requesters) = self.requesters_by_handle.get(&id)
+            {
+                out.extend(requesters.iter().copied());
+            }
+            current = node.attachment.map(|attachment| attachment.parent);
+        }
+    }
+}
+
+fn push_layer_order(tree: &ComponentNodeTree, node_id: NodeId, out: &mut FocusOrderPath) {
+    out.extend(
+        crate::component_tree::layer_order_prefix(tree, node_id)
+            .into_iter()
+            .map(|value| (u64::try_from(value).unwrap_or(u64::MAX), 0)),
+    );
+}
+
+fn layer_order(tree: &ComponentNodeTree, node_id: NodeId) -> FocusOrderPath {
+    let mut order = FocusOrderPath::new();
+    push_layer_order(tree, node_id, &mut order);
+    order
 }
 
 fn is_eligible_focus_rect(rect: PxRect) -> bool {

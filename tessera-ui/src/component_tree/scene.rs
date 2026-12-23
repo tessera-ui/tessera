@@ -1,16 +1,10 @@
-//! Retained drawing for interactive scenes.
-//!
-//! ## Usage
-//!
-//! Render retained content during animation and interaction.
-
 use std::sync::Arc;
 
-use im::OrdMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use smallvec::SmallVec;
 
 use crate::{
-    NodeId, PxPosition, PxRect, PxSize,
+    NodeId, Px, PxPosition, PxRect, PxSize,
     render::{ClipRegion, Command, DrawRegion},
     render_graph::{DrawGeometry, RenderFragment, RenderGraph, RenderGraphBuilder},
     time::Instant,
@@ -27,6 +21,7 @@ enum SceneClip {
     Rect(PxRect),
 }
 
+#[derive(Clone)]
 struct SceneDraw {
     fragment: RenderFragment,
     geometry: DrawGeometry,
@@ -34,194 +29,529 @@ struct SceneDraw {
     visible: bool,
     bounds: Option<PxRect>,
     partial_redraw: bool,
+    relative_region_only: bool,
 }
 
-pub(crate) struct SceneRope {
-    draw: Option<Arc<SceneDraw>>,
+#[inline]
+fn fragment_is_relative_region_only(fragment: &RenderFragment) -> bool {
+    fragment.ops().iter().all(|op| {
+        !matches!(
+            &op.command,
+            Command::Draw(cmd)
+                if matches!(
+                    cmd.draw_region(),
+                    DrawRegion::Global | DrawRegion::Absolute(_)
+                )
+        )
+    })
+}
+
+const BRANCH_PARTIAL_REDRAW: u16 = 1 << 0;
+const BRANCH_CULLED: u16 = 1 << 1;
+const BRANCH_HAS_OUTPUT: u16 = 1 << 2;
+const BRANCH_SUBTREE_ALL_VISIBLE: u16 = 1 << 3;
+const BRANCH_SUBTREE_RIGID_TRANSLATABLE: u16 = 1 << 4;
+const BRANCH_HAS_BOUNDS: u16 = 1 << 5;
+const BRANCH_HAS_LAST_ORIGIN: u16 = 1 << 6;
+const BRANCH_HAS_DRAW: u16 = 1 << 7;
+const BRANCH_HAS_RIGID_STATE: u16 = 1 << 8;
+
+#[derive(Clone, Copy)]
+struct RigidSubtreeState {
+    base_bounds: Option<PxRect>,
+    base_origin: Option<PxPosition>,
+    subtree_offset: PxPosition,
+}
+
+#[derive(Clone)]
+struct RetainedBranch {
+    parent: Option<NodeId>,
+    children: SmallVec<[NodeId; 1]>,
     clip: Option<Arc<SceneClip>>,
-    children: SceneChildren,
-    bounds: Option<PxRect>,
+    bounds: PxRect,
+    last_origin: PxPosition,
+    flags: u16,
+}
+
+impl Default for RetainedBranch {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            children: SmallVec::new(),
+            clip: None,
+            bounds: PxRect::ZERO,
+            last_origin: PxPosition::ZERO,
+            flags: 0,
+        }
+    }
+}
+
+impl RetainedBranch {
+    #[inline]
+    fn flag(&self, bit: u16) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u16, value: bool) {
+        if value {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    #[inline]
+    fn partial_redraw(&self) -> bool {
+        self.flag(BRANCH_PARTIAL_REDRAW)
+    }
+
+    #[inline]
+    fn set_partial_redraw(&mut self, value: bool) {
+        self.set_flag(BRANCH_PARTIAL_REDRAW, value);
+    }
+
+    #[inline]
+    fn culled(&self) -> bool {
+        self.flag(BRANCH_CULLED)
+    }
+
+    #[inline]
+    fn set_culled(&mut self, value: bool) {
+        self.set_flag(BRANCH_CULLED, value);
+    }
+
+    #[inline]
+    fn has_output(&self) -> bool {
+        self.flag(BRANCH_HAS_OUTPUT)
+    }
+
+    #[inline]
+    fn set_has_output(&mut self, value: bool) {
+        self.set_flag(BRANCH_HAS_OUTPUT, value);
+    }
+
+    #[inline]
+    fn subtree_all_visible(&self) -> bool {
+        self.flag(BRANCH_SUBTREE_ALL_VISIBLE)
+    }
+
+    #[inline]
+    fn set_subtree_all_visible(&mut self, value: bool) {
+        self.set_flag(BRANCH_SUBTREE_ALL_VISIBLE, value);
+    }
+
+    #[inline]
+    fn subtree_rigid_translatable(&self) -> bool {
+        self.flag(BRANCH_SUBTREE_RIGID_TRANSLATABLE)
+    }
+
+    #[inline]
+    fn set_subtree_rigid_translatable(&mut self, value: bool) {
+        self.set_flag(BRANCH_SUBTREE_RIGID_TRANSLATABLE, value);
+    }
+
+    #[inline]
+    fn has_draw(&self) -> bool {
+        self.flag(BRANCH_HAS_DRAW)
+    }
+
+    #[inline]
+    fn set_has_draw(&mut self, value: bool) {
+        self.set_flag(BRANCH_HAS_DRAW, value);
+    }
+
+    #[inline]
+    fn has_rigid_state(&self) -> bool {
+        self.flag(BRANCH_HAS_RIGID_STATE)
+    }
+
+    #[inline]
+    fn set_has_rigid_state(&mut self, value: bool) {
+        self.set_flag(BRANCH_HAS_RIGID_STATE, value);
+    }
+
+    #[inline]
+    fn bounds(&self) -> Option<PxRect> {
+        self.flag(BRANCH_HAS_BOUNDS).then_some(self.bounds)
+    }
+
+    #[inline]
+    fn set_bounds(&mut self, value: Option<PxRect>) {
+        match value {
+            Some(rect) => {
+                self.bounds = rect;
+                self.flags |= BRANCH_HAS_BOUNDS;
+            }
+            None => {
+                self.flags &= !BRANCH_HAS_BOUNDS;
+            }
+        }
+    }
+
+    #[inline]
+    fn last_origin(&self) -> Option<PxPosition> {
+        self.flag(BRANCH_HAS_LAST_ORIGIN)
+            .then_some(self.last_origin)
+    }
+
+    #[inline]
+    fn set_last_origin(&mut self, value: Option<PxPosition>) {
+        match value {
+            Some(pos) => {
+                self.last_origin = pos;
+                self.flags |= BRANCH_HAS_LAST_ORIGIN;
+            }
+            None => {
+                self.flags &= !BRANCH_HAS_LAST_ORIGIN;
+            }
+        }
+    }
+}
+
+#[inline]
+fn intersects_viewport_unscaled(origin: PxPosition, size: PxSize, viewport: PxRect) -> bool {
+    let left = viewport.x.0 as f32;
+    let top = viewport.y.0 as f32;
+    let right = viewport.x.0.saturating_add(viewport.width.0) as f32;
+    let bottom = viewport.y.0.saturating_add(viewport.height.0) as f32;
+    origin.x < right
+        && origin.x + size.width.0 as f32 > left
+        && origin.y < bottom
+        && origin.y + size.height.0 as f32 > top
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RetainedScene {
+    branches: DenseNodeMap<RetainedBranch>,
+    draws: DenseNodeMap<SceneDraw>,
+    rigid_subtrees: HashMap<NodeId, RigidSubtreeState>,
+    root: Option<NodeId>,
+    popups: SmallVec<[NodeId; 2]>,
     partial_redraw: bool,
 }
 
-enum SceneChildren {
-    Empty,
-    One(Arc<SceneRope>),
-    Many(OrdMap<usize, Arc<SceneRope>>),
-}
-
-impl SceneChildren {
-    fn values(&self) -> impl Iterator<Item = &Arc<SceneRope>> {
-        let (one, many) = match self {
-            Self::Empty => (None, None),
-            Self::One(child) => (Some(child), None),
-            Self::Many(children) => (None, Some(children)),
-        };
-        one.into_iter()
-            .chain(many.into_iter().flat_map(OrdMap::values))
+impl RetainedScene {
+    #[inline]
+    fn has_any_subtree_offset(&self) -> bool {
+        !self.rigid_subtrees.is_empty()
     }
 
-    fn ptr_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Empty, Self::Empty) => true,
-            (Self::One(a), Self::One(b)) => Arc::ptr_eq(a, b),
-            (Self::Many(a), Self::Many(b)) => a.ptr_eq(b),
-            _ => false,
-        }
-    }
-}
-
-#[derive(Default)]
-enum BranchChildren {
-    #[default]
-    Empty,
-    One {
-        id: NodeId,
-        output: Option<Arc<SceneRope>>,
-    },
-    Many(Box<WideBranchChildren>),
-}
-
-#[derive(Default)]
-struct WideBranchChildren {
-    indices: HashMap<NodeId, usize>,
-    outputs: OrdMap<usize, Arc<SceneRope>>,
-}
-
-impl BranchChildren {
-    fn rebuild(
-        &mut self,
-        mut ids: impl Iterator<Item = NodeId>,
-        mut output: impl FnMut(NodeId) -> Option<Arc<SceneRope>>,
-    ) {
-        let Some(first) = ids.next() else {
-            *self = Self::Empty;
-            return;
-        };
-        let Some(second) = ids.next() else {
-            *self = Self::One {
-                id: first,
-                output: output(first),
-            };
-            return;
-        };
-        let mut many = match std::mem::take(self) {
-            Self::Many(mut many) => {
-                many.indices.clear();
-                many.outputs.clear();
-                many
-            }
-            _ => Box::<WideBranchChildren>::default(),
-        };
-        for (index, id) in [first, second].into_iter().chain(ids).enumerate() {
-            many.indices.insert(id, index);
-            if let Some(rope) = output(id) {
-                many.outputs.insert(index, rope);
-            }
-        }
-        *self = Self::Many(many);
-    }
-
-    fn single(&self) -> Option<NodeId> {
-        match self {
-            Self::One { id, .. } => Some(*id),
-            _ => None,
+    #[inline]
+    fn subtree_offset(&self, id: NodeId, branch: &RetainedBranch) -> PxPosition {
+        if !branch.has_rigid_state() {
+            PxPosition::ZERO
+        } else {
+            self.rigid_subtrees
+                .get(&id)
+                .map_or(PxPosition::ZERO, |s| s.subtree_offset)
         }
     }
 
-    fn update_output(&mut self, id: NodeId, output: Option<&Arc<SceneRope>>) {
-        match self {
-            Self::One {
-                id: child,
-                output: previous,
-            } if *child == id => {
-                *previous = output.cloned();
-            }
-            Self::Many(many) => {
-                let Some(&index) = many.indices.get(&id) else {
-                    return;
-                };
-                match output {
-                    Some(output)
-                        if many
-                            .outputs
-                            .get(&index)
-                            .is_none_or(|previous| !Arc::ptr_eq(previous, output)) =>
-                    {
-                        many.outputs.insert(index, Arc::clone(output));
-                    }
-                    None if many.outputs.contains_key(&index) => {
-                        many.outputs.remove(&index);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+    #[inline]
+    fn base_bounds(&self, id: NodeId, branch: &RetainedBranch) -> Option<PxRect> {
+        if !branch.has_rigid_state() {
+            branch.bounds()
+        } else {
+            self.rigid_subtrees
+                .get(&id)
+                .map_or_else(|| branch.bounds(), |s| s.base_bounds)
         }
     }
 
-    fn snapshot(&self) -> SceneChildren {
-        match self {
-            Self::Empty | Self::One { output: None, .. } => SceneChildren::Empty,
-            Self::One {
-                output: Some(rope), ..
-            } => SceneChildren::One(Arc::clone(rope)),
-            Self::Many(many) => match many.outputs.len() {
-                0 => SceneChildren::Empty,
-                1 => SceneChildren::One(Arc::clone(
-                    many.outputs.values().next().expect("one output is present"),
-                )),
-                _ => SceneChildren::Many(many.outputs.clone()),
-            },
+    #[inline]
+    fn base_origin(&self, id: NodeId, branch: &RetainedBranch) -> Option<PxPosition> {
+        if !branch.has_rigid_state() {
+            branch.last_origin()
+        } else {
+            self.rigid_subtrees
+                .get(&id)
+                .map_or_else(|| branch.last_origin(), |s| s.base_origin)
         }
     }
-}
 
-#[derive(Default)]
-struct SceneBranch {
-    parent: Option<NodeId>,
-    children: BranchChildren,
-    draw: Option<Arc<SceneDraw>>,
-    clip: Option<Arc<SceneClip>>,
-    output: Option<Arc<SceneRope>>,
-    culled: bool,
-}
-
-impl SceneBranch {
-    fn transparent_child(&self) -> Option<NodeId> {
-        if self.draw.is_none() && self.clip.is_none() {
-            self.children.single()
+    #[inline]
+    fn draw(&self, id: NodeId, branch: &RetainedBranch) -> Option<&SceneDraw> {
+        if branch.has_draw() {
+            self.draws.get(id)
         } else {
             None
         }
     }
+
+    pub(crate) fn emit(&self, builder: &mut RenderGraphBuilder, damage: Option<PxRect>) {
+        if let Some(root) = self.root {
+            self.emit_branch(root, builder, damage, PxPosition::ZERO);
+        }
+        for &popup in &self.popups {
+            self.emit_branch(popup, builder, damage, PxPosition::ZERO);
+        }
+    }
+
+    fn emit_branch(
+        &self,
+        id: NodeId,
+        builder: &mut RenderGraphBuilder,
+        damage: Option<PxRect>,
+        parent_offset: PxPosition,
+    ) {
+        let Some(branch) = self.branches.get(id) else {
+            return;
+        };
+        if branch.culled() || !branch.has_output() {
+            return;
+        }
+        let intersects_damage = |bounds: Option<PxRect>| {
+            damage.is_none_or(|damage| {
+                bounds.is_some_and(|bounds| bounds.intersection(&damage).is_some())
+            })
+        };
+        let branch_bounds = branch.bounds();
+        let self_bounds = if parent_offset == PxPosition::ZERO {
+            branch_bounds
+        } else {
+            branch_bounds.map(|b| shift_rect(b, parent_offset))
+        };
+        if !intersects_damage(self_bounds) {
+            return;
+        }
+        let total_offset = if !branch.has_rigid_state() {
+            parent_offset
+        } else {
+            parent_offset + self.subtree_offset(id, branch)
+        };
+        match branch.clip.as_deref() {
+            Some(SceneClip::Shape(region)) => {
+                let mut region = *region;
+                if total_offset != PxPosition::ZERO {
+                    region.position = region.position + total_offset;
+                }
+                builder.push_shape_clip_push(region);
+            }
+            Some(SceneClip::Rect(rect)) => {
+                let rect = if total_offset == PxPosition::ZERO {
+                    *rect
+                } else {
+                    shift_rect(*rect, total_offset)
+                };
+                builder.push_clip_push(rect);
+            }
+            None => {}
+        }
+        if let Some(draw) = self.draw(id, branch)
+            && draw.visible
+        {
+            let draw_bounds = if total_offset == PxPosition::ZERO {
+                draw.bounds
+            } else {
+                draw.bounds.map(|b| shift_rect(b, total_offset))
+            };
+            if intersects_damage(draw_bounds) {
+                let geometry = if total_offset == PxPosition::ZERO {
+                    draw.geometry
+                } else {
+                    DrawGeometry::new(
+                        draw.geometry.local_size,
+                        draw.geometry.local_to_window.translate_window(total_offset),
+                    )
+                };
+                builder.append_fragment(&draw.fragment, geometry, draw.opacity);
+            }
+        }
+        for &child in &branch.children {
+            self.emit_branch(child, builder, damage, total_offset);
+        }
+        if branch.clip.is_some() {
+            builder.push_clip_pop();
+        }
+    }
+
+    fn compute_partial_redraw(&self) -> bool {
+        let root_ok = self
+            .root
+            .and_then(|id| self.branches.get(id))
+            .is_none_or(|b| !b.has_output() || b.partial_redraw());
+        root_ok
+            && self.popups.iter().all(|&id| {
+                self.branches
+                    .get(id)
+                    .is_none_or(|b| !b.has_output() || b.partial_redraw())
+            })
+    }
+
+    fn has_any_output(&self) -> bool {
+        let root_has = self
+            .root
+            .and_then(|id| self.branches.get(id))
+            .is_some_and(|b| !b.culled() && b.has_output());
+        root_has
+            || self.popups.iter().any(|&id| {
+                self.branches
+                    .get(id)
+                    .is_some_and(|b| !b.culled() && b.has_output())
+            })
+    }
 }
+
+#[derive(Clone, Copy)]
+struct ShiftDelta {
+    floor_x: i32,
+    ceil_x: i32,
+    floor_y: i32,
+    ceil_y: i32,
+}
+
+impl ShiftDelta {
+    #[inline]
+    fn from_offset(offset: PxPosition) -> Self {
+        Self {
+            floor_x: crate::geometry::floor_to_i32(offset.x),
+            ceil_x: crate::geometry::ceil_to_i32(offset.x),
+            floor_y: crate::geometry::floor_to_i32(offset.y),
+            ceil_y: crate::geometry::ceil_to_i32(offset.y),
+        }
+    }
+
+    #[inline]
+    fn shift_rect(self, rect: PxRect) -> PxRect {
+        let min_x = rect.x.0.saturating_add(self.floor_x);
+        let max_x = rect
+            .x
+            .0
+            .saturating_add(rect.width.0)
+            .saturating_add(self.ceil_x);
+        let min_y = rect.y.0.saturating_add(self.floor_y);
+        let max_y = rect
+            .y
+            .0
+            .saturating_add(rect.height.0)
+            .saturating_add(self.ceil_y);
+        PxRect::new(
+            Px(min_x),
+            Px(min_y),
+            Px(max_x.saturating_sub(min_x).max(0)),
+            Px(max_y.saturating_sub(min_y).max(0)),
+        )
+    }
+
+    #[inline]
+    fn shifted_contained_in(self, rect: PxRect, outer: PxRect) -> bool {
+        let min_x = rect.x.0.saturating_add(self.floor_x);
+        let min_y = rect.y.0.saturating_add(self.floor_y);
+        let max_x = rect
+            .x
+            .0
+            .saturating_add(rect.width.0)
+            .saturating_add(self.ceil_x);
+        let max_y = rect
+            .y
+            .0
+            .saturating_add(rect.height.0)
+            .saturating_add(self.ceil_y);
+        min_x >= outer.x.0
+            && min_y >= outer.y.0
+            && max_x <= outer.x.0.saturating_add(outer.width.0)
+            && max_y <= outer.y.0.saturating_add(outer.height.0)
+    }
+}
+
+#[inline]
+fn shift_rect(rect: PxRect, offset: PxPosition) -> PxRect {
+    ShiftDelta::from_offset(offset).shift_rect(rect)
+}
+
+const CHANGE_OWN: u8 = 1 << 0;
+const CHANGE_STRUCTURE: u8 = 1 << 1;
+const CHANGE_VISITED: u8 = 1 << 2;
+const CHANGE_DIRTY: u8 = 1 << 3;
+const CHANGE_TRANSLATED: u8 = 1 << 4;
+const CHANGE_SKIP_GEOM: u8 = 1 << 5;
+const CHANGE_AGG_DIRTY: u8 = 1 << 6;
+const CHANGE_AFFECTS_PIXELS: u8 = CHANGE_OWN | CHANGE_STRUCTURE | CHANGE_TRANSLATED;
 
 #[derive(Default)]
-struct BranchChange {
-    own: bool,
-    structure: bool,
-    visited: bool,
-    dirty: bool,
+struct DenseBranchChanges {
+    slots: Vec<u8>,
+    owners: Vec<Option<NodeId>>,
+    touched: Vec<NodeId>,
 }
 
-impl BranchChange {
-    fn affects_pixels(&self) -> bool {
-        self.own || self.structure
+impl DenseBranchChanges {
+    #[inline]
+    fn clear(&mut self) {
+        for id in self.touched.drain(..) {
+            let idx = usize::from(id) - 1;
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = 0;
+            }
+            if let Some(owner) = self.owners.get_mut(idx) {
+                *owner = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> u8 {
+        let idx = usize::from(id) - 1;
+        if self.owners.get(idx).is_some_and(|owner| *owner == Some(id)) {
+            self.slots.get(idx).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, id: NodeId) -> &mut u8 {
+        let idx = usize::from(id) - 1;
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, 0);
+            self.owners.resize(idx + 1, None);
+        }
+        // Freed node slots are reused with a new generation. A removed node
+        // and its replacement can both touch the same slot in one frame, so
+        // flags must not leak across node identities.
+        if self.owners[idx] != Some(id) {
+            self.owners[idx] = Some(id);
+            self.slots[idx] = 0;
+        }
+        let slot = &mut self.slots[idx];
+        if *slot == 0 {
+            self.touched.push(id);
+        }
+        slot
+    }
+
+    #[inline]
+    fn set(&mut self, id: NodeId, flag: u8) -> u8 {
+        let slot = self.slot_mut(id);
+        let prev = *slot;
+        *slot = prev | flag;
+        prev
+    }
+
+    fn trim(&mut self, max_capacity: usize) {
+        if self.slots.capacity() > max_capacity || self.owners.capacity() > max_capacity {
+            self.slots = Vec::new();
+            self.owners = Vec::new();
+        }
+        if self.touched.capacity() > max_capacity {
+            self.touched = Vec::new();
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct FrameScene {
-    branches: DenseNodeMap<SceneBranch>,
+    scene: Arc<RetainedScene>,
     geometry_consumers: HashSet<NodeId>,
     structure_changed: HashSet<NodeId>,
-    scratch_changes: HashMap<NodeId, BranchChange>,
+    scratch_changes: DenseBranchChanges,
     scratch_candidates: Vec<NodeId>,
     scratch_ordered: Vec<(NodeId, Option<NodeId>)>,
-    root: Option<Arc<SceneRope>>,
     graph: Option<RenderGraph>,
     viewport: Option<PxSize>,
+    popups: Vec<NodeId>,
+    popups_restacked: bool,
 }
 
 impl FrameScene {
@@ -229,24 +559,24 @@ impl FrameScene {
         self.structure_changed.insert(id);
     }
 
+    /// Sets the popup roots drawn above the main scene, in stacking order.
+    pub(super) fn set_popups(&mut self, popups: &[NodeId]) {
+        let kept = |list: &[NodeId], other: &[NodeId]| -> Vec<NodeId> {
+            list.iter()
+                .copied()
+                .filter(|id| other.contains(id))
+                .collect()
+        };
+        // Opening or closing a popup damages only its bounds; reordering
+        // retained popups changes pixels without changing any branch.
+        self.popups_restacked |= kept(&self.popups, popups) != kept(popups, &self.popups);
+        self.popups.clear();
+        self.popups.extend_from_slice(popups);
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn clear_structure_changes(&mut self) {
         self.structure_changed.clear();
-    }
-
-    fn output(&self, mut node_id: NodeId) -> Option<Arc<SceneRope>> {
-        loop {
-            let branch = self.branches.get(node_id)?;
-            if branch.culled {
-                return None;
-            }
-            // Draw-free, unclipped branches forward the current child output.
-            if let Some(child) = branch.transparent_child() {
-                node_id = child;
-            } else {
-                return branch.output.clone();
-            }
-        }
     }
 
     pub(super) fn update(
@@ -261,416 +591,1344 @@ impl FrameScene {
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
+
+        let popups_changed = self.scene.popups.as_slice() != self.popups.as_slice();
+        let root_changed = self.scene.root != Some(root);
+        let full = self.viewport != Some(viewport)
+            || self.graph.is_none()
+            || std::mem::take(&mut self.popups_restacked);
+
+        // Idle frame fast path: nothing changed at all.
+        if !full
+            && !popups_changed
+            && !root_changed
+            && removed.is_empty()
+            && metadata.paint_changed.is_empty()
+            && metadata.geometry_changed.is_empty()
+            && changed.is_empty()
+            && self.structure_changed.is_empty()
+            && let Some(graph) = &self.graph
+        {
+            return (
+                graph.clone().with_damage(Some(PxRect::ZERO), Some(graph)),
+                0,
+            );
+        }
+
+        // Release `self.graph` before `Arc::make_mut` so steady-state frames
+        // mutate `RetainedScene` in-place with zero copies.
+        let previous_token = self.graph.as_ref().map(RenderGraph::weak_token);
+        let previous_flat_capacity = self.graph.as_ref().and_then(RenderGraph::cached_op_count);
+        self.graph = None;
+
+        let scene = Arc::make_mut(&mut self.scene);
         let mut changes = std::mem::take(&mut self.scratch_changes);
         changes.clear();
-        changes.reserve(
-            self.structure_changed
-                .len()
-                .max(metadata.paint_changed.len()),
-        );
         let mut damage = None;
+        let mut any_changed = root_changed || popups_changed;
+        let mut fast_updated = 0_u64;
+
+        let viewport_rect = PxRect::enclosing(PxPosition::ZERO, viewport);
+
+        // Damage for newly added/removed popups.
+        if popups_changed {
+            for &old_popup in &scene.popups {
+                if !self.popups.contains(&old_popup)
+                    && let Some(bounds) = scene.branches.get(old_popup).and_then(|b| b.bounds())
+                {
+                    damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                }
+            }
+            for &new_popup in &self.popups {
+                if !scene.popups.contains(&new_popup)
+                    && let Some(bounds) = scene.branches.get(new_popup).and_then(|b| b.bounds())
+                {
+                    damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                }
+            }
+            scene.popups.clear();
+            scene.popups.extend_from_slice(&self.popups);
+        }
+        scene.root = Some(root);
+
         for node_id in removed {
-            let Some(branch) = self.branches.get(*node_id) else {
+            let Some(branch) = scene.branches.get(*node_id) else {
                 continue;
             };
-            if let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds) {
+            if let Some(bounds) = branch.bounds() {
                 damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
             }
             let mut parent = branch.parent;
             if let Some(parent) = parent {
-                changes.entry(parent).or_default().structure = true;
+                changes.set(parent, CHANGE_STRUCTURE);
             }
             while let Some(id) = parent {
-                if std::mem::replace(&mut changes.entry(id).or_default().dirty, true) {
+                if (changes.set(id, CHANGE_DIRTY) & CHANGE_DIRTY) != 0 {
                     break;
                 }
-                parent = self.branches.get(id).and_then(|branch| branch.parent);
+                parent = scene.branches.get(id).and_then(|branch| branch.parent);
             }
         }
         for node_id in removed {
-            if self.branches.remove(*node_id).is_some() {
+            if let Some(old_branch) = scene.branches.remove(*node_id) {
+                if old_branch.has_draw() {
+                    scene.draws.remove(*node_id);
+                }
+                if old_branch.has_rigid_state() {
+                    scene.rigid_subtrees.remove(node_id);
+                }
                 self.geometry_consumers.remove(node_id);
+                any_changed = true;
             }
         }
         record_frame_stage(&mut stage_timer, "scene_removals");
+
+        // Paint-only in-place leaf fast path: when only fragments changed on
+        // existing visible leaf draws with unchanged bounds/partial_redraw,
+        // update them in-place without walking ancestors at all.
+        let can_fast_paint_base = !scene.has_any_subtree_offset()
+            && self.viewport == Some(viewport)
+            && removed.is_empty()
+            && self.structure_changed.is_empty()
+            && changed.is_empty();
+
+        let no_structural_change =
+            removed.is_empty() && self.structure_changed.is_empty() && !root_changed;
+        let can_fast_paint = can_fast_paint_base && !root_changed;
         for &id in &metadata.paint_changed {
-            if is_scene_node(root, tree, id) {
-                changes.entry(id).or_default().own = true;
-            }
-        }
-        let viewport_rect = PxRect::enclosing(PxPosition::ZERO, viewport);
-        for &node_id in self
-            .geometry_consumers
-            .intersection(&metadata.geometry_changed)
-        {
-            let Some(branch) = self.branches.get(node_id) else {
-                changes.entry(node_id).or_default().own = true;
-                continue;
-            };
-            let node_metadata = metadata.get(&node_id);
-            if branch.culled
-                && fully_clipped(tree[node_id].get().role, node_metadata, viewport_rect)
-            {
-                continue;
-            }
-            let prepared = node_metadata.and_then(|node| node.prepared_layout);
-            let has_draw = node_metadata.is_some_and(|node| !node.fragment.ops().is_empty());
-            if !branch.culled
-                && branch.draw.is_none()
+            if can_fast_paint
+                && !metadata.geometry_changed.contains(&id)
+                && let Some(branch) = scene.branches.get(id)
+                && branch.children.is_empty()
+                && !branch.culled()
                 && branch.clip.is_none()
-                && !has_draw
-                && prepared.is_none_or(|prepared| !prepared.clips_children)
+                && branch.has_draw()
+                && let Some(existing_draw) = scene.draws.get_mut(id)
+                && existing_draw.visible
+                && let Some(node_meta) = metadata.get(&id)
+                && !node_meta.fragment.ops().is_empty()
+                && let Some(prepared) = node_meta.prepared_layout
+                && !prepared.clips_children
+                && prepared.cumulative_opacity == existing_draw.opacity
+            {
+                let ops = node_meta.fragment.ops();
+                let new_partial = prepared.cumulative_opacity == 1.0
+                    && node_meta.fragment.supports_partial_redraw();
+                let (new_bounds, new_relative_only) = if ops.len() == 1 {
+                    let op = &ops[0];
+                    if op.size_override.is_some() || op.position_override.is_some() {
+                        op_bounds_and_relative_override(op, existing_draw.geometry, viewport_rect)
+                    } else {
+                        let window_bounds = existing_draw.geometry.window_bounds().outward();
+                        op_bounds_and_relative(
+                            op,
+                            existing_draw.geometry,
+                            window_bounds,
+                            viewport_rect,
+                        )
+                    }
+                } else {
+                    let window_bounds = existing_draw.geometry.window_bounds().outward();
+                    fragment_bounds_and_relative(
+                        &node_meta.fragment,
+                        existing_draw.geometry,
+                        window_bounds,
+                        viewport_rect,
+                    )
+                };
+                if new_bounds == existing_draw.bounds && new_partial == existing_draw.partial_redraw
+                {
+                    existing_draw.fragment = node_meta.fragment.clone();
+                    existing_draw.relative_region_only = new_relative_only;
+                    if let Some(b) = new_bounds {
+                        damage = Some(damage.map_or(b, |rect: PxRect| rect.union(&b)));
+                    }
+                    any_changed = true;
+                    fast_updated += 1;
+                    continue;
+                }
+            } else if !(no_structural_change && scene.branches.get(id).is_some())
+                && !is_scene_node(root, tree, id)
             {
                 continue;
             }
-            if branch.clip.is_none()
-                && branch.draw.as_ref().is_some_and(|draw| !draw.visible)
-                && prepared.is_some_and(|prepared| {
-                    !prepared.clips_children
-                        && DrawGeometry::new(prepared.size, prepared.local_to_window)
-                            .window_bounds()
-                            .outward()
-                            .is_orthogonal(&viewport_rect)
-                })
-            {
-                continue;
-            }
-            changes.entry(node_id).or_default().own = true;
+            changes.set(id, CHANGE_OWN);
         }
+
+        let pure_geometry_frame = metadata.paint_changed.is_empty()
+            && metadata.size_changed.is_empty()
+            && changed.is_empty()
+            && removed.is_empty()
+            && self.structure_changed.is_empty()
+            && self.viewport == Some(viewport);
+
+        // Pure-geometry subtree translation fast path: for any topmost moved
+        // container branch (e.g. LazyColumn scroll container, even when a
+        // sibling scrollbar thumb also moves), verify its subtree rigidly
+        // translated and update only 1 `subtree_offset`.
+        let mut translated_roots = SmallVec::<[(NodeId, PxPosition); 2]>::new();
+        let mut skipped_geom_changed: usize = 0;
+        if pure_geometry_frame && !metadata.geometry_changed.is_empty() {
+            // Ultra-fast pruned path when populate_layers already proved the entire
+            // frame's geometry change is a single rigidly translated subtree.
+            let mut handled_by_pruned = false;
+            if let Some((cand_id, delta)) = metadata.pure_rigid_translation_root
+                && let Some(cand_branch) = scene.branches.get(cand_id)
+                && !cand_branch.children.is_empty()
+                && !cand_branch.culled()
+                && cand_branch.clip.is_none()
+                && cand_branch.has_output()
+                && cand_branch.subtree_rigid_translatable()
+                && let Some(cand_prep) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
+                && !cand_prep.clips_children
+                && cand_prep.local_to_window.scale() == 1.0
+            {
+                let new_origin = cand_prep.local_to_window.translation();
+                let total_offset = scene
+                    .base_origin(cand_id, cand_branch)
+                    .map_or(scene.subtree_offset(cand_id, cand_branch) + delta, |base| {
+                        new_origin - base
+                    });
+                let shift = ShiftDelta::from_offset(total_offset);
+                let mut all_ok = true;
+                let mut flipped = SmallVec::<[(NodeId, bool); 8]>::new();
+                let pruned_whole = cand_branch.subtree_all_visible()
+                    && scene
+                        .base_bounds(cand_id, cand_branch)
+                        .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect));
+                if !pruned_whole {
+                    if let Some(d) = scene.draw(cand_id, cand_branch) {
+                        let vis = intersects_viewport_unscaled(
+                            d.geometry.local_to_window.translation() + total_offset,
+                            d.geometry.local_size,
+                            viewport_rect,
+                        );
+                        if vis != d.visible {
+                            flipped.push((cand_id, vis));
+                        }
+                    }
+                    let mut stack = SmallVec::<[NodeId; 16]>::new();
+                    for &top_cid in &cand_branch.children {
+                        let Some(cb) = scene.branches.get(top_cid) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if cb.subtree_all_visible()
+                            && scene
+                                .base_bounds(top_cid, cb)
+                                .is_some_and(|bb| shift.shifted_contained_in(bb, viewport_rect))
+                        {
+                            continue;
+                        }
+                        if let Some(d) = scene.draw(top_cid, cb) {
+                            let vis = intersects_viewport_unscaled(
+                                d.geometry.local_to_window.translation() + total_offset,
+                                d.geometry.local_size,
+                                viewport_rect,
+                            );
+                            if vis != d.visible {
+                                flipped.push((top_cid, vis));
+                            }
+                        }
+                        if !cb.children.is_empty() {
+                            stack.extend(cb.children.iter().copied());
+                            while let Some(cid) = stack.pop() {
+                                let Some(cb) = scene.branches.get(cid) else {
+                                    all_ok = false;
+                                    break;
+                                };
+                                if cb.subtree_all_visible()
+                                    && scene.base_bounds(cid, cb).is_some_and(|bb| {
+                                        shift.shifted_contained_in(bb, viewport_rect)
+                                    })
+                                {
+                                    continue;
+                                }
+                                if let Some(d) = scene.draw(cid, cb) {
+                                    let vis = intersects_viewport_unscaled(
+                                        d.geometry.local_to_window.translation() + total_offset,
+                                        d.geometry.local_size,
+                                        viewport_rect,
+                                    );
+                                    if vis != d.visible {
+                                        flipped.push((cid, vis));
+                                    }
+                                }
+                                if !cb.children.is_empty() {
+                                    stack.extend(cb.children.iter().copied());
+                                }
+                            }
+                            if !all_ok {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_ok && !flipped.is_empty() {
+                    for &(fid, new_vis) in &flipped {
+                        if let Some(d) = scene.draws.get_mut(fid) {
+                            d.visible = new_vis;
+                            d.bounds = if new_vis {
+                                fragment_bounds_in_base_coords(
+                                    &d.fragment,
+                                    d.geometry,
+                                    shift,
+                                    viewport_rect,
+                                )
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    for &(fid, _) in &flipped {
+                        let mut cur = Some(fid);
+                        while let Some(nid) = cur {
+                            let (
+                                next_parent,
+                                agg_bounds,
+                                agg_partial,
+                                agg_has_output,
+                                agg_all_visible,
+                            ) = {
+                                let Some(b) = scene.branches.get(nid) else {
+                                    break;
+                                };
+                                let draw = scene.draw(nid, b);
+                                let visible_draw = draw.filter(|d| d.visible);
+                                let mut bounds = visible_draw.and_then(|d| d.bounds);
+                                let mut partial_redraw =
+                                    visible_draw.is_none_or(|d| d.partial_redraw);
+                                let mut has_output = visible_draw.is_some();
+                                let mut all_visible =
+                                    b.clip.is_none() && draw.is_none_or(|d| d.visible);
+                                for &cid in &b.children {
+                                    if let Some(cb) = scene.branches.get(cid) {
+                                        all_visible &= cb.subtree_all_visible();
+                                        if !cb.culled() && cb.has_output() {
+                                            has_output = true;
+                                            partial_redraw &= cb.partial_redraw();
+                                            if let Some(cb_bounds) = scene.base_bounds(cid, cb) {
+                                                bounds = Some(
+                                                    bounds.map_or(cb_bounds, |acc: PxRect| {
+                                                        acc.union(&cb_bounds)
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                (
+                                    if nid == cand_id { None } else { b.parent },
+                                    if has_output { bounds } else { None },
+                                    if has_output { partial_redraw } else { true },
+                                    has_output,
+                                    all_visible,
+                                )
+                            };
+                            if let Some(rigid) = scene.rigid_subtrees.get_mut(&nid) {
+                                rigid.base_bounds = agg_bounds;
+                            }
+                            if let Some(b) = scene.branches.get_mut(nid) {
+                                if nid != cand_id || !b.has_rigid_state() {
+                                    b.set_bounds(agg_bounds);
+                                }
+                                b.set_has_output(agg_has_output);
+                                b.set_partial_redraw(agg_partial);
+                                b.set_subtree_all_visible(agg_all_visible);
+                            }
+                            cur = next_parent;
+                        }
+                    }
+                    if !scene
+                        .branches
+                        .get(cand_id)
+                        .is_some_and(|b| b.has_output() && scene.base_bounds(cand_id, b).is_some())
+                    {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    translated_roots.push((cand_id, delta));
+                    changes.set(cand_id, CHANGE_TRANSLATED);
+                    skipped_geom_changed = metadata.geometry_changed.len();
+                    handled_by_pruned = true;
+                }
+            }
+            if !handled_by_pruned {
+                let mut tested = SmallVec::<[NodeId; 8]>::new();
+                let mut stack = SmallVec::<[NodeId; 64]>::new();
+                let mut descendants = SmallVec::<[NodeId; 128]>::new();
+                let verify_draw = |d: &SceneDraw,
+                                   cp: &crate::component_tree::PreparedLayoutMetadata,
+                                   total_offset: PxPosition|
+                 -> bool {
+                    if !d.visible {
+                        !cp.clips_children
+                            && cp.local_to_window.scale() == 1.0
+                            && !intersects_viewport_unscaled(
+                                cp.local_to_window.translation(),
+                                cp.size,
+                                viewport_rect,
+                            )
+                    } else {
+                        let expected = d.geometry.local_to_window.translation() + total_offset;
+                        let actual = cp.local_to_window.translation();
+                        d.relative_region_only
+                            && cp.size == d.geometry.local_size
+                            && cp.cumulative_opacity == d.opacity
+                            && !cp.clips_children
+                            && cp.local_to_window.scale() == 1.0
+                            && (actual.x - expected.x).abs() <= 1e-3
+                            && (actual.y - expected.y).abs() <= 1e-3
+                            && intersects_viewport_unscaled(actual, cp.size, viewport_rect)
+                    }
+                };
+                for &nid in &metadata.geometry_changed {
+                    if (changes.get(nid) & (CHANGE_SKIP_GEOM | CHANGE_TRANSLATED)) != 0 {
+                        continue;
+                    }
+                    // Walk up from this geometry-changed node to the highest rigidly
+                    // translated ancestor branch (including non-drawing containers
+                    // such as LazyColumn/LazyListLayout that are not in geometry_changed).
+                    let mut cur = nid;
+                    let mut cand: Option<(NodeId, PxPosition)> = None;
+                    while let Some(b) = scene.branches.get(cur) {
+                        let moved = if !b.culled()
+                            && b.clip.is_none()
+                            && b.has_output()
+                            && let Some(prev_origin) = b.last_origin()
+                            && let Some(prep) = metadata.get(&cur).and_then(|m| m.prepared_layout)
+                            && !prep.clips_children
+                            && prep.local_to_window.scale() == 1.0
+                        {
+                            let delta = prep.local_to_window.translation() - prev_origin;
+                            (delta != PxPosition::ZERO).then_some(delta)
+                        } else {
+                            None
+                        };
+                        if let Some(delta) = moved {
+                            cand = Some((cur, delta));
+                            let Some(parent) = b.parent else {
+                                break;
+                            };
+                            cur = parent;
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some((cand_id, delta)) = cand else {
+                        continue;
+                    };
+                    let Some(cand_branch) = scene.branches.get(cand_id) else {
+                        continue;
+                    };
+                    if cand_branch.children.is_empty() || tested.contains(&cand_id) {
+                        continue;
+                    }
+                    tested.push(cand_id);
+                    let cand_new_origin =
+                        cand_branch.last_origin().map_or(delta, |prev| prev + delta);
+                    let total_offset = scene
+                        .base_origin(cand_id, cand_branch)
+                        .map_or(scene.subtree_offset(cand_id, cand_branch) + delta, |base| {
+                            cand_new_origin - base
+                        });
+                    let mut all_ok = true;
+                    if let Some(d) = scene.draw(cand_id, cand_branch) {
+                        let Some(cp) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
+                        else {
+                            continue;
+                        };
+                        if !verify_draw(d, &cp, total_offset) {
+                            continue;
+                        }
+                    }
+                    stack.clear();
+                    descendants.clear();
+                    stack.extend(cand_branch.children.iter().copied());
+                    while let Some(cid) = stack.pop() {
+                        let Some(cb) = scene.branches.get(cid) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if cb.has_rigid_state() || cb.clip.is_some() {
+                            all_ok = false;
+                            break;
+                        }
+                        descendants.push(cid);
+                        let node_meta = metadata.get(&cid);
+                        if cb.culled() {
+                            if !fully_clipped(tree[cid].get().role, node_meta, viewport_rect) {
+                                all_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(d) = scene.draw(cid, cb) {
+                            let Some(cp) = node_meta.and_then(|m| m.prepared_layout) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if !verify_draw(d, &cp, total_offset) {
+                                all_ok = false;
+                                break;
+                            }
+                        } else if node_meta
+                            .and_then(|m| m.prepared_layout)
+                            .is_some_and(|p| p.clips_children)
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        stack.extend(cb.children.iter().copied());
+                    }
+                    if all_ok {
+                        translated_roots.push((cand_id, delta));
+                        if (changes.set(cand_id, CHANGE_TRANSLATED) & CHANGE_SKIP_GEOM) == 0
+                            && metadata.geometry_changed.contains(&cand_id)
+                        {
+                            skipped_geom_changed += 1;
+                        }
+                        for &cid in &descendants {
+                            let prev = changes.set(cid, CHANGE_SKIP_GEOM);
+                            if (prev & (CHANGE_SKIP_GEOM | CHANGE_TRANSLATED)) == 0
+                                && metadata.geometry_changed.contains(&cid)
+                            {
+                                skipped_geom_changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if skipped_geom_changed < metadata.geometry_changed.len() {
+            for &node_id in metadata.geometry_changed.as_slice() {
+                if !self.geometry_consumers.contains(&node_id) {
+                    continue;
+                }
+                if (changes.get(node_id) & (CHANGE_OWN | CHANGE_SKIP_GEOM)) != 0 {
+                    continue;
+                }
+                let Some(branch) = scene.branches.get(node_id) else {
+                    changes.set(node_id, CHANGE_OWN);
+                    continue;
+                };
+                let draw = scene.draw(node_id, branch);
+                if !branch.culled() && draw.is_some_and(|draw| draw.visible) {
+                    changes.set(node_id, CHANGE_OWN);
+                    continue;
+                }
+                let node_metadata = metadata.get(&node_id);
+                if branch.culled()
+                    && fully_clipped(tree[node_id].get().role, node_metadata, viewport_rect)
+                {
+                    continue;
+                }
+                let prepared = node_metadata.and_then(|node| node.prepared_layout);
+                let has_draw = node_metadata.is_some_and(|node| !node.fragment.ops().is_empty());
+                if !branch.culled()
+                    && draw.is_none()
+                    && branch.clip.is_none()
+                    && !has_draw
+                    && prepared.is_none_or(|prepared| !prepared.clips_children)
+                {
+                    continue;
+                }
+                if branch.clip.is_none()
+                    && draw.is_some_and(|draw| !draw.visible)
+                    && prepared.is_some_and(|prepared| {
+                        !prepared.clips_children
+                            && DrawGeometry::new(prepared.size, prepared.local_to_window)
+                                .window_bounds()
+                                .outward()
+                                .is_orthogonal(&viewport_rect)
+                    })
+                {
+                    continue;
+                }
+                changes.set(node_id, CHANGE_OWN);
+            }
+        }
+
         if self.viewport != Some(viewport) {
-            for (id, branch) in self.branches.iter() {
-                if branch.culled || branch.draw.is_some() {
-                    changes.entry(id).or_default().own = true;
+            for (id, branch) in scene.branches.iter() {
+                if branch.culled() || branch.has_draw() {
+                    changes.set(id, CHANGE_OWN);
                 }
             }
         }
         for id in self.structure_changed.drain() {
-            changes.entry(id).or_default().structure = true;
+            changes.set(id, CHANGE_STRUCTURE);
         }
         for &node_id in changed {
-            if !is_scene_node(root, tree, node_id) {
+            let in_scene = scene.branches.get(node_id).is_some();
+            if (changes.get(node_id) & CHANGE_OWN) != 0 && in_scene {
                 continue;
             }
-            let change = changes.entry(node_id).or_default();
-            change.own = true;
-            // Existing branches receive child changes through the layout journal.
-            if self.branches.get(node_id).is_none() {
-                change.structure = true;
+            if !(no_structural_change && in_scene) && !is_scene_node(root, tree, node_id) {
+                continue;
+            }
+            changes.set(node_id, CHANGE_OWN);
+            if scene.branches.get(node_id).is_none() {
+                changes.set(node_id, CHANGE_STRUCTURE);
                 if let Some(parent) = geometry_parent(tree, node_id) {
-                    changes.entry(parent).or_default().structure = true;
+                    changes.set(parent, CHANGE_STRUCTURE);
                 }
             }
         }
+
+        // If any branch currently holds a deferred `subtree_offset` and this
+        // frame has non-translation changes, resync all offset subtrees so
+        // their leaves have exact world coordinates again.
+        if scene.has_any_subtree_offset()
+            && translated_roots.is_empty()
+            && !changes.touched.is_empty()
+        {
+            let mut stack = SmallVec::<[NodeId; 32]>::new();
+            for offset_root in scene.rigid_subtrees.drain().map(|(id, _)| id) {
+                if let Some(b) = scene.branches.get_mut(offset_root) {
+                    b.set_has_rigid_state(false);
+                    stack.extend(b.children.iter().copied());
+                }
+                changes.set(offset_root, CHANGE_DIRTY);
+                while let Some(cid) = stack.pop() {
+                    if let Some(cb) = scene.branches.get(cid) {
+                        if cb.has_draw() || cb.clip.is_some() || cb.culled() {
+                            changes.set(cid, CHANGE_OWN);
+                        }
+                        stack.extend(cb.children.iter().copied());
+                    }
+                }
+            }
+        }
+
         record_frame_stage(&mut stage_timer, "scene_candidates");
-        let mut candidates = std::mem::take(&mut self.scratch_candidates);
-        candidates.extend(
-            changes.iter().filter_map(|(&id, change)| {
-                (change.dirty || change.affects_pixels()).then_some(id)
-            }),
-        );
-        let mut ordered = std::mem::take(&mut self.scratch_ordered);
-        ordered.reserve(candidates.len());
-        for node_id in candidates.drain(..) {
-            if tree.get(node_id).is_none_or(|node| node.is_removed()) {
-                continue;
-            }
-            let start = ordered.len();
-            let mut ancestor = Some(node_id);
-            while let Some(id) = ancestor {
-                let change = changes.entry(id).or_default();
-                if std::mem::replace(&mut change.visited, true) {
-                    break;
-                }
-                change.dirty = change.dirty
-                    || change.affects_pixels()
-                    || self
-                        .branches
-                        .get(id)
-                        .and_then(SceneBranch::transparent_child)
-                        .is_none();
-                ancestor = geometry_parent(tree, id);
-                if change.dirty {
-                    ordered.push((id, ancestor));
-                }
-            }
-            // The visited prefix already contains any shared ancestors.
-            ordered[start..].reverse();
-        }
-        record_frame_stage(&mut stage_timer, "scene_ancestry");
-        tracing::debug!(
-            target: "tessera_ui::frame_cost",
-            structural_nodes = changes.values().filter(|change| change.structure).count(),
-            geometry_changes = metadata.geometry_changed.len(),
-            own_changes = changes.values().filter(|change| change.own).count(),
-            updated_branches = ordered.len(),
-            "scene_update_work"
-        );
-        let updated = ordered.len() as u64;
-        for (node_id, parent) in ordered.drain(..).rev() {
-            let change = &changes[&node_id];
-            let node = &tree[node_id];
-            let mut branch = self
-                .branches
-                .get_mut(node_id)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let affects_pixels = change.affects_pixels();
-            if affects_pixels
-                && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
-            {
-                damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
-            }
-            branch.parent = parent;
-            if change.structure {
-                branch.children.rebuild(
-                    direct_layout_children(node_id, tree).iter().copied(),
-                    |child| {
-                        if let Some(branch) = self.branches.get_mut(child) {
-                            branch.parent = Some(node_id);
-                        }
-                        self.output(child)
-                    },
-                );
-            }
-            let was_transparent = branch.transparent_child().is_some();
-            if change.own {
-                let fragment_changed =
-                    changed.contains(&node_id) || metadata.paint_changed.contains(&node_id);
-                let node_metadata = metadata.get(&node_id);
-                let prepared = node_metadata.and_then(|metadata| metadata.prepared_layout);
-                branch.draw = prepared.and_then(|prepared| {
-                    let metadata = node_metadata?;
-                    (!metadata.fragment.ops().is_empty()).then(|| {
-                        let fragment = branch
-                            .draw
-                            .as_ref()
-                            .filter(|_| !fragment_changed)
-                            .map(|draw| draw.fragment.clone())
-                            .unwrap_or_else(|| metadata.fragment.clone());
-                        let geometry = DrawGeometry::new(prepared.size, prepared.local_to_window);
-                        let visible = geometry.local_size.width.0 > 0
-                            && geometry.local_size.height.0 > 0
-                            && !geometry
-                                .window_bounds()
-                                .outward()
-                                .is_orthogonal(&viewport_rect);
-                        let bounds = fragment_bounds(&fragment, geometry, viewport_rect);
-                        if let Some(draw) = &branch.draw
-                            && draw.fragment.shares_ops(&fragment)
-                            && draw.geometry == geometry
-                            && draw.opacity == prepared.cumulative_opacity
-                            && draw.visible == visible
-                            && draw.bounds == bounds
-                        {
-                            return Arc::clone(draw);
-                        }
-                        Arc::new(SceneDraw {
-                            partial_redraw: prepared.cumulative_opacity == 1.0
-                                && fragment.supports_partial_redraw(),
-                            bounds,
-                            fragment,
-                            geometry,
-                            opacity: prepared.cumulative_opacity,
-                            visible,
-                        })
-                    })
-                });
-                let clip = prepared
-                    .filter(|prepared| prepared.clips_children)
-                    .map(|prepared| {
-                        node_metadata
-                            .and_then(|metadata| metadata.prepared_clip_region())
-                            .copied()
-                            .map_or_else(
-                                || {
-                                    SceneClip::Rect(
-                                        prepared
-                                            .child_clip_bounds
-                                            .map(crate::FloatRect::outward)
-                                            .unwrap_or(PxRect::ZERO),
-                                    )
-                                },
-                                SceneClip::Shape,
-                            )
-                    });
-                if branch.clip.as_deref() != clip.as_ref() {
-                    branch.clip = clip.map(Arc::new);
-                }
-            }
-            let is_transparent = branch.transparent_child().is_some();
-            if was_transparent != is_transparent
-                && let Some(child) = branch.children.single()
-            {
-                // Flattened wrappers can bypass child-output maintenance while
-                // descendants change visibility. Materializing the wrapper must
-                // use the current child output rather than that stale cache.
-                branch
-                    .children
-                    .update_output(child, self.output(child).as_ref());
-            }
-            branch.culled = fully_clipped(node.get().role, metadata.get(&node_id), viewport_rect);
-            if branch.draw.is_some() || branch.clip.is_some() || branch.culled {
-                self.geometry_consumers.insert(node_id);
-            } else {
-                self.geometry_consumers.remove(&node_id);
-            }
-            let children = branch.children.snapshot();
-            branch.output = if branch.culled
-                || (branch.draw.as_ref().is_none_or(|draw| !draw.visible)
-                    && matches!(children, SceneChildren::Empty))
-            {
-                None
-            } else if branch.draw.is_none()
-                && branch.clip.is_none()
-                && let SceneChildren::One(rope) = children
-            {
-                Some(rope)
-            } else if let Some(previous) = &branch.output
-                && previous.clip == branch.clip
-                && match (&previous.draw, &branch.draw) {
-                    (Some(previous), Some(next)) => Arc::ptr_eq(previous, next),
-                    (None, None) => true,
-                    _ => false,
-                }
-                && previous.children.ptr_eq(&children)
-            {
-                Some(Arc::clone(previous))
-            } else {
-                let visible_draw = branch.draw.as_ref().filter(|draw| draw.visible);
-                let (bounds, partial_redraw) = children.values().fold(
-                    (
-                        visible_draw.and_then(|draw| draw.bounds),
-                        visible_draw.is_none_or(|draw| draw.partial_redraw),
-                    ),
-                    |(bounds, partial_redraw), child| {
-                        (
-                            child.bounds.map_or(bounds, |child_bounds| {
-                                Some(
-                                    bounds
-                                        .map_or(child_bounds, |bounds| bounds.union(&child_bounds)),
-                                )
-                            }),
-                            partial_redraw && child.partial_redraw,
-                        )
-                    },
-                );
-                Some(Arc::new(SceneRope {
-                    bounds,
-                    partial_redraw,
-                    draw: branch.draw.clone(),
-                    clip: branch.clip.clone(),
-                    children,
-                }))
-            };
-            if affects_pixels
-                && let Some(bounds) = branch.output.as_ref().and_then(|rope| rope.bounds)
-            {
-                damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
-            }
-            let mut child = node_id;
-            let mut parent = branch.parent;
-            while let Some(id) = parent {
-                if changes.get(&id).is_none_or(|change| !change.dirty) {
-                    child = id;
-                    parent = geometry_parent(tree, id);
+
+        let mut updated = fast_updated;
+        if !changes.touched.is_empty() {
+            let mut candidates = std::mem::take(&mut self.scratch_candidates);
+            candidates.extend(changes.touched.iter().copied().filter(|&id| {
+                let flags = changes.get(id);
+                (flags & (CHANGE_DIRTY | CHANGE_AFFECTS_PIXELS)) != 0
+            }));
+            let mut ordered = std::mem::take(&mut self.scratch_ordered);
+            ordered.reserve(candidates.len());
+            for node_id in candidates.drain(..) {
+                if tree.get(node_id).is_none_or(|node| node.is_removed()) {
                     continue;
                 }
-                if let Some(parent) = self.branches.get_mut(id) {
-                    parent.children.update_output(child, branch.output.as_ref());
+                let start = ordered.len();
+                let mut ancestor = Some(node_id);
+                while let Some(id) = ancestor {
+                    let prev = changes.set(id, CHANGE_VISITED);
+                    if (prev & CHANGE_VISITED) != 0 {
+                        break;
+                    }
+                    changes.set(id, CHANGE_DIRTY);
+                    ancestor = if (prev & CHANGE_STRUCTURE) == 0
+                        && let Some(branch) = scene.branches.get(id)
+                    {
+                        branch.parent
+                    } else {
+                        geometry_parent(tree, id)
+                    };
+                    ordered.push((id, ancestor));
                 }
-                break;
+                ordered[start..].reverse();
             }
-            self.branches.insert(node_id, branch);
+            record_frame_stage(&mut stage_timer, "scene_ancestry");
+            updated += ordered.len() as u64;
+
+            for (node_id, parent) in ordered.drain(..).rev() {
+                let change_flags = changes.get(node_id);
+                let has_structure = (change_flags & CHANGE_STRUCTURE) != 0;
+                let has_own = (change_flags & CHANGE_OWN) != 0;
+                let is_translated_only =
+                    (change_flags & CHANGE_TRANSLATED) != 0 && !has_structure && !has_own;
+                let affects_pixels = (change_flags & CHANGE_AFFECTS_PIXELS) != 0;
+
+                if is_translated_only
+                    && let Some(&(_, delta)) =
+                        translated_roots.iter().find(|&&(tid, _)| tid == node_id)
+                    && let Some(new_origin) = metadata
+                        .get(&node_id)
+                        .and_then(|m| m.prepared_layout)
+                        .map(|p| p.local_to_window.translation())
+                    && let Some(branch) = scene.branches.get_mut(node_id)
+                    && let Some(old_bounds) = branch.bounds()
+                {
+                    let existing_rigid = scene.rigid_subtrees.get(&node_id).copied();
+                    let base_origin =
+                        existing_rigid.map_or_else(|| branch.last_origin(), |r| r.base_origin);
+                    let base_bounds = existing_rigid.map_or(Some(old_bounds), |r| r.base_bounds);
+                    let prev_offset = existing_rigid.map_or(PxPosition::ZERO, |r| r.subtree_offset);
+                    let new_offset =
+                        base_origin.map_or(prev_offset + delta, |base| new_origin - base);
+                    let shifted_bounds = shift_rect(base_bounds.unwrap_or(old_bounds), new_offset);
+                    damage =
+                        Some(damage.map_or(old_bounds, |rect: PxRect| rect.union(&old_bounds)));
+                    damage = Some(
+                        damage.map_or(shifted_bounds, |rect: PxRect| rect.union(&shifted_bounds)),
+                    );
+                    branch.parent = parent;
+                    branch.set_last_origin(Some(new_origin));
+                    branch.set_bounds(Some(shifted_bounds));
+                    if new_offset == PxPosition::ZERO {
+                        if branch.has_rigid_state() {
+                            scene.rigid_subtrees.remove(&node_id);
+                            branch.set_has_rigid_state(false);
+                        }
+                    } else {
+                        scene.rigid_subtrees.insert(
+                            node_id,
+                            RigidSubtreeState {
+                                base_bounds,
+                                base_origin,
+                                subtree_offset: new_offset,
+                            },
+                        );
+                        branch.set_has_rigid_state(true);
+                    }
+                    any_changed = true;
+                    continue;
+                }
+
+                let node = &tree[node_id];
+                if has_structure {
+                    let mut children = SmallVec::<[NodeId; 1]>::new();
+                    for &child in direct_layout_children(node_id, tree).iter() {
+                        children.push(child);
+                        if let Some(child_branch) = scene.branches.get_mut(child) {
+                            child_branch.parent = Some(node_id);
+                        }
+                    }
+                    if let Some(branch) = scene.branches.get_mut(node_id) {
+                        branch.children = children;
+                    } else {
+                        let branch = RetainedBranch {
+                            children,
+                            ..Default::default()
+                        };
+                        scene.branches.insert(node_id, branch);
+                    }
+                } else if scene.branches.get(node_id).is_none() {
+                    scene.branches.insert(node_id, RetainedBranch::default());
+                }
+
+                // Update own fields (draw, clip, culled, last_origin).
+                let had_rigid_state;
+                {
+                    let branch = scene.branches.get_mut(node_id).expect("branch inserted");
+                    if affects_pixels && let Some(bounds) = branch.bounds() {
+                        damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                    }
+                    branch.parent = parent;
+                    had_rigid_state = branch.has_rigid_state();
+                    let was_consumer =
+                        branch.has_draw() || branch.clip.is_some() || branch.culled();
+                    let node_metadata = metadata.get(&node_id);
+                    if has_own {
+                        let fragment_changed = (!changed.is_empty() && changed.contains(&node_id))
+                            || (!metadata.paint_changed.is_empty()
+                                && metadata.paint_changed.contains(&node_id));
+                        let prepared = node_metadata.and_then(|metadata| metadata.prepared_layout);
+                        if let Some(prepared) = prepared
+                            && let Some(node_meta) = node_metadata
+                            && !node_meta.fragment.ops().is_empty()
+                        {
+                            let geometry =
+                                DrawGeometry::new(prepared.size, prepared.local_to_window);
+                            let window_bounds = geometry.window_bounds().outward();
+                            let visible = geometry.local_size.width.0 > 0
+                                && geometry.local_size.height.0 > 0
+                                && !window_bounds.is_orthogonal(&viewport_rect);
+                            if !fragment_changed
+                                && branch.has_draw()
+                                && let Some(existing_draw) = scene.draws.get_mut(node_id)
+                            {
+                                let bounds = if visible {
+                                    fragment_bounds_with_window_bounds(
+                                        &existing_draw.fragment,
+                                        geometry,
+                                        window_bounds,
+                                        viewport_rect,
+                                    )
+                                } else {
+                                    None
+                                };
+                                if existing_draw.opacity != prepared.cumulative_opacity {
+                                    existing_draw.opacity = prepared.cumulative_opacity;
+                                    existing_draw.partial_redraw = prepared.cumulative_opacity
+                                        == 1.0
+                                        && existing_draw.fragment.supports_partial_redraw();
+                                }
+                                existing_draw.geometry = geometry;
+                                existing_draw.visible = visible;
+                                existing_draw.bounds = bounds;
+                            } else {
+                                let fragment = node_meta.fragment.clone();
+                                let ops = fragment.ops();
+                                let (bounds, relative_region_only) = if visible {
+                                    if ops.len() == 1 {
+                                        let op = &ops[0];
+                                        if op.size_override.is_some()
+                                            || op.position_override.is_some()
+                                        {
+                                            op_bounds_and_relative_override(
+                                                op,
+                                                geometry,
+                                                viewport_rect,
+                                            )
+                                        } else {
+                                            op_bounds_and_relative(
+                                                op,
+                                                geometry,
+                                                window_bounds,
+                                                viewport_rect,
+                                            )
+                                        }
+                                    } else {
+                                        fragment_bounds_and_relative(
+                                            &fragment,
+                                            geometry,
+                                            window_bounds,
+                                            viewport_rect,
+                                        )
+                                    }
+                                } else {
+                                    (None, fragment_is_relative_region_only(&fragment))
+                                };
+                                let partial_redraw = prepared.cumulative_opacity == 1.0
+                                    && fragment.supports_partial_redraw();
+                                if branch.has_draw()
+                                    && let Some(existing_draw) = scene.draws.get_mut(node_id)
+                                {
+                                    existing_draw.partial_redraw = partial_redraw;
+                                    existing_draw.relative_region_only = relative_region_only;
+                                    existing_draw.bounds = bounds;
+                                    existing_draw.fragment = fragment;
+                                    existing_draw.geometry = geometry;
+                                    existing_draw.opacity = prepared.cumulative_opacity;
+                                    existing_draw.visible = visible;
+                                } else {
+                                    scene.draws.insert(
+                                        node_id,
+                                        SceneDraw {
+                                            partial_redraw,
+                                            relative_region_only,
+                                            bounds,
+                                            fragment,
+                                            geometry,
+                                            opacity: prepared.cumulative_opacity,
+                                            visible,
+                                        },
+                                    );
+                                    branch.set_has_draw(true);
+                                }
+                            }
+                        } else if branch.has_draw() {
+                            scene.draws.remove(node_id);
+                            branch.set_has_draw(false);
+                        }
+                        let clip = prepared
+                            .filter(|prepared| prepared.clips_children)
+                            .map(|_| {
+                                node_metadata
+                                    .and_then(|metadata| metadata.prepared_clip_region())
+                                    .copied()
+                                    .map_or_else(
+                                        || {
+                                            SceneClip::Rect(
+                                                node_metadata
+                                                    .and_then(|metadata| {
+                                                        metadata.child_clip_bounds()
+                                                    })
+                                                    .map(crate::FloatRect::outward)
+                                                    .unwrap_or(PxRect::ZERO),
+                                            )
+                                        },
+                                        SceneClip::Shape,
+                                    )
+                            });
+                        if branch.clip.as_deref() != clip.as_ref() {
+                            branch.clip = clip.map(Arc::new);
+                        }
+                    }
+                    branch.set_culled(fully_clipped(node.get().role, node_metadata, viewport_rect));
+                    let origin = node_metadata
+                        .and_then(|m| m.prepared_layout)
+                        .map(|p| p.local_to_window.translation());
+                    branch.set_last_origin(origin);
+                    if branch.has_rigid_state() {
+                        scene.rigid_subtrees.remove(&node_id);
+                        branch.set_has_rigid_state(false);
+                    }
+                    let is_consumer = branch.has_draw() || branch.clip.is_some() || branch.culled();
+                    if is_consumer != was_consumer {
+                        if is_consumer {
+                            self.geometry_consumers.insert(node_id);
+                        } else {
+                            self.geometry_consumers.remove(&node_id);
+                        }
+                    }
+                    if branch.children.is_empty() {
+                        let old_summary = (
+                            branch.bounds(),
+                            branch.partial_redraw(),
+                            branch.has_output(),
+                            branch.subtree_all_visible(),
+                            branch.subtree_rigid_translatable(),
+                        );
+                        let new_summary = if branch.culled() {
+                            (None, true, false, false, false)
+                        } else {
+                            let draw = if branch.has_draw() {
+                                scene.draws.get(node_id)
+                            } else {
+                                None
+                            };
+                            let visible_draw = draw.filter(|d| d.visible);
+                            let bounds = visible_draw.and_then(|d| d.bounds);
+                            let has_output = visible_draw.is_some();
+                            (
+                                if has_output { bounds } else { None },
+                                visible_draw.is_none_or(|d| d.partial_redraw),
+                                has_output,
+                                branch.clip.is_none() && draw.is_none_or(|d| d.visible),
+                                branch.clip.is_none()
+                                    && draw.is_none_or(|d| {
+                                        d.relative_region_only
+                                            && d.geometry.local_to_window.scale() == 1.0
+                                    }),
+                            )
+                        };
+                        branch.set_bounds(new_summary.0);
+                        branch.set_partial_redraw(new_summary.1);
+                        branch.set_has_output(new_summary.2);
+                        branch.set_subtree_all_visible(new_summary.3);
+                        branch.set_subtree_rigid_translatable(new_summary.4);
+                        if (has_structure || had_rigid_state || new_summary != old_summary)
+                            && let Some(p) = parent
+                        {
+                            changes.set(p, CHANGE_AGG_DIRTY);
+                        }
+                        any_changed = true;
+                        if affects_pixels && let Some(bounds) = branch.bounds() {
+                            damage =
+                                Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                        }
+                        continue;
+                    }
+                }
+
+                // Recompute aggregate bounds, partial_redraw, has_output, subtree_all_visible
+                // for container branches only when structure, own state, or a child summary changed.
+                if has_structure
+                    || has_own
+                    || had_rigid_state
+                    || (change_flags & CHANGE_AGG_DIRTY) != 0
+                {
+                    let (
+                        new_bounds,
+                        new_partial_redraw,
+                        new_has_output,
+                        new_all_visible,
+                        new_rigid_translatable,
+                    ) = {
+                        let branch = scene.branches.get(node_id).expect("branch present");
+                        if branch.culled() {
+                            (None, true, false, false, false)
+                        } else {
+                            let draw = scene.draw(node_id, branch);
+                            let visible_draw = draw.filter(|d| d.visible);
+                            let mut bounds = visible_draw.and_then(|d| d.bounds);
+                            let mut partial_redraw = visible_draw.is_none_or(|d| d.partial_redraw);
+                            let mut has_output = visible_draw.is_some();
+                            let mut all_visible =
+                                branch.clip.is_none() && draw.is_none_or(|d| d.visible);
+                            let mut rigid_translatable = branch.clip.is_none()
+                                && draw.is_none_or(|d| {
+                                    d.relative_region_only
+                                        && d.geometry.local_to_window.scale() == 1.0
+                                });
+                            for &cid in &branch.children {
+                                if let Some(cb) = scene.branches.get(cid) {
+                                    all_visible &= cb.subtree_all_visible();
+                                    rigid_translatable &=
+                                        cb.subtree_rigid_translatable() && !cb.has_rigid_state();
+                                    if !cb.culled() && cb.has_output() {
+                                        has_output = true;
+                                        partial_redraw &= cb.partial_redraw();
+                                        if let Some(cb_bounds) = cb.bounds() {
+                                            bounds = Some(bounds.map_or(cb_bounds, |b: PxRect| {
+                                                b.union(&cb_bounds)
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                            if !has_output {
+                                (None, true, false, all_visible, rigid_translatable)
+                            } else {
+                                (
+                                    bounds,
+                                    partial_redraw,
+                                    true,
+                                    all_visible,
+                                    rigid_translatable,
+                                )
+                            }
+                        }
+                    };
+
+                    let branch = scene.branches.get_mut(node_id).expect("branch present");
+                    let old_summary = (
+                        branch.bounds(),
+                        branch.partial_redraw(),
+                        branch.has_output(),
+                        branch.subtree_all_visible(),
+                        branch.subtree_rigid_translatable(),
+                    );
+                    let new_summary = (
+                        new_bounds,
+                        new_partial_redraw,
+                        new_has_output,
+                        new_all_visible,
+                        new_rigid_translatable,
+                    );
+                    branch.set_bounds(new_bounds);
+                    branch.set_partial_redraw(new_partial_redraw);
+                    branch.set_has_output(new_has_output);
+                    branch.set_subtree_all_visible(new_all_visible);
+                    branch.set_subtree_rigid_translatable(new_rigid_translatable);
+                    if (has_structure || had_rigid_state || new_summary != old_summary)
+                        && let Some(p) = parent
+                    {
+                        changes.set(p, CHANGE_AGG_DIRTY);
+                    }
+                    any_changed = true;
+                    if affects_pixels && let Some(bounds) = branch.bounds() {
+                        damage = Some(damage.map_or(bounds, |rect: PxRect| rect.union(&bounds)));
+                    }
+                }
+            }
+
+            const MAX_SCRATCH_CAPACITY: usize = 65_536;
+            if candidates.capacity() <= MAX_SCRATCH_CAPACITY {
+                self.scratch_candidates = candidates;
+            }
+            if ordered.capacity() <= MAX_SCRATCH_CAPACITY {
+                self.scratch_ordered = ordered;
+            }
         }
+
         if !removed.is_empty() {
-            self.branches.trim_spare_capacity();
+            scene.branches.trim_spare_capacity();
         }
         record_frame_stage(&mut stage_timer, "scene_branches");
-        let next_root = self.output(root);
-        let same = match (&self.root, &next_root) {
-            (Some(previous), Some(next)) => Arc::ptr_eq(previous, next),
-            (None, None) => true,
-            _ => false,
+
+        let partial_redraw = scene.compute_partial_redraw();
+        scene.partial_redraw = partial_redraw;
+        let has_output = scene.has_any_output();
+
+        let flat_capacity = previous_flat_capacity.unwrap_or(metadata.paint_changed.len());
+        let next_graph = if !has_output {
+            RenderGraphBuilder::with_capacity(0).finish()
+        } else if partial_redraw {
+            RenderGraph::from_partial_scene(Arc::clone(&self.scene), flat_capacity)
+        } else {
+            let mut builder = RenderGraphBuilder::with_capacity(flat_capacity);
+            self.scene.emit(&mut builder, None);
+            builder.finish()
         };
-        let previous_graph = self.graph.clone();
-        let full = self.viewport != Some(viewport) || self.graph.is_none();
-        if !same || full {
-            let local_damage = damage.is_some_and(|rect| {
-                i64::from(rect.width.0) * i64::from(rect.height.0)
-                    < i64::from(viewport_rect.width.0) * i64::from(viewport_rect.height.0) / 2
-            });
-            self.graph = Some(match &next_root {
-                Some(root) if !full && local_damage && root.partial_redraw => {
-                    RenderGraph::from_partial_scene(Arc::clone(root))
-                }
-                root => {
-                    let capacity = self
-                        .graph
-                        .as_ref()
-                        .and_then(RenderGraph::cached_op_count)
-                        .unwrap_or(metadata.paint_changed.len());
-                    let mut builder = RenderGraphBuilder::with_capacity(capacity);
-                    if let Some(root) = root {
-                        root.emit(&mut builder, None);
-                    }
-                    builder.finish()
-                }
-            });
-        }
+        self.graph = Some(next_graph);
         record_frame_stage(&mut stage_timer, "scene_emit");
-        self.root = next_root;
         self.viewport = Some(viewport);
+
         let graph = self
             .graph
             .as_ref()
             .expect("frame scene is initialized")
             .clone()
-            .with_damage(
-                (!full).then_some(damage.unwrap_or(PxRect::ZERO)),
-                previous_graph.as_ref(),
+            .with_damage_token(
+                (!full).then_some(if any_changed {
+                    damage
+                        .and_then(|rect| rect.intersection(&viewport_rect))
+                        .unwrap_or(PxRect::ZERO)
+                } else {
+                    PxRect::ZERO
+                }),
+                previous_token,
             );
         const MAX_SCRATCH_CAPACITY: usize = 65_536;
-        if changes.capacity() <= MAX_SCRATCH_CAPACITY {
-            self.scratch_changes = changes;
-        }
-        if candidates.capacity() <= MAX_SCRATCH_CAPACITY {
-            self.scratch_candidates = candidates;
-        }
-        if ordered.capacity() <= MAX_SCRATCH_CAPACITY {
-            self.scratch_ordered = ordered;
-        }
+        changes.trim(MAX_SCRATCH_CAPACITY);
+        self.scratch_changes = changes;
         (graph, updated)
     }
 }
 
-fn fragment_bounds(
-    fragment: &RenderFragment,
+#[inline]
+fn fragment_bounds_in_base_coords(
+    fragment: &crate::render_graph::RenderFragment,
+    geometry: DrawGeometry,
+    shift: ShiftDelta,
+    viewport: PxRect,
+) -> Option<PxRect> {
+    let window_bounds = geometry.window_bounds().outward();
+    let mut bounds: Option<PxRect> = None;
+    for op in fragment.ops() {
+        let has_override = op.size_override.is_some() || op.position_override.is_some();
+        let op_rect = if !has_override {
+            match &op.command {
+                Command::Draw(command) => match command.draw_region() {
+                    DrawRegion::PaddedLocal(padding) => {
+                        if padding.top.0 == 0
+                            && padding.bottom.0 == 0
+                            && padding.left.0 == 0
+                            && padding.right.0 == 0
+                        {
+                            Some(window_bounds)
+                        } else {
+                            Some(geometry.padded_window_bounds(padding).outward())
+                        }
+                    }
+                    DrawRegion::Global | DrawRegion::Absolute(_) => None,
+                },
+                Command::Compute(_) | Command::PlatformView(_) => Some(window_bounds),
+                _ => None,
+            }
+        } else {
+            let op_geom = DrawGeometry::new(
+                op.size_override.unwrap_or(geometry.local_size),
+                op.position_override
+                    .map_or(geometry.local_to_window, |pos| {
+                        geometry.local_to_window.with_local_origin(pos)
+                    }),
+            );
+            match &op.command {
+                Command::Draw(command) => match command.draw_region() {
+                    DrawRegion::PaddedLocal(padding) => {
+                        Some(op_geom.padded_window_bounds(padding).outward())
+                    }
+                    DrawRegion::Global | DrawRegion::Absolute(_) => None,
+                },
+                Command::Compute(_) | Command::PlatformView(_) => {
+                    Some(op_geom.window_bounds().outward())
+                }
+                _ => None,
+            }
+        };
+        if let Some(rect) = op_rect
+            && !shift.shift_rect(rect).is_orthogonal(&viewport)
+        {
+            bounds = Some(bounds.map_or(rect, |acc: PxRect| acc.union(&rect)));
+        }
+    }
+    bounds
+}
+
+#[inline]
+fn op_bounds(
+    op: &crate::render_graph::RenderFragmentOp,
     geometry: DrawGeometry,
     viewport: PxRect,
 ) -> Option<PxRect> {
-    fragment
-        .ops()
-        .iter()
-        .filter_map(|op| {
-            let geometry = DrawGeometry::new(
-                op.size_override.unwrap_or(geometry.local_size),
-                geometry
-                    .local_to_window
-                    .with_local_origin(op.position_override.unwrap_or(PxPosition::ZERO)),
-            );
-            let bounds = match &op.command {
-                Command::Draw(command) => match command.draw_region() {
-                    DrawRegion::Global => viewport,
-                    DrawRegion::Absolute(rect) => rect,
-                    DrawRegion::PaddedLocal(padding) => {
+    let geometry = if op.size_override.is_none() && op.position_override.is_none() {
+        geometry
+    } else {
+        DrawGeometry::new(
+            op.size_override.unwrap_or(geometry.local_size),
+            op.position_override
+                .map_or(geometry.local_to_window, |pos| {
+                    geometry.local_to_window.with_local_origin(pos)
+                }),
+        )
+    };
+    let bounds = match &op.command {
+        Command::Draw(command) => match command.draw_region() {
+            DrawRegion::Global => viewport,
+            DrawRegion::Absolute(rect) => rect,
+            DrawRegion::PaddedLocal(padding) => geometry.padded_window_bounds(padding).outward(),
+        },
+        Command::Compute(_) => geometry.window_bounds().outward(),
+        Command::PlatformView(_) => geometry.window_bounds().outward(),
+        _ => return None,
+    };
+    (!bounds.is_orthogonal(&viewport)).then_some(bounds)
+}
+
+#[inline]
+fn op_bounds_with_window_bounds(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> Option<PxRect> {
+    let has_override = op.size_override.is_some() || op.position_override.is_some();
+    if !has_override {
+        let bounds = match &op.command {
+            Command::Draw(command) => match command.draw_region() {
+                DrawRegion::Global => viewport,
+                DrawRegion::Absolute(rect) => rect,
+                DrawRegion::PaddedLocal(padding) => {
+                    if padding.top.0 == 0
+                        && padding.bottom.0 == 0
+                        && padding.left.0 == 0
+                        && padding.right.0 == 0
+                    {
+                        window_bounds
+                    } else {
                         geometry.padded_window_bounds(padding).outward()
                     }
-                },
-                Command::Compute(_) => geometry.window_bounds().outward(),
-                _ => return None,
+                }
+            },
+            Command::Compute(_) | Command::PlatformView(_) => window_bounds,
+            _ => return None,
+        };
+        return (!bounds.is_orthogonal(&viewport)).then_some(bounds);
+    }
+    op_bounds(op, geometry, viewport)
+}
+
+#[inline]
+fn op_bounds_and_relative(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let has_override = op.size_override.is_some() || op.position_override.is_some();
+    if !has_override {
+        let (bounds, relative) = match &op.command {
+            Command::Draw(command) => match command.draw_region() {
+                DrawRegion::Global => (viewport, false),
+                DrawRegion::Absolute(rect) => (rect, false),
+                DrawRegion::PaddedLocal(padding) => {
+                    let b = if padding.top.0 == 0
+                        && padding.bottom.0 == 0
+                        && padding.left.0 == 0
+                        && padding.right.0 == 0
+                    {
+                        window_bounds
+                    } else {
+                        geometry.padded_window_bounds(padding).outward()
+                    };
+                    (b, true)
+                }
+            },
+            Command::Compute(_) | Command::PlatformView(_) => (window_bounds, true),
+            _ => return (None, true),
+        };
+        return (
+            (!bounds.is_orthogonal(&viewport)).then_some(bounds),
+            relative,
+        );
+    }
+    op_bounds_and_relative_override(op, geometry, viewport)
+}
+
+#[inline]
+fn op_bounds_and_relative_override(
+    op: &crate::render_graph::RenderFragmentOp,
+    geometry: DrawGeometry,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let (bounds, relative) = match &op.command {
+        Command::Draw(command) => match command.draw_region() {
+            DrawRegion::Global => (viewport, false),
+            DrawRegion::Absolute(rect) => (rect, false),
+            DrawRegion::PaddedLocal(padding) => {
+                let scale = geometry.local_to_window.scale();
+                let size = op.size_override.unwrap_or(geometry.local_size);
+                let b = if scale == 1.0
+                    && padding.top.0 == 0
+                    && padding.bottom.0 == 0
+                    && padding.left.0 == 0
+                    && padding.right.0 == 0
+                {
+                    let origin = match op.position_override {
+                        Some(pos) => geometry.local_to_window.translation() + pos,
+                        None => geometry.local_to_window.translation(),
+                    };
+                    crate::FloatRect::from_position_size(origin, size).outward()
+                } else {
+                    let eff = DrawGeometry::new(
+                        size,
+                        op.position_override
+                            .map_or(geometry.local_to_window, |pos| {
+                                geometry.local_to_window.with_local_origin(pos)
+                            }),
+                    );
+                    eff.padded_window_bounds(padding).outward()
+                };
+                (b, true)
+            }
+        },
+        Command::Compute(_) | Command::PlatformView(_) => {
+            let size = op.size_override.unwrap_or(geometry.local_size);
+            let b = if geometry.local_to_window.scale() == 1.0 {
+                let origin = match op.position_override {
+                    Some(pos) => geometry.local_to_window.translation() + pos,
+                    None => geometry.local_to_window.translation(),
+                };
+                crate::FloatRect::from_position_size(origin, size).outward()
+            } else {
+                let eff = DrawGeometry::new(
+                    size,
+                    op.position_override
+                        .map_or(geometry.local_to_window, |pos| {
+                            geometry.local_to_window.with_local_origin(pos)
+                        }),
+                );
+                eff.window_bounds().outward()
             };
-            bounds.intersection(&viewport)
-        })
+            (b, true)
+        }
+        _ => return (None, true),
+    };
+    (
+        (!bounds.is_orthogonal(&viewport)).then_some(bounds),
+        relative,
+    )
+}
+
+#[inline]
+fn fragment_bounds_and_relative(
+    fragment: &RenderFragment,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> (Option<PxRect>, bool) {
+    let ops = fragment.ops();
+    if ops.len() == 1 {
+        return op_bounds_and_relative(&ops[0], geometry, window_bounds, viewport);
+    }
+    let mut bounds: Option<PxRect> = None;
+    let mut relative = true;
+    for op in ops {
+        let (op_b, op_rel) = op_bounds_and_relative(op, geometry, window_bounds, viewport);
+        relative &= op_rel;
+        if let Some(b) = op_b {
+            bounds = Some(bounds.map_or(b, |acc| acc.union(&b)));
+        }
+    }
+    (bounds, relative)
+}
+
+#[inline]
+fn fragment_bounds_with_window_bounds(
+    fragment: &RenderFragment,
+    geometry: DrawGeometry,
+    window_bounds: PxRect,
+    viewport: PxRect,
+) -> Option<PxRect> {
+    let ops = fragment.ops();
+    if ops.len() == 1 {
+        return op_bounds_with_window_bounds(&ops[0], geometry, window_bounds, viewport);
+    }
+    ops.iter()
+        .filter_map(|op| op_bounds_with_window_bounds(op, geometry, window_bounds, viewport))
         .reduce(|a, b| a.union(&b))
 }
 
@@ -687,42 +1945,13 @@ fn fully_clipped(
 ) -> bool {
     (role == NodeRole::Layout && metadata.is_none_or(|node| node.abs_position.is_none()))
         || metadata
-            .and_then(|node| node.prepared_layout)
-            .and_then(|prepared| prepared.child_clip_bounds)
+            .filter(|node| node.prepared_layout.is_some())
+            .and_then(|node| node.child_clip_bounds())
             .is_some_and(|bounds| {
                 bounds.width <= 0.0
                     || bounds.height <= 0.0
                     || bounds.outward().is_orthogonal(&viewport)
             })
-}
-
-impl SceneRope {
-    pub(crate) fn emit(&self, builder: &mut RenderGraphBuilder, damage: Option<PxRect>) {
-        let intersects_damage = |bounds: Option<PxRect>| {
-            damage.is_none_or(|damage| {
-                bounds.is_some_and(|bounds| bounds.intersection(&damage).is_some())
-            })
-        };
-        if !intersects_damage(self.bounds) {
-            return;
-        }
-        match self.clip.as_deref() {
-            Some(SceneClip::Shape(region)) => builder.push_shape_clip_push(*region),
-            Some(SceneClip::Rect(rect)) => builder.push_clip_push(*rect),
-            None => {}
-        }
-        if let Some(draw) = &self.draw {
-            if draw.visible && intersects_damage(draw.bounds) {
-                builder.append_fragment(&draw.fragment, draw.geometry, draw.opacity);
-            }
-        }
-        for child in self.children.values() {
-            child.emit(builder, damage);
-        }
-        if self.clip.is_some() {
-            builder.push_clip_pop();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -884,6 +2113,112 @@ mod tests {
     }
 
     #[test]
+    fn popup_layers_draw_after_later_siblings_outside_anchor_clips_and_restack() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let popup_node = |name, sequence| {
+            let mut node = ComponentNode::new(name, NodeRole::Layout);
+            node.extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
+                position: Box::new(crate::popup::WindowOrigin),
+                modal: false,
+                dismiss_on_outside_press: true,
+                dismiss_on_escape: true,
+                dismiss_on_back: true,
+                on_dismiss_request: None,
+                on_back_preview: None,
+                sequence,
+            }));
+            node
+        };
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let anchor = tree.add_node(ComponentNode::new("anchor", NodeRole::Layout));
+        let first = tree.add_node(popup_node("first", 1));
+        tree.pop_node();
+        let second = tree.add_node(popup_node("second", 2));
+        tree.pop_node();
+        tree.pop_node();
+        let sibling = tree.add_node(ComponentNode::new("sibling", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+
+        let zero = PxPosition::ZERO;
+        let below = PxPosition::new(Px(0), Px(4));
+        for (id, marker, position) in [
+            (root, None, Some(zero)),
+            (anchor, Some(0), Some(zero)),
+            (first, Some(1), None),
+            (second, Some(3), None),
+            (sibling, Some(2), Some(below)),
+        ] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: Px(16),
+                height: Px(16),
+            });
+            metadata.rel_position = position;
+            if let Some(marker) = marker {
+                metadata.fragment.push_draw_command(Marker(marker));
+            }
+        }
+        tree.metadatas.entry_or_default(anchor).clips_children = true;
+        tree.metadatas.entry_or_default(anchor).computed_data = Some(ComputedData {
+            width: Px(4),
+            height: Px(4),
+        });
+        let viewport = PxSize::new(Px(100), Px(100));
+        let frame = |tree: &mut ComponentTree, popups: &[NodeId]| {
+            crate::component_tree::populate_layers(
+                root,
+                popups,
+                viewport,
+                &tree.tree,
+                &mut tree.metadatas,
+            );
+            let changed = root.descendants(&tree.tree).collect();
+            tree.frame_scene.set_popups(popups);
+            let (graph, _) = tree.frame_scene.update(
+                root,
+                &tree.tree,
+                &tree.metadatas,
+                &changed,
+                &HashSet::default(),
+                viewport,
+            );
+            tree.metadatas.geometry_changed.clear();
+            graph
+        };
+
+        let graph = frame(&mut tree, &[first, second]);
+        assert_eq!(
+            drawing(&graph),
+            [(0, zero), (2, below), (1, zero), (3, zero)]
+        );
+        let clip_pop = graph
+            .ops()
+            .iter()
+            .position(|op| matches!(op.command, Command::ClipPop))
+            .expect("anchor clip");
+        let popup_draw = graph
+            .ops()
+            .iter()
+            .position(|op| {
+                op.command
+                    .downcast_draw_ref::<Marker>()
+                    .is_some_and(|m| m.0 == 1)
+            })
+            .expect("popup draw");
+        assert!(clip_pop < popup_draw);
+
+        let restacked = frame(&mut tree, &[second, first]);
+        assert_eq!(restacked.damage_since(Some(&graph)), None);
+        assert_eq!(
+            drawing(&restacked),
+            [(0, zero), (2, below), (3, zero), (1, zero)]
+        );
+    }
+
+    #[test]
     fn retained_scene_preserves_draw_order_and_geometry_across_child_count_changes() {
         let session = RuntimeSession::new();
         let _runtime_scope = session.enter();
@@ -922,12 +2257,7 @@ mod tests {
             };
 
             let initial = frame(tree, &[root, wrapper, first, second], &[]);
-            let previous_root = Arc::clone(
-                tree.frame_scene
-                    .root
-                    .as_ref()
-                    .expect("test fixture provides as_ref"),
-            );
+            let previous_root = Arc::clone(&tree.frame_scene.scene);
             let zero = PxPosition::ZERO;
             assert_eq!(drawing(&initial), [(0, zero), (1, zero), (2, zero)]);
 
@@ -973,8 +2303,6 @@ mod tests {
             let replacement = tree
                 .tree
                 .new_node(ComponentNode::new("replacement", NodeRole::Layout));
-            assert_eq!(usize::from(first), usize::from(replacement));
-            assert_ne!(first, replacement);
             root.append(replacement, &mut tree.tree);
             tree.refresh_layout_children(root);
             let metadata = tree.metadatas.entry_or_default(replacement);
@@ -995,5 +2323,81 @@ mod tests {
                 [(0, zero), (1, zero), (2, zero)]
             );
         });
+    }
+
+    #[test]
+    fn recycled_node_slot_replaces_removed_parent_branch_in_same_frame() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let old_parent = tree.add_node(ComponentNode::new("old_parent", NodeRole::Layout));
+        let old_child = tree.add_node(ComponentNode::new("old_child", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let zero = PxPosition::ZERO;
+        let viewport = PxSize::new(Px(100), Px(100));
+        for (id, marker) in [(root, 0), (old_parent, 1), (old_child, 2)] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: Px(16),
+                height: Px(16),
+            });
+            metadata.rel_position = Some(zero);
+            metadata.fragment.push_draw_command(Marker(marker));
+        }
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let (initial, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+        assert_eq!(drawing(&initial), [(0, zero), (1, zero), (2, zero)]);
+        tree.metadatas.geometry_changed.clear();
+
+        // The removed child dirties its old parent's branch. When the arena
+        // recycles that parent's slot for a new node in the same frame, the
+        // replacement's own paint and structure changes must still be applied.
+        tree.metadatas.remove(&old_child);
+        tree.metadatas.remove(&old_parent);
+        old_parent.remove_subtree(&mut tree.tree);
+        let filler = tree
+            .tree
+            .new_node(ComponentNode::new("filler", NodeRole::Layout));
+        let replacement = tree
+            .tree
+            .new_node(ComponentNode::new("replacement", NodeRole::Layout));
+        assert_eq!(usize::from(filler), usize::from(old_child));
+        assert_eq!(usize::from(replacement), usize::from(old_parent));
+        assert_ne!(replacement, old_parent);
+        root.append(replacement, &mut tree.tree);
+        tree.refresh_layout_children(root);
+        let metadata = tree.metadatas.entry_or_default(replacement);
+        metadata.computed_data = Some(ComputedData {
+            width: Px(16),
+            height: Px(16),
+        });
+        metadata.rel_position = Some(zero);
+        metadata.fragment.push_draw_command(Marker(3));
+        tree.metadatas.paint_changed.insert(replacement);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let changed: HashSet<NodeId> = [replacement].into_iter().collect();
+        let removed: HashSet<NodeId> = [old_parent, old_child].into_iter().collect();
+        let (recycled, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &changed,
+            &removed,
+            viewport,
+        );
+        assert_eq!(drawing(&recycled), [(0, zero), (3, zero)]);
     }
 }

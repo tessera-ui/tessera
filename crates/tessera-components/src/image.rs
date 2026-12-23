@@ -26,16 +26,6 @@ pub(crate) fn decode_raster(bytes: &[u8]) -> Result<ImageData, image::ImageError
     Ok(ImageData::from_rgba(decoded.into_raw(), width, height))
 }
 
-impl ImageBuilder {
-    /// Replaces the image content with a shared painter value.
-    pub fn painter(&self, painter: impl Into<Painter>) -> Self {
-        let value = Some(painter.into());
-        self.props
-            .configure("painter", move |props| props.painter = value);
-        Self { props: self.props }
-    }
-}
-
 #[derive(Clone, PartialEq)]
 struct ImageLayout {
     painter: Painter,
@@ -123,7 +113,7 @@ impl tessera_ui::DrawModifierNode for ImageLayout {
 /// # }
 /// ```
 #[tessera]
-pub fn image(#[prop(skip_setter)] painter: Option<Painter>, modifier: Option<Modifier>) {
+pub fn image(#[prop(into)] painter: Option<Painter>, modifier: Option<Modifier>) {
     let painter = painter
         .and_then(Painter::resolve)
         .unwrap_or_else(|| Painter::Raster(placeholder_image_data()));

@@ -40,11 +40,12 @@ impl FloatRect {
     }
 
     /// Returns the smallest integer rectangle containing this rectangle.
+    #[inline]
     pub fn outward(self) -> PxRect {
-        let x = self.x.floor() as i32;
-        let y = self.y.floor() as i32;
-        let right = (self.x + self.width).ceil() as i32;
-        let bottom = (self.y + self.height).ceil() as i32;
+        let x = floor_to_i32(self.x);
+        let y = floor_to_i32(self.y);
+        let right = ceil_to_i32(self.x + self.width);
+        let bottom = ceil_to_i32(self.y + self.height);
         PxRect {
             x: Px(x),
             y: Px(y),
@@ -138,14 +139,32 @@ impl LocalToWindow {
         self.translation
     }
 
+    #[inline]
+    pub(crate) fn translate_window(self, delta: PxPosition) -> Self {
+        Self {
+            scale: self.scale,
+            translation: self.translation + delta,
+        }
+    }
+
     /// Maps a local point into window coordinates.
+    #[inline]
     pub fn map_point(self, point: PxPosition) -> PxPosition {
-        self.translation + self.map_vector(point)
+        if self.scale == 1.0 {
+            self.translation + point
+        } else {
+            self.translation + self.map_vector(point)
+        }
     }
 
     /// Maps a local displacement into window coordinates.
+    #[inline]
     pub fn map_vector(self, vector: PxPosition) -> PxPosition {
-        PxPosition::from_f32_xy(vector.x * self.scale, vector.y * self.scale)
+        if self.scale == 1.0 {
+            vector
+        } else {
+            PxPosition::from_f32_xy(vector.x * self.scale, vector.y * self.scale)
+        }
     }
 
     /// Maps a window point into local coordinates.
@@ -180,13 +199,23 @@ impl LocalToWindow {
     }
 
     /// Maps a local rectangle into window coordinates.
+    #[inline]
     pub fn map_rect(self, rect: FloatRect) -> FloatRect {
-        let origin = self.map_point(PxPosition::from_f32_xy(rect.x, rect.y));
-        FloatRect {
-            x: origin.x,
-            y: origin.y,
-            width: rect.width * self.scale,
-            height: rect.height * self.scale,
+        if self.scale == 1.0 {
+            FloatRect {
+                x: self.translation.x + rect.x,
+                y: self.translation.y + rect.y,
+                width: rect.width,
+                height: rect.height,
+            }
+        } else {
+            let origin = self.map_point(PxPosition::from_f32_xy(rect.x, rect.y));
+            FloatRect {
+                x: origin.x,
+                y: origin.y,
+                width: rect.width * self.scale,
+                height: rect.height * self.scale,
+            }
         }
     }
 
@@ -277,45 +306,9 @@ impl crate::LayoutPolicy for ScaleLayout {
     }
 }
 
-/// # scaled_box
+/// Uniformly scales one layout child, for example to fit an interactive preview.
 ///
-/// Scale a single native child uniformly for responsive illustrations and
-/// previews.
-///
-/// ## Usage
-///
-/// Fit an interactive control or fixed-size scene into a smaller display
-/// region.
-///
-/// ## Parameters
-///
-/// - `scale` — finite, positive, invertible scale relative to the child's
-///   layout units.
-/// - `child` — optional content producing one direct layout child; empty when
-///   omitted.
-///
-/// ## Examples
-///
-/// ```
-/// use tessera_ui::{
-///     LocalToWindow, Px, PxPosition, PxSize,
-///     layout::{Stack, layout},
-///     scaled_box,
-/// };
-///
-/// #[tessera_ui::tessera]
-/// fn preview() {
-///     scaled_box(0.625).child(|| {
-///         layout(Stack).child(|| {});
-///     });
-/// }
-///
-/// let transform = LocalToWindow::new(0.625, PxPosition::ZERO).unwrap();
-/// assert_eq!(
-///     transform.map_size(PxSize::new(Px(240), Px(56))),
-///     [150.0, 35.0]
-/// );
-/// ```
+/// `scale` must be finite, positive, and invertible.
 #[crate::tessera]
 pub fn scaled_box(scale: f32, child: Option<crate::RenderSlot>) {
     let transform = LocalToWindow::new(scale, PxPosition::ZERO)
@@ -324,6 +317,265 @@ pub fn scaled_box(scale: f32, child: Option<crate::RenderSlot>) {
     crate::layout::layout(ScaleLayout(transform.scale()))
         .modifier(crate::Modifier::new().push_build(ScaleChildren(transform.scale())))
         .child(move || child.render());
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VisualLayerLayout {
+    scale_x: f32,
+    scale_y: f32,
+    pivot: [f32; 2],
+    translation: PxPosition,
+}
+
+impl VisualLayerLayout {
+    fn height_ratio(self) -> f32 {
+        self.scale_y / self.scale_x
+    }
+
+    fn is_anisotropic(self) -> bool {
+        (self.scale_y - self.scale_x).abs() > 1.0e-5
+    }
+
+    fn window_offset(
+        self,
+        size: crate::ComputedData,
+        child_size: crate::ComputedData,
+    ) -> PxPosition {
+        let width = size.width.to_f32();
+        let height = size.height.to_f32();
+        let rendered_width = child_size.width.to_f32() * self.scale_x;
+        let rendered_height = child_size.height.to_f32() * self.scale_x;
+        PxPosition::from_f32_xy(
+            (width - rendered_width) * self.pivot[0] + self.translation.x,
+            (height - rendered_height) * self.pivot[1] + self.translation.y,
+        )
+    }
+
+    fn local_child_position(
+        self,
+        size: crate::ComputedData,
+        child_size: crate::ComputedData,
+    ) -> PxPosition {
+        let offset = self.window_offset(size, child_size);
+        PxPosition::from_f32_xy(offset.x / self.scale_x, offset.y / self.scale_x)
+    }
+}
+
+impl crate::LayoutPolicy for VisualLayerLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        (self.height_ratio() - other.height_ratio()).abs() <= 1.0e-5
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(
+        &self,
+        scope: &mut crate::layout::MeasureScope<'_>,
+    ) -> Result<crate::LayoutResult, crate::MeasurementError> {
+        let children = scope.children();
+        if children.is_empty() {
+            return Ok(crate::LayoutResult::new(
+                crate::ComputedData::min_from_constraint(scope.parent_constraint().as_ref()),
+            ));
+        }
+        if children.len() != 1 {
+            return Err(crate::MeasurementError::MeasureFnFailed(
+                "A visual layer requires at most one layout child".to_owned(),
+            ));
+        }
+        if !self.is_anisotropic() {
+            let child = children[0].measure(scope, scope.parent_constraint().as_ref())?;
+            let size = child.size();
+            let mut result = crate::LayoutResult::new(size);
+            result.place_child(child, self.local_child_position(size, size));
+            return Ok(result);
+        }
+
+        let parent = *scope.parent_constraint().as_ref();
+        let ratio = self.height_ratio();
+        let (size, child) = if parent.height.max == Some(parent.height.min) {
+            let unscaled_height = parent.height.min;
+            let compensated_height = Px((unscaled_height.0 as f32 * ratio).round().max(0.0) as i32);
+            let child = children[0].measure(
+                scope,
+                &crate::Constraint {
+                    width: parent.width,
+                    height: crate::AxisConstraint::exact(compensated_height),
+                },
+            )?;
+            let size = crate::ComputedData {
+                width: child.width,
+                height: unscaled_height,
+            };
+            (size, child)
+        } else {
+            let natural = children[0].measure(scope, &parent)?;
+            let unscaled_size = natural.size();
+            let compensated_height =
+                Px((unscaled_size.height.0 as f32 * ratio).round().max(0.0) as i32);
+            let child = if compensated_height == unscaled_size.height {
+                natural
+            } else {
+                children[0].measure(
+                    scope,
+                    &crate::Constraint::exact(unscaled_size.width, compensated_height),
+                )?
+            };
+            (unscaled_size, child)
+        };
+        let child_size = child.size();
+        let mut result = crate::LayoutResult::new(size);
+        result.place_child(child, self.local_child_position(size, child_size));
+        Ok(result)
+    }
+
+    fn place(
+        &self,
+        scope: &crate::layout::PlacementScope<'_>,
+        _measured: &crate::layout::PlacementResult,
+    ) -> Option<crate::layout::PlacementResult> {
+        let mut result = crate::LayoutResult::new(scope.size());
+        if let Some(child) = scope.children().first() {
+            let size = crate::ComputedData {
+                width: scope.size().width,
+                height: scope.size().height,
+            };
+            let child_size = crate::ComputedData {
+                width: child.size().width,
+                height: child.size().height,
+            };
+            result.place_child(*child, self.local_child_position(size, child_size));
+        }
+        Some(result.into_placement_result())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VisualLayerDraw {
+    layout: VisualLayerLayout,
+    corner_radius_px: f32,
+    opacity: f32,
+}
+
+impl crate::DrawModifierNode for VisualLayerDraw {
+    fn has_lifecycle_hooks(&self) -> bool {
+        false
+    }
+
+    fn draw(
+        &self,
+        ctx: &mut crate::DrawModifierContext<'_, '_>,
+        content: &mut dyn crate::DrawModifierContent,
+    ) {
+        {
+            let mut metadata = ctx.render_input.metadata_mut();
+            if self.opacity < 1.0 {
+                metadata.multiply_opacity(self.opacity);
+            }
+            if self.corner_radius_px > 0.0
+                && let Some(size) = metadata.computed_data()
+            {
+                let rendered_width = size.width.to_f32() * self.layout.scale_x;
+                let rendered_height = size.height.to_f32() * self.layout.scale_y;
+                let offset = PxPosition::from_f32_xy(
+                    (size.width.to_f32() - rendered_width) * self.layout.pivot[0]
+                        + self.layout.translation.x,
+                    (size.height.to_f32() - rendered_height) * self.layout.pivot[1]
+                        + self.layout.translation.y,
+                );
+                metadata.set_clip_region(crate::render::ClipRegion {
+                    position: offset,
+                    size: [rendered_width, rendered_height],
+                    shape: crate::render::ClipShape::RoundedRectangle {
+                        radii: [self.corner_radius_px; 4],
+                        exponents: [2.0; 4],
+                    },
+                });
+            }
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+/// Transforms one layout child visually around a normalized pivot.
+///
+/// `scale` sets a uniform default scale (`1.0` by default); `scale_x` and
+/// `scale_y` optionally override horizontal and vertical scaling independently
+/// while preserving uniform coordinate invertibility. Scales must be finite,
+/// positive, and invertible. `pivot` is normalized within the unscaled child
+/// bounds (`[0.5, 0.5]` by default). `translation` shifts the transformed
+/// content in physical pixels, `corner_radius` clips the transformed bounds to
+/// rounded corners, and `opacity` multiplies subtree opacity.
+#[crate::tessera]
+pub fn visual_layer(
+    scale: Option<f32>,
+    scale_x: Option<f32>,
+    scale_y: Option<f32>,
+    pivot: Option<[f32; 2]>,
+    translation: Option<PxPosition>,
+    corner_radius: Option<crate::Dp>,
+    opacity: Option<f32>,
+    child: Option<crate::RenderSlot>,
+) {
+    let default_scale = scale.unwrap_or(1.0);
+    let transform_x = LocalToWindow::new(scale_x.unwrap_or(default_scale), PxPosition::ZERO)
+        .expect("Scale must be finite, positive, and invertible");
+    let transform_y = LocalToWindow::new(scale_y.unwrap_or(default_scale), PxPosition::ZERO)
+        .expect("Scale must be finite, positive, and invertible");
+    let raw_pivot = pivot.unwrap_or([0.5, 0.5]);
+    let pivot = [
+        if raw_pivot[0].is_finite() {
+            raw_pivot[0]
+        } else {
+            0.5
+        },
+        if raw_pivot[1].is_finite() {
+            raw_pivot[1]
+        } else {
+            0.5
+        },
+    ];
+    let raw_translation = translation.unwrap_or(PxPosition::ZERO);
+    let translation = PxPosition::from_f32_xy(
+        if raw_translation.x.is_finite() {
+            raw_translation.x
+        } else {
+            0.0
+        },
+        if raw_translation.y.is_finite() {
+            raw_translation.y
+        } else {
+            0.0
+        },
+    );
+    let corner_radius_px = corner_radius
+        .map(|radius| radius.to_pixels_f32())
+        .filter(|radius| radius.is_finite() && *radius > 0.0)
+        .unwrap_or(0.0);
+    let opacity = opacity
+        .filter(|alpha| alpha.is_finite())
+        .map_or(1.0, |alpha| alpha.clamp(0.0, 1.0));
+    let child = child.unwrap_or_else(crate::RenderSlot::empty);
+    let policy = VisualLayerLayout {
+        scale_x: transform_x.scale(),
+        scale_y: transform_y.scale(),
+        pivot,
+        translation,
+    };
+    let node = crate::layout::layout(policy)
+        .modifier(crate::Modifier::new().push_build(ScaleChildren(transform_x.scale())));
+    let node = if corner_radius_px > 0.0 || opacity < 1.0 {
+        node.draw(VisualLayerDraw {
+            layout: policy,
+            corner_radius_px,
+            opacity,
+        })
+    } else {
+        node
+    };
+    node.child(move || child.render());
 }
 
 #[cfg(test)]
@@ -392,3 +644,23 @@ mod tests {
 #[cfg(all(test, feature = "testing"))]
 #[path = "geometry_tests.rs"]
 mod layout_tests;
+
+#[inline]
+pub(crate) fn floor_to_i32(v: f32) -> i32 {
+    if v.abs() < 2_147_483_520.0 {
+        let t = v as i32;
+        if (t as f32) > v { t - 1 } else { t }
+    } else {
+        v.floor() as i32
+    }
+}
+
+#[inline]
+pub(crate) fn ceil_to_i32(v: f32) -> i32 {
+    if v.abs() < 2_147_483_520.0 {
+        let t = v as i32;
+        if (t as f32) < v { t + 1 } else { t }
+    } else {
+        v.ceil() as i32
+    }
+}

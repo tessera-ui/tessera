@@ -1,7 +1,105 @@
-use std::{mem, ops::Deref, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{RefCell, UnsafeCell},
+    mem::{self, MaybeUninit},
+    ops::Deref,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use bumpalo::Bump;
 use smallvec::SmallVec;
+
+const INLINE_WORDS: usize = 10;
+const INLINE_BYTES: usize = INLINE_WORDS * mem::size_of::<u64>();
+const MAX_POOLED_FRAGMENTS: usize = 2048;
+
+thread_local! {
+    static FRAGMENT_POOL: RefCell<Vec<Rc<Fragment>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_fragment_pool() {
+    let _ = FRAGMENT_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
+}
+
+fn acquire_fragment() -> Rc<Fragment> {
+    FRAGMENT_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Rc::new(Fragment::default()))
+}
+
+fn recycle_fragment(mut root: Rc<Fragment>) {
+    if let Some(fragment) = Rc::get_mut(&mut root) {
+        if !fragment.has_nested_chain {
+            fragment.entries.clear();
+            if let Some(destructors) = &mut fragment.destructors {
+                destructors.clear();
+            }
+            if fragment.arena.is_none()
+                && fragment.entries.capacity() <= 8
+                && fragment
+                    .destructors
+                    .as_ref()
+                    .is_none_or(|destructors| destructors.capacity() <= 8)
+            {
+                fragment.inline_len = 0;
+                fragment.action_len = 0;
+                let _ = FRAGMENT_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_FRAGMENTS {
+                        pool.push(root);
+                    }
+                });
+            }
+            return;
+        }
+    } else {
+        return;
+    }
+    let mut pending = SmallVec::<[Rc<Fragment>; 4]>::new();
+    pending.push(root);
+    while let Some(mut current) = pending.pop() {
+        let Some(fragment) = Rc::get_mut(&mut current) else {
+            continue;
+        };
+        if fragment.has_nested_chain {
+            for entry in fragment.entries.drain(..) {
+                if let Entry::Chain(mut child) = entry
+                    && let Some(child_root) = child.root.take()
+                {
+                    pending.push(child_root);
+                }
+            }
+            fragment.has_nested_chain = false;
+        } else {
+            fragment.entries.clear();
+        }
+        if let Some(destructors) = &mut fragment.destructors {
+            destructors.clear();
+        }
+        if fragment.arena.is_none()
+            && fragment.entries.capacity() <= 8
+            && fragment
+                .destructors
+                .as_ref()
+                .is_none_or(|destructors| destructors.capacity() <= 8)
+        {
+            fragment.inline_len = 0;
+            fragment.action_len = 0;
+            let _ = FRAGMENT_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_FRAGMENTS {
+                    pool.push(current);
+                }
+            });
+        }
+    }
+}
 
 use super::{ActionKinds, ModifierAction};
 
@@ -49,21 +147,77 @@ enum Entry {
     Chain(Chain),
 }
 
-#[derive(Default)]
 struct Fragment {
-    entries: SmallVec<[Entry; 4]>,
-    destructors: SmallVec<[Destructor; 4]>,
-    arena: Bump,
-    action_len: usize,
+    entries: SmallVec<[Entry; 3]>,
+    // Declared before `inline` and `arena` so registered destructors run while
+    // backing storage is still alive.
+    #[allow(clippy::box_collection)] // Keeps Fragment compact when no destructors are registered.
+    destructors: Option<Box<Vec<Destructor>>>,
+    inline: UnsafeCell<MaybeUninit<[u64; INLINE_WORDS]>>,
+    arena: Option<Box<Bump>>,
+    action_len: u32,
+    inline_len: u16,
+    has_nested_chain: bool,
+}
+
+impl Default for Fragment {
+    fn default() -> Self {
+        Self {
+            entries: SmallVec::new(),
+            destructors: None,
+            inline: UnsafeCell::new(MaybeUninit::uninit()),
+            arena: None,
+            action_len: 0,
+            inline_len: 0,
+            has_nested_chain: false,
+        }
+    }
 }
 
 impl Fragment {
     fn allocate<N: 'static, T: ?Sized>(&mut self, node: N, erase: fn(&N) -> &T) -> NodeRef<T> {
+        let size = mem::size_of::<N>();
+        let align = mem::align_of::<N>();
+        // Store small `!needs_drop` nodes in the inline buffer inside `Rc<Fragment>`
+        // to avoid a separate `Bump` chunk allocation for typical modifier chains.
+        // Because `Fragment` is only moved during `Rc::try_unwrap` in `Drop` when no
+        // live `NodeRef` remains and `!needs_drop` nodes register no destructors,
+        // inline pointers remain valid for the entire lifetime of the fragment.
+        if align <= mem::align_of::<u64>() {
+            let alloc_size = size.max(1);
+            let offset = (self.inline_len as usize + align - 1) & !(align - 1);
+            if offset + alloc_size <= INLINE_BYTES {
+                self.inline_len = (offset + alloc_size) as u16;
+                // SAFETY: `offset` is aligned for `N`, `offset + alloc_size <= INLINE_BYTES`,
+                // and this slice of `self.inline` is unaliased and never reused.
+                // `destructors` is declared before `inline` and cleared before recycling,
+                // so any registered drop runs while `self.inline` is still live and pinned in `Rc`.
+                unsafe {
+                    let base = self.inline.get().cast::<u8>();
+                    let dst = base.add(offset).cast::<N>();
+                    dst.write(node);
+                    if mem::needs_drop::<N>() {
+                        unsafe fn drop_value<N>(pointer: NonNull<()>) {
+                            unsafe { pointer.cast::<N>().as_ptr().drop_in_place() };
+                        }
+                        self.destructors
+                            .get_or_insert_with(|| Box::new(Vec::new()))
+                            .push(Destructor {
+                                pointer: NonNull::new_unchecked(dst).cast(),
+                                drop_value: drop_value::<N>,
+                            });
+                    }
+                    return NodeRef(NonNull::from(erase(&*dst)));
+                }
+            }
+        }
+
+        let arena = self.arena.get_or_insert_with(|| Box::new(Bump::new()));
         // Zero-sized values still need distinct retained identities.
-        let value = if mem::size_of::<N>() == 0 {
-            &mut self.arena.alloc((0u8, node)).1
+        let value = if size == 0 {
+            &mut arena.alloc((0u8, node)).1
         } else {
-            self.arena.alloc(node)
+            arena.alloc(node)
         };
         let pointer = NonNull::from(&mut *value);
         if mem::needs_drop::<N>() {
@@ -71,10 +225,12 @@ impl Fragment {
                 // SAFETY: this record was registered for precisely this N.
                 unsafe { pointer.cast::<N>().as_ptr().drop_in_place() };
             }
-            self.destructors.push(Destructor {
-                pointer: pointer.cast(),
-                drop_value: drop_value::<N>,
-            });
+            self.destructors
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .push(Destructor {
+                    pointer: pointer.cast(),
+                    drop_value: drop_value::<N>,
+                });
         }
         NodeRef(NonNull::from(erase(value)))
     }
@@ -82,8 +238,11 @@ impl Fragment {
 
 impl Drop for Fragment {
     fn drop(&mut self) {
+        if !self.has_nested_chain {
+            return;
+        }
         let mut pending = SmallVec::<[Chain; 4]>::new();
-        let collect = |entries: SmallVec<[Entry; 4]>, pending: &mut SmallVec<[Chain; 4]>| {
+        let collect = |entries: SmallVec<[Entry; 3]>, pending: &mut SmallVec<[Chain; 4]>| {
             for entry in entries {
                 if let Entry::Chain(chain) = entry {
                     pending.push(chain);
@@ -104,14 +263,22 @@ impl Drop for Fragment {
 #[derive(Clone, Default)]
 pub(super) struct Chain {
     root: Option<Rc<Fragment>>,
-    start: usize,
-    len: usize,
+    start: u32,
+    len: u32,
     kinds: ActionKinds,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            recycle_fragment(root);
+        }
+    }
 }
 
 impl Chain {
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -132,6 +299,50 @@ impl Chain {
         self.kinds
     }
 
+    pub(super) fn actions_eq(
+        &self,
+        other: &Self,
+        mut eq: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
+    ) -> bool {
+        if self.is_same(other) {
+            return true;
+        }
+        if self.len != other.len || self.kinds != other.kinds {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        if let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root)
+            && !lhs_root.has_nested_chain
+            && !rhs_root.has_nested_chain
+        {
+            let lhs_start = self.start as usize;
+            let lhs_len = self.len as usize;
+            let rhs_start = other.start as usize;
+            let rhs_len = other.len as usize;
+            let lhs_slice = &lhs_root.entries[lhs_start..lhs_start + lhs_len];
+            let rhs_slice = &rhs_root.entries[rhs_start..rhs_start + rhs_len];
+            for (lhs_entry, rhs_entry) in lhs_slice.iter().zip(rhs_slice.iter()) {
+                if let (Entry::Action(lhs), Entry::Action(rhs)) = (lhs_entry, rhs_entry)
+                    && !eq(lhs, rhs)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut lhs = self.actions();
+        let mut rhs = other.actions();
+        loop {
+            match (lhs.next(), rhs.next()) {
+                (Some(lhs), Some(rhs)) if eq(lhs, rhs) => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn writable(&mut self) -> &mut Fragment {
         let unique = self.start == 0
             && self
@@ -142,12 +353,14 @@ impl Chain {
             let previous = mem::take(self);
             self.len = previous.len;
             self.kinds = previous.kinds;
-            let mut fragment = Fragment::default();
+            let mut root = acquire_fragment();
+            let fragment = Rc::get_mut(&mut root).expect("pooled fragment is uniquely owned");
             if !previous.is_empty() {
                 fragment.entries.push(Entry::Chain(previous));
+                fragment.has_nested_chain = true;
             }
             fragment.action_len = self.len;
-            self.root = Some(Rc::new(fragment));
+            self.root = Some(root);
         }
         Rc::get_mut(self.root.as_mut().expect("writable fragment")).expect("unique fragment")
     }
@@ -166,16 +379,16 @@ impl Chain {
         mut self,
         node: N,
         erase: fn(&N) -> &T,
-        action: fn(NodeRef<T>) -> ModifierAction,
+        action: impl FnOnce(NodeRef<T>) -> ModifierAction,
+        action_kind: ActionKinds,
     ) -> Self {
-        let erased = self.writable().allocate(node, erase);
-        let action = action(erased);
-        let kinds = self.kinds.union(action.kind());
         let fragment = self.writable();
+        let erased = fragment.allocate(node, erase);
+        let action = action(erased);
         fragment.entries.push(Entry::Action(action));
         fragment.action_len += 1;
         self.len += 1;
-        self.kinds = kinds;
+        self.kinds = self.kinds.union(action_kind);
         self
     }
 
@@ -191,6 +404,7 @@ impl Chain {
         let kinds = self.kinds.union(other.kinds);
         let fragment = self.writable();
         fragment.entries.push(Entry::Chain(other));
+        fragment.has_nested_chain = true;
         fragment.action_len += added;
         self.len = len;
         self.kinds = kinds;
@@ -198,7 +412,8 @@ impl Chain {
     }
 
     pub(super) fn slice(&self, start: usize, len: usize) -> Self {
-        assert!(start <= self.len && len <= self.len - start);
+        let self_len = self.len as usize;
+        assert!(start <= self_len && len <= self_len - start);
         if len == 0 {
             return Self::default();
         }
@@ -208,76 +423,168 @@ impl Chain {
         }
         Self {
             root: self.root.clone(),
-            start: self.start + start,
-            len,
+            start: self.start + start as u32,
+            len: len as u32,
             kinds,
         }
     }
 
-    pub(super) fn actions(&self) -> impl Iterator<Item = &ModifierAction> {
-        struct Range<'a> {
-            entries: std::slice::Iter<'a, Entry>,
-            skip: usize,
-            remaining: usize,
-        }
-        let mut stack = SmallVec::<[Range<'_>; 4]>::new();
-        if let Some(root) = &self.root {
-            stack.push(Range {
-                entries: root.entries.iter(),
-                skip: self.start,
-                remaining: self.len,
-            });
-        }
-        std::iter::from_fn(move || {
-            while let Some(range) = stack.last_mut() {
-                if range.remaining == 0 {
-                    stack.pop();
-                    continue;
-                }
-                match range.entries.next() {
-                    None => {
-                        stack.pop();
-                    }
-                    Some(Entry::Action(action)) => {
-                        if range.skip > 0 {
-                            range.skip -= 1;
-                            continue;
-                        }
-                        range.remaining -= 1;
-                        return Some(action);
-                    }
-                    Some(Entry::Chain(chain)) => {
-                        if range.skip >= chain.len {
-                            range.skip -= chain.len;
-                            continue;
-                        }
-                        let skip = mem::take(&mut range.skip);
-                        let len = range.remaining.min(chain.len - skip);
-                        range.remaining -= len;
-                        if let Some(root) = &chain.root {
-                            stack.push(Range {
-                                entries: root.entries.iter(),
-                                skip: chain.start + skip,
-                                remaining: len,
-                            });
-                        }
-                    }
-                }
+    pub(super) fn actions(&self) -> ActionsIter<'_> {
+        match &self.root {
+            None => ActionsIter(ActionsIterInner::Flat([].iter())),
+            Some(root) if !root.has_nested_chain => {
+                let start = self.start as usize;
+                let len = self.len as usize;
+                ActionsIter(ActionsIterInner::Flat(
+                    root.entries[start..start + len].iter(),
+                ))
             }
-            None
-        })
+            Some(root) => {
+                let mut stack = SmallVec::<[ActionRange<'_>; 4]>::new();
+                stack.push(ActionRange {
+                    entries: root.entries.iter(),
+                    skip: self.start as usize,
+                    remaining: self.len as usize,
+                });
+                ActionsIter(ActionsIterInner::Nested(stack))
+            }
+        }
+    }
+
+    /// Zips two flat chains of equal length directly over their backing slices,
+    /// returning `None` if either chain is nested or lengths differ.
+    #[inline]
+    pub(super) fn try_zip_flat_actions(
+        &self,
+        other: &Self,
+        mut visit: impl FnMut(&ModifierAction, &ModifierAction) -> bool,
+    ) -> Option<bool> {
+        if self.len != other.len {
+            return None;
+        }
+        let (Some(lhs_root), Some(rhs_root)) = (&self.root, &other.root) else {
+            return Some(true);
+        };
+        if lhs_root.has_nested_chain || rhs_root.has_nested_chain {
+            return None;
+        }
+        let lhs_start = self.start as usize;
+        let lhs_len = self.len as usize;
+        let rhs_start = other.start as usize;
+        let rhs_len = other.len as usize;
+        let lhs_slice = &lhs_root.entries[lhs_start..lhs_start + lhs_len];
+        let rhs_slice = &rhs_root.entries[rhs_start..rhs_start + rhs_len];
+        for (lhs_entry, rhs_entry) in lhs_slice.iter().zip(rhs_slice.iter()) {
+            let (Entry::Action(lhs), Entry::Action(rhs)) = (lhs_entry, rhs_entry) else {
+                unreachable!("flat fragment contains no nested chains");
+            };
+            if !visit(lhs, rhs) {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     pub(super) fn fold_actions<'a>(&'a self, visit: &mut impl FnMut(&'a ModifierAction)) {
+        if let Some(root) = &self.root
+            && !root.has_nested_chain
+        {
+            let start = self.start as usize;
+            let len = self.len as usize;
+            for entry in &root.entries[start..start + len] {
+                if let Entry::Action(action) = entry {
+                    visit(action);
+                }
+            }
+            return;
+        }
         for action in self.actions() {
             visit(action);
         }
     }
 
     pub(super) fn for_each_action_outer_first(&self, visit: &mut impl FnMut(&ModifierAction)) {
+        if let Some(root) = &self.root
+            && !root.has_nested_chain
+        {
+            let start = self.start as usize;
+            let len = self.len as usize;
+            for entry in root.entries[start..start + len].iter().rev() {
+                if let Entry::Action(action) = entry {
+                    visit(action);
+                }
+            }
+            return;
+        }
         let actions: SmallVec<[&ModifierAction; 8]> = self.actions().collect();
         for action in actions.into_iter().rev() {
             visit(action);
+        }
+    }
+}
+
+struct ActionRange<'a> {
+    entries: std::slice::Iter<'a, Entry>,
+    skip: usize,
+    remaining: usize,
+}
+
+enum ActionsIterInner<'a> {
+    Flat(std::slice::Iter<'a, Entry>),
+    Nested(SmallVec<[ActionRange<'a>; 4]>),
+}
+
+pub(super) struct ActionsIter<'a>(ActionsIterInner<'a>);
+
+impl<'a> Iterator for ActionsIter<'a> {
+    type Item = &'a ModifierAction;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            ActionsIterInner::Flat(iter) => match iter.next()? {
+                Entry::Action(action) => Some(action),
+                Entry::Chain(_) => unreachable!("flat fragment contains no nested chains"),
+            },
+            ActionsIterInner::Nested(stack) => {
+                while let Some(range) = stack.last_mut() {
+                    if range.remaining == 0 {
+                        stack.pop();
+                        continue;
+                    }
+                    match range.entries.next() {
+                        None => {
+                            stack.pop();
+                        }
+                        Some(Entry::Action(action)) => {
+                            if range.skip > 0 {
+                                range.skip -= 1;
+                                continue;
+                            }
+                            range.remaining -= 1;
+                            return Some(action);
+                        }
+                        Some(Entry::Chain(chain)) => {
+                            let chain_len = chain.len as usize;
+                            if range.skip >= chain_len {
+                                range.skip -= chain_len;
+                                continue;
+                            }
+                            let skip = mem::take(&mut range.skip);
+                            let len = range.remaining.min(chain_len - skip);
+                            range.remaining -= len;
+                            if let Some(root) = &chain.root {
+                                stack.push(ActionRange {
+                                    entries: root.entries.iter(),
+                                    skip: chain.start as usize + skip,
+                                    remaining: len,
+                                });
+                            }
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -303,6 +610,7 @@ mod tests {
         }
     }
 
+    #[derive(PartialEq)]
     #[repr(align(64))]
     struct LargeNode {
         bytes: [u8; 8192],
@@ -336,7 +644,7 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         let mut chain = Modifier::new().push_draw(large(&drops));
         let first = match chain.element.actions().next().unwrap() {
-            ModifierAction::Draw(node) => node.as_ptr(),
+            ModifierAction::Draw(node) => node.node.as_ptr(),
             _ => unreachable!(),
         };
         assert_eq!((first as *const () as usize) % 64, 0);
@@ -346,8 +654,8 @@ mod tests {
         assert_eq!(chain.element.len(), 65);
         match chain.element.actions().next().unwrap() {
             ModifierAction::Draw(node) => {
-                assert!(std::ptr::addr_eq(first, node.as_ptr()));
-                assert_eq!(node.diagnostic_name(), "large user node");
+                assert!(std::ptr::addr_eq(first, node.node.as_ptr()));
+                assert_eq!(node.node.node().diagnostic_name(), "large user node");
             }
             _ => unreachable!(),
         }

@@ -1,4 +1,8 @@
-use std::{env, fs, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use heck::ToLowerCamelCase;
@@ -123,24 +127,93 @@ pub fn execute(
             .context("packager.resources must be an array")?
             .push(json!({ "src": assets, "target": "tessera" }));
     }
+    let config_json = serde_json::to_string(&config)?;
+    let package_dir = app
+        .package
+        .manifest_path
+        .parent()
+        .context("Missing package directory")?
+        .as_std_path();
+    let check_appimage_apprun = linux && includes_appimage(formats);
+    let appimage_tools = check_appimage_apprun.then(|| appimage_tools_dir(&out));
+    if let Some(dir) = &appimage_tools {
+        ensure_cached_apprun_executable(dir)?;
+    }
+    output::status("Packaging", app.package.name.as_str());
+    let mut status = run_packager(&config_json, package_dir, formats)?;
+    if !status.success()
+        && let Some(dir) = &appimage_tools
+        && ensure_cached_apprun_executable(dir)?
+    {
+        // cargo-packager caches AppRun with mode 0764, which copies as 0744 under
+        // umask 0022 and fails newer appimagetool permission checks on a cold cache.
+        status = run_packager(&config_json, package_dir, formats)?;
+    }
+    ensure!(status.success(), "Application packaging failed");
+    output::status("Finished", out.display().to_string());
+    Ok(())
+}
+
+fn run_packager(config_json: &str, package_dir: &Path, formats: &[String]) -> Result<ExitStatus> {
     let mut command = Command::new("cargo");
     command
         .arg("packager")
         .arg("--config")
-        .arg(serde_json::to_string(&config)?)
-        .current_dir(
-            app.package
-                .manifest_path
-                .parent()
-                .context("Missing package directory")?,
-        );
+        .arg(config_json)
+        .current_dir(package_dir);
     if !formats.is_empty() {
         command.arg("--formats").arg(formats.join(","));
     }
-    output::status("Packaging", app.package.name.as_str());
-    ensure!(command.status()?.success(), "Application packaging failed");
-    output::status("Finished", out.display().to_string());
-    Ok(())
+    Ok(command.status()?)
+}
+
+fn includes_appimage(formats: &[String]) -> bool {
+    formats.is_empty()
+        || formats
+            .iter()
+            .any(|format| matches!(format.as_str(), "default" | "all" | "appimage"))
+}
+
+fn appimage_tools_dir(out: &Path) -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| out.to_path_buf())
+        .join(".cargo-packager")
+        .join("AppImage")
+}
+
+#[cfg(unix)]
+fn ensure_cached_apprun_executable(tools_dir: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !tools_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for entry in fs::read_dir(tools_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("AppRun-") {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        if (mode & 0o755) != 0o755 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+#[cfg(not(unix))]
+fn ensure_cached_apprun_executable(_tools_dir: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 fn set_default(config: &mut Value, section: &str, key: &str, value: Value) -> Result<()> {
@@ -157,4 +230,46 @@ fn set_default(config: &mut Value, section: &str, key: &str, value: Value) -> Re
         table.insert(key.into(), value);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_when_appimage_format_is_enabled() {
+        assert!(includes_appimage(&[]));
+        assert!(includes_appimage(&["default".into()]));
+        assert!(includes_appimage(&["all".into()]));
+        assert!(includes_appimage(&["deb".into(), "appimage".into()]));
+        assert!(!includes_appimage(&["deb".into(), "pacman".into()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updates_cached_apprun_permissions_to_0755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ensure_cached_apprun_executable(&dir.path().join("missing")).unwrap());
+
+        let apprun = dir.path().join("AppRun-x86_64");
+        fs::write(&apprun, b"apprun").unwrap();
+        fs::set_permissions(&apprun, fs::Permissions::from_mode(0o764)).unwrap();
+
+        let other = dir.path().join("linuxdeploy-x86_64.AppImage");
+        fs::write(&other, b"linuxdeploy").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o764)).unwrap();
+
+        assert!(ensure_cached_apprun_executable(dir.path()).unwrap());
+        assert_eq!(
+            fs::metadata(&apprun).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&other).unwrap().permissions().mode() & 0o7777,
+            0o764
+        );
+        assert!(!ensure_cached_apprun_executable(dir.path()).unwrap());
+    }
 }

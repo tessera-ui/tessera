@@ -145,15 +145,17 @@ fn a_divider_above_a_button_does_not_intercept_input_or_add_an_accessibility_tar
     assert_eq!(ui.accessibility_snapshot().unwrap().nodes.len(), count);
 }
 
+#[tessera]
+fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
+    scaled_box(1.25).child(move || fixture(probe.clone()));
+}
+
 fn check_scaled_layout() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(640, 240)
         .scale_factor(1.5)
-        .content(|| {
-            let probe = probe.clone();
-            scaled_box(1.25).child(move || fixture(probe.clone()));
-        });
+        .content(|| scaled_fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().unwrap();
     let bounds = |ui: &UiTest| {

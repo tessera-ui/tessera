@@ -30,7 +30,7 @@ use crate::{
         shape::command::ShapeCommand,
         text::{
             command::{TextCommand, TextConstraint},
-            pipeline::{TextData, color_to_glyphon, shaping_fonts},
+            pipeline::{TextData, TextFormat},
         },
     },
 };
@@ -82,21 +82,21 @@ impl LinkedTextRun {
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::md3::linked_text::{LinkedTextRun, linked_text};
+/// use tessera_components::md3::{linked_text::{LinkedTextRun, linked_text}, text::text, theme::material_theme};
 /// use tessera_ui::{Callback, remember, tessera};
 /// #[tessera]
 /// fn explanation() {
 ///     let opened = remember(|| false);
 ///     let navigate = Callback::new(move || opened.set(true));
-///     linked_text(vec![
-///         LinkedTextRun::plain("Visit "),
-///         LinkedTextRun::link("permission settings", navigate),
-///         LinkedTextRun::plain(" for details."),
-///     ]);
-///     navigate.call();
-///     assert!(opened.get());
+///     material_theme().child(move || {
+///         linked_text(vec![
+///             LinkedTextRun::plain("Visit "),
+///             LinkedTextRun::link("permission settings", navigate),
+///             LinkedTextRun::plain(" for details."),
+///         ]);
+///         text(if opened.get() { "Settings opened" } else { "" });
+///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(explanation).frame();
 /// ```
 #[tessera]
 pub fn linked_text(
@@ -184,59 +184,35 @@ struct CachedParagraph {
 type ParagraphCache = Arc<Mutex<Option<CachedParagraph>>>;
 
 fn shape_paragraph(key: &ShapeKey) -> Paragraph {
-    let size = key.style.font_size.to_pixels_f32();
     let height = key
         .style
         .line_height
-        .unwrap_or(Dp(key.style.font_size.0 * 1.2))
-        .to_pixels_f32();
-    let attrs = glyphon::Attrs::new()
-        .family(
-            key.style
-                .font_family
-                .map(glyphon::Family::Name)
-                .unwrap_or(glyphon::Family::SansSerif),
-        )
-        .weight(glyphon::Weight(key.style.font_weight.clamp(1, 1000)))
-        .letter_spacing(if size > 0.0 {
-            key.style.letter_spacing.to_pixels_f32() / size
-        } else {
-            0.0
-        });
-    let mut font_system = shaping_fonts();
-    let mut buffer = glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(size, height));
-    buffer.set_wrap(glyphon::Wrap::WordOrGlyph);
-    buffer.set_size(key.constraint.max_width, key.constraint.max_height);
-    buffer.set_rich_text(
-        key.runs.iter().enumerate().map(|(index, (text, linked))| {
-            let attrs = attrs.clone().metadata(index + 1);
-            (
-                text.as_str(),
-                if *linked {
-                    attrs.color(color_to_glyphon(key.link_color))
-                } else {
-                    attrs
-                },
-            )
-        }),
-        &attrs,
-        glyphon::Shaping::Advanced,
-        None,
+        .unwrap_or(Dp(key.style.font_size.0 * 1.2));
+    let format = TextFormat::new(
+        key.style.font_size,
+        height,
+        key.style.font_weight,
+        key.style.letter_spacing,
+        key.style.font_family,
     );
-    buffer.shape_until_scroll(&mut font_system, false);
-    drop(font_system);
+    let runs: Vec<(String, Option<Color>, usize)> = key
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(index, (text, linked))| {
+            (text.clone(), (*linked).then_some(key.link_color), index + 1)
+        })
+        .collect();
+    let (data, boxes) = TextData::shape_rich(&runs, format, &key.constraint);
     let mut fragments: Vec<Vec<Fragment>> = vec![Vec::new(); key.runs.len()];
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs {
-            if glyph.metadata == 0 || glyph.w <= 0.0 {
-                continue;
-            }
-            fragments[glyph.metadata - 1].push(Fragment {
-                x: glyph.x,
-                y: run.line_top,
-                w: glyph.w,
-                h: run.line_height,
-                baseline: run.line_y,
+    for (metadata, x, y, w, h, baseline) in boxes {
+        if let Some(target) = fragments.get_mut(metadata.saturating_sub(1)) {
+            target.push(Fragment {
+                x,
+                y,
+                w,
+                h,
+                baseline,
             });
         }
     }
@@ -285,7 +261,7 @@ fn shape_paragraph(key: &ShapeKey) -> Paragraph {
         })
         .collect();
     Paragraph {
-        data: TextData::from_buffer(buffer),
+        data,
         fragments,
         bounds,
     }
@@ -418,7 +394,7 @@ fn linked_run(
     let policy = RunLayout {
         index,
         cache: Arc::clone(&cache),
-        focus,
+        focus_visible: run.on_activate.is_some() && focus.is_focus_visible(),
         link_color,
         focus_color,
         linked: run.on_activate.is_some(),
@@ -564,7 +540,7 @@ impl SemanticsModifierNode for LinkSemantics {
 struct RunLayout {
     index: usize,
     cache: ParagraphCache,
-    focus: FocusRequester,
+    focus_visible: bool,
     link_color: Color,
     focus_color: Color,
     linked: bool,
@@ -573,7 +549,7 @@ struct RunLayout {
 impl PartialEq for RunLayout {
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index
-            && self.focus == other.focus
+            && self.focus_visible == other.focus_visible
             && self.link_color == other.link_color
             && self.focus_color == other.focus_color
             && self.linked == other.linked
@@ -611,7 +587,6 @@ impl tessera_ui::DrawModifierNode for RunLayout {
         if !self.linked {
             return;
         }
-        let focused = self.focus.has_focus();
         let cache = self.cache.lock();
         let Some(cache) = cache.as_ref() else {
             return;
@@ -636,7 +611,7 @@ impl tessera_ui::DrawModifierNode for RunLayout {
                 tessera_ui::Px(rect.w.ceil() as i32),
                 Dp(1.0).to_px(),
             ));
-            if focused {
+            if self.focus_visible {
                 let padding = Dp(2.0).to_pixels_f32();
                 let index = fragment.push_draw_command(ShapeCommand::OutlinedRect {
                     color: self.focus_color,

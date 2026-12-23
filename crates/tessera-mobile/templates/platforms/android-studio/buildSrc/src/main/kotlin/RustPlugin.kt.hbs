@@ -60,6 +60,8 @@ open class RustPlugin : Plugin<Project> {
                 }
 
                 tasks["mergeUniversal${profileCapitalized}JniLibFolders"].dependsOn(buildTask)
+                // rust-build syncs platform assets after the binary is available for pruning.
+                tasks["mergeUniversal${profileCapitalized}Assets"].dependsOn(buildTask)
 
                 for (targetPair in targetsList.withIndex()) {
                     val targetName = targetPair.value
@@ -80,6 +82,9 @@ open class RustPlugin : Plugin<Project> {
 
                     buildTask.dependsOn(targetBuildTask)
                     tasks["merge$targetArchCapitalized${profileCapitalized}JniLibFolders"].dependsOn(
+                        targetBuildTask
+                    )
+                    tasks["merge$targetArchCapitalized${profileCapitalized}Assets"].dependsOn(
                         targetBuildTask
                     )
                 }

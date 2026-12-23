@@ -678,12 +678,14 @@ fn field(
     let placeholder_visible = controller.with(|editor| editor.text().is_empty());
     let placeholder_color = colors.placeholder;
     let modifier = if kind == FieldKind::Search {
-        let clear = (!placeholder_visible && enabled).then(|| {
-            Callback::new(move || {
+        let clear = if !placeholder_visible && enabled {
+            Some(Callback::new(move || {
                 let kept = on_change.call(String::new());
                 controller.with_mut(|editor| editor.set_text(&kept));
-            })
-        });
+            }))
+        } else {
+            None
+        };
         modifier
             .push_pointer_input(ClearPress(clear))
             .push_draw(SearchDecorations {
@@ -710,6 +712,7 @@ fn field(
             }
             text_edit_core()
                 .controller(controller)
+                .read_only(read_only)
                 .window_active(window_active)
                 .selected_text_color(match appearance {
                     Appearance::Light => Color::BLACK,
@@ -730,10 +733,6 @@ impl PointerInputModifierNode for ClearPress {
             return;
         };
         let width = input.computed_data.width.to_f32();
-        eprintln!(
-            "DBG clear pass {:?} pos {:?} width {}",
-            input.pass, position, width
-        );
         if position.x < width - Dp(22.0).to_pixels_f32() {
             return;
         }

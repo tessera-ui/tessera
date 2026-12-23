@@ -10,7 +10,6 @@ use crate::{PxRect, PxSize, SendSync, render_graph::DrawGeometry};
 
 use super::command::ComputeCommand;
 
-/// Type-erased metadata describing a compute command within a batch.
 pub(crate) struct ErasedComputeBatchItem<'a> {
     /// The compute command to execute.
     pub command: &'a dyn ComputeCommand,
@@ -55,7 +54,6 @@ pub struct ComputeContext<'a, 'b, 'c, C: ComputeCommand> {
     pub output_view: &'a wgpu::TextureView,
 }
 
-/// Type-erased context used when dispatching compute pipelines.
 pub(crate) struct ErasedDispatchContext<'a, 'b> {
     pub graphics: &'a crate::render::GraphicsDevice,
     pub device: &'a wgpu::Device,
@@ -103,6 +101,8 @@ impl<C: ComputeCommand + 'static, P: ComputablePipeline<C>> ErasedComputablePipe
             return;
         }
 
+        #[cfg(feature = "profiling")]
+        let batch_timer = crate::profiler::RenderBatchTimer::start();
         let mut typed_items: Vec<ComputeBatchItem<'_, C>> = Vec::with_capacity(items.len());
         for item in items {
             let command = item
@@ -127,6 +127,10 @@ impl<C: ComputeCommand + 'static, P: ComputablePipeline<C>> ErasedComputablePipe
             input_view: context.input_view,
             output_view: context.output_view,
         });
+        #[cfg(feature = "profiling")]
+        if let Some(timer) = batch_timer {
+            timer.finish::<C>(crate::profiler::RenderBatchKind::Compute, items.len());
+        }
     }
 }
 
@@ -158,8 +162,6 @@ impl ComputePipelineRegistry {
         self.pipelines.insert(TypeId::of::<C>(), erased_pipeline);
     }
 
-    /// Dispatches one or more commands to their corresponding registered
-    /// pipeline.
     pub(crate) fn dispatch_erased(
         &mut self,
         context: ErasedDispatchContext<'_, '_>,

@@ -1,9 +1,6 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU64,
-};
+use std::collections::{BTreeMap, HashMap};
 
-use encase::{ShaderType, UniformBuffer};
+use encase::{ShaderSize, ShaderType, UniformBuffer};
 use etagere::{AllocId, AtlasAllocator, size2};
 use glam::{Vec2, Vec4};
 use tessera_ui::{
@@ -339,21 +336,12 @@ impl ImageVectorPipeline {
         let key = AtlasKey::new(data, width, height);
         if let Some(entry) = self.cache.get_mut(&key) {
             entry.last_used = self.frame;
-            self.atlas
-                .pages
-                .get_mut(&entry.page_index)
-                .unwrap()
-                .last_used = self.frame;
+            self.atlas.page_mut(entry.page_index).last_used = self.frame;
             return;
         }
 
         let geometry = Self::create_resources(device, data);
-        let allocation = self.atlas.allocate(device, width, height);
-        self.atlas
-            .pages
-            .get_mut(&allocation.page_index)
-            .unwrap()
-            .last_used = self.frame;
+        let allocation = self.atlas.allocate(device, width, height, self.frame);
         self.rasterize_into_allocation(device, &geometry, &allocation, width, height);
         let page_size = self.atlas.page_texture(allocation.page_index).size();
         let uv_origin = [
@@ -478,9 +466,7 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
                 return true;
             }
             self.atlas
-                .pages
-                .get_mut(&entry.page_index)
-                .unwrap()
+                .page_mut(entry.page_index)
                 .allocator
                 .deallocate(entry.allocation);
             false
@@ -490,18 +476,18 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
             .retain(|_, page| !page.allocator.is_empty());
         let mut bytes: u64 = self.atlas.pages.values().map(AtlasPage::bytes).sum();
         while bytes > ATLAS_CACHE_BYTES {
-            let oldest = self
+            let Some((&index, page)) = self
                 .atlas
                 .pages
                 .iter()
                 .filter(|(_, page)| page.last_used != self.frame)
                 .max_by_key(|(_, page)| self.frame.wrapping_sub(page.last_used))
-                .map(|(&index, _)| index);
-            let Some(index) = oldest else {
+            else {
                 // Pages sampled by this frame remain valid until submission.
                 break;
             };
-            bytes -= self.atlas.pages.remove(&index).unwrap().bytes();
+            bytes -= page.bytes();
+            self.atlas.pages.remove(&index);
         }
         self.cache
             .retain(|_, entry| self.atlas.pages.contains_key(&entry.page_index));
@@ -533,14 +519,15 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
             let Some(entry) = self.cache.get(&key) else {
                 continue;
             };
-            let uniforms = compute_sample_uniforms(command, *geometry, entry, context.target_size);
+            let uniforms = compute_sample_uniforms(
+                command,
+                *geometry,
+                entry,
+                (width, height),
+                context.target_size,
+            );
             let page_index = entry.page_index;
-            let mut buffer = UniformBuffer::new(Vec::new());
-            buffer
-                .write(&uniforms)
-                .expect("sample uniform serialization failed");
-
-            let bytes = buffer.into_inner();
+            let uniform_size = AtlasSampleUniforms::SHADER_SIZE.get() as usize;
             let slot_index = self.next_sample / SAMPLES_PER_BUFFER;
             let offset = (self.next_sample % SAMPLES_PER_BUFFER) * self.sample_stride;
             self.next_sample += 1;
@@ -562,8 +549,10 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
                 });
             }
             let resources = &mut self.sample_resources[slot_index];
-            resources.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
-            resources.used = offset + bytes.len();
+            UniformBuffer::new(&mut resources.bytes[offset..offset + uniform_size])
+                .write(&uniforms)
+                .expect("sample uniform serialization failed");
+            resources.used = offset + uniform_size;
             let buffer = &resources.buffer;
             let bind_group = resources.bind_groups.entry(page_index).or_insert_with(|| {
                 create_sample_bind_group(
@@ -607,7 +596,7 @@ fn create_sample_bind_group(
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer,
                     offset: 0,
-                    size: NonZeroU64::new(AtlasSampleUniforms::min_size().get()),
+                    size: Some(AtlasSampleUniforms::min_size()),
                 }),
             },
         ],
@@ -635,14 +624,28 @@ fn compute_sample_uniforms(
     command: &ImageVectorCommand,
     geometry: DrawGeometry,
     entry: &AtlasCacheEntry,
+    atlas_size: (u32, u32),
     target_size: PxSize,
 ) -> AtlasSampleUniforms {
     let start_pos = geometry.window_origin();
-    let [width, height] = geometry.window_size();
-    let left = (start_pos.x / target_size.width.to_f32()) * 2.0 - 1.0;
-    let right = ((start_pos.x + width) / target_size.width.to_f32()) * 2.0 - 1.0;
-    let top = 1.0 - (start_pos.y / target_size.height.to_f32()) * 2.0;
-    let bottom = 1.0 - ((start_pos.y + height) / target_size.height.to_f32()) * 2.0;
+    let [window_width, window_height] = geometry.window_size();
+    let (origin_x, origin_y, width, height) = if command.rotation == 0.0 {
+        // Snap unrotated vector quads to whole physical pixels matching the
+        // rasterized atlas dimensions so linear sampling hits exact texel
+        // centers instead of blurring across neighboring pixels.
+        (
+            start_pos.x.round(),
+            start_pos.y.round(),
+            atlas_size.0 as f32,
+            atlas_size.1 as f32,
+        )
+    } else {
+        (start_pos.x, start_pos.y, window_width, window_height)
+    };
+    let left = (origin_x / target_size.width.to_f32()) * 2.0 - 1.0;
+    let right = ((origin_x + width) / target_size.width.to_f32()) * 2.0 - 1.0;
+    let top = 1.0 - (origin_y / target_size.height.to_f32()) * 2.0;
+    let bottom = 1.0 - ((origin_y + height) / target_size.height.to_f32()) * 2.0;
 
     AtlasSampleUniforms {
         origin: Vec2::new(left, top),
@@ -668,7 +671,10 @@ fn physical_dimensions(geometry: DrawGeometry) -> Option<(u32, u32)> {
     if width <= 0.0 || height <= 0.0 || width > u32::MAX as f32 || height > u32::MAX as f32 {
         None
     } else {
-        Some((width.ceil() as u32, height.ceil() as u32))
+        Some((
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        ))
     }
 }
 
@@ -688,6 +694,7 @@ impl VectorAtlas {
         device: &tessera_ui::render::GraphicsDevice,
         width: u32,
         height: u32,
+        frame: u64,
     ) -> AtlasAllocation {
         let padded_width = width.saturating_add(ATLAS_PADDING * 2).max(1);
         let padded_height = height.saturating_add(ATLAS_PADDING * 2).max(1);
@@ -713,6 +720,7 @@ impl VectorAtlas {
                 .allocator
                 .allocate(size2(padded_width as i32, padded_height as i32))
             {
+                page.last_used = frame;
                 return AtlasAllocation {
                     page_index: index,
                     region: allocation,
@@ -720,7 +728,7 @@ impl VectorAtlas {
             }
         }
 
-        let mut page = AtlasPage::new(device, page_size);
+        let mut page = AtlasPage::new(device, page_size, frame);
         let allocation = page
             .allocator
             .allocate(size2(padded_width as i32, padded_height as i32))
@@ -740,6 +748,12 @@ impl VectorAtlas {
     fn page_texture(&self, index: usize) -> &wgpu::Texture {
         &self.pages[&index].texture
     }
+
+    fn page_mut(&mut self, index: usize) -> &mut AtlasPage {
+        self.pages
+            .get_mut(&index)
+            .expect("vector atlas page exists")
+    }
 }
 
 struct AtlasPage {
@@ -754,7 +768,7 @@ impl AtlasPage {
         u64::from(self.texture.width()) * u64::from(self.texture.height()) * 4
     }
 
-    fn new(device: &tessera_ui::render::GraphicsDevice, size: u32) -> Self {
+    fn new(device: &tessera_ui::render::GraphicsDevice, size: u32, last_used: u64) -> Self {
         let texture = device.create_texture(
             "vector_atlas",
             &wgpu::TextureDescriptor {
@@ -779,7 +793,7 @@ impl AtlasPage {
             texture,
             view,
             allocator: AtlasAllocator::new(size2(size as i32, size as i32)),
-            last_used: 0,
+            last_used,
         }
     }
 }

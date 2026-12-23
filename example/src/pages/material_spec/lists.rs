@@ -196,7 +196,7 @@ fn item(
                     "ui-value-value-more-actions",
                     [
                         ("v0", I18N.text(&label).into()),
-                        ("v1", I18N.text(&(ITEMS[index])).into()),
+                        ("v1", I18N.text(ITEMS[index]).into()),
                     ],
                 ))
                 .on_click(move || state.secondary.set(state.secondary.get() + 1));
@@ -215,7 +215,7 @@ fn item(
             "ui-value-value-format-1",
             [
                 ("v0", I18N.text(&label).into()),
-                ("v1", I18N.text(&(ITEMS[index])).into()),
+                ("v1", I18N.text(ITEMS[index]).into()),
             ],
         ))
         .enabled(enabled)
@@ -1124,7 +1124,6 @@ mod collection_article_tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn collection_articles_keep_official_chapters_and_independent_live_actions() {
         for (kind, guidelines, accessibility) in [
             (
@@ -1188,7 +1187,6 @@ mod collection_article_tests {
         ] {
             let mut renderer = UiTest::new()
                 .viewport(900, 8000)
-                .rendered(crate::TestPipelines)
                 .content(move || fixture(kind));
             renderer.frames(5);
             for (tab, sections) in [("Guidelines", guidelines), ("Accessibility", accessibility)] {

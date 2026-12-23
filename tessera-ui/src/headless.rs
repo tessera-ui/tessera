@@ -507,22 +507,27 @@ impl HeadlessRenderer {
         cursor: &mut CursorState,
         keyboard: &mut KeyboardState,
         ime: &mut ImeState,
+        submit_gpu: bool,
     ) {
         std::mem::swap(&mut self.cursor, cursor);
         std::mem::swap(&mut self.keyboard, keyboard);
         std::mem::swap(&mut self.ime, ime);
-        self.render_frame_at(time, content);
+        self.render_frame_at_inner(time, content, submit_gpu);
         std::mem::swap(&mut self.cursor, cursor);
         std::mem::swap(&mut self.keyboard, keyboard);
         std::mem::swap(&mut self.ime, ime);
     }
 
     pub(crate) fn render_frame_at(&mut self, time: Duration, content: &dyn Fn()) {
+        self.render_frame_at_inner(time, content, true);
+    }
+
+    fn render_frame_at_inner(&mut self, time: Duration, content: &dyn Fn(), submit_gpu: bool) {
         let _session = self.session.enter();
         #[cfg(feature = "profiling")]
         let wait_timer = Instant::now();
         // Offscreen rendering has no swapchain to bound frames in flight.
-        if self.frame_index.is_multiple_of(2) {
+        if submit_gpu && self.frame_index.is_multiple_of(2) {
             self.core
                 .device()
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -570,7 +575,7 @@ impl HeadlessRenderer {
         let mut _diagnostics = crate::component_tree::LayoutFrameDiagnostics::default();
         let graph = loop {
             let layout_dirty_nodes = take_layout_dirty_nodes();
-            let (graph, _requests, diagnostics, record_cost, next_move, next_reveal, next_keyboard) =
+            let (graph, _requests, diagnostics, timings, next_move, next_reveal, next_keyboard) =
                 TesseraRuntime::with_mut(|runtime| {
                     runtime.component_tree.compute(
                         ComputeParams {
@@ -587,7 +592,7 @@ impl HeadlessRenderer {
                         ComputeMode::Full,
                     )
                 });
-            _record_cost += record_cost;
+            _record_cost += timings.record;
             _diagnostics.accumulate_pass(diagnostics);
             flush_pending_focus_callbacks();
             crate::component_tree::flush_pending_globally_positioned_callbacks();
@@ -632,10 +637,14 @@ impl HeadlessRenderer {
 
         #[cfg(feature = "profiling")]
         let render_timer = Instant::now();
-        #[cfg(feature = "debug-dirty-overlay")]
-        self.core.render(graph, &[]);
-        #[cfg(not(feature = "debug-dirty-overlay"))]
-        self.core.render(graph);
+        if submit_gpu {
+            #[cfg(feature = "debug-dirty-overlay")]
+            self.core.render(graph, &[]);
+            #[cfg(not(feature = "debug-dirty-overlay"))]
+            self.core.render(graph);
+        } else {
+            self.core.invalidate_previous_graph();
+        }
         #[cfg(feature = "profiling")]
         let render_duration = render_timer.elapsed();
         self.cursor.frame_cleanup();
@@ -846,7 +855,7 @@ fn snapshot_node(
         .and_then(|metadata| {
             let position = metadata.abs_position?;
             let size = metadata.computed_data?;
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, position).expect("Placed origin must be finite")
             });
             let bounds = transform.map_rect(crate::FloatRect::from_position_size(
@@ -863,7 +872,7 @@ fn snapshot_node(
         .unwrap_or(Value::Null);
 
     let accessibility = metadata
-        .and_then(|metadata| metadata.accessibility.as_ref())
+        .and_then(|metadata| metadata.accessibility())
         .map(|accessibility| {
             let accessibility = accessibility.snapshot();
             json!({
@@ -987,10 +996,8 @@ pub fn run_headless(
 
         let is_shutdown = matches!(&request, WorkerRequest::Shutdown { .. });
         let (id, mut response) = handle_request(&mut renderer, request)?;
-        if let Some(map) = response.as_object_mut() {
-            if let Some(id) = id {
-                map.insert("id".to_string(), json!(id));
-            }
+        if let (Some(map), Some(id)) = (response.as_object_mut(), id) {
+            map.insert("id".to_string(), json!(id));
         }
         write_line(&mut out, response)?;
 

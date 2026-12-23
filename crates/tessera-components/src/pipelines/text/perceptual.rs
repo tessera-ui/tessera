@@ -4,6 +4,8 @@ use std::{
 };
 
 use lru::LruCache;
+use parley::{FontData, Layout, PositionedLayoutItem};
+use skrifa::instance::NormalizedCoord;
 use tessera_ui::{
     Color, Px, PxPosition, PxSize,
     px::PxRect,
@@ -14,7 +16,12 @@ use tessera_ui::{
     wgpu,
 };
 
-use super::{ShapedText, TextData, line_baseline, shaping_fonts};
+use crate::pipelines::text::{
+    atlas::TextBrush,
+    rasterizer::{self, ContentType, RasterizedGlyph},
+};
+
+use super::{TextData, line_baseline};
 
 #[cfg(test)]
 #[path = "perceptual_tests.rs"]
@@ -24,22 +31,44 @@ const MASK_BYTES: u64 = 32 * 1024 * 1024;
 const GLYPH_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_FRAMES: u64 = 120;
 
+fn quantize_subpixel_64(pos: f32) -> (i32, u8) {
+    let floor = pos.floor();
+    let bin = ((pos - floor) * 64.0).round() as u8;
+    if bin >= 64 {
+        (floor as i32 + 1, 0)
+    } else {
+        (floor as i32, bin)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PerceptualGlyphKey {
+    font_id: u64,
+    font_index: u32,
+    glyph_id: u32,
+    font_size_bits: u32,
+    x_bin: u8,
+    y_bin: u8,
+    coords_hash: u64,
+    skew_bits: u32,
+    embolden: bool,
+    fg_rgba: [u8; 4],
+}
+
 struct CachedGlyph {
-    image: Option<glyphon::SwashImage>,
+    image: Option<RasterizedGlyph>,
     frame: u64,
 }
 
 struct GlyphCache {
-    rasterizer: glyphon::SwashCache,
-    images: LruCache<(glyphon::CacheKey, u32), CachedGlyph>,
+    images: LruCache<(PerceptualGlyphKey, u32), CachedGlyph>,
     bytes: usize,
 }
 
 impl GlyphCache {
     fn new() -> Self {
         Self {
-            rasterizer: glyphon::SwashCache::new(),
-            images: LruCache::new(NonZeroUsize::new(4096).unwrap()),
+            images: LruCache::new(NonZeroUsize::new(4096).expect("nonzero glyph cache capacity")),
             bytes: 0,
         }
     }
@@ -60,16 +89,29 @@ impl GlyphCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn image(
         &mut self,
-        fonts: &mut glyphon::FontSystem,
-        key: glyphon::CacheKey,
+        key: PerceptualGlyphKey,
         revision: u32,
         frame: u64,
-    ) -> Option<&glyphon::SwashImage> {
-        let key = (key, revision);
-        if !self.images.contains(&key) {
-            let image = self.rasterizer.get_image_uncached(fonts, key.0);
+        font_data: &FontData,
+        coords: &[NormalizedCoord],
+        skew_deg: f32,
+    ) -> Option<&RasterizedGlyph> {
+        let cache_key = (key, revision);
+        if !self.images.contains(&cache_key) {
+            let offset = (f32::from(key.x_bin) / 64.0, f32::from(key.y_bin) / 64.0);
+            let image = rasterizer::rasterize_glyph_unhinted(
+                font_data,
+                key.glyph_id,
+                f32::from_bits(key.font_size_bits),
+                coords,
+                offset,
+                skew_deg,
+                key.embolden,
+                key.fg_rgba,
+            );
             let bytes = image.as_ref().map_or(0, |image| image.data.len());
             if bytes > GLYPH_BYTES {
                 return None;
@@ -78,9 +120,9 @@ impl GlyphCache {
                 self.evict();
             }
             self.bytes += bytes;
-            self.images.put(key, CachedGlyph { image, frame });
+            self.images.put(cache_key, CachedGlyph { image, frame });
         }
-        let glyph = self.images.get_mut(&key).unwrap();
+        let glyph = self.images.get_mut(&cache_key).expect("cached glyph entry");
         glyph.frame = frame;
         glyph.image.as_ref()
     }
@@ -119,7 +161,7 @@ impl InkPixels {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PerceptualTextCommand {
     pub data: TextData,
     pub tint: Option<(Color, Vec<PxRect>)>,
@@ -142,14 +184,15 @@ impl DrawCommand for PerceptualTextCommand {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MaskKey {
     layout: usize,
+    scroll: [u32; 2],
+    native_grid: Option<u32>,
     scale: u32,
     position: [u32; 2],
     bounds: [u32; 2],
-    light_ink: bool,
 }
 
 struct Mask {
-    layout: Weak<ShapedText>,
+    layout: Weak<Layout<TextBrush>>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     intrinsic: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -312,20 +355,21 @@ impl PerceptualTextPipeline {
     ) -> Option<MaskKey> {
         let fraction = [origin.x - origin.x.floor(), origin.y - origin.y.floor()];
         let key = MaskKey {
-            layout: Arc::as_ptr(&data.layout) as usize,
+            layout: Arc::as_ptr(&data.layout.layout) as usize,
+            scroll: [
+                data.layout.scroll.horizontal.to_bits(),
+                data.layout.scroll.vertical.to_bits(),
+            ],
+            native_grid: data.format.native_grid.map(f32::to_bits),
             scale: scale.to_bits(),
             position: fraction.map(f32::to_bits),
             bounds: [size.width.positive(), size.height.positive()],
-            light_ink: data.current_color.r * 0.2126
-                + data.current_color.g * 0.7152
-                + data.current_color.b * 0.0722
-                > 0.5,
         };
-        if let Some(mask) = self.masks.get_mut(&key) {
-            if mask.layout.upgrade().is_some() {
-                mask.frame = self.frame;
-                return Some(key);
-            }
+        if let Some(mask) = self.masks.get_mut(&key)
+            && mask.layout.upgrade().is_some()
+        {
+            mask.frame = self.frame;
+            return Some(key);
         }
         let width = (data.layout.measure.size[0].min(key.bounds[0]) as f32 * scale + fraction[0])
             .ceil() as u32;
@@ -341,57 +385,110 @@ impl PerceptualTextPipeline {
             return None;
         }
         let mut pixels = InkPixels::new(area as usize);
-        let mut fonts = shaping_fonts();
-        let x = fraction[0] - data.layout.buffer.scroll().horizontal * scale;
-        for run in data.layout.buffer.layout_runs() {
-            let baseline = line_baseline(&run, data.layout.native_grid);
-            for glyph in run.glyphs {
-                let mut physical = glyph.physical((x, baseline * scale + fraction[1]), scale);
-                if key.light_ink {
-                    physical.cache_key.flags |=
-                        glyphon::cosmic_text::CacheKeyFlags::NATIVE_LIGHT_INK;
-                }
-                let Some(image) = self.glyphs.image(
-                    &mut fonts,
-                    physical.cache_key,
-                    data.layout.font_revision,
-                    self.frame,
-                ) else {
+        let area_left = fraction[0] - data.layout.scroll.horizontal * scale;
+        let area_top = fraction[1] - data.layout.scroll.vertical * scale;
+        for line in data.layout.layout.lines() {
+            let metrics = line.metrics();
+            let baseline_delta = line_baseline(&line, data.format.native_grid) - metrics.baseline;
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
-                for y in 0..image.placement.height {
-                    let target_y = physical.y - image.placement.top + y as i32;
-                    if !(0..height as i32).contains(&target_y) {
+                let run = glyph_run.run();
+                let font_data = run.font();
+                let font_size = run.font_size() * scale;
+                if !font_size.is_finite() || font_size <= 0.0 {
+                    continue;
+                }
+                let coords: Vec<NormalizedCoord> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                    .collect();
+                let coords_hash = rasterizer::hash_coords(&coords);
+                let synth = run.synthesis();
+                let raw_skew = synth.skew().unwrap_or(0.0);
+                let skew_deg = if raw_skew.abs() <= 0.01 {
+                    0.0_f32
+                } else {
+                    raw_skew
+                };
+                let embolden = synth.embolden();
+                let brush = glyph_run.style().brush;
+                let fg_rgba = if brush.has_color {
+                    [
+                        brush.rgba[0],
+                        brush.rgba[1],
+                        brush.rgba[2],
+                        (f32::from(brush.rgba[3]) * data.span_opacity)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                    ]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                for glyph in glyph_run.positioned_glyphs() {
+                    let raw_x = area_left + glyph.x * scale;
+                    let raw_y = area_top + (glyph.y + baseline_delta) * scale;
+                    let (gx, x_bin) = quantize_subpixel_64(raw_x);
+                    let (gy, y_bin) = quantize_subpixel_64(raw_y);
+                    let glyph_key = PerceptualGlyphKey {
+                        font_id: font_data.data.id(),
+                        font_index: font_data.index,
+                        glyph_id: glyph.id,
+                        font_size_bits: font_size.to_bits(),
+                        x_bin,
+                        y_bin,
+                        coords_hash,
+                        skew_bits: skew_deg.to_bits(),
+                        embolden,
+                        fg_rgba,
+                    };
+                    let Some(image) = self.glyphs.image(
+                        glyph_key,
+                        data.layout.font_revision,
+                        self.frame,
+                        font_data,
+                        &coords,
+                        skew_deg,
+                    ) else {
                         continue;
-                    }
-                    for x in 0..image.placement.width {
-                        let target_x = physical.x + image.placement.left + x as i32;
-                        if !(0..width as i32).contains(&target_x) {
+                    };
+                    let image_width = u32::from(image.width);
+                    let image_height = u32::from(image.height);
+                    for y in 0..image_height {
+                        let target_y = gy - i32::from(image.top) + y as i32;
+                        if !(0..height as i32).contains(&target_y) {
                             continue;
                         }
-                        let source = (y * image.placement.width + x) as usize;
-                        let target = (target_y as u32 * width + target_x as u32) as usize;
-                        let (mask, color) = match image.content {
-                            glyphon::SwashContent::Mask => (image.data[source], [0; 4]),
-                            glyphon::SwashContent::SubpixelMask => {
-                                let source = source * 4;
-                                let alpha = (u32::from(image.data[source])
-                                    + u32::from(image.data[source + 1])
-                                    + u32::from(image.data[source + 2]))
-                                    / 3;
-                                (alpha as u8, [0; 4])
+                        for x in 0..image_width {
+                            let target_x = gx + i32::from(image.left) + x as i32;
+                            if !(0..width as i32).contains(&target_x) {
+                                continue;
                             }
-                            glyphon::SwashContent::Color => (
-                                0,
-                                image.data[source * 4..source * 4 + 4].try_into().unwrap(),
-                            ),
-                        };
-                        pixels.blend(target, mask, color);
+                            let source = (y * image_width + x) as usize;
+                            let target = (target_y as u32 * width + target_x as u32) as usize;
+                            let (mask, color) = match image.content_type {
+                                ContentType::Mask if brush.has_color => {
+                                    let cov = image.data[source];
+                                    let alpha =
+                                        (u32::from(fg_rgba[3]) * u32::from(cov) + 127) / 255;
+                                    (0, [fg_rgba[0], fg_rgba[1], fg_rgba[2], alpha as u8])
+                                }
+                                ContentType::Mask => (image.data[source], [0; 4]),
+                                ContentType::Color => (
+                                    0,
+                                    image.data[source * 4..source * 4 + 4]
+                                        .try_into()
+                                        .expect("RGBA8 pixel"),
+                                ),
+                            };
+                            pixels.blend(target, mask, color);
+                        }
                     }
                 }
             }
         }
-        drop(fonts);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Perceptual text coverage"),
             size: wgpu::Extent3d {
@@ -448,7 +545,7 @@ impl PerceptualTextPipeline {
         if let Some(old) = self.masks.put(
             key,
             Mask {
-                layout: Arc::downgrade(&data.layout),
+                layout: Arc::downgrade(&data.layout.layout),
                 texture,
                 view,
                 intrinsic,
@@ -585,6 +682,9 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
 
 #[cfg(test)]
 mod tests {
+    use fontique::Blob;
+    use skrifa::{FontRef, MetadataProvider as _};
+
     use super::*;
 
     #[test]
@@ -604,35 +704,51 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_64_quantization_preserves_fine_positions() {
+        for (position, expected) in [
+            (0.1, 0.09375),
+            (0.9, 0.90625),
+            (-0.1, -0.09375),
+            (-0.9, -0.90625),
+            (1.999, 2.0),
+        ] {
+            let (base, bin) = quantize_subpixel_64(position);
+            assert_eq!(base as f32 + f32::from(bin) / 64.0, expected);
+        }
+    }
+
+    #[test]
     fn glyph_cache_expires_idle_images_and_separates_font_revisions() {
-        let mut database = glyphon::fontdb::Database::new();
-        database.load_font_data(
-            include_bytes!("../../../../tessera-cosmic-text/fonts/InterVariable.ttf").to_vec(),
-        );
-        let mut fonts = glyphon::FontSystem::new_with_locale_and_db("en-US".into(), database);
-        let id = fonts.db().faces().next().unwrap().id;
-        let glyph = fonts
-            .get_font(id, glyphon::Weight::NORMAL)
-            .unwrap()
-            .as_swash()
-            .charmap()
-            .map('H');
-        let key = glyphon::CacheKey::new(
-            id,
-            glyph,
-            26.0,
-            (0.0, 0.0),
-            glyphon::Weight::NORMAL,
-            glyphon::cosmic_text::CacheKeyFlags::empty(),
-        )
-        .0;
+        let font_bytes = include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec();
+        let font_ref = FontRef::from_index(&font_bytes, 0).unwrap();
+        let glyph_id = font_ref.charmap().map('H').unwrap().to_u32();
+        let font_data = FontData {
+            data: Blob::new(Arc::new(font_bytes)),
+            index: 0,
+        };
+        let key = PerceptualGlyphKey {
+            font_id: font_data.data.id(),
+            font_index: font_data.index,
+            glyph_id,
+            font_size_bits: 26.0_f32.to_bits(),
+            x_bin: 0,
+            y_bin: 0,
+            coords_hash: 0,
+            skew_bits: 0.0_f32.to_bits(),
+            embolden: false,
+            fg_rgba: [0, 0, 0, 255],
+        };
         let mut cache = GlyphCache::new();
         cache.images.resize(NonZeroUsize::new(2).unwrap());
-        let bytes = cache.image(&mut fonts, key, 0, 1).unwrap().data.len();
+        let bytes = cache
+            .image(key, 0, 1, &font_data, &[], 0.0)
+            .unwrap()
+            .data
+            .len();
         assert!(bytes > 0);
-        cache.image(&mut fonts, key, 1, 2).unwrap();
+        cache.image(key, 1, 2, &font_data, &[], 0.0).unwrap();
         assert_eq!(cache.bytes, bytes * 2);
-        cache.image(&mut fonts, key, 2, 3).unwrap();
+        cache.image(key, 2, 3, &font_data, &[], 0.0).unwrap();
         assert!(!cache.images.contains(&(key, 0)));
         assert_eq!(cache.bytes, bytes * 2);
         cache.begin_frame(123);
@@ -640,6 +756,5 @@ mod tests {
         cache.begin_frame(124);
         assert!(cache.images.is_empty());
         assert_eq!(cache.bytes, 0);
-        assert!(cache.rasterizer.image_cache.is_empty());
     }
 }

@@ -200,7 +200,7 @@ fn navigation_examples(
                         ("v0", I18N.text(&caption).into()),
                         (
                             "v1",
-                            I18N.text(&(["ui-home", "ui-inbox", "ui-updates"][selected.get()]))
+                            I18N.text(["ui-home", "ui-inbox", "ui-updates"][selected.get()])
                                 .into(),
                         ),
                     ],
@@ -810,7 +810,7 @@ fn readable_badge_navigation() {
             "ui-value-selected-unread-badge-cleared",
             [(
                 "v0",
-                I18N.text(&(["ui-home", "ui-inbox", "ui-updates"][selected.get()]))
+                I18N.text(["ui-home", "ui-inbox", "ui-updates"][selected.get()])
                     .into(),
             )],
         ),
@@ -867,7 +867,6 @@ mod form_article_tests {
             .any(|(_, node)| crate::has_label(&node, label) && node.role() == role)
     }
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn final_form_articles_publish_official_tabs_and_execute_live_actions() {
         for (kind, guidelines, accessibility) in [
             (
@@ -916,7 +915,6 @@ mod form_article_tests {
         ] {
             let mut renderer = UiTest::new()
                 .viewport(900, 8000)
-                .rendered(crate::TestPipelines)
                 .content(move || fixture(kind));
             renderer.frames(5);
             for tab in ["Overview", "Specs", "Guidelines", "Accessibility"] {

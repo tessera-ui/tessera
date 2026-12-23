@@ -1,6 +1,7 @@
 use std::{marker::PhantomData, ops::Range};
 
 use bytemuck::Pod;
+use encase::{ShaderSize, StorageBuffer, internal::WriteInto};
 use tessera_ui::{
     render::{GraphicsDevice, TrackedBuffer},
     wgpu,
@@ -66,7 +67,7 @@ impl<T: Pod> InstancePages<T> {
         let limits = device.limits();
         let max_bytes = limits
             .max_buffer_size
-            .min(u64::from(limits.max_storage_buffer_binding_size));
+            .min(limits.max_storage_buffer_binding_size);
         Self {
             layout,
             pages: Vec::new(),
@@ -162,20 +163,17 @@ pub(super) fn storage_quad_pipeline(
     label: &str,
 ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let layout = storage_layout(device, label);
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let shader = device.create_shader_module(shader);
-    let pipeline = quad_pipeline(
-        device,
-        &pipeline_layout,
-        &shader,
+    let pipeline = QuadPipeline {
+        label,
+        layout_label: label,
         format,
         sample_count,
         cache,
-        label,
+    }
+    .create(
+        device,
+        &[Some(&layout)],
+        shader,
         Some(wgpu::Face::Back),
         &[],
     );
@@ -189,50 +187,63 @@ pub(super) const QUAD_VERTICES: &[Option<wgpu::VertexBufferLayout<'_>>] =
         attributes: &wgpu::vertex_attr_array![0 => Float32x2],
     })];
 
-pub(super) fn quad_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-    sample_count: u32,
-    cache: Option<&wgpu::PipelineCache>,
-    label: &str,
-    cull_mode: Option<wgpu::Face>,
-    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            buffers,
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode,
-            ..Default::default()
-        },
-        depth_stencil: tessera_ui::render::ui_stencil_state(),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache,
-    })
+pub(super) struct QuadPipeline<'a> {
+    pub label: &'a str,
+    pub layout_label: &'a str,
+    pub format: wgpu::TextureFormat,
+    pub sample_count: u32,
+    pub cache: Option<&'a wgpu::PipelineCache>,
+}
+
+impl QuadPipeline<'_> {
+    pub(super) fn create(
+        self,
+        device: &wgpu::Device,
+        bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+        shader: wgpu::ShaderModuleDescriptor<'_>,
+        cull_mode: Option<wgpu::Face>,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    ) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(shader);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(self.layout_label),
+            bind_group_layouts,
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(self.label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: tessera_ui::render::ui_stencil_state(),
+            multisample: wgpu::MultisampleState {
+                count: self.sample_count,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: self.cache,
+        })
+    }
 }
 
 pub(super) struct DrawBuffers<T> {
@@ -290,5 +301,72 @@ impl<T: Pod> DrawBuffers<T> {
         device.write_buffer(&slot.buffer, 0, bytemuck::cast_slice(instances));
         self.cursor += 1;
         &slot.bind_group
+    }
+}
+
+pub(super) fn write_storage_instances<T: ShaderSize + WriteInto>(
+    staging: &mut Vec<u8>,
+    instances: impl ExactSizeIterator<Item = T>,
+) {
+    let stride = T::SHADER_SIZE.get() as usize;
+    let total_bytes = instances.len() * stride;
+    staging.clear();
+    staging.resize(total_bytes, 0);
+    for (index, instance) in instances.enumerate() {
+        let offset = index * stride;
+        StorageBuffer::new(&mut staging[offset..offset + stride])
+            .write(&instance)
+            .expect("storage instance serialization failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use encase::{ShaderType, StorageBuffer};
+    use glam::{Vec2, Vec4};
+
+    use super::write_storage_instances;
+
+    #[derive(ShaderType, Clone, Copy, Debug, PartialEq)]
+    struct SampleInstance {
+        position: Vec4,
+        color: Vec4,
+        screen_size: Vec2,
+        flag: f32,
+    }
+
+    #[derive(ShaderType)]
+    struct SampleInstances {
+        #[shader(size(runtime))]
+        instances: Vec<SampleInstance>,
+    }
+
+    #[test]
+    fn write_storage_instances_matches_encase_runtime_array_layout() {
+        let items = vec![
+            SampleInstance {
+                position: Vec4::new(1.0, 2.0, 3.0, 4.0),
+                color: Vec4::new(0.1, 0.2, 0.3, 0.4),
+                screen_size: Vec2::new(800.0, 600.0),
+                flag: 1.0,
+            },
+            SampleInstance {
+                position: Vec4::new(5.0, 6.0, 7.0, 8.0),
+                color: Vec4::new(0.5, 0.6, 0.7, 0.8),
+                screen_size: Vec2::new(1024.0, 768.0),
+                flag: 0.0,
+            },
+        ];
+
+        let mut expected = StorageBuffer::new(Vec::<u8>::new());
+        expected
+            .write(&SampleInstances {
+                instances: items.clone(),
+            })
+            .expect("expected serialization failed");
+
+        let mut actual = Vec::new();
+        write_storage_instances(&mut actual, items.into_iter());
+        assert_eq!(actual, expected.into_inner());
     }
 }

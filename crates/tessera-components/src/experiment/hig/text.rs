@@ -10,8 +10,6 @@ use tessera_ui::{Color, Dp, Modifier, tessera, use_context};
 
 use crate::text_shared::{TextMetrics, text_node};
 
-pub use crate::pipelines::text::pipeline::{read_font_system, write_font_system};
-
 use super::theme::{ContentColor, HigTheme, TextStyle};
 
 /// Shared string content accepted by [`text`].

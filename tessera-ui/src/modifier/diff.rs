@@ -43,6 +43,7 @@ impl Workspace {
         !self.forward.is_empty() || !self.backward.is_empty()
     }
 
+    #[allow(dead_code)]
     pub(super) fn linear(&mut self, len: usize) -> &[Edit] {
         self.edits.clear();
         self.edits
@@ -155,7 +156,7 @@ fn midpoint(
             forward[index(k)] = x;
             let opposite = delta - k;
             if delta.abs() % 2 == 1
-                && opposite >= -d + 1
+                && opposite > -d
                 && opposite < d
                 && backward[index(opposite)] <= x
             {

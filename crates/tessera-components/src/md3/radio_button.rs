@@ -202,20 +202,20 @@ fn interpolate_color(a: Color, b: Color, t: f32) -> Color {
 /// ## Examples
 ///
 /// ```rust
-/// use tessera_components::md3::radio_button::{radio_button, radio_group};
+/// use tessera_components::md3::{radio_button::{radio_button, radio_group}, theme::material_theme};
 /// use tessera_ui::{remember, tessera};
 ///
 /// #[tessera]
 /// fn radio_group_demo() {
 ///     let selected = remember(|| 0usize);
-///     radio_group().content(move |group| {
+///     material_theme().child(move || radio_group().content(move |group| {
 ///         radio_button(selected.get() == 0)
 ///             .group(group)
 ///             .on_select(move |_| selected.set(0));
 ///         radio_button(selected.get() == 1)
 ///             .group(group)
 ///             .on_select(move |_| selected.set(1));
-///     });
+///     }));
 /// }
 /// ```
 #[tessera]
@@ -284,18 +284,6 @@ pub fn radio_group(
 /// - `enabled` — whether the control is interactive.
 /// - `accessibility_label` — optional accessibility label.
 /// - `accessibility_description` — optional accessibility description.
-///
-/// ## Examples
-///
-/// ```rust
-/// use tessera_components::md3::radio_button::radio_button;
-/// use tessera_ui::tessera;
-///
-/// #[tessera]
-/// fn radio_demo() {
-///     radio_button(true);
-/// }
-/// ```
 #[tessera]
 pub fn radio_button(
     selected: bool,
@@ -417,11 +405,14 @@ fn radio_button_inner(
     let on_select = on_select.unwrap_or_else(CallbackWith::default_value);
 
     let target_size = Dp(touch_target_size.0.max(size.0));
+    let internal_focus = remember(FocusRequester::new).get();
+    let focus_requester = focus_requester.unwrap_or(internal_focus);
 
     let unselected_color = if enabled
-        && interaction_state.is_some_and(|state| {
-            state.with(|state| state.is_hovered() || state.is_focused() || state.is_pressed())
-        }) {
+        && (focus_requester.is_focus_visible()
+            || interaction_state
+                .is_some_and(|state| state.with(|state| state.is_hovered() || state.is_pressed())))
+    {
         unselected_interaction_color
     } else {
         unselected_color
@@ -471,7 +462,7 @@ fn radio_button_inner(
         let release_handler = ripple_state
             .map(|state| move |_ctx: PointerEventContext| state.with_mut(|s| s.release()));
         let selectable_args = SelectableArgs {
-            focus_requester,
+            focus_requester: Some(focus_requester),
             selected: is_selected,
             on_click,
             enabled: true,
@@ -481,7 +472,6 @@ fn radio_button_inner(
             interaction_state,
             on_press: press_handler.map(Into::into),
             on_release: release_handler.map(Into::into),
-            ..Default::default()
         };
         modifier = modifier.selectable(selectable_args);
         if radio_group.is_some() {
@@ -532,6 +522,7 @@ fn radio_button_inner(
                 .ripple_bounded(false)
                 .ripple_radius(state_layer_radius)
                 .ripple_color(ripple_color)
+                .focus_requester(focus_requester)
                 .interaction_state_optional(interaction_state)
                 .ripple_state_optional(ripple_state)
                 .child({

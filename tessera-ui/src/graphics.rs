@@ -125,7 +125,7 @@ impl GraphicsDevice {
             device,
             queue,
             work: Arc::new(Mutex::new(GraphicsWorkDiagnostics {
-                owner: uuid::Uuid::new_v4().as_u128(),
+                owner: crate::next_unique_id(),
                 groups: FxHashMap::default(),
             })),
             frame_uploads: Arc::default(),

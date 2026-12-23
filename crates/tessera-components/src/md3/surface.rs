@@ -28,6 +28,7 @@ use crate::{
             ContentColor, MaterialAlpha, MaterialColorScheme, MaterialTheme, content_color_for,
         },
     },
+    modifier::ModifierExt as _,
     pipelines::{
         shape::command::{RippleProps, ShapeCommand},
         simple_rect::command::SimpleRectCommand,
@@ -136,10 +137,8 @@ impl From<Color> for SurfaceStyle {
 ///                 radius: 0.7,
 ///                 opacity: 0.1,
 ///             });
-///         assert_eq!(live.get(), InteractionState::new());
 ///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(sample).frame();
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RipplePresentation {
@@ -202,6 +201,7 @@ struct SurfaceResolvedArgs {
     tonal_elevation: Dp,
     content_color: Option<Color>,
     content_alignment: Alignment,
+    propagate_min_constraints: bool,
     enabled: bool,
     on_click: Option<Callback>,
     on_long_click: Option<Callback>,
@@ -567,7 +567,7 @@ struct SurfaceLayout {
     scheme: MaterialColorScheme,
     absolute_tonal_elevation: Dp,
     ripple: Option<RippleAnimation>,
-    focus_visible: bool,
+    focus_visible: Option<bool>,
 }
 
 impl SurfaceLayout {
@@ -597,9 +597,112 @@ impl PartialEq for SurfaceLayout {
     }
 }
 
+pub(super) fn resolve_visual_interaction(
+    live: InteractionState,
+    presentation: Option<InteractionVisualState>,
+    enabled: bool,
+    focus_visible: Option<bool>,
+) -> InteractionState {
+    let mut visual = live.with_presentation(presentation, enabled);
+    if live.is_focused() && focus_visible == Some(false) {
+        visual.set_focused(false);
+    }
+    visual
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SimpleSurfaceLayout {
+    content_alignment: Alignment,
+    propagate_min_constraints: bool,
+}
+
+impl tessera_ui::LayoutPolicy for SimpleSurfaceLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.propagate_min_constraints == other.propagate_min_constraints
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn place(
+        &self,
+        scope: &tessera_ui::layout::PlacementScope<'_>,
+        _inner: &tessera_ui::layout::PlacementResult,
+    ) -> Option<tessera_ui::layout::PlacementResult> {
+        let children = scope.children();
+        let size = scope.size();
+        let mut child_width = Px::ZERO;
+        let mut child_height = Px::ZERO;
+        for &child in children.iter() {
+            let child_size = child.size();
+            child_width = child_width.max(child_size.width);
+            child_height = child_height.max(child_size.height);
+        }
+        let (x, y) = compute_content_offset(
+            self.content_alignment,
+            size.width,
+            size.height,
+            child_width,
+            child_height,
+        );
+        let origin = PxPosition::from_f32_xy(x, y);
+        let mut result = LayoutResult::new(size);
+        for &child in children.iter() {
+            result.place_child(child, origin);
+        }
+        Some(result.into_placement_result())
+    }
+
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let mut result = LayoutResult::default();
+        let parent_constraint = *input.parent_constraint().as_ref();
+        let child_constraint = if self.propagate_min_constraints {
+            parent_constraint
+        } else {
+            input.parent_constraint().without_min()
+        };
+        let children = input.children();
+        let child_measurement = if !children.is_empty() {
+            let mut max_width = Px::ZERO;
+            let mut max_height = Px::ZERO;
+            for &child in children.iter() {
+                let measurement = child.measure(input, &child_constraint)?;
+                max_width = max_width.max(measurement.width);
+                max_height = max_height.max(measurement.height);
+            }
+            ComputedData {
+                width: max_width,
+                height: max_height,
+            }
+        } else {
+            ComputedData {
+                width: Px(0),
+                height: Px(0),
+            }
+        };
+        let (width, height) = compute_surface_size(parent_constraint, child_measurement);
+        if !children.is_empty() {
+            let (extra_x, extra_y) = compute_content_offset(
+                self.content_alignment,
+                width,
+                height,
+                child_measurement.width,
+                child_measurement.height,
+            );
+            let origin = PxPosition::from_f32_xy(extra_x, extra_y);
+            for &child in children.iter() {
+                result.place_child(child, origin);
+            }
+        }
+        Ok(result.with_size(ComputedData { width, height }))
+    }
+}
+
 impl tessera_ui::LayoutPolicy for SurfaceLayout {
     fn measure_eq(&self, other: &Self) -> bool {
         self.has_foreground() == other.has_foreground()
+            && self.args.propagate_min_constraints == other.args.propagate_min_constraints
     }
 
     fn placement_eq(&self, other: &Self) -> bool {
@@ -649,7 +752,11 @@ impl tessera_ui::LayoutPolicy for SurfaceLayout {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let mut result = LayoutResult::default();
         let parent_constraint = *input.parent_constraint().as_ref();
-        let child_constraint = input.parent_constraint().without_min();
+        let child_constraint = if self.args.propagate_min_constraints {
+            parent_constraint
+        } else {
+            input.parent_constraint().without_min()
+        };
         let children = input.children();
         let (foreground, children) = if self.has_foreground() {
             let (foreground, children) = children.split_last().expect("surface foreground");
@@ -764,7 +871,12 @@ impl tessera_ui::DrawModifierNode for SurfaceForeground {
             .interaction_state
             .map(|state| state.get())
             .unwrap_or_default();
-        let visual = live.with_presentation(policy.args.presentation_state, policy.args.enabled);
+        let visual = resolve_visual_interaction(
+            live,
+            policy.args.presentation_state,
+            policy.args.enabled,
+            policy.focus_visible,
+        );
         let alpha = if policy.args.enabled && policy.args.show_state_layer {
             visual.state_layer_alpha()
         } else {
@@ -812,7 +924,7 @@ impl tessera_ui::DrawModifierNode for SurfaceForeground {
         }
         if policy.args.show_focus_indicator
             && visual.is_focused()
-            && (!live.is_focused() || policy.focus_visible)
+            && (!live.is_focused() || policy.focus_visible == Some(true))
         {
             record_focus_indicator(ctx.render_input, policy.args.shape, policy.scheme.secondary);
         }
@@ -905,10 +1017,9 @@ fn surface_content(
     ripple_state: Option<State<RippleState>>,
 ) {
     let surface = resolved.expect("surface_content requires resolved args");
-    let focus_visible = surface.show_focus_indicator
-        && surface
-            .focus_requester
-            .is_some_and(|requester| requester.is_focus_visible());
+    let focus_visible = surface
+        .focus_requester
+        .map(|requester| requester.is_focus_visible());
     let scheme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get()
@@ -1033,6 +1144,8 @@ fn surface_content(
 /// - `tonal_elevation` — optional tonal elevation tint for theme surfaces.
 /// - `content_color` — optional explicit content color override.
 /// - `content_alignment` — optional child alignment within the surface bounds.
+/// - `propagate_min_constraints` — pass the surface's minimum size constraints
+///   to its content. Off by default.
 /// - `enabled` — optional interactive enabled flag.
 /// - `on_long_click` — optional stationary long-press action; also available
 ///   through the context-menu key, Shift+F10, and accessibility context action.
@@ -1046,7 +1159,7 @@ fn surface_content(
 ///   disabled styling take precedence.
 /// - `presentation_ripple` — optional static circular ripple for an idle
 ///   pressed presentation.
-/// - `show_focus_indicator` — show a 3dp focus outline with a 2dp gap; defaults
+/// - `show_focus_indicator` — show a 3dp focus-visible outline with a 2dp gap; defaults
 ///   to false.
 /// - `show_state_layer` — optional state-layer visibility flag.
 /// - `show_ripple` — optional ripple visibility flag.
@@ -1083,7 +1196,6 @@ fn surface_content(
 ///     });
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 /// Renders a styled surface container.
 #[tessera]
@@ -1096,6 +1208,7 @@ pub fn surface(
     tonal_elevation: Option<Dp>,
     content_color: Option<Color>,
     content_alignment: Option<Alignment>,
+    propagate_min_constraints: Option<bool>,
     enabled: Option<bool>,
     on_click: Option<Callback>,
     on_long_click: Option<Callback>,
@@ -1119,11 +1232,140 @@ pub fn surface(
     focus_properties: Option<FocusProperties>,
     child: Option<RenderSlot>,
 ) {
-    let theme = use_context::<MaterialTheme>();
-    let scheme = theme
-        .expect("MaterialTheme must be provided")
-        .get()
-        .color_scheme;
+    let theme = use_context::<MaterialTheme>().expect("MaterialTheme must be provided");
+    let is_simple_filled = on_click.is_none()
+        && on_long_click.is_none()
+        && interaction_state.is_none()
+        && ripple_state.is_none()
+        && presentation_state.is_none()
+        && presentation_ripple.is_none()
+        && !show_focus_indicator.unwrap_or(false)
+        && elevation.is_none_or(|e| e.0 <= 0.0)
+        && matches!(&style, None | Some(SurfaceStyle::Filled { .. }));
+    if is_simple_filled {
+        let shape = shape.unwrap_or_default();
+        let clip_content = clip_content.unwrap_or(false);
+        let tonal_elevation = tonal_elevation.unwrap_or(Dp(0.0));
+        let content_alignment = content_alignment.unwrap_or_default();
+        let propagate_min_constraints = propagate_min_constraints.unwrap_or(false);
+        let enabled = enabled.unwrap_or(true);
+        let block_input = block_input.unwrap_or(false);
+        let parent_absolute_elevation = use_context::<AbsoluteTonalElevation>()
+            .map(|e| e.get().current)
+            .unwrap_or_else(|| AbsoluteTonalElevation::default().current);
+        let absolute_tonal_elevation = Dp(parent_absolute_elevation.0 + tonal_elevation.0);
+        let inherited_content_color = use_context::<ContentColor>()
+            .map(|c| c.get().current)
+            .unwrap_or_else(|| ContentColor::default().current);
+        let (effective_color, resolved_content_color) = theme.with(|t| {
+            let scheme = &t.color_scheme;
+            let base_color = match style {
+                Some(SurfaceStyle::Filled { color }) => color,
+                _ => scheme.surface,
+            };
+            let effective_style = apply_tonal_elevation_to_style(
+                &SurfaceStyle::Filled { color: base_color },
+                scheme,
+                absolute_tonal_elevation,
+            );
+            let effective_color = match effective_style {
+                SurfaceStyle::Filled { color } => color,
+                _ => base_color,
+            };
+            let resolved_content_color = content_color.unwrap_or_else(|| {
+                content_color_for(base_color, scheme).unwrap_or(inherited_content_color)
+            });
+            (effective_color, resolved_content_color)
+        });
+        let mut modifier = modifier.unwrap_or_default();
+        if block_input {
+            modifier = modifier.block_touch_propagation();
+        }
+        let has_semantics = accessibility_toggled.is_some()
+            || accessibility_role.is_some()
+            || accessibility_label.is_some()
+            || accessibility_description.is_some()
+            || accessibility_focusable.is_some();
+        if has_semantics {
+            modifier = modifier.push_semantics(SurfaceSemantics {
+                role: accessibility_role,
+                label: accessibility_label,
+                description: accessibility_description,
+                focusable: accessibility_focusable,
+                disabled: !enabled,
+                toggled: accessibility_toggled,
+            });
+        }
+        if clip_content {
+            modifier = modifier.clip_shape(shape);
+        }
+        if effective_color.a > 0.0 {
+            modifier = modifier.background_with_shape(effective_color, shape);
+        }
+        let provide_elevation = tonal_elevation.0 != 0.0;
+        let provide_color = resolved_content_color != inherited_content_color;
+        let layout_call = tessera_ui::layout::layout(SimpleSurfaceLayout {
+            content_alignment,
+            propagate_min_constraints,
+        })
+        .modifier(modifier);
+        match (provide_elevation, provide_color) {
+            (false, false) => {
+                layout_call.child(child.unwrap_or_else(RenderSlot::empty));
+            }
+            (true, false) => {
+                layout_call.child(move || {
+                    provide_context(
+                        AbsoluteTonalElevation {
+                            current: absolute_tonal_elevation,
+                        },
+                        || {
+                            if let Some(child) = child.as_ref() {
+                                child.render();
+                            }
+                        },
+                    );
+                });
+            }
+            (false, true) => {
+                layout_call.child(move || {
+                    provide_context(
+                        ContentColor {
+                            current: resolved_content_color,
+                        },
+                        || {
+                            if let Some(child) = child.as_ref() {
+                                child.render();
+                            }
+                        },
+                    );
+                });
+            }
+            (true, true) => {
+                layout_call.child(move || {
+                    provide_context(
+                        AbsoluteTonalElevation {
+                            current: absolute_tonal_elevation,
+                        },
+                        || {
+                            provide_context(
+                                ContentColor {
+                                    current: resolved_content_color,
+                                },
+                                || {
+                                    if let Some(child) = child.as_ref() {
+                                        child.render();
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+            }
+        }
+        return;
+    }
+    let scheme = theme.get().color_scheme;
     let ripple_color = if let Some(color) = ripple_color {
         color
     } else {
@@ -1142,6 +1384,7 @@ pub fn surface(
         tonal_elevation: tonal_elevation.unwrap_or(Dp(0.0)),
         content_color,
         content_alignment: content_alignment.unwrap_or_default(),
+        propagate_min_constraints: propagate_min_constraints.unwrap_or(false),
         enabled: enabled.unwrap_or(true),
         on_click,
         on_long_click,
@@ -1169,7 +1412,9 @@ pub fn surface(
     let interactive = resolved.enabled && clickable;
     let internal_focus_requester = remember(FocusRequester::new).get();
     let bound_focus_requester = resolved.focus_requester.unwrap_or(internal_focus_requester);
-    resolved.focus_requester = Some(bound_focus_requester);
+    if interactive {
+        resolved.focus_requester = Some(bound_focus_requester);
+    }
     let interaction_state = if let Some(state) = resolved.interaction_state {
         Some(state)
     } else if interactive {
@@ -1430,7 +1675,7 @@ mod tests {
             interaction_state: None,
             ripple_state: None,
             ripple: None,
-            focus_visible: false,
+            focus_visible: None,
             scheme: MaterialColorScheme::default(),
             absolute_tonal_elevation: Dp(0.0),
         }

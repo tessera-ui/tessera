@@ -20,6 +20,11 @@ impl<K, R> Default for ReadDependencies<K, R> {
 }
 
 impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys_by_reader.is_empty()
+    }
+
     pub(crate) fn record(&mut self, key: K, reader: R) {
         if !InlineSet::insert_at(self.readers_by_key.entry(key), reader) {
             return;
@@ -32,6 +37,9 @@ impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
     }
 
     pub(crate) fn remove_reader(&mut self, reader: &R) {
+        if self.keys_by_reader.is_empty() {
+            return;
+        }
         let Some(keys) = self.keys_by_reader.remove(reader) else {
             return;
         };
@@ -47,6 +55,30 @@ impl<K: Copy + Eq + Hash, R: Copy + Eq + Hash> ReadDependencies<K, R> {
     pub(crate) fn remove_readers(&mut self, readers: &HashSet<R>) {
         for reader in readers {
             self.remove_reader(reader);
+        }
+    }
+
+    pub(crate) fn remove_readers_with(
+        &mut self,
+        readers: &HashSet<R>,
+        mut on_key_updated: impl FnMut(K, bool),
+    ) {
+        if self.keys_by_reader.is_empty() {
+            return;
+        }
+        for reader in readers {
+            let Some(keys) = self.keys_by_reader.remove(reader) else {
+                continue;
+            };
+            for key in keys {
+                if let Entry::Occupied(mut entry) = self.readers_by_key.entry(key) {
+                    let is_empty = entry.get_mut().remove_and_is_empty(reader);
+                    if is_empty {
+                        entry.remove();
+                    }
+                    on_key_updated(key, is_empty);
+                }
+            }
         }
     }
 }

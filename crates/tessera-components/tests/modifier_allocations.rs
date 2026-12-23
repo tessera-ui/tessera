@@ -66,6 +66,21 @@ fn count_allocations(run: impl FnOnce()) -> usize {
 
 #[test]
 fn two_action_construction_allocates_nodes_but_clones_do_not() {
+    let generic_retained = count_allocations(|| {
+        let mut retained = Vec::with_capacity(64);
+        for _ in 0..64 {
+            retained.push(
+                Modifier::new()
+                    .push_layout(GenericLayout)
+                    .push_draw(NoopDrawModifier),
+            );
+        }
+        black_box(retained);
+    });
+    assert!(
+        generic_retained > 0,
+        "the allocator probe must observe generic action allocations"
+    );
     let generic = count_allocations(|| {
         for _ in 0..3_000 {
             black_box(
@@ -75,10 +90,6 @@ fn two_action_construction_allocates_nodes_but_clones_do_not() {
             );
         }
     });
-    assert!(
-        generic > 0,
-        "the allocator probe must observe generic action allocations"
-    );
     let generic_shared = Modifier::new()
         .push_layout(GenericLayout)
         .push_draw(NoopDrawModifier);
@@ -120,10 +131,10 @@ fn two_action_construction_allocates_nodes_but_clones_do_not() {
 #[test]
 fn remembered_state_mutations_do_not_allocate_after_initialization() {
     let state = Rc::new(Cell::new(None));
-    let mut session = tessera_ui::testing::UiTest::new().content({
+    let mut session = {
         let state = state.clone();
-        move || remember_allocation_probe(state.clone())
-    });
+        tessera_ui::testing::UiTest::new().content(move || remember_allocation_probe(state.clone()))
+    };
     session.frame();
     let state = state.get().expect("component initialized remembered state");
 

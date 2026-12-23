@@ -6,8 +6,8 @@ use tessera_components::{
         icon::icon,
         material_icons::filled,
         menus::{
-            MenuAnchor, MenuColorStyle, MenuController, MenuItemSelectionMode, menu_item,
-            menu_provider,
+            MenuAnchor, MenuColorStyle, MenuController, MenuItemSelectionMode, menu_anchor,
+            menu_item,
         },
         surface::surface,
         text::text,
@@ -63,7 +63,7 @@ pub(super) fn state_selection() {
                 ),
         )
         .children(move || {
-            menu_provider()
+            menu_anchor()
                 .controller(controller)
                 .modifier(Modifier::new().width(Dp(232.0)))
                 .anchor(MenuAnchor::new(
@@ -73,7 +73,7 @@ pub(super) fn state_selection() {
                 .offset([Dp::ZERO, Dp::ZERO])
                 .max_height(Px::from(Dp(148.0)))
                 .container_color(scheme.surface_container_low)
-                .main_content(move || {
+                .anchor_content(move || {
                     boxed()
                         .modifier(Modifier::new().size(Dp(232.0), Dp(204.0)))
                         .children(move || {
@@ -83,7 +83,7 @@ pub(super) fn state_selection() {
                                 .accessibility_role(Role::Button)
                                 .accessibility_label(I18N.format(
                                     "ui-state-value",
-                                    [("v0", I18N.text(&selected.get()).into())],
+                                    [("v0", I18N.text(selected.get()).into())],
                                 ))
                                 .modifier(Modifier::new().size(Dp(232.0), Dp(56.0)).push_semantics(
                                     Disclosure(controller.with(MenuController::is_open)),
@@ -279,7 +279,7 @@ pub(super) fn labeling() {
     gap(Dp(16.0));
     prose(I18N.format(
         "ui-last-file-action-value",
-        [("v0", I18N.text(&notice.get()).into())],
+        [("v0", I18N.text(notice.get()).into())],
     ));
 }
 
@@ -314,12 +314,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn state_dropdown_updates_trigger_and_retains_selected_state_after_reopening() {
-        let mut renderer = UiTest::new()
-            .viewport(650, 440)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(650, 440).content(fixture);
         renderer.frames(20);
         let snapshot = renderer.accessibility_snapshot().unwrap();
         assert!(

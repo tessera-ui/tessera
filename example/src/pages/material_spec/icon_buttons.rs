@@ -11,7 +11,7 @@ use tessera_components::{
         surface::RipplePresentation,
         text::text,
         theme::{MaterialTheme, material_theme},
-        tooltip::{TooltipController, TooltipPlacement, tooltip_anchor, tooltip_provider},
+        tooltip::tooltip_box,
     },
     modifier::ModifierExt as _,
     shape_def::Shape,
@@ -262,7 +262,7 @@ fn overview_icon(index: usize) {
         })
         .accessibility_label(I18N.format(
             "ui-overview-value-value",
-            [("v0", I18N.text(&label).into()), ("v1", (index + 1).into())],
+            [("v0", I18N.text(label).into()), ("v1", (index + 1).into())],
         ))
         .accessibility_description(
             I18N.format("ui-activations-value", [("v0", (actions.get()).into())]),
@@ -277,28 +277,22 @@ fn overview_icon(index: usize) {
 
 #[tessera]
 fn hover_preview() {
-    let controller = remember(TooltipController::new);
     let count = remember(|| 0_usize);
     panel(RenderSlot::new(move || {
         column()
             .modifier(Modifier::new().fill_max_width())
             .children(move || {
-                tooltip_provider(I18N.text("ui-add-to-favorites"))
-                    .controller(controller)
-                    .placement(TooltipPlacement::Above)
-                    .child(move |_| {
-                        boxed()
-                            .alignment(Alignment::Center)
-                            .modifier(Modifier::new().fill_max_width().height(Dp(180.0)))
-                            .children(move || {
-                                tooltip_anchor(controller).child(move || {
-                                    icon_button()
-                                        .standard()
-                                        .icon(filled::FAVORITE_SVG)
-                                        .accessibility_label(I18N.text("ui-hover-favorite-action"))
-                                        .on_click(move || count.set(count.get() + 1));
-                                });
-                            });
+                boxed()
+                    .alignment(Alignment::Center)
+                    .modifier(Modifier::new().fill_max_width().height(Dp(180.0)))
+                    .children(move || {
+                        tooltip_box(I18N.text("ui-add-to-favorites")).child(move || {
+                            icon_button()
+                                .standard()
+                                .icon(filled::FAVORITE_SVG)
+                                .accessibility_label(I18N.text("ui-hover-favorite-action"))
+                                .on_click(move || count.set(count.get() + 1));
+                        });
                     });
                 text(I18N.format(
                     "ui-hover-example-actions-value",
@@ -455,8 +449,8 @@ fn style_examples(enabled: bool) {
                                 I18N.format(
                                     "ui-value-value-format-2",
                                     [
-                                        ("v0", I18N.text(&name(style)).into()),
-                                        ("v1", I18N.text(&label).into()),
+                                        ("v0", I18N.text(name(style)).into()),
+                                        ("v1", I18N.text(label).into()),
                                     ],
                                 ),
                             );
@@ -492,7 +486,7 @@ fn states() {
     for style in STYLES {
         subheading(I18N.format(
             "ui-value-button-states",
-            [("v0", I18N.text(&name(style)).into())],
+            [("v0", I18N.text(name(style)).into())],
         ));
         for toggle in [false, true] {
             gap(Dp(24.0));
@@ -586,48 +580,42 @@ fn icon_state_matrix(style: IconButtonVariant, toggle: bool) {
                                                         [
                                                             (
                                                                 "v0",
-                                                                I18N.text(
-                                                                    &(if dark {
-                                                                        "ui-dark"
-                                                                    } else {
-                                                                        "ui-light"
-                                                                    }),
-                                                                )
+                                                                I18N.text(if dark {
+                                                                    "ui-dark"
+                                                                } else {
+                                                                    "ui-light"
+                                                                })
                                                                 .into(),
                                                             ),
-                                                            ("v1", I18N.text(&name(style)).into()),
+                                                            ("v1", I18N.text(name(style)).into()),
                                                             (
                                                                 "v2",
-                                                                I18N.text(
-                                                                    &(if toggle {
-                                                                        "ui-toggle-7073"
-                                                                    } else {
-                                                                        "ui-default-7074"
-                                                                    }),
-                                                                )
+                                                                I18N.text(if toggle {
+                                                                    "ui-toggle-7073"
+                                                                } else {
+                                                                    "ui-default-7074"
+                                                                })
                                                                 .into(),
                                                             ),
                                                             (
                                                                 "v3",
-                                                                I18N.text(
-                                                                    &(if selected {
-                                                                        "ui-selected-7075"
-                                                                    } else {
-                                                                        "ui-unselected-7076"
-                                                                    }),
-                                                                )
+                                                                I18N.text(if selected {
+                                                                    "ui-selected-7075"
+                                                                } else {
+                                                                    "ui-unselected-7076"
+                                                                })
                                                                 .into(),
                                                             ),
                                                             (
                                                                 "v4",
                                                                 I18N.text(
-                                                                    &([
+                                                                    [
                                                                         "ui-enabled-7077",
                                                                         "ui-disabled-7078",
                                                                         "ui-hovered-7079",
                                                                         "ui-focused-7080",
                                                                         "ui-pressed-7081",
-                                                                    ][state]),
+                                                                    ][state],
                                                                 )
                                                                 .into(),
                                                             ),
@@ -671,7 +659,7 @@ fn icon_state_matrix(style: IconButtonVariant, toggle: bool) {
     {
         text(I18N.format(
             "ui-value-value",
-            [("v0", (index + 1).into()), ("v1", I18N.text(&label).into())],
+            [("v0", (index + 1).into()), ("v1", I18N.text(label).into())],
         ))
         .style(type_style(16.0, 24.0));
     }

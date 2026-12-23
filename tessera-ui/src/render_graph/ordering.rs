@@ -1,7 +1,7 @@
 use std::{
     any::TypeId,
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap},
+    collections::BinaryHeap,
     ops::{ControlFlow, Range},
 };
 
@@ -14,7 +14,12 @@ use super::{OpCategory, OpInfo, RenderGraphOp, is_state_change};
 
 pub(super) fn order_indices(ops: &[RenderGraphOp], infos: &[OpInfo]) -> Vec<usize> {
     let mut sequence: Vec<_> = (0..ops.len()).collect();
-    sequence.sort_by_key(|&index| infos[index].sequence_index);
+    if !infos
+        .windows(2)
+        .all(|pair| pair[0].sequence_index <= pair[1].sequence_index)
+    {
+        sequence.sort_by_key(|&index| infos[index].sequence_index);
+    }
 
     let mut depth = 0;
     for &index in &sequence {
@@ -30,18 +35,35 @@ pub(super) fn order_indices(ops: &[RenderGraphOp], infos: &[OpInfo]) -> Vec<usiz
     }
 
     let mut ready = ReadyQueue::new(infos);
+    if ready.batches.len() <= 1 {
+        return sequence;
+    }
+
+    let mut scratch = SpanScratch::default();
     let mut ordered = Vec::with_capacity(sequence.len());
     let mut start = 0;
     // Clip changes order everything before and after them. Splitting at the boundary
     // enforces that ordering without storing an edge from every draw to every clip.
     for (position, &index) in sequence.iter().enumerate() {
         if is_state_change(&ops[index]) {
-            order_span(&sequence[start..position], infos, &mut ready, &mut ordered);
+            order_span(
+                &sequence[start..position],
+                infos,
+                &mut ready,
+                &mut scratch,
+                &mut ordered,
+            );
             ordered.push(index);
             start = position + 1;
         }
     }
-    order_span(&sequence[start..], infos, &mut ready, &mut ordered);
+    order_span(
+        &sequence[start..],
+        infos,
+        &mut ready,
+        &mut scratch,
+        &mut ordered,
+    );
     ordered
 }
 
@@ -49,6 +71,7 @@ fn order_span(
     members: &[usize],
     infos: &[OpInfo],
     ready: &mut ReadyQueue,
+    scratch: &mut SpanScratch,
     ordered: &mut Vec<usize>,
 ) {
     if members.len() < 2 {
@@ -56,71 +79,111 @@ fn order_span(
         return;
     }
 
-    let Some(dependencies) = Dependencies::new(members, infos) else {
+    // A single-batch span is already optimally batched in painter order.
+    let first_batch = ready.for_operation[members[0]];
+    if members[1..]
+        .iter()
+        .all(|&member| ready.for_operation[member] == first_batch)
+    {
         ordered.extend_from_slice(members);
         return;
-    };
-    let mut in_degree = dependencies.in_degree;
-    for (position, &degree) in in_degree.iter().enumerate() {
+    }
+
+    if !scratch.build_dependencies(members, infos) {
+        ordered.extend_from_slice(members);
+        return;
+    }
+
+    for (position, &degree) in scratch.in_degree.iter().enumerate() {
         if degree == 0 {
             ready.push(members[position], position);
         }
     }
 
     let mut previous = None;
-    while let Some((position, type_id)) = ready.pop(previous) {
-        previous = Some(type_id);
+    while let Some((position, batch_id)) = ready.pop(previous) {
+        previous = Some(batch_id);
         ordered.push(members[position]);
-        for &next in &dependencies.outgoing[position] {
-            in_degree[next] -= 1;
-            if in_degree[next] == 0 {
+        for &next in &scratch.outgoing[position] {
+            scratch.in_degree[next] -= 1;
+            if scratch.in_degree[next] == 0 {
                 ready.push(members[next], next);
             }
         }
     }
 }
 
-struct Dependencies {
+#[derive(Default)]
+struct SpanScratch {
+    op_bounds: Vec<OpBounds>,
+    entries: Vec<Entry>,
+    nodes: Vec<Node>,
     outgoing: Vec<SmallVec<[usize; 4]>>,
     in_degree: Vec<usize>,
 }
 
-impl Dependencies {
-    fn new(members: &[usize], infos: &[OpInfo]) -> Option<Self> {
-        let mut outgoing = vec![SmallVec::new(); members.len()];
-        let mut in_degree = vec![0; members.len()];
-        let index = BoundsIndex::new(members.iter().enumerate().filter_map(|(position, &i)| {
-            let bounds = OpBounds::new(&infos[i]).envelope()?;
-            Some(Entry { position, bounds })
-        }));
+impl SpanScratch {
+    fn build_dependencies(&mut self, members: &[usize], infos: &[OpInfo]) -> bool {
+        self.op_bounds.clear();
+        self.entries.clear();
+        self.nodes.clear();
+        self.in_degree.clear();
+        self.in_degree.resize(members.len(), 0);
+        for edges in &mut self.outgoing {
+            edges.clear();
+        }
+        if self.outgoing.len() < members.len() {
+            self.outgoing.resize_with(members.len(), SmallVec::new);
+        }
+
+        for (position, &operation) in members.iter().enumerate() {
+            let bounds = OpBounds::new(&infos[operation]);
+            self.op_bounds.push(bounds);
+            if let Some(envelope) = bounds.envelope() {
+                self.entries.push(Entry {
+                    position,
+                    bounds: envelope,
+                });
+            }
+        }
+        if !self.entries.is_empty() {
+            BoundsIndex::build(&mut self.entries, 0, &mut self.nodes);
+        }
+        let Some(root) = self.nodes.len().checked_sub(1) else {
+            return true;
+        };
+
         // Dense overlap can defeat spatial pruning. Painter order is already correct,
         // so bound the work and edges spent looking for opportunities to batch.
         let depth = members.len().ilog2() as usize + 1;
         let mut checks = members.len().saturating_mul(depth * BoundsIndex::LEAF_SIZE);
-        for (left, &operation) in members.iter().enumerate() {
-            let bounds = OpBounds::new(&infos[operation]);
+        for left in 0..members.len() {
+            let bounds = self.op_bounds[left];
             if let Some(envelope) = bounds.envelope()
-                && index
-                    .visit_after(envelope, left, &mut checks, &mut |right| {
-                        if bounds.conflicts(OpBounds::new(&infos[members[right]])) {
-                            outgoing[left].push(right);
-                            in_degree[right] += 1;
+                && BoundsIndex::visit(
+                    &self.entries,
+                    &self.nodes,
+                    root,
+                    envelope,
+                    left,
+                    &mut checks,
+                    &mut |right| {
+                        if bounds.conflicts(self.op_bounds[right]) {
+                            self.outgoing[left].push(right);
+                            self.in_degree[right] += 1;
                         }
-                    })
-                    .is_break()
+                    },
+                )
+                .is_break()
             {
-                return None;
+                return false;
             }
         }
-        Some(Self {
-            outgoing,
-            in_degree,
-        })
+        true
     }
 }
 
 type BatchKey = (OpCategory, TypeId);
-type Head = (OpCategory, Reverse<usize>, Reverse<usize>, usize);
 
 struct Batch {
     key: BatchKey,
@@ -128,19 +191,11 @@ struct Batch {
     positions: BinaryHeap<Reverse<usize>>,
 }
 
-impl Batch {
-    fn head(&self, id: usize) -> Option<Head> {
-        self.positions
-            .peek()
-            .map(|&position| (self.key.0, Reverse(self.total), position, id))
-    }
-}
-
 struct ReadyQueue {
     by_key: FxHashMap<BatchKey, usize>,
     for_operation: Vec<usize>,
     batches: Vec<Batch>,
-    heads: BTreeSet<Head>,
+    ready_by_category: [usize; 4],
 }
 
 impl ReadyQueue {
@@ -168,35 +223,65 @@ impl ReadyQueue {
             by_key,
             for_operation,
             batches,
-            heads: BTreeSet::new(),
+            ready_by_category: [0; 4],
+        }
+    }
+
+    fn highest_ready_category(&self) -> Option<OpCategory> {
+        if self.ready_by_category[OpCategory::StateChange as usize] > 0 {
+            Some(OpCategory::StateChange)
+        } else if self.ready_by_category[OpCategory::Compute as usize] > 0 {
+            Some(OpCategory::Compute)
+        } else if self.ready_by_category[OpCategory::BarrierDraw as usize] > 0 {
+            Some(OpCategory::BarrierDraw)
+        } else if self.ready_by_category[OpCategory::ContinuationDraw as usize] > 0 {
+            Some(OpCategory::ContinuationDraw)
+        } else {
+            None
         }
     }
 
     fn push(&mut self, operation: usize, position: usize) {
         let id = self.for_operation[operation];
         let batch = &mut self.batches[id];
-        if let Some(head) = batch.head(id) {
-            self.heads.remove(&head);
-        }
         batch.positions.push(Reverse(position));
-        self.heads
-            .insert(batch.head(id).expect("batch received a ready operation"));
+        self.ready_by_category[batch.key.0 as usize] += 1;
     }
 
-    fn pop(&mut self, previous: Option<TypeId>) -> Option<(usize, TypeId)> {
-        let &(category, _, _, best) = self.heads.last()?;
+    fn pop(&mut self, previous: Option<usize>) -> Option<(usize, usize)> {
+        let category = self.highest_ready_category()?;
         let id = previous
-            .and_then(|type_id| self.by_key.get(&(category, type_id)).copied())
-            .filter(|&id| !self.batches[id].positions.is_empty())
-            .unwrap_or(best);
-        let batch = &mut self.batches[id];
-        self.heads
-            .remove(&batch.head(id).expect("selected batch is ready"));
-        let Reverse(position) = batch.positions.pop().expect("selected batch is ready");
-        if let Some(head) = batch.head(id) {
-            self.heads.insert(head);
-        }
-        Some((position, batch.key.1))
+            .and_then(|previous_id| {
+                let previous_batch = &self.batches[previous_id];
+                if previous_batch.key.0 == category {
+                    (!previous_batch.positions.is_empty()).then_some(previous_id)
+                } else {
+                    self.by_key
+                        .get(&(category, previous_batch.key.1))
+                        .copied()
+                        .filter(|&id| !self.batches[id].positions.is_empty())
+                }
+            })
+            .unwrap_or_else(|| {
+                let mut best: Option<(Reverse<usize>, Reverse<usize>, usize)> = None;
+                for (id, batch) in self.batches.iter().enumerate() {
+                    if batch.key.0 == category
+                        && let Some(&position) = batch.positions.peek()
+                    {
+                        let key = (Reverse(batch.total), position, id);
+                        if best.is_none_or(|best_key| key > best_key) {
+                            best = Some(key);
+                        }
+                    }
+                }
+                best.expect("category has at least one ready batch").2
+            });
+        let Reverse(position) = self.batches[id]
+            .positions
+            .pop()
+            .expect("selected batch is ready");
+        self.ready_by_category[category as usize] -= 1;
+        Some((position, id))
     }
 }
 
@@ -253,6 +338,7 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy)]
 struct OpBounds {
     read: Option<Bounds>,
     write: Option<Bounds>,
@@ -300,22 +386,10 @@ struct Node {
     children: Children,
 }
 
-struct BoundsIndex {
-    entries: Vec<Entry>,
-    nodes: Vec<Node>,
-}
+struct BoundsIndex;
 
 impl BoundsIndex {
     const LEAF_SIZE: usize = 8;
-
-    fn new(entries: impl Iterator<Item = Entry>) -> Self {
-        let mut entries: Vec<_> = entries.collect();
-        let mut nodes = Vec::new();
-        if !entries.is_empty() {
-            Self::build(&mut entries, 0, &mut nodes);
-        }
-        Self { entries, nodes }
-    }
 
     fn build(entries: &mut [Entry], offset: usize, nodes: &mut Vec<Node>) -> usize {
         let mut bounds = entries[0].bounds;
@@ -353,21 +427,9 @@ impl BoundsIndex {
         index
     }
 
-    fn visit_after(
-        &self,
-        bounds: Bounds,
-        position: usize,
-        checks: &mut usize,
-        visit: &mut impl FnMut(usize),
-    ) -> ControlFlow<()> {
-        if let Some(root) = self.nodes.len().checked_sub(1) {
-            self.visit(root, bounds, position, checks, visit)?;
-        }
-        ControlFlow::Continue(())
-    }
-
     fn visit(
-        &self,
+        entries: &[Entry],
+        nodes: &[Node],
         index: usize,
         bounds: Bounds,
         position: usize,
@@ -378,7 +440,7 @@ impl BoundsIndex {
             return ControlFlow::Break(());
         };
         *checks = remaining;
-        let node = &self.nodes[index];
+        let node = &nodes[index];
         if node.last_position <= position || !node.bounds.overlaps(bounds) {
             return ControlFlow::Continue(());
         }
@@ -388,15 +450,15 @@ impl BoundsIndex {
                     return ControlFlow::Break(());
                 };
                 *checks = remaining;
-                for entry in &self.entries[range.clone()] {
+                for entry in &entries[range.clone()] {
                     if entry.position > position && entry.bounds.overlaps(bounds) {
                         visit(entry.position);
                     }
                 }
             }
             &Children::Branch(left, right) => {
-                self.visit(left, bounds, position, checks, visit)?;
-                self.visit(right, bounds, position, checks, visit)?;
+                Self::visit(entries, nodes, left, bounds, position, checks, visit)?;
+                Self::visit(entries, nodes, right, bounds, position, checks, visit)?;
             }
         }
         ControlFlow::Continue(())

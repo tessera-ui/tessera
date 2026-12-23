@@ -331,6 +331,20 @@ fn lens_solid_backdrop() {
 }
 
 #[tessera]
+fn scaled_lens_fixture(probe: TestProbe<Option<LensControls>>) {
+    scaled_box(1.25).child(move || lens_fixture(probe.clone()));
+}
+
+#[tessera]
+fn dark_lens_fixture(probe: TestProbe<Option<LensControls>>) {
+    hig_theme()
+        .theme(HigTheme {
+            appearance: Appearance::Dark,
+        })
+        .child(move || lens_fixture(probe.clone()));
+}
+
+#[tessera]
 fn lens_fixture(probe: TestProbe<Option<LensControls>>) {
     let enabled = remember(|| true);
     let visible = remember(|| true);
@@ -473,10 +487,7 @@ fn check_held_lens() {
         .scale_factor(1.5)
         .samples(4)
         .rendered(crate::TesseraComponents)
-        .content(|| {
-            let probe = probe.clone();
-            scaled_box(1.25).child(move || lens_fixture(probe.clone()));
-        });
+        .content(|| scaled_lens_fixture(probe.clone()));
     ui.frames(3);
     let controls = probe.get().unwrap();
     let bounds = ui.frame().node("lens").bounds();
@@ -521,14 +532,7 @@ fn check_held_lens() {
         .scale_factor(2.0)
         .samples(4)
         .rendered(crate::TesseraComponents)
-        .content(|| {
-            let probe = probe.clone();
-            hig_theme()
-                .theme(HigTheme {
-                    appearance: Appearance::Dark,
-                })
-                .child(move || lens_fixture(probe.clone()));
-        });
+        .content(|| dark_lens_fixture(probe.clone()));
     ui.frames(3);
     let controls = probe.get().unwrap();
     controls.value.set(true);

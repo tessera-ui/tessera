@@ -11,7 +11,7 @@ use tessera_components::{
     md3::{
         icon_button::{IconButtonSize, IconButtonVariant, IconButtonWidth, icon_button},
         material_icons::filled,
-        menus::{MenuController, MenuPlacement, menu_item, menu_provider},
+        menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
         text::text,
         theme::MaterialTheme,
     },
@@ -81,7 +81,7 @@ pub(in crate::pages::material_spec) fn guidance(title: String) {
                                 true,
                                 I18N.format(
                                     "ui-size-value-format-174",
-                                    [("v0", I18N.text(&label).into())],
+                                    [("v0", I18N.text(label).into())],
                                 ),
                             );
                             gap(Dp(12.0));
@@ -109,7 +109,7 @@ pub(in crate::pages::material_spec) fn guidance(title: String) {
                                 IconButtonSize::Medium,
                                 width,
                                 false,
-                                I18N.format("ui-width-value", [("v0", I18N.text(&label).into())]),
+                                I18N.format("ui-width-value", [("v0", I18N.text(label).into())]),
                             );
                             gap(Dp(12.0));
                             paragraph(label.into());
@@ -260,11 +260,11 @@ fn mail_scene() {
     boxed()
         .modifier(Modifier::new().fill_max_width().height(Dp(320.0)))
         .children(move || {
-            menu_provider()
+            menu_anchor()
                 .controller(menu)
                 .placement(MenuPlacement::BelowEnd)
                 .window_anchor(anchor)
-                .main_content(move || {
+                .anchor_content(move || {
                     column()
                         .modifier(Modifier::new().fill_max_width().padding_all(Dp(24.0)).background_with_shape(scheme.surface_container_low, Shape::rounded_rectangle(Dp(24.0))).semantics(SemanticsArgs { role: Some(Role::Group), label: Some(I18N.text("ui-message-actions")),..Default::default() }))
                         .children(move || {
@@ -291,7 +291,7 @@ fn mail_scene() {
                                     .on_click(move || menu.with_mut(MenuController::toggle));
                             });
                             gap(Dp(16.0));
-                            paragraph(I18N.format("ui-folder-value-value-value", [("v0", I18N.text(&(if deleted.get() { "ui-trash" } else if archived.get() { "ui-archive" } else { "ui-inbox" })).into()), ("v1", I18N.text(&(if read.get() { "ui-read" } else { "ui-unread" })).into()), ("v2", I18N.text(&(if favorite.get() { "ui-favorite" } else { "ui-not-favorited" })).into())]));
+                            paragraph(I18N.format("ui-folder-value-value-value", [("v0", I18N.text(if deleted.get() { "ui-trash" } else if archived.get() { "ui-archive" } else { "ui-inbox" }).into()), ("v1", I18N.text(if read.get() { "ui-read" } else { "ui-unread" }).into()), ("v2", I18N.text(if favorite.get() { "ui-favorite" } else { "ui-not-favorited" }).into())]));
                         });
                 })
                 .menu_content(move |menu| {

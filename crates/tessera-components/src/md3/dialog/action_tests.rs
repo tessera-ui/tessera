@@ -1,4 +1,3 @@
-//! Dialog action layout regressions.
 //!
 //! ## Usage
 //!
@@ -16,7 +15,7 @@ use tessera_ui::{
 
 use crate::md3::{
     button::button,
-    dialog::{DialogController, DialogRole, basic_dialog, dialog_provider, full_screen_dialog},
+    dialog::{DialogController, DialogRole, basic_dialog, dialog, full_screen_dialog},
     text::text,
     theme::material_theme,
 };
@@ -24,12 +23,12 @@ use crate::md3::{
 #[tessera]
 fn dialog_action_fixture() {
     material_theme().child(|| {
-        dialog_provider()
+        let controller = remember(|| DialogController::new(true));
+        dialog(move || controller.with_mut(DialogController::close))
             .accessibility_label("Confirmation")
-            .controller(remember(|| DialogController::new(true)))
-            .dialog_content(|dialog| {
+            .controller(controller)
+            .content(|| {
                 basic_dialog()
-                    .dialog(dialog)
                     .headline("Confirmation")
                     .supporting_text("Choose an action.")
                     .dismiss_button(|| {
@@ -87,18 +86,30 @@ fn dialog_actions_wrap_when_the_row_cannot_fit() {
 }
 
 #[tessera]
-fn dialog_accessibility_fixture(observed: TestProbe<Option<State<(u8, bool)>>>) {
-    let settings = remember(|| (0_u8, false));
+fn dialog_accessibility_fixture(observed: TestProbe<Option<State<u8>>>) {
+    let settings = remember(|| 0_u8);
     observed.set(Some(settings));
     material_theme().child(move || {
-        let provider = dialog_provider()
-            .controller(remember(|| DialogController::new(true)))
+        let controller = remember(|| DialogController::new(true));
+        let (label, description) = match settings.get() {
+            0 => (Some("Initial title"), Some("Initial message")),
+            1 => (Some("Updated title"), Some("Updated message")),
+            2 => (None, None),
+            3 => (Some("Editor"), None),
+            4 => (Some("Custom body"), None),
+            5 => (Some("Pick departure"), None),
+            6 => (Some("Pick time"), None),
+            _ => (Some("Explicit title"), Some("Explicit description")),
+        };
+        dialog(move || controller.with_mut(DialogController::close))
+            .controller(controller)
             .role(DialogRole::AlertDialog)
-            .dialog_content(move |dialog| match settings.get().0 {
-                0 | 1 => {
-                    let updated = settings.get().0 == 1;
+            .accessibility_label_optional(label.map(str::to_owned))
+            .accessibility_description_optional(description.map(str::to_owned))
+            .content(move || match settings.get() {
+                0 | 1 | 7 => {
+                    let updated = settings.get() == 1;
                     basic_dialog()
-                        .dialog(dialog)
                         .headline(if updated {
                             "Updated title"
                         } else {
@@ -114,23 +125,16 @@ fn dialog_accessibility_fixture(observed: TestProbe<Option<State<(u8, bool)>>>) 
                     text("Custom content");
                 }
                 3 => {
-                    full_screen_dialog(Callback::new(|| {}))
-                        .dialog(dialog)
-                        .title("Editor");
+                    full_screen_dialog(Callback::new(|| {})).title("Editor");
                 }
                 5 => {
-                    crate::md3::date_picker::date_picker_dialog()
-                        .dialog(dialog)
-                        .title("Pick departure");
+                    crate::md3::date_picker::date_picker_dialog().title("Pick departure");
                 }
                 6 => {
-                    crate::md3::time_picker::time_picker_dialog()
-                        .dialog(dialog)
-                        .title("Pick time");
+                    crate::md3::time_picker::time_picker_dialog().title("Pick time");
                 }
                 _ => {
                     basic_dialog()
-                        .dialog(dialog)
                         .headline("Custom body")
                         .supporting_text("Unused supporting text")
                         .content(|| {
@@ -138,11 +142,6 @@ fn dialog_accessibility_fixture(observed: TestProbe<Option<State<(u8, bool)>>>) 
                         });
                 }
             });
-        if settings.get().1 {
-            provider
-                .accessibility_label("Explicit title")
-                .accessibility_description("Explicit description");
-        }
     });
 }
 
@@ -161,43 +160,92 @@ fn dialog_node(renderer: &UiTest) -> Node {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
-fn standard_dialog_content_names_and_describes_the_modal_across_updates() {
-    crate::test_utils::run_isolated_test(
-        "md3::dialog::action_tests::standard_dialog_content_names_and_describes_the_modal_across_updates",
-        || {
-            let observed = TestProbe::default();
-            let mut renderer = UiTest::new()
-                .viewport(600, 500)
-                .frame_step(Duration::from_millis(20))
-                .rendered(crate::TesseraComponents)
-                .content(|| dialog_accessibility_fixture(observed.clone()));
-            renderer.frames(4);
-            let settings = observed.get().unwrap();
-            for (variant, label, description) in [
-                (0, Some("Initial title"), Some("Initial message")),
-                (1, Some("Updated title"), Some("Updated message")),
-                (2, None, None),
-                (3, Some("Editor"), None),
-                (4, Some("Custom body"), None),
-                (5, Some("Pick departure"), None),
-                (6, Some("Pick time"), None),
-            ] {
-                settings.set((variant, false));
-                renderer.frames(4);
-                let dialog = dialog_node(&renderer);
-                assert_eq!(dialog.label(), label);
-                assert_eq!(dialog.description(), description);
-                assert_eq!(dialog.role(), Role::AlertDialog);
-            }
-            settings.set((0, true));
-            renderer.frames(4);
-            let dialog = dialog_node(&renderer);
-            assert_eq!(dialog.label(), Some("Explicit title"));
-            assert_eq!(dialog.description(), Some("Explicit description"));
-            settings.set((1, true));
-            renderer.frames(4);
-            assert_eq!(dialog_node(&renderer).label(), Some("Explicit title"));
-        },
+fn dialog_publishes_the_callers_label_and_description_across_content_updates() {
+    let observed = TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(600, 500)
+        .frame_step(Duration::from_millis(20))
+        .content(|| dialog_accessibility_fixture(observed.clone()));
+    renderer.frames(4);
+    let settings = observed.get().unwrap();
+    for (variant, label, description) in [
+        (0, Some("Initial title"), Some("Initial message")),
+        (1, Some("Updated title"), Some("Updated message")),
+        (2, None, None),
+        (3, Some("Editor"), None),
+        (4, Some("Custom body"), None),
+        (5, Some("Pick departure"), None),
+        (6, Some("Pick time"), None),
+        (7, Some("Explicit title"), Some("Explicit description")),
+    ] {
+        settings.set(variant);
+        renderer.frames(4);
+        let dialog = dialog_node(&renderer);
+        assert_eq!(dialog.label(), label);
+        assert_eq!(dialog.description(), description);
+        assert_eq!(dialog.role(), Role::AlertDialog);
+    }
+}
+
+#[tessera]
+fn dialog_back_fixture(probe: TestProbe<Option<State<DialogController>>>) {
+    material_theme().child(move || {
+        let controller = remember(|| DialogController::new(true));
+        probe.set(Some(controller));
+        dialog(move || controller.with_mut(DialogController::close))
+            .controller(controller)
+            .accessibility_label("Predictive dialog")
+            .content(|| {
+                basic_dialog()
+                    .headline("Predictive dialog")
+                    .supporting_text("Swipe back to preview dismissal.");
+            });
+    });
+}
+
+#[test]
+fn dialog_predictive_back_scales_and_shifts_with_touch_before_closing_on_commit() {
+    let probe = TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(600, 500)
+        .frame_step(Duration::from_millis(16))
+        .content(|| dialog_back_fixture(probe.clone()));
+    renderer.frames(4);
+    let controller = probe.get().expect("mounted dialog controller");
+    let initial = dialog_node(&renderer).bounds().expect("dialog bounds");
+
+    renderer.dispatch_system_back_at(
+        tessera_ui::system_back::SystemBackEvent::Started(
+            tessera_ui::system_back::BackSwipeEdge::Left,
+        ),
+        tessera_ui::PxPosition::from_f32_xy(8.0, 200.0),
     );
+    renderer.dispatch_system_back_at(
+        tessera_ui::system_back::SystemBackEvent::Progress {
+            progress: 1.0,
+            edge: tessera_ui::system_back::BackSwipeEdge::Left,
+        },
+        tessera_ui::PxPosition::from_f32_xy(380.0, 360.0),
+    );
+    renderer.frames(1);
+    let preview = dialog_node(&renderer).bounds().expect("preview bounds");
+
+    assert!((preview.width() / initial.width() - 0.90).abs() < 0.01);
+    let initial_center_x = (initial.x0 + initial.x1) * 0.5;
+    let preview_center_x = (preview.x0 + preview.x1) * 0.5;
+    let initial_center_y = (initial.y0 + initial.y1) * 0.5;
+    let preview_center_y = (preview.y0 + preview.y1) * 0.5;
+    assert!(preview_center_x > initial_center_x + 12.0);
+    assert!(preview_center_y > initial_center_y + 10.0);
+    assert!(renderer.run(|| controller.with(DialogController::is_open)));
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Cancelled);
+    renderer.frames(24);
+    let restored = dialog_node(&renderer).bounds().expect("restored bounds");
+    assert!((restored.width() - initial.width()).abs() < 0.5);
+    assert!((restored.x0 - initial.x0).abs() < 0.5);
+    assert!((restored.y0 - initial.y0).abs() < 0.5);
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+    assert!(!renderer.run(|| controller.with(DialogController::is_open)));
 }

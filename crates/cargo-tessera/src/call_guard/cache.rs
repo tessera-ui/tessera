@@ -317,6 +317,12 @@ impl Cache {
         input
     }
 
+    pub(super) fn precompute_inputs(&self, workspace: &LoadedWorkspace, crates: &HashSet<Crate>) {
+        for &krate in crates {
+            let _ = self.input(workspace, krate);
+        }
+    }
+
     pub(super) fn index(
         &mut self,
         workspace: &LoadedWorkspace,

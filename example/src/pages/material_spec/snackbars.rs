@@ -1,6 +1,6 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "snackbars_tests.rs"]
-mod regression_tests;
+mod tests;
 
 use std::fmt::Write as _;
 
@@ -1776,7 +1776,7 @@ fn sample(
                 button()
                     .text()
                     .accessibility_label(
-                        I18N.format("ui-restore-value", [("v0", I18N.text(&label.get()).into())]),
+                        I18N.format("ui-restore-value", [("v0", I18N.text(label.get()).into())]),
                     )
                     .on_click(move || visible.set(true))
                     .child(move || {
@@ -2006,7 +2006,7 @@ fn queued() {
             gap(Dp(16.0));
             text(I18N.format(
                 "ui-snackbar-result-value",
-                [("v0", I18N.text(&result.get()).into())],
+                [("v0", I18N.text(result.get()).into())],
             ))
             .style(type_style(14.0, 20.0));
             text(
@@ -2725,7 +2725,7 @@ fn actionable_demo() {
                         .snackbar(move |data: SnackbarData| {
                             let dismiss = data.clone();
                             snackbar()
-                                .message(I18N.text(&(data.message())))
+                                .message(I18N.text(data.message()))
                                 .action_label(I18N.text("ui-undo"))
                                 .with_dismiss_action(true)
                                 .on_dismiss(move || dismiss.dismiss())
@@ -2925,12 +2925,8 @@ mod anatomy_tests {
         (id, node.clone())
     }
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn snackbar_spec_anatomy_numbers_container_close_action_and_text_like_material() {
-        let mut renderer = UiTest::new()
-            .viewport(900, 400)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(900, 400).content(fixture);
         renderer.frames(5);
         let message = node(&renderer, "Single-line snackbar with action", Role::Status)
             .1

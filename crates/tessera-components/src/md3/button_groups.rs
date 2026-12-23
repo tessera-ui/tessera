@@ -81,19 +81,16 @@ impl ButtonGroupsBuilder {
         F: Fn() -> Output + 'static,
         C: Fn(bool) + 'static,
     {
-        self.props.append("child_closures", move |props| {
-            props
-                .child_closures
+        self.append_child_closures(move |slots| {
+            slots
                 .get_or_insert_with(Vec::new)
-                .push(RenderSlot::new(child))
-        });
-        self.props.append("on_click_closures", move |props| {
-            props
-                .on_click_closures
+                .push(RenderSlot::new(child));
+        })
+        .append_on_click_closures(move |callbacks| {
+            callbacks
                 .get_or_insert_with(Vec::new)
-                .push(CallbackWith::new(on_click))
-        });
-        Self { props: self.props }
+                .push(CallbackWith::new(on_click));
+        })
     }
 
     /// Add a child item and click callback using shared callbacks.
@@ -102,19 +99,12 @@ impl ButtonGroupsBuilder {
         child: impl Into<RenderSlot> + 'static,
         on_click: impl Into<CallbackWith<bool>> + 'static,
     ) -> Self {
-        self.props.append("child_closures", move |props| {
-            props
-                .child_closures
-                .get_or_insert_with(Vec::new)
-                .push(child.into())
-        });
-        self.props.append("on_click_closures", move |props| {
-            props
-                .on_click_closures
-                .get_or_insert_with(Vec::new)
-                .push(on_click.into())
-        });
-        Self { props: self.props }
+        self.append_child_closures(move |slots| {
+            slots.get_or_insert_with(Vec::new).push(child.into());
+        })
+        .append_on_click_closures(move |callbacks| {
+            callbacks.get_or_insert_with(Vec::new).push(on_click.into());
+        })
     }
 }
 
@@ -322,27 +312,17 @@ impl ButtonGroupsController {
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::md3::{
-///     button_groups::{ButtonGroupsController, button_groups},
-///     text::text,
-/// };
+/// use tessera_components::md3::{button_groups::button_groups, text::text, theme::material_theme};
+/// use tessera_ui::{remember, tessera};
 ///
-/// let mut selection = ButtonGroupsController::new();
-/// selection.set_selected(0, true);
-/// assert!(selection.is_selected(0));
-/// selection.clear();
-/// assert!(!selection.is_selected(0));
-///
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn demo() {
-/// button_groups().child(
-///     || {
-///         text("Button 1");
-///     },
-///     |_| {},
-/// );
-/// # }
+/// #[tessera]
+/// fn display_mode() {
+///     let selected = remember(|| false);
+///     material_theme().child(move || {
+///         button_groups().child(|| text("Compact"), move |active| selected.set(active));
+///         text(if selected.get() { "Compact mode" } else { "Full mode" });
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn button_groups(

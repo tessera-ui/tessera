@@ -138,15 +138,17 @@ fn pointer_release_reentry_cancellation_and_disabled_removal_use_the_help_target
     assert_eq!(controls.count.get(), 2);
 }
 
+#[tessera]
+fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
+    scaled_box(1.25).child(move || fixture(probe.clone()));
+}
+
 fn check_scaled_target() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(320, 160)
         .scale_factor(1.5)
-        .content(|| {
-            let probe = probe.clone();
-            scaled_box(1.25).child(move || fixture(probe.clone()));
-        });
+        .content(|| scaled_fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().unwrap();
     let (id, node) = ui.accessibility_node("Help");

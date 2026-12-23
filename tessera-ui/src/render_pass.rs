@@ -1,5 +1,7 @@
 //! Render pass planning
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
 
 use crate::{
@@ -8,21 +10,25 @@ use crate::{
     render_graph::{DrawGeometry, RenderGraphOp},
 };
 
-/// A pass planning result for the current frame.
+#[derive(Default)]
 pub(crate) struct RenderPassGraph<'a> {
-    passes: Vec<RenderPassPlan<'a>>,
+    passes: Vec<RenderPassPlan>,
+    draws: Vec<DrawOrClip<'a>>,
+    computes: Vec<ComputePlanItem<'a>>,
 }
 
 impl<'a> RenderPassGraph<'a> {
-    /// Builds a render pass graph from ordered ops.
     pub(crate) fn build(
         ops: impl IntoIterator<Item = &'a RenderGraphOp>,
         texture_size: wgpu::Extent3d,
         partial_damage: Option<PxRect>,
     ) -> Self {
+        let ops = ops.into_iter();
         let mut passes = Vec::new();
+        let mut draws = Vec::with_capacity(ops.size_hint().0);
+        let mut computes = Vec::new();
         let mut draw_builder = DrawPassBuilder::default();
-        let mut compute_items = Vec::new();
+        let mut compute_start = 0usize;
 
         for op in ops {
             let RenderGraphOp {
@@ -41,48 +47,51 @@ impl<'a> RenderPassGraph<'a> {
                     {
                         continue;
                     }
-                    flush_compute_pass(&mut passes, &mut compute_items);
+                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
 
                     let sampling_rect = cmd
                         .sample_region()
                         .map(|region| extract_sampling_rect(Some(region), geometry, texture_size));
-                    if (draw_builder.reads_scene != sampling_rect.is_some()
-                        && !draw_builder.draws.is_empty())
+                    let reads_scene = sampling_rect.is_some();
+                    if (draw_builder.reads_scene != reads_scene && draws.len() > draw_builder.start)
                         || should_start_new_pass(
-                            draw_builder.last_draw(),
+                            draw_builder.last_draw_reads_scene,
                             sampling_rect,
                             &draw_builder.sampling_rects,
                         )
                     {
-                        flush_draw_pass(&mut passes, &mut draw_builder);
+                        flush_draw_pass(&mut passes, &draws, &mut draw_builder);
                     }
-                    draw_builder.reads_scene |= sampling_rect.is_some();
+                    draw_builder.reads_scene |= reads_scene;
+                    draw_builder.last_draw_reads_scene = Some(reads_scene);
                     if let Some(rect) = sampling_rect {
                         draw_builder.sampling_rects.push(rect);
                     }
-                    draw_builder
-                        .draws
-                        .push(DrawOrClip::Draw(DrawCommandWithMetadata {
-                            command: cmd.as_ref(),
-                            type_id,
-                            geometry,
-                            draw_rect,
-                        }));
+                    draws.push(DrawOrClip::Draw(DrawCommandWithMetadata {
+                        command: cmd.as_ref(),
+                        type_id,
+                        geometry,
+                        draw_rect,
+                    }));
                 }
                 Command::Compute(cmd) => {
-                    flush_draw_pass(&mut passes, &mut draw_builder);
+                    flush_draw_pass(&mut passes, &draws, &mut draw_builder);
                     let sampling_rect =
                         extract_sampling_rect(Some(cmd.barrier()), geometry, texture_size);
                     let target_rect = extract_target_rect(geometry, texture_size);
-                    compute_items.push(ComputePlanItem {
+                    computes.push(ComputePlanItem {
                         command: cmd.as_ref(),
                         geometry,
                         target_rect,
                         sampling_rect,
                     });
                 }
+                Command::PlatformView(_) => {
+                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
+                    flush_draw_pass(&mut passes, &draws, &mut draw_builder);
+                }
                 Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => {
-                    flush_compute_pass(&mut passes, &mut compute_items);
+                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
                     let clip = match command {
                         Command::ClipPush(rect) => ClipOps::Push(*rect),
                         Command::ShapeClipPush(region) => ClipOps::ShapePush {
@@ -92,51 +101,81 @@ impl<'a> RenderPassGraph<'a> {
                         Command::ClipPop => ClipOps::Pop,
                         _ => unreachable!(),
                     };
-                    draw_builder.draws.push(DrawOrClip::Clip(clip));
+                    draws.push(DrawOrClip::Clip(clip));
                 }
             }
         }
 
-        flush_draw_pass(&mut passes, &mut draw_builder);
-        flush_compute_pass(&mut passes, &mut compute_items);
+        flush_draw_pass(&mut passes, &draws, &mut draw_builder);
+        flush_compute_pass(&mut passes, &computes, &mut compute_start);
 
-        Self { passes }
+        Self {
+            passes,
+            draws,
+            computes,
+        }
     }
 
-    /// Returns the render passes in submission order.
-    pub(crate) fn into_passes(self) -> Vec<RenderPassPlan<'a>> {
-        self.passes
+    #[allow(dead_code)]
+    pub(crate) fn passes(&self) -> &[RenderPassPlan] {
+        &self.passes
+    }
+
+    pub(crate) fn draws(&self) -> &[DrawOrClip<'a>] {
+        &self.draws
+    }
+
+    pub(crate) fn draws_mut(&mut self) -> &mut [DrawOrClip<'a>] {
+        &mut self.draws
+    }
+
+    pub(crate) fn computes(&self) -> &[ComputePlanItem<'a>] {
+        &self.computes
+    }
+
+    pub(crate) fn iter_passes(&self) -> impl Iterator<Item = RenderPassRef<'_, 'a>> {
+        self.passes.iter().map(|pass| match pass {
+            RenderPassPlan::Draw { draws, reads_scene } => RenderPassRef::Draw {
+                draws: &self.draws[draws.clone()],
+                reads_scene: *reads_scene,
+            },
+            RenderPassPlan::Compute(range) => RenderPassRef::Compute(&self.computes[range.clone()]),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pass_draws(&self, draws: Range<usize>) -> &[DrawOrClip<'a>] {
+        &self.draws[draws]
     }
 }
 
-/// A render pass plan with draw commands or compute work.
-pub(crate) enum RenderPassPlan<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum RenderPassRef<'p, 'a> {
+    Draw {
+        draws: &'p [DrawOrClip<'a>],
+        reads_scene: bool,
+    },
+    Compute(&'p [ComputePlanItem<'a>]),
+}
+
+pub(crate) enum RenderPassPlan {
     /// Draws into the scene; `reads_scene` passes sample the scene first.
     Draw {
-        draws: SmallVec<[DrawOrClip<'a>; 32]>,
+        draws: Range<usize>,
         reads_scene: bool,
     },
     /// Filters the scene for the draws that sample it next.
-    Compute(Vec<ComputePlanItem<'a>>),
+    Compute(Range<usize>),
 }
 
 #[derive(Default)]
-struct DrawPassBuilder<'a> {
-    draws: SmallVec<[DrawOrClip<'a>; 32]>,
+struct DrawPassBuilder {
+    start: usize,
     sampling_rects: SmallVec<[PxRect; 16]>,
     reads_scene: bool,
+    last_draw_reads_scene: Option<bool>,
 }
 
-impl DrawPassBuilder<'_> {
-    fn last_draw(&self) -> Option<&DrawCommandWithMetadata<'_>> {
-        self.draws.iter().rev().find_map(|command| match command {
-            DrawOrClip::Draw(cmd) => Some(cmd),
-            DrawOrClip::Clip(_) => None,
-        })
-    }
-}
-
-/// Compute work required for a render pass.
 pub(crate) struct ComputePlanItem<'a> {
     pub(crate) command: &'a dyn ComputeCommand,
     pub(crate) geometry: DrawGeometry,
@@ -144,7 +183,6 @@ pub(crate) struct ComputePlanItem<'a> {
     pub(crate) sampling_rect: PxRect,
 }
 
-/// Metadata for draw commands submitted in a pass.
 pub(crate) struct DrawCommandWithMetadata<'a> {
     pub(crate) command: &'a dyn DrawCommand,
     pub(crate) type_id: std::any::TypeId,
@@ -152,13 +190,11 @@ pub(crate) struct DrawCommandWithMetadata<'a> {
     pub(crate) draw_rect: PxRect,
 }
 
-/// Draw or clip operations inside a pass.
 pub(crate) enum DrawOrClip<'a> {
     Draw(DrawCommandWithMetadata<'a>),
     Clip(ClipOps),
 }
 
-/// Clip stack operations for a render pass.
 pub(crate) enum ClipOps {
     Push(PxRect),
     ShapePush {
@@ -263,25 +299,25 @@ mod tests {
             depth_or_array_layers: 1,
         };
         let ops = vec![
-            op(Command::Draw(Box::new(ProbeDraw(true))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 0, 0),
             op(
                 Command::ClipPush(PxRect::new(Px(0), Px(0), Px(100), Px(100))),
                 1,
                 0,
             ),
             op(Command::ClipPop, 2, 0),
-            op(Command::Draw(Box::new(ProbeDraw(true))), 3, 50),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 3, 50),
         ];
-        let passes = RenderPassGraph::build(&ops, target, None).into_passes();
+        let plan = RenderPassGraph::build(&ops, target, None);
         assert_eq!(
-            passes.len(),
+            plan.passes().len(),
             1,
             "clip state must not split nonoverlapping scene samples"
         );
-        let RenderPassPlan::Draw { draws, .. } = &passes[0] else {
+        let RenderPassPlan::Draw { draws, .. } = &plan.passes()[0] else {
             panic!("draw pass");
         };
-        assert_eq!(draws.len(), 4);
+        assert_eq!(plan.pass_draws(draws.clone()).len(), 4);
     }
 
     #[test]
@@ -293,17 +329,17 @@ mod tests {
         };
         let damage = PxRect::new(Px(48), Px(0), Px(12), Px(10));
         let ops = [
-            op(Command::Draw(Box::new(ProbeDraw(false))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 0, 0),
             op(Command::ClipPush(damage), 1, 0),
-            op(Command::Draw(Box::new(ProbeDraw(false))), 2, 50),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 2, 50),
             op(Command::ClipPop, 3, 0),
         ];
-        let passes = RenderPassGraph::build(&ops, target, Some(damage)).into_passes();
-        let [RenderPassPlan::Draw { draws, .. }] = passes.as_slice() else {
+        let plan = RenderPassGraph::build(&ops, target, Some(damage));
+        let [RenderPassPlan::Draw { draws, .. }] = plan.passes() else {
             panic!("expected one draw pass");
         };
         assert!(matches!(
-            draws.as_slice(),
+            plan.pass_draws(draws.clone()),
             [DrawOrClip::Clip(ClipOps::Push(rect)), DrawOrClip::Draw(draw), DrawOrClip::Clip(ClipOps::Pop)]
             if *rect == damage && draw.draw_rect.x == Px(50)
         ));
@@ -353,7 +389,7 @@ mod tests {
             crate::LocalToWindow::new(0.625, PxPosition::from_f32_xy(10.25, 20.5))
                 .expect("test fixture provides from_f32_xy"),
         );
-        let mut draw = op(Command::Draw(Box::new(ProbeDraw(true))), 1, 0);
+        let mut draw = op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 0);
         draw.geometry = geometry;
         let ops = [
             op(
@@ -363,7 +399,7 @@ mod tests {
             ),
             draw,
         ];
-        let passes = RenderPassGraph::build(
+        let plan = RenderPassGraph::build(
             &ops,
             wgpu::Extent3d {
                 width: 400,
@@ -371,11 +407,10 @@ mod tests {
                 depth_or_array_layers: 1,
             },
             None,
-        )
-        .into_passes();
+        );
         let draws = || {
-            passes.iter().flat_map(|pass| match pass {
-                RenderPassPlan::Draw { draws, .. } => draws.as_slice(),
+            plan.passes().iter().flat_map(|pass| match pass {
+                RenderPassPlan::Draw { draws, .. } => plan.pass_draws(draws.clone()),
                 RenderPassPlan::Compute(_) => &[],
             })
         };
@@ -446,36 +481,47 @@ mod tests {
 }
 
 fn should_start_new_pass(
-    last_draw: Option<&DrawCommandWithMetadata<'_>>,
+    last_draw_reads_scene: Option<bool>,
     next_sampling_rect: Option<PxRect>,
     sampling_rects_in_pass: &[PxRect],
 ) -> bool {
-    let (Some(last_draw), Some(next_sampling_rect)) = (last_draw, next_sampling_rect) else {
+    let (Some(last_draw_reads_scene), Some(next_sampling_rect)) =
+        (last_draw_reads_scene, next_sampling_rect)
+    else {
         return false;
     };
     // A sampling draw must see earlier draws, and sampled regions in one pass
     // must not overlap.
-    last_draw.command.sample_region().is_none()
+    !last_draw_reads_scene
         || !sampling_rects_in_pass
             .iter()
             .all(|rect| rect.is_orthogonal(&next_sampling_rect))
 }
 
-fn flush_draw_pass<'a>(passes: &mut Vec<RenderPassPlan<'a>>, builder: &mut DrawPassBuilder<'a>) {
-    let builder = std::mem::take(builder);
-    if !builder.draws.is_empty() {
+fn flush_draw_pass(
+    passes: &mut Vec<RenderPassPlan>,
+    draws: &[DrawOrClip<'_>],
+    builder: &mut DrawPassBuilder,
+) {
+    if draws.len() > builder.start {
         passes.push(RenderPassPlan::Draw {
-            draws: builder.draws,
+            draws: builder.start..draws.len(),
             reads_scene: builder.reads_scene,
         });
+        builder.start = draws.len();
     }
+    builder.sampling_rects.clear();
+    builder.reads_scene = false;
+    builder.last_draw_reads_scene = None;
 }
 
-fn flush_compute_pass<'a>(
-    passes: &mut Vec<RenderPassPlan<'a>>,
-    items: &mut Vec<ComputePlanItem<'a>>,
+fn flush_compute_pass(
+    passes: &mut Vec<RenderPassPlan>,
+    computes: &[ComputePlanItem<'_>],
+    start: &mut usize,
 ) {
-    if !items.is_empty() {
-        passes.push(RenderPassPlan::Compute(std::mem::take(items)));
+    if computes.len() > *start {
+        passes.push(RenderPassPlan::Compute(*start..computes.len()));
+        *start = computes.len();
     }
 }

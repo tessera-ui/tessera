@@ -28,39 +28,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
       - name: Check all targets
-        run: cargo tessera check --workspace --all-targets --verbose
+        run: cargo tessera check --workspace --all-targets --deny warnings --verbose
       - name: Run tests
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
         run: cargo nextest run --workspace --no-fail-fast
 
   render:
-    name: Render tests (${{ matrix.shard }}/3)
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    name: Render tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
+          # Same build as the Linux test job, which saves the cache.
+          cache-scope: test
+          cache-save: false
       - name: Run GPU tests with software Vulkan
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
         run: >
           cargo nextest run --workspace --run-ignored only --no-fail-fast
-          --test-threads 2 --partition hash:${{ matrix.shard }}/3
+          --test-threads 2
 
   package:
     name: Package (${{ matrix.os }})
@@ -84,7 +81,7 @@ jobs:
           submodules: recursive
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
       - name: Verify packaged sources and scaffolds
@@ -108,12 +105,13 @@ jobs:
   scripts:
     name: Scripts, doctests and formatting
     runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - run: git -C crates/tessera-cosmic-text lfs pull
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
           platforms: host
@@ -127,6 +125,8 @@ jobs:
         run: rust-script scripts/check-imports.rs --check
       - name: Run doctests
         run: cargo test --workspace --doc
+      - name: Build documentation
+        run: cargo doc --workspace --no-deps
 
   check_minimal_versions:
     name: Check minimal dependency versions
@@ -153,7 +153,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
       - name: Build and inspect the Web example
@@ -169,7 +169,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
           platforms: host,web,ios
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: tessera-ui/setup-tessera@v1.0.1
+      - uses: tessera-ui/setup-tessera@v1.1.0
         with:
           tessera-version: workspace
           platforms: host,web,android

@@ -1,19 +1,13 @@
-//! Component prop and replay abstractions.
-//!
-//! ## Usage
-//!
-//! Stable callback and render-slot handles for component props.
+//! Callback and render-slot handles for component props.
 
 use std::{any::Any, marker::PhantomData, ptr, rc::Rc};
 
-use crate::{
-    runtime::{
-        FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
-        invoke_render_slot_handle, invoke_render_slot_with_handle, remember_callback_handle,
-        remember_callback_with_handle, remember_render_slot_handle,
-        remember_render_slot_with_handle, track_render_slot_read_dependency,
-    },
-    tessera,
+use crate::runtime::{
+    FunctorHandle, invoke_callback_handle, invoke_callback_with_handle,
+    invoke_render_slot_with_handle, remember_callback_handle, remember_callback_with_handle,
+    remember_captured_render_slot_handle, remember_captured_render_slot_with_handle,
+    remember_render_slot_handle, remember_render_slot_with_handle,
+    track_render_slot_read_dependency,
 };
 
 /// Stable, comparable callback handle for `Fn()`.
@@ -200,39 +194,7 @@ where
 ///
 /// The parent decides whether, when, and where content expands. Captures must
 /// be owned and static; capture stable state handles for changing data.
-///
-/// Stored content owns its captures. Move local values into its closure:
-///
-/// ```compile_fail
-/// use tessera_ui::{RenderSlot, tessera};
-///
-/// #[tessera]
-/// fn host(child: Option<RenderSlot>) {}
-///
-/// #[tessera]
-/// fn app() {
-///     let label = String::from("Title");
-///     host().child(|| { let _ = label.len(); });
-/// }
-/// ```
-///
-/// A configuration handle cannot be used in place of deferred child content:
-///
-/// ```compile_fail
-/// use tessera_ui::{RenderSlot, tessera};
-///
-/// #[tessera]
-/// fn host(child: Option<RenderSlot>) {}
-///
-/// #[tessera]
-/// fn leaf() {}
-///
-/// #[tessera]
-/// fn app() {
-///     host().child(leaf());
-/// }
-/// ```
-///
+/// Pass a closure that builds the content, not a component's configuration handle.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RenderSlot {
     repr: RenderSlotRepr,
@@ -260,6 +222,21 @@ impl RenderSlot {
         }
     }
 
+    /// Internal macro-generated constructor that compares captured values
+    /// before invalidating readers of this slot.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn __from_captured<C, F, Output>(captures: C, render: F) -> Self
+    where
+        C: Clone + PartialEq + 'static,
+        F: Fn(C) -> Output + 'static,
+        Output: 'static,
+    {
+        Self {
+            repr: RenderSlotRepr::Handle(remember_captured_render_slot_handle(captures, render)),
+        }
+    }
+
     /// Create an empty render slot.
     pub const fn empty() -> Self {
         Self {
@@ -270,20 +247,58 @@ impl RenderSlot {
     /// Expands the content at the current build position.
     ///
     /// Call this only from a component or recognized build closure.
+    #[track_caller]
     pub fn render(&self) {
         match self.repr {
             RenderSlotRepr::Empty => {}
             RenderSlotRepr::Handle(handle) => {
-                render_slot_boundary(handle).props.execute_now();
+                crate::component_call::commit_pending_for_render_slot();
+                #[cfg(feature = "profiling")]
+                let _callsite =
+                    crate::profiler::enter_component_callsite(std::panic::Location::caller());
+                let mut props = Some(ComponentProps::Owned(RenderSlotBoundaryProps { handle }));
+                RenderSlotBoundaryProps::run_component_ref(&mut props);
             }
         }
     }
 }
 
-#[tessera]
-fn render_slot_boundary(handle: FunctorHandle) {
-    track_render_slot_read_dependency(handle);
-    invoke_render_slot_handle(handle);
+const RENDER_SLOT_BOUNDARY_TYPE_ID: u64 = 0x5245_4e44_4552_5f53;
+
+#[derive(Clone)]
+struct RenderSlotBoundaryProps {
+    handle: FunctorHandle,
+}
+
+impl Prop for RenderSlotBoundaryProps {
+    fn prop_eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+
+    fn run_component(props: ComponentProps<Self>) {
+        let mut slot = Some(props);
+        Self::run_component_ref(&mut slot);
+    }
+
+    fn run_component_ref(props: &mut Option<ComponentProps<Self>>) {
+        let scope = crate::runtime::begin_component_node_ref(
+            "render_slot_boundary",
+            concat!(module_path!(), "::render_slot_boundary"),
+            RENDER_SLOT_BOUNDARY_TYPE_ID,
+            props,
+        );
+        if scope.is_retained() {
+            return;
+        }
+        let handle = props.as_ref().expect("component props").handle;
+        crate::component_call::with_pending_scope(|| {
+            crate::__private::record_component_execution(
+                "render_slot_boundary",
+                scope.instance_logic_id(),
+            );
+            crate::runtime::invoke_render_slot_boundary(handle);
+        });
+    }
 }
 
 impl<F, Output> From<F> for RenderSlot
@@ -334,26 +349,89 @@ impl<T> RenderSlotWith<T> {
         }
     }
 
+    /// Internal macro-generated constructor that compares captured values
+    /// before invalidating readers of this slot.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn __from_captured<C, F, Output>(captures: C, render: F) -> Self
+    where
+        C: Clone + PartialEq + 'static,
+        T: 'static,
+        F: Fn(C, T) -> Output + 'static,
+        Output: 'static,
+    {
+        Self {
+            handle: remember_captured_render_slot_with_handle(captures, render),
+            marker: PhantomData,
+        }
+    }
+
     /// Expands the content with an input at the current build position.
     ///
     /// Call this only from a component or recognized build closure.
+    #[track_caller]
     pub fn render(&self, value: T)
     where
         T: Clone + PartialEq + 'static,
     {
-        render_slot_with_boundary(self.handle, value)
-            .props
-            .execute_now();
+        crate::component_call::commit_pending_for_render_slot();
+        #[cfg(feature = "profiling")]
+        let _callsite = crate::profiler::enter_component_callsite(std::panic::Location::caller());
+        let mut props = Some(ComponentProps::Owned(RenderSlotWithBoundaryProps {
+            handle: self.handle,
+            value,
+        }));
+        RenderSlotWithBoundaryProps::run_component_ref(&mut props);
     }
 }
 
-#[tessera]
-fn render_slot_with_boundary<T>(handle: FunctorHandle, value: T)
-where
-    T: Clone + PartialEq + 'static,
-{
-    track_render_slot_read_dependency(handle);
-    invoke_render_slot_with_handle(handle, value)
+#[derive(Clone)]
+struct RenderSlotWithBoundaryProps<T> {
+    handle: FunctorHandle,
+    value: T,
+}
+
+fn render_slot_with_type_id<T: 'static>() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    0x5245_4e44_4552_5f57u64.hash(&mut hasher);
+    std::any::TypeId::of::<T>().hash(&mut hasher);
+    hasher.finish()
+}
+
+impl<T: Clone + PartialEq + 'static> Prop for RenderSlotWithBoundaryProps<T> {
+    fn prop_eq(&self, other: &Self) -> bool {
+        self.handle == other.handle && self.value == other.value
+    }
+
+    fn run_component(props: ComponentProps<Self>) {
+        let mut slot = Some(props);
+        Self::run_component_ref(&mut slot);
+    }
+
+    fn run_component_ref(props: &mut Option<ComponentProps<Self>>) {
+        let scope = crate::runtime::begin_component_node_ref(
+            "render_slot_with_boundary",
+            concat!(module_path!(), "::render_slot_with_boundary"),
+            render_slot_with_type_id::<T>(),
+            props,
+        );
+        if scope.is_retained() {
+            return;
+        }
+        let (handle, value) = {
+            let p = props.as_ref().expect("component props");
+            (p.handle, p.value.clone())
+        };
+        crate::component_call::with_pending_scope(|| {
+            crate::__private::record_component_execution(
+                "render_slot_with_boundary",
+                scope.instance_logic_id(),
+            );
+            track_render_slot_read_dependency(handle);
+            invoke_render_slot_with_handle(handle, value);
+        });
+    }
 }
 
 impl<T, F, Output> From<F> for RenderSlotWith<T>
@@ -399,6 +477,12 @@ pub trait Prop: Clone + 'static {
     fn prop_eq(&self, other: &Self) -> bool;
     /// Execute the component with these props.
     fn run_component(props: ComponentProps<Self>);
+    /// Execute the component from an owned or shared props slot without moving
+    /// the props back out on a retained skip.
+    #[doc(hidden)]
+    fn run_component_ref(props: &mut Option<ComponentProps<Self>>) {
+        Self::run_component(props.take().expect("component props"));
+    }
 }
 
 /// Props of one component execution.
@@ -430,6 +514,8 @@ impl<P> std::ops::Deref for ComponentProps<P> {
 
 pub(crate) trait ErasedComponent {
     fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn clone_rc_any(self: Rc<Self>) -> Rc<dyn Any>;
     fn equals(&self, other: &dyn ErasedComponent) -> bool;
     fn run(self: Rc<Self>);
 }
@@ -442,6 +528,14 @@ where
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn clone_rc_any(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+
     fn equals(&self, other: &dyn ErasedComponent) -> bool {
         let Some(other) = other.as_any().downcast_ref::<T>() else {
             return false;
@@ -450,22 +544,25 @@ where
     }
 
     fn run(self: Rc<Self>) {
-        T::run_component(ComponentProps::Shared(self));
+        let mut props = Some(ComponentProps::Shared(self));
+        T::run_component_ref(&mut props);
     }
 }
 
-/// Declared props taken out of the pending table for one execution.
 pub(crate) trait PendingProps {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn run(&mut self);
 }
 
-impl<P: Prop> PendingProps for Option<P> {
+impl<P: Prop> PendingProps for Option<ComponentProps<P>> {
     fn as_any_mut(&mut self) -> &mut dyn Any {
-        self.as_mut().expect("pending props")
+        match self.as_mut().expect("pending props") {
+            ComponentProps::Owned(props) => props,
+            ComponentProps::Shared(_) => unreachable!("pending props are always owned"),
+        }
     }
 
     fn run(&mut self) {
-        P::run_component(ComponentProps::Owned(self.take().expect("pending props")));
+        P::run_component_ref(self);
     }
 }

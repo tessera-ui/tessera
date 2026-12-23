@@ -27,9 +27,19 @@ pub mod color;
 mod component_call;
 mod dispatcher;
 mod graphics;
+#[cfg(target_os = "ios")]
+pub mod ios;
+#[cfg(target_os = "linux")]
+pub mod linux_platform_views;
+#[cfg(target_os = "macos")]
+pub mod macos_platform_views;
+#[cfg(target_family = "wasm")]
+pub mod web_platform_views;
+#[cfg(target_os = "windows")]
+pub mod windows_platform_views;
 mod work;
 
-pub use async_dispatch::{Dispatcher, Task, on, spawn, spawn_local, with_frame_time};
+pub use async_dispatch::{Dispatcher, Task, on, sleep, spawn, spawn_local, with_frame_time};
 
 pub mod pointer_input;
 mod session;
@@ -63,7 +73,11 @@ pub mod modifier;
 pub mod nested_scroll;
 pub(crate) mod pipeline_cache;
 mod pipeline_context;
+pub mod platform_view;
 pub mod plugin;
+pub mod popup;
+#[cfg(test)]
+mod popup_tests;
 #[cfg(feature = "profiling")]
 pub mod profiler;
 mod prop;
@@ -98,8 +112,9 @@ pub use crate::{
     },
     color::Color,
     component_tree::{
-        AxisConstraint, ComputedData, Constraint, ImeInput, ImeRequest, ImeSession, KeyboardInput,
-        MeasurementError, ParentConstraint, PointerEventPass, PointerInput,
+        AxisConstraint, ComputedData, Constraint, ImeAction, ImeInput, ImeRequest, ImeSession,
+        KeyboardCapitalization, KeyboardInput, KeyboardType, MeasurementError, ParentConstraint,
+        PointerEventPass, PointerInput,
     },
     context::{Context, provide_context, use_context},
     cursor::{
@@ -113,7 +128,7 @@ pub use crate::{
         FocusDirection, FocusGroupNode, FocusProperties, FocusRequester, FocusRestorationTarget,
         FocusScopeNode, FocusState, FocusTraversalPolicy, FocusTraversalStrategy,
     },
-    geometry::{FloatRect, LayoutCoordinates, LocalToWindow, scaled_box},
+    geometry::{FloatRect, LayoutCoordinates, LocalToWindow, scaled_box, visual_layer},
     keyboard_state::KeyboardEvent,
     layout::{LayoutResult, NoopDrawModifier, RenderInput, RenderMetadataMut, Stack},
     modifier::{
@@ -123,9 +138,11 @@ pub use crate::{
         ParentDataMap, ParentDataModifierNode, PlacementModifierNode, PointerInputModifierNode,
         SemanticsModifierNode, StatefulLayoutPolicy,
     },
+    platform_view::{PlatformViewFactory, platform_view},
     plugin::{DesktopPlatformContext, Plugin, PluginContext, PluginResult, with_plugin},
     pointer_input::{
         DownRequirement, GestureEnd, LongPressResult, PointerDown, PointerEvent, PointerInputScope,
+        PointerWait,
     },
     prop::{Callback, CallbackWith, RenderSlot, RenderSlotWith},
     px::{Px, PxPosition, PxRect, PxSize},
@@ -138,6 +155,39 @@ pub use crate::{
 
 pub(crate) use crate::thread_utils::SendSync;
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+pub(crate) use platform_view::PlatformViewId;
+
+#[cfg(target_family = "wasm")]
+pub use platform_view::WebPlatformViewFactory;
+
+#[cfg(target_os = "linux")]
+pub use linux_platform_views::{
+    LinuxPlatformViewFactory, LinuxViewInputEvent, WaylandChildSurface, WaylandViewPlacement,
+    X11ChildWindow,
+};
+
+#[cfg(target_os = "macos")]
+pub use macos_platform_views::MacosPlatformViewFactory;
+
+#[cfg(target_os = "windows")]
+pub use windows_platform_views::{
+    WindowsPlatformViewFactory, WindowsViewInputEvent, WindowsViewPlacement,
+};
+
+pub(crate) fn next_unique_id() -> u128 {
+    static NEXT_UNIQUE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    u128::from(NEXT_UNIQUE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 use ime_state::ImeState;
 
 #[cfg(target_os = "android")]
@@ -146,3 +196,9 @@ pub use {jni, ndk_context, ndk_sys};
 /// Window safe areas and keyboard occlusion.
 pub mod window_insets;
 pub use window_insets::{Insets, WindowInsets, WindowInsetsController};
+/// System status and navigation bar appearance control.
+pub mod system_bars;
+pub use system_bars::{SystemBarsAppearance, SystemBarsController};
+/// System light/dark theme state for the active window.
+pub mod window_theme;
+pub use window_theme::{SystemTheme, SystemThemeController};

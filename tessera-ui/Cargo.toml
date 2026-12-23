@@ -1,7 +1,7 @@
 
 [package]
 name = "tessera-ui"
-version = "3.0.0"
+version = "4.0.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,10 +12,12 @@ metadata = { tessera = {} }
 
 [features]
 default = []
+default-tracing = ["dep:tracing-subscriber"]
+deadlock-detection = ["parking_lot/deadlock_detection"]
 profiling = ["serde", "serde_json", "interprocess"]
 debug-dirty-overlay = []
 testing = []
-headless = ["serde", "serde_json", "wgpu/counters"]
+headless = ["serde", "serde_json", "wgpu/counters", "dep:tracing-subscriber"]
 
 [dependencies]
 bumpalo.workspace = true
@@ -24,11 +26,8 @@ futures-util.workspace = true
 accesskit.workspace = true
 accesskit_winit.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
-dirs.workspace = true
-downcast-rs.workspace = true
 dyn-clone.workspace = true
 hashbrown.workspace = true
-im.workspace = true
 indextree.workspace = true
 interprocess = { workspace = true, optional = true }
 pollster.workspace = true
@@ -40,13 +39,12 @@ smallbox.workspace = true
 smallvec.workspace = true
 tessera-macros.workspace = true
 tracing.workspace = true
-uuid = { workspace = true, features = ["v4", "js"] }
 wgpu.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-parking_lot = { workspace = true, features = ["deadlock_detection"] }
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "io-util"] }
-tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
+tracing-subscriber = { workspace = true, optional = true, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
 
 [target.'cfg(not(any(target_family = "wasm", target_os = "android")))'.dependencies]
 memmap2.workspace = true
@@ -54,11 +52,23 @@ memmap2.workspace = true
 [target.'cfg(target_family = "unix")'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11-dl.workspace = true
+wayland-client = { workspace = true, features = ["system", "dlopen"] }
+wayland-protocols = { workspace = true, features = ["client"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Threading", "Win32_UI_Shell"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
+objc2-core-foundation.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
     "NSEvent",
@@ -70,31 +80,38 @@ objc2-app-kit = { workspace = true, features = [
 objc2-foundation = { workspace = true, features = ["NSString", "NSUserDefaults"] }
 objc2-quartz-core = { workspace = true, features = [
     "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
     "objc2-core-foundation",
 ] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-winit.workspace = true
+winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 console_error_panic_hook.workspace = true
 js-sys.workspace = true
 parking_lot.workspace = true
-tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
+tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "tracing-log"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport"] }
+web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
 web-time.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+accesskit_winit = { workspace = true, features = ["accesskit_android"] }
+glow.workspace = true
 jni.workspace = true
+khronos-egl.workspace = true
 ndk-context.workspace = true
 ndk-sys.workspace = true
-winit = { workspace = true, features = ["android-game-activity"] }
+winit = { workspace = true, features = ["rwh_06", "android-game-activity"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2.workspace = true
-objc2-ui-kit = { workspace = true, features = ["UIGeometry", "UIView", "UIResponder", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide", "objc2-core-foundation"] }
+objc2-core-foundation.workspace = true
+objc2-ui-kit = { workspace = true, features = ["UIControl", "UIEvent", "UIGeometry", "UIView", "UIWindow", "UIResponder", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide", "UIScrollView", "UITextField", "UITextView", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "CATransaction"] }
 
 [dev-dependencies]
 criterion.workspace = true

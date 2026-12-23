@@ -1,8 +1,9 @@
 # Headless sessions
 
-Enable the `headless` feature on the application's `tessera-ui` dependency. Use
-the shared `EntryPoint::run_desktop()` startup path; headless workers select its
-offscreen mode. Rendering requires a native GPU adapter.
+`cargo tessera headless` builds the selected app with the `tessera-ui/headless`
+feature enabled. Start the app through `EntryPoint::run_desktop()`. In-process
+headless render tests must enable `headless` on the app's `tessera-ui`
+dependency themselves. Offscreen rendering requires a native GPU adapter.
 
 Start the session supervisor from the application workspace:
 

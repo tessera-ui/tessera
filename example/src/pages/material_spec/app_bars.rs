@@ -9,7 +9,7 @@ use tessera_components::{
             app_bar, app_bar_scroll_provider, top_app_bar,
         },
         button::button,
-        dialog::{DialogController, dialog_provider},
+        dialog::{DialogController, dialog},
         icon::icon,
         icon_button::{IconButtonColorStyle, icon_button},
         material_icons::{Asset, filled},
@@ -146,7 +146,7 @@ fn guidance_item(#[prop(into)] note: String, verdict: Option<bool>, content: Opt
     column()
         .modifier(Modifier::new().fill_max_width())
         .children(move || {
-            panel(content.clone());
+            panel(content);
             if let Some(good) = verdict {
                 gap(Dp(4.0));
                 verdict_band(good);
@@ -178,7 +178,7 @@ fn guidance_pair(
             },
         ))
         .children(move || {
-            let (first, second) = (first.clone(), second.clone());
+            let (first, second) = (first, second);
             let (first_note, second_note) = (first_note.clone(), second_note.clone());
             if width.get().0 < 640.0 {
                 column()
@@ -186,25 +186,25 @@ fn guidance_pair(
                     .children(move || {
                         guidance_item(first_note.clone())
                             .verdict_optional(first_verdict)
-                            .content_shared(first.clone());
+                            .content_shared(first);
                         gap(Dp(32.0));
                         guidance_item(second_note.clone())
                             .verdict_optional(second_verdict)
-                            .content_shared(second.clone());
+                            .content_shared(second);
                     });
             } else {
                 row()
                     .cross_axis_alignment(CrossAxisAlignment::Start)
                     .modifier(Modifier::new().fill_max_width())
                     .children(move || {
-                        let (first, second) = (first.clone(), second.clone());
+                        let (first, second) = (first, second);
                         let (first_note, second_note) = (first_note.clone(), second_note.clone());
                         boxed()
                             .modifier(Modifier::new().weight(1.0))
                             .children(move || {
                                 guidance_item(first_note.clone())
                                     .verdict_optional(first_verdict)
-                                    .content_shared(first.clone());
+                                    .content_shared(first);
                             });
                         spacer().modifier(Modifier::new().width(Dp(24.0)));
                         boxed()
@@ -212,7 +212,7 @@ fn guidance_pair(
                             .children(move || {
                                 guidance_item(second_note.clone())
                                     .verdict_optional(second_verdict)
-                                    .content_shared(second.clone());
+                                    .content_shared(second);
                             });
                     });
             }
@@ -491,7 +491,7 @@ fn specimen(kind: usize) {
     column()
         .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
             role: Some(Role::Group),
-            label: Some(I18N.text(&(figure))),
+            label: Some(I18N.text(figure)),
             ..Default::default()
         }))
         .children(move || {
@@ -542,8 +542,8 @@ fn specimen(kind: usize) {
                 text(I18N.format(
                     "ui-value-value-format-1",
                     [
-                        ("v0", I18N.text(&preset.figure).into()),
-                        ("v1", I18N.text(&status.get()).into()),
+                        ("v0", I18N.text(preset.figure).into()),
+                        ("v1", I18N.text(status.get()).into()),
                     ],
                 ))
                 .style(type_style(14.0, 20.0));
@@ -669,7 +669,7 @@ fn specimen_bar(kind: usize, status: State<String>) {
             for (index, glyph) in preset.actions.iter().copied().enumerate() {
                 let selected = I18N.format(
                     "ui-value-selected",
-                    [("v0", I18N.text(&glyph.label()).into())],
+                    [("v0", I18N.text(glyph.label()).into())],
                 );
                 if preset.floating || preset.tonal && index + preset.filled >= count {
                     icon_button()
@@ -951,7 +951,7 @@ specimen(WRAP);
             (TopAppBarVariant::MediumFlexible, false, "ui-medium-flexible"),
             (TopAppBarVariant::LargeFlexible, true, "ui-large-flexible"),
         ] {
-            sample(I18N.format("ui-headline-value", [("v0", I18N.text(&name).into())]), variant).centered(centered);
+            sample(I18N.format("ui-headline-value", [("v0", I18N.text(name).into())]), variant).centered(centered);
             gap(Dp(16.0));
         }
     });
@@ -966,7 +966,7 @@ specimen(WRAP);
             (TopAppBarVariant::MediumFlexible, "ui-medium-flexible"),
             (TopAppBarVariant::LargeFlexible, "ui-large-flexible"),
         ] {
-            sample(I18N.format("ui-subtitle-style-value", [("v0", I18N.text(&name).into())]), variant).subtitle(true);
+            sample(I18N.format("ui-subtitle-style-value", [("v0", I18N.text(name).into())]), variant).subtitle(true);
             gap(Dp(16.0));
         }
     });
@@ -1059,7 +1059,7 @@ fn mirrored_bar(rtl: bool) {
                 .clear_and_set_semantics(SemanticsArgs {
                     role: Some(Role::Toolbar),
                     label: Some(
-                        I18N.format("ui-value-app-bar", [("v0", I18N.text(&direction).into())]),
+                        I18N.format("ui-value-app-bar", [("v0", I18N.text(direction).into())]),
                     ),
                     ..Default::default()
                 }),
@@ -1074,14 +1074,14 @@ fn mirrored_bar(rtl: bool) {
                     .standard()
                     .icon(filled::ARROW_FORWARD_SVG)
                     .accessibility_label(
-                        I18N.format("ui-value-back", [("v0", I18N.text(&direction).into())]),
+                        I18N.format("ui-value-back", [("v0", I18N.text(direction).into())]),
                     );
             } else {
                 icon_button()
                     .standard()
                     .icon(filled::ARROW_BACK_SVG)
                     .accessibility_label(
-                        I18N.format("ui-value-back", [("v0", I18N.text(&direction).into())]),
+                        I18N.format("ui-value-back", [("v0", I18N.text(direction).into())]),
                     );
                 boxed().modifier(Modifier::new().weight(1.0)).children(|| {
                     mirrored_title(false);
@@ -1125,7 +1125,7 @@ fn mirrored_actions(#[prop(into)] direction: String) {
                 "ui-value-value-format-2",
                 [
                     ("v0", I18N.text(&direction).into()),
-                    ("v1", I18N.text(&name).into()),
+                    ("v1", I18N.text(name).into()),
                 ],
             ));
     }
@@ -1328,8 +1328,8 @@ fn sample(
                                 .accessibility_label(I18N.format(
                                     "ui-value-value-format-2",
                                     [
-                                        ("v0", I18N.text(&label.get()).into()),
-                                        ("v1", I18N.text(&title).into()),
+                                        ("v0", I18N.text(label.get()).into()),
+                                        ("v1", I18N.text(title).into()),
                                     ],
                                 ))
                                 .on_click(move || {
@@ -1345,7 +1345,7 @@ fn sample(
                             .selected(subtitle.get())
                             .accessibility_label(I18N.format(
                                 "ui-value-subtitle",
-                                [("v0", I18N.text(&label.get()).into())],
+                                [("v0", I18N.text(label.get()).into())],
                             ))
                             .on_click(move || subtitle.set(!subtitle.get()))
                             .child(move || {
@@ -1356,7 +1356,7 @@ fn sample(
                             .selected(centered.get())
                             .accessibility_label(I18N.format(
                                 "ui-value-centered",
-                                [("v0", I18N.text(&label.get()).into())],
+                                [("v0", I18N.text(label.get()).into())],
                             ))
                             .on_click(move || centered.set(!centered.get()))
                             .child(move || {
@@ -1367,7 +1367,7 @@ fn sample(
                             .selected(filled_action.get())
                             .accessibility_label(I18N.format(
                                 "ui-value-filled-action",
-                                [("v0", I18N.text(&label.get()).into())],
+                                [("v0", I18N.text(label.get()).into())],
                             ))
                             .on_click(move || filled_action.set(!filled_action.get()))
                             .child(move || {
@@ -1379,7 +1379,7 @@ fn sample(
                             .accessibility_label(
                                 I18N.format(
                                     "ui-value-logo",
-                                    [("v0", I18N.text(&label.get()).into())],
+                                    [("v0", I18N.text(label.get()).into())],
                                 ),
                             )
                             .on_click(move || logo.set(!logo.get()))
@@ -1390,7 +1390,7 @@ fn sample(
                             .text()
                             .accessibility_label(I18N.format(
                                 "ui-reset-value-scroll",
-                                [("v0", I18N.text(&label.get()).into())],
+                                [("v0", I18N.text(label.get()).into())],
                             ))
                             .on_click(move || {
                                 scroll.with_mut(AppBarScrollController::reset);
@@ -1415,7 +1415,7 @@ fn sample(
                                 role: Some(Role::Group),
                                 label: Some(I18N.format(
                                     "ui-value-bar",
-                                    [("v0", I18N.text(&label.get()).into())],
+                                    [("v0", I18N.text(label.get()).into())],
                                 )),
                                 ..Default::default()
                             }))
@@ -1437,7 +1437,7 @@ fn sample(
                                         role: Some(Role::Group),
                                         label: Some(I18N.format(
                                             "ui-value-title",
-                                            [("v0", I18N.text(&label.get()).into())],
+                                            [("v0", I18N.text(label.get()).into())],
                                         )),
                                         ..Default::default()
                                     }))
@@ -1449,7 +1449,7 @@ fn sample(
                                             .icon(filled::ARROW_BACK_SVG)
                                             .accessibility_label(I18N.format(
                                                 "ui-value-back",
-                                                [("v0", I18N.text(&label.get()).into())],
+                                                [("v0", I18N.text(label.get()).into())],
                                             ))
                                             .on_click(move || {
                                                 status.set("ui-back-selected".to_owned())
@@ -1462,7 +1462,7 @@ fn sample(
                                                 .icon(filled::SEARCH_SVG)
                                                 .accessibility_label(I18N.format(
                                                     "ui-value-search",
-                                                    [("v0", I18N.text(&label.get()).into())],
+                                                    [("v0", I18N.text(label.get()).into())],
                                                 ))
                                                 .on_click(move || {
                                                     status.set("ui-search-selected".to_owned())
@@ -1474,7 +1474,7 @@ fn sample(
                                                 .icon(filled::SEARCH_SVG)
                                                 .accessibility_label(I18N.format(
                                                     "ui-value-search",
-                                                    [("v0", I18N.text(&label.get()).into())],
+                                                    [("v0", I18N.text(label.get()).into())],
                                                 ))
                                                 .on_click(move || {
                                                     status.set("ui-search-selected".to_owned())
@@ -1497,7 +1497,7 @@ fn sample(
                                                 role: Some(Role::Group),
                                                 label: Some(I18N.format(
                                                     "ui-value-scroll-content",
-                                                    [("v0", I18N.text(&label.get()).into())],
+                                                    [("v0", I18N.text(label.get()).into())],
                                                 )),
                                                 ..Default::default()
                                             }),
@@ -1526,8 +1526,8 @@ fn sample(
                 text(I18N.format(
                     "ui-value-action-value",
                     [
-                        ("v0", I18N.text(&label.get()).into()),
-                        ("v1", I18N.text(&status.get()).into()),
+                        ("v0", I18N.text(label.get()).into()),
+                        ("v1", I18N.text(status.get()).into()),
                     ],
                 ))
                 .style(type_style(14.0, 20.0));
@@ -1633,182 +1633,178 @@ fn search_sample(
         (Some(_), None) => "Body Large".to_owned(),
         (None, None) => "ui-search-library".to_owned(),
     };
-    dialog_provider()
+    {
+        let centered = centered.unwrap_or(false);
+        boxed()
+            .alignment(if centered {
+                Alignment::Center
+            } else {
+                Alignment::TopStart
+            })
+            .modifier(if centered {
+                Modifier::new().fill_max_width().height(Dp(320.0))
+            } else {
+                Modifier::new().fill_max_width()
+            })
+            .children(move || {
+                let hint = hint.clone();
+                let modifier = geometry
+                    .map(|geometry| watch(geometry, "container"))
+                    .unwrap_or_default()
+                    .semantics(SemanticsArgs {
+                        role: Some(Role::Toolbar),
+                        label: Some(I18N.text("ui-search-app-bar")),
+                        ..Default::default()
+                    })
+                    .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+                        let next = Dp::from_pixels_f32(coordinates.local_size.width.to_f32());
+                        if width.get() != next {
+                            width.set(next);
+                        }
+                    });
+                app_bar()
+                    .modifier(modifier)
+                    .container_color(bar_color)
+                    .content_color(content_color)
+                    .content_padding(Padding::symmetric(Dp(4.0), Dp(0.0)))
+                    .content(move || {
+                        let hint = hint.clone();
+                        if logo {
+                            boxed()
+                                .alignment(Alignment::Center)
+                                .modifier(
+                                    geometry
+                                        .map(|geometry| watch(geometry, "leading"))
+                                        .unwrap_or_default()
+                                        .size(Dp(48.0), Dp(48.0)),
+                                )
+                                .children(|| {
+                                    brand();
+                                });
+                        } else {
+                            icon_button()
+                                .modifier(
+                                    geometry
+                                        .map(|geometry| watch(geometry, "leading"))
+                                        .unwrap_or_default(),
+                                )
+                                .standard()
+                                .color_style(IconButtonColorStyle::Inherited)
+                                .icon(if specimen == Some(0) {
+                                    filled::MORE_VERT_SVG
+                                } else {
+                                    filled::MENU_SVG
+                                })
+                                .accessibility_label(I18N.text("ui-search-app-bar-menu"))
+                                .on_click(move || status.set("ui-menu-selected".into()));
+                        }
+                        spacer().modifier(Modifier::new().width(Dp(8.0)));
+                        boxed()
+                            .alignment(Alignment::Center)
+                            .modifier(Modifier::new().weight(1.0))
+                            .children(move || {
+                                let available =
+                                    (width.get().0 - 120.0 - 52.0 * outside as f64).max(0.0);
+                                let field_width = if specimen.is_some() || available <= 312.0 {
+                                    available
+                                } else {
+                                    312.0 + (available - 312.0) * 0.5
+                                };
+                                let leading_icon = RenderSlot::new(|| {
+                                    icon().painter(filled::SEARCH_SVG).size(Dp(24.0));
+                                });
+                                let trailing_icon = RenderSlot::new(|| {
+                                    icon().painter(filled::MIC_SVG).size(Dp(24.0));
+                                });
+                                search_bar()
+                                    .modifier(
+                                        geometry
+                                            .map(|geometry| watch(geometry, "search"))
+                                            .unwrap_or_default()
+                                            .width(Dp(field_width)),
+                                    )
+                                    .controller(controller)
+                                    .read_only(true)
+                                    .colors(SearchBarColors {
+                                        container_color: field_color,
+                                        divider_color: divider,
+                                    })
+                                    .placeholder(I18N.text(&(hint)))
+                                    .on_active_change(move |active| {
+                                        if active {
+                                            opened.with_mut(DialogController::open);
+                                        }
+                                    })
+                                    .leading_icon_optional(
+                                        specimen.is_none().then_some(leading_icon),
+                                    )
+                                    .trailing_icon_optional(mic.then_some(trailing_icon));
+                                if specimen == Some(0) {
+                                    boxed()
+                                        .alignment(Alignment::Center)
+                                        .modifier(Modifier::new().size(Dp(field_width), Dp(56.0)))
+                                        .children(move || {
+                                            text("Body Large").style(type_style(16.0, 24.0));
+                                        });
+                                }
+                            });
+                        spacer().modifier(Modifier::new().width(Dp(8.0)));
+                        for (glyph, label, selected) in [
+                            (
+                                filled::AUTO_AWESOME_SVG,
+                                "ui-search-app-bar-suggestions",
+                                "ui-suggestions-selected",
+                            ),
+                            (
+                                filled::NOTIFICATIONS_SVG,
+                                "ui-search-app-bar-notifications",
+                                "ui-notifications-selected",
+                            ),
+                            (
+                                filled::SETTINGS_SVG,
+                                "ui-search-app-bar-settings",
+                                "ui-settings-selected",
+                            ),
+                            (
+                                filled::HELP_OUTLINE_SVG,
+                                "ui-search-app-bar-help",
+                                "ui-help-selected",
+                            ),
+                        ]
+                        .into_iter()
+                        .take(outside)
+                        {
+                            icon_button()
+                                .standard()
+                                .color_style(IconButtonColorStyle::Inherited)
+                                .icon(glyph)
+                                .accessibility_label(I18N.text(label))
+                                .on_click(move || status.set(selected.to_owned()));
+                            spacer().modifier(Modifier::new().width(Dp(4.0)));
+                        }
+                        if specimen.is_some() {
+                            search_avatar(status).geometry_optional(geometry);
+                        } else {
+                            icon_button()
+                                .modifier(
+                                    geometry
+                                        .map(|geometry| watch(geometry, "trailing"))
+                                        .unwrap_or_default(),
+                                )
+                                .standard()
+                                .color_style(IconButtonColorStyle::Inherited)
+                                .icon(filled::ACCOUNT_CIRCLE_SVG)
+                                .accessibility_label(I18N.text("ui-search-app-bar-account"))
+                                .on_click(move || status.set("ui-account-selected".into()));
+                        }
+                    });
+            });
+    }
+    dialog(move || opened.with_mut(DialogController::close))
         .accessibility_label(I18N.text("ui-search-library-view"))
         .full_screen(true)
         .controller(opened)
-        .on_close_request(move || opened.with_mut(DialogController::close))
-        .main_content(move || {
-            let hint = hint.clone();
-            let centered = centered.unwrap_or(false);
-            boxed()
-                .alignment(if centered {
-                    Alignment::Center
-                } else {
-                    Alignment::TopStart
-                })
-                .modifier(if centered {
-                    Modifier::new().fill_max_width().height(Dp(320.0))
-                } else {
-                    Modifier::new().fill_max_width()
-                })
-                .children(move || {
-                    let hint = hint.clone();
-                    let modifier = geometry
-                        .map(|geometry| watch(geometry, "container"))
-                        .unwrap_or_default()
-                        .semantics(SemanticsArgs {
-                            role: Some(Role::Toolbar),
-                            label: Some(I18N.text("ui-search-app-bar")),
-                            ..Default::default()
-                        })
-                        .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
-                            let next = Dp::from_pixels_f32(coordinates.local_size.width.to_f32());
-                            if width.get() != next {
-                                width.set(next);
-                            }
-                        });
-                    app_bar()
-                        .modifier(modifier)
-                        .container_color(bar_color)
-                        .content_color(content_color)
-                        .content_padding(Padding::symmetric(Dp(4.0), Dp(0.0)))
-                        .content(move || {
-                            let hint = hint.clone();
-                            if logo {
-                                boxed()
-                                    .alignment(Alignment::Center)
-                                    .modifier(
-                                        geometry
-                                            .map(|geometry| watch(geometry, "leading"))
-                                            .unwrap_or_default()
-                                            .size(Dp(48.0), Dp(48.0)),
-                                    )
-                                    .children(|| {
-                                        brand();
-                                    });
-                            } else {
-                                icon_button()
-                                    .modifier(
-                                        geometry
-                                            .map(|geometry| watch(geometry, "leading"))
-                                            .unwrap_or_default(),
-                                    )
-                                    .standard()
-                                    .color_style(IconButtonColorStyle::Inherited)
-                                    .icon(if specimen == Some(0) {
-                                        filled::MORE_VERT_SVG
-                                    } else {
-                                        filled::MENU_SVG
-                                    })
-                                    .accessibility_label(I18N.text("ui-search-app-bar-menu"))
-                                    .on_click(move || status.set("ui-menu-selected".into()));
-                            }
-                            spacer().modifier(Modifier::new().width(Dp(8.0)));
-                            boxed()
-                                .alignment(Alignment::Center)
-                                .modifier(Modifier::new().weight(1.0))
-                                .children(move || {
-                                    let available =
-                                        (width.get().0 - 120.0 - 52.0 * outside as f64).max(0.0);
-                                    let field_width = if specimen.is_some() || available <= 312.0 {
-                                        available
-                                    } else {
-                                        312.0 + (available - 312.0) * 0.5
-                                    };
-                                    let leading_icon = RenderSlot::new(|| {
-                                        icon().painter(filled::SEARCH_SVG).size(Dp(24.0));
-                                    });
-                                    let trailing_icon = RenderSlot::new(|| {
-                                        icon().painter(filled::MIC_SVG).size(Dp(24.0));
-                                    });
-                                    search_bar()
-                                        .modifier(
-                                            geometry
-                                                .map(|geometry| watch(geometry, "search"))
-                                                .unwrap_or_default()
-                                                .width(Dp(field_width)),
-                                        )
-                                        .controller(controller)
-                                        .read_only(true)
-                                        .colors(SearchBarColors {
-                                            container_color: field_color,
-                                            divider_color: divider,
-                                        })
-                                        .placeholder(I18N.text(&(hint)))
-                                        .on_active_change(move |active| {
-                                            if active {
-                                                opened.with_mut(DialogController::open);
-                                            }
-                                        })
-                                        .leading_icon_optional(
-                                            specimen.is_none().then_some(leading_icon),
-                                        )
-                                        .trailing_icon_optional(mic.then_some(trailing_icon));
-                                    if specimen == Some(0) {
-                                        boxed()
-                                            .alignment(Alignment::Center)
-                                            .modifier(
-                                                Modifier::new().size(Dp(field_width), Dp(56.0)),
-                                            )
-                                            .children(move || {
-                                                text("Body Large").style(type_style(16.0, 24.0));
-                                            });
-                                    }
-                                });
-                            spacer().modifier(Modifier::new().width(Dp(8.0)));
-                            for (glyph, label, selected) in [
-                                (
-                                    filled::AUTO_AWESOME_SVG,
-                                    "ui-search-app-bar-suggestions",
-                                    "ui-suggestions-selected",
-                                ),
-                                (
-                                    filled::NOTIFICATIONS_SVG,
-                                    "ui-search-app-bar-notifications",
-                                    "ui-notifications-selected",
-                                ),
-                                (
-                                    filled::SETTINGS_SVG,
-                                    "ui-search-app-bar-settings",
-                                    "ui-settings-selected",
-                                ),
-                                (
-                                    filled::HELP_OUTLINE_SVG,
-                                    "ui-search-app-bar-help",
-                                    "ui-help-selected",
-                                ),
-                            ]
-                            .into_iter()
-                            .take(outside)
-                            {
-                                icon_button()
-                                    .standard()
-                                    .color_style(IconButtonColorStyle::Inherited)
-                                    .icon(glyph)
-                                    .accessibility_label(I18N.text(label))
-                                    .on_click(move || status.set(selected.to_owned()));
-                                spacer().modifier(Modifier::new().width(Dp(4.0)));
-                            }
-                            if specimen.is_some() {
-                                search_avatar(status).geometry_optional(geometry);
-                            } else {
-                                icon_button()
-                                    .modifier(
-                                        geometry
-                                            .map(|geometry| watch(geometry, "trailing"))
-                                            .unwrap_or_default(),
-                                    )
-                                    .standard()
-                                    .color_style(IconButtonColorStyle::Inherited)
-                                    .icon(filled::ACCOUNT_CIRCLE_SVG)
-                                    .accessibility_label(I18N.text("ui-search-app-bar-account"))
-                                    .on_click(move || status.set("ui-account-selected".into()));
-                            }
-                        });
-                });
-        })
-        .dialog_content(move |_| {
+        .content(move || {
             let initial_query = query.get();
             let view = remember(move || {
                 let mut view = SearchBarController::new(true);
@@ -1877,7 +1873,7 @@ fn variants_figure(#[prop(into)] prefix: String) {
                     "ui-value-value-format-2",
                     [
                         ("v0", I18N.text(&prefix).into()),
-                        ("v1", I18N.text(&label).into()),
+                        ("v1", I18N.text(label).into()),
                     ],
                 ),
                 variant,
@@ -1949,7 +1945,7 @@ fn baseline_bar(large: bool, #[prop(into)] label: Option<String>) {
                                 "ui-value-value-format-2",
                                 [
                                     ("v0", I18N.text(&label).into()),
-                                    ("v1", I18N.text(&name).into()),
+                                    ("v1", I18N.text(name).into()),
                                 ],
                             ));
                     }
@@ -2012,7 +2008,7 @@ fn configurations() {
             panel(RenderSlot::new(move || {
                 for centered in [false, true] {
                     sample(
-                        I18N.format("ui-value-alignment", [("v0", I18N.text(&(if centered { "ui-centered" } else { "ui-leading" })).into())]),
+                        I18N.format("ui-value-alignment", [("v0", I18N.text(if centered { "ui-centered" } else { "ui-leading" }).into())]),
                         TopAppBarVariant::MediumFlexible,
                     )
                     .centered(centered)
@@ -2253,9 +2249,9 @@ fn anatomy() {
                     (TopAppBarVariant::MediumFlexible, "ui-medium-flexible"),
                     (TopAppBarVariant::LargeFlexible, "ui-large-flexible"),
                 ] {
-                    sample(I18N.format("ui-without-subtitle-value", [("v0", I18N.text(&name).into())]), variant);
+                    sample(I18N.format("ui-without-subtitle-value", [("v0", I18N.text(name).into())]), variant);
                     gap(Dp(24.0));
-                    sample(I18N.format("ui-subtitle-value", [("v0", I18N.text(&name).into())]), variant).subtitle(true);
+                    sample(I18N.format("ui-subtitle-value", [("v0", I18N.text(name).into())]), variant).subtitle(true);
                     gap(Dp(32.0));
                 }
             }));
@@ -2358,24 +2354,20 @@ fn color_figure(search: bool, dark: bool) {
                             [
                                 (
                                     "v0",
-                                    I18N.text(
-                                        &(if search {
-                                            "ui-search-app-bar"
-                                        } else {
-                                            "ui-app-bar"
-                                        }),
-                                    )
+                                    I18N.text(if search {
+                                        "ui-search-app-bar"
+                                    } else {
+                                        "ui-app-bar"
+                                    })
                                     .into(),
                                 ),
                                 (
                                     "v1",
-                                    I18N.text(
-                                        &(if dark {
-                                            "ui-dark-7069"
-                                        } else {
-                                            "ui-light-7070"
-                                        }),
-                                    )
+                                    I18N.text(if dark {
+                                        "ui-dark-7069"
+                                    } else {
+                                        "ui-light-7070"
+                                    })
                                     .into(),
                                 ),
                             ],
@@ -2746,14 +2738,14 @@ fn baseline_app_bars() {
                 .modifier(Modifier::new().width(Dp(360.0)))
                 .children(move || {
                     baseline_bar(large).label(
-                        I18N.format("ui-value-measurement", [("v0", I18N.text(&title).into())]),
+                        I18N.format("ui-value-measurement", [("v0", I18N.text(title).into())]),
                     );
                 });
         }));
         gap(Dp(16.0));
         caption(I18N.format(
             "ui-value-padding-and-size-measurements",
-            [("v0", I18N.text(&title).into())],
+            [("v0", I18N.text(title).into())],
         ));
     }
     gap(Dp(32.0));
@@ -2877,13 +2869,11 @@ fn search_figure(measurements: bool) {
                             "ui-search-app-bar-value-figure",
                             [(
                                 "v0",
-                                I18N.text(
-                                    &(if measurements {
-                                        "ui-measurement-7071"
-                                    } else {
-                                        "ui-anatomy-7072"
-                                    }),
-                                )
+                                I18N.text(if measurements {
+                                    "ui-measurement-7071"
+                                } else {
+                                    "ui-anatomy-7072"
+                                })
                                 .into(),
                             )],
                         ),
@@ -3138,13 +3128,11 @@ fn app_figure(
                             "ui-app-bar-value-figure",
                             [(
                                 "v0",
-                                I18N.text(
-                                    &(if measurements {
-                                        "ui-measurement-7071"
-                                    } else {
-                                        "ui-anatomy-7072"
-                                    }),
-                                )
+                                I18N.text(if measurements {
+                                    "ui-measurement-7071"
+                                } else {
+                                    "ui-anatomy-7072"
+                                })
                                 .into(),
                             )],
                         ),
@@ -3172,7 +3160,7 @@ fn app_figure(
             "ui-value-padding-and-size-measurements",
             [(
                 "v0",
-                I18N.text(&name.as_deref().unwrap_or("ui-app-bar")).into(),
+                I18N.text(name.as_deref().unwrap_or("ui-app-bar")).into(),
             )],
         )
     } else {

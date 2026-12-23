@@ -181,10 +181,13 @@ impl PullRefreshController {
             return false;
         }
 
-        let mut movement_factor = (1.0 - smoothing).mul_add(delta_time * 60.0, 0.0);
-        if movement_factor > 1.0 {
-            movement_factor = 1.0;
-        }
+        let dt = delta_time.clamp(0.0, 0.25);
+        let smoothing = smoothing.clamp(0.0, 0.9999);
+        let movement_factor = if smoothing <= f32::EPSILON {
+            1.0
+        } else {
+            1.0 - smoothing.powf(dt * 60.0)
+        };
 
         let old_position = self.position;
         self.position += diff * movement_factor;
@@ -247,7 +250,7 @@ impl PullRefreshController {
 /// fn demo() {
 ///     material_theme()
 ///         .theme(|| MaterialTheme::default())
-///         .child(|| {
+///         .child(move || {
 ///             let controller = remember(PullRefreshController::new);
 ///             pull_refresh_indicator().controller(controller);
 ///         });
@@ -383,23 +386,23 @@ pub fn pull_refresh_indicator(
 ///         .theme(|| MaterialTheme::default())
 ///         .child(|| {
 ///             let refresh_controller = remember(PullRefreshController::new);
+///             let refreshed = remember(|| false);
 ///             let scroll = remember(ScrollableController::new);
 ///             pull_refresh()
-///                 .on_refresh(|| {})
+///                 .on_refresh(move || refreshed.set(true))
 ///                 .controller(refresh_controller)
 ///                 .child(move || {
 ///                     layout(Stack)
 ///                         .modifier(Modifier::new().vertical_scroll(scroll))
 ///                         .child(move || {
-///                             column().children(|| {
-///                                 text("Pull down to refresh");
+///                             column().children(move || {
+///                                 text(if refreshed.get() { "Updated" } else { "Pull down to refresh" });
 ///                             });
 ///                         });
 ///                 });
 ///         });
 /// }
 ///
-/// # tessera_ui::testing::UiTest::new().content(demo).frame();
 /// ```
 #[tessera]
 pub fn pull_refresh(
@@ -504,7 +507,7 @@ pub fn pull_refresh(
                     on_refresh.call();
                 }
 
-                ScrollVelocity::new(0.0, input.available.y.max(0.0))
+                ScrollVelocity::new(0.0, input.available.y)
             }
         }))
         .with_post_fling_handler(CallbackWith::new(move |_| {

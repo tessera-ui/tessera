@@ -80,6 +80,25 @@ impl Application {
         profiling_output: Option<&Path>,
         backend: AssetBackend,
     ) -> Result<PathBuf> {
+        self.build_executable(release, target, profiling_output, backend, false)
+    }
+
+    pub fn build_headless(
+        &self,
+        release: bool,
+        profiling_output: Option<&Path>,
+    ) -> Result<PathBuf> {
+        self.build_executable(release, None, profiling_output, AssetBackend::Embed, true)
+    }
+
+    fn build_executable(
+        &self,
+        release: bool,
+        target: Option<&str>,
+        profiling_output: Option<&Path>,
+        backend: AssetBackend,
+        headless: bool,
+    ) -> Result<PathBuf> {
         build::execute(
             release,
             target,
@@ -87,6 +106,7 @@ impl Application {
             Some(&self.binary),
             profiling_output,
             false,
+            headless,
             Some(backend),
         )?
         .into_iter()

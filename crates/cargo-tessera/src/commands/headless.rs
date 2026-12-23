@@ -13,7 +13,6 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_build::AssetBackend;
 
 use super::application::Application;
 
@@ -445,12 +444,8 @@ fn launch_worker(
     frame_time_ms: u32,
     profiling_output: Option<&Path>,
 ) -> Result<Session> {
-    let binary = Application::new(Some(package), None)?.build(
-        release,
-        None,
-        profiling_output,
-        AssetBackend::Embed,
-    )?;
+    let binary =
+        Application::new(Some(package), None)?.build_headless(release, profiling_output)?;
 
     let mut child_command = Command::new(&binary);
     child_command

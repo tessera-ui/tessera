@@ -1,13 +1,15 @@
 #![allow(missing_docs)]
 
 pub use crate::{
-    component_call::{ComponentCall, register_component_call, with_pending_scope},
+    component_call::{
+        ComponentCall, register_component_call, register_component_call_default, with_pending_scope,
+    },
     layout::layout,
     prop::{ComponentProps, Prop},
     runtime::{
         CurrentComponentInstanceGuard, GroupGuard, NodeContextGuard, PathGroupGuard, PhaseGuard,
-        RuntimePhase, begin_component_node, push_current_component_instance_key, push_current_node,
-        push_phase,
+        RuntimePhase, begin_component_node, begin_component_node_ref,
+        push_current_component_instance_key, push_current_node, push_phase,
     },
 };
 

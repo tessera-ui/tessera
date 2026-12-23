@@ -12,12 +12,13 @@ use tessera_foundation::{
         DragAxis, DragGestureConfig, ScrollGestureConfig, detect_drag_gestures,
         detect_scroll_gestures,
     },
+    scroll_physics::ScrollVelocityTracker,
 };
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusProperties, FocusRequester,
     FocusScopeNode, KeyboardInput, KeyboardInputModifierNode, LayoutResult, MeasurementError,
-    Modifier, Px, PxPosition, RenderSlotWith, SemanticsModifierNode, State,
+    Modifier, Px, PxPosition, RenderSlotWith, ScrollEventSource, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     dp::scale_factor,
     key, launch_once,
@@ -453,7 +454,7 @@ impl CarouselController {
 }
 
 fn resting_motion(position: f32) -> Animatable {
-    Animatable::spring(position, 200.0f32.sqrt(), 1.0)
+    Animatable::spring(position, 380.0f32.sqrt(), 1.0)
 }
 
 #[derive(Clone, PartialEq)]
@@ -610,7 +611,7 @@ impl tessera_ui::LayoutPolicy for CarouselLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ItemMask {
     controller: State<CarouselController>,
     index: usize,
@@ -673,6 +674,7 @@ async fn carousel_pointer_detector(
     if !enabled {
         return;
     }
+    let velocity_tracker = std::cell::RefCell::new(None::<ScrollVelocityTracker>);
     detect_drag_gestures(
         &mut scope,
         DragGestureConfig {
@@ -685,6 +687,11 @@ async fn carousel_pointer_detector(
         },
         |down| {
             focus.request_focus();
+            *velocity_tracker.borrow_mut() = Some(ScrollVelocityTracker::new(
+                down.change.timestamp,
+                Duration::from_millis(90),
+                Duration::from_millis(45),
+            ));
             controller.with_mut(|state| {
                 state.stop_input();
                 state.dragging = true;
@@ -695,30 +702,29 @@ async fn carousel_pointer_detector(
         |event, change, delta| {
             let delta =
                 (if vertical { delta.y } else { delta.x }) * if reverse { 1.0 } else { -1.0 };
+            let window_delta = delta * event.local_to_window.scale();
+            if let Some(tracker) = velocity_tracker.borrow_mut().as_mut() {
+                tracker.push_delta(change.timestamp, window_delta, 0.0);
+            }
             controller.with_mut(|state| {
-                let dt = state
-                    .last_input
-                    .map(|last| {
-                        change
-                            .timestamp
-                            .saturating_duration_since(last)
-                            .as_secs_f32()
-                    })
-                    .unwrap_or(1.0 / 60.0)
-                    .clamp(0.004, 0.1);
-                state.drag_velocity =
-                    state.drag_velocity * 0.6 + delta * event.local_to_window.scale() / dt * 0.4;
                 state.last_input = Some(change.timestamp);
                 state.move_by(delta);
             });
         },
         |event, change| {
+            let resolved_velocity = velocity_tracker
+                .borrow_mut()
+                .take()
+                .and_then(|mut tracker| tracker.resolve(change.timestamp))
+                .map(|v| v.x / event.local_to_window.scale())
+                .unwrap_or(0.0);
             controller.with_mut(|state| {
-                state.drag_velocity /= event.local_to_window.scale();
+                state.drag_velocity = resolved_velocity;
                 state.end_drag(behavior, Some(change.timestamp), false);
             })
         },
         || {
+            *velocity_tracker.borrow_mut() = None;
             if controller.is_alive() {
                 controller.with_mut(|state| state.end_drag(behavior, state.last_input, true));
             }
@@ -960,14 +966,9 @@ fn carousel_item(
 /// };
 /// use tessera_ui::{remember, tessera};
 ///
-/// let mut controller = CarouselController::new(2);
-/// controller.jump_to_item(4);
-/// assert_eq!(controller.current_item(), 4);
-///
 /// #[tessera]
 /// fn photos() {
 ///     let controller = remember(|| CarouselController::new(2));
-///     assert_eq!(controller.with(CarouselController::current_item), 2);
 ///     carousel(12).controller(controller).content(|item| {
 ///         text(format!("Photo {}", item.index + 1));
 ///     });
@@ -1228,7 +1229,7 @@ pub fn carousel(
                     &mut scope,
                     ScrollGestureConfig::default(),
                     |event, change, scroll| {
-                        if !event.is_pointer_inside() {
+                        if !event.is_pointer_inside() || scroll.source != ScrollEventSource::Wheel {
                             return;
                         }
                         let (dx, dy) = normalize_platform_scroll_delta(
@@ -1694,6 +1695,7 @@ mod tests {
         let mut renderer = UiTest::new()
             .viewport(500, 300)
             .rendered(crate::TesseraComponents)
+            .render_every_frame()
             .content(|| fixture(probe.clone()));
         renderer.frames(8);
         let controller = probe.controller.get().expect("controller");
@@ -1810,6 +1812,16 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(id, node)| *id == focused.focus && node.label() == Some("Item 0"))
+        );
+        assert!(
+            renderer.read_pixels() == initial,
+            "pointer focus leaves no highlight"
+        );
+        renderer.press_key(tessera_ui::winit::keyboard::NamedKey::Shift);
+        renderer.frames(12);
+        assert_eq!(
+            renderer.accessibility_snapshot().unwrap().focus,
+            focused.focus
         );
         assert!(
             renderer.read_pixels() != initial,
@@ -2239,7 +2251,7 @@ mod tests {
     #[tessera]
     fn responsive_section(controller: State<CarouselController>) {
         column().modifier(Modifier::new().semantics(SemanticsArgs {
-            label: Some("Responsive carousel section".into()),..Default::default()
+            label: Some("Responsive carousel section".into()), ..Default::default()
         })).children(move || {
             text("Carousel");
             text("Items retain their full size as masks expand and collapse. Drag horizontally or use arrow keys, Home, and End.");

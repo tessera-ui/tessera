@@ -1,6 +1,6 @@
 [package]
 name = "cargo-tessera"
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 rust-version = "1.98"
 license.workspace = true
@@ -16,25 +16,26 @@ name = "cargo-tessera"
 path = "src/main.rs"
 
 # Dependency requirements written into generated projects. The release script
-# updates them with the packages they name.
+# updates them when a compatibility line changes.
 [package.metadata.tessera.scaffold]
-tessera-build = "1.0.0"
-tessera-components = "3.0.0"
-tessera-foundation = "0.1.0"
-tessera-ui = "3.0.0"
+tessera-build = "1"
+tessera-components = "4"
+tessera-foundation = "0.1"
+tessera-ui = "4"
 
 [dependencies]
+ansi-to-tui = { version = "9.0.0", default-features = false }
 aho-corasick = "1.1.5"
 annotate-snippets = "0.12.18"
 anyhow = "1.0.104"
+arboard = { version = "3.7.0", default-features = false }
 cargo_metadata = "0.23.1"
-cargo_mobile2 = { package = "tessera-mobile", path = "../tessera-mobile", version = "0.1.0", default-features = false, features = ["native-tls"] }
+cargo_mobile2 = { package = "tessera-mobile", path = "../tessera-mobile", version = "0.2.0", default-features = false, features = ["native-tls"] }
 clap = { version = "4.6.7", features = ["derive", "cargo"] }
 comfy-table = "8.0.1"
 console = "0.16.6"
 csv = "1.4.0"
 dirs = "7.0.0"
-globset = "0.4.21"
 handlebars = "6.4.4"
 heck = "0.5.0"
 hex = "0.4.3"
@@ -60,11 +61,14 @@ ra_ap_syntax = "=0.0.358"
 ra_ap_vfs = "=0.0.358"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
 rustfix = "0.9.4"
+salsa = "=0.28.5" # Keep aligned with rust-analyzer 0.0.358's tracked-query macros.
+salsa-macro-rules = "=0.28.5"
+salsa-macros = "=0.28.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["unbounded_depth"] }
 sha2 = "0.11.1"
 tempfile = "3.27.0"
-tessera-build = { path = "../tessera-build", version = "1.0.0" }
+tessera-build = { path = "../tessera-build", version = "1.0.1" }
 text-size = { version = "1.1.1", features = ["serde"] }
 toml = "1.2.1"
 # The rust-analyzer lexer requires these exact Unicode releases.

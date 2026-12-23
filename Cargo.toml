@@ -11,11 +11,9 @@ members = [
     "crates/tessera-shard",
     "crates/cargo-tessera",
     "crates/tessera-mobile",
-    "crates/tessera-glyphon",
-    "crates/tessera-cosmic-text",
     "crates/tessera-i18n",
 ]
-exclude = ["crates/tessera-android-activity", "crates/tessera-accesskit", "crates/tessera-cosmic-text/examples", "crates/tessera-winit"]
+exclude = ["crates/tessera-android-activity", "crates/tessera-accesskit", "crates/tessera-winit"]
 
 [workspace.package]
 license = "MIT OR Apache-2.0"
@@ -34,30 +32,27 @@ homepage = "https://tessera-ui.github.io"
 #   then opt into the features they use.
 [workspace.dependencies]
 bumpalo = "3.20"
-tessera-build = { path = "crates/tessera-build", version = "1.0.0" }
-tessera-components = { path = "crates/tessera-components", version = "3.0.0" }
-tessera-foundation = { path = "crates/tessera-foundation", version = "0.1.0" }
-tessera-i18n = { path = "crates/tessera-i18n", version = "0.1.0" }
-tessera-macros = { path = "crates/tessera-macros", version = "1.0.0" }
-tessera-platform = { path = "crates/tessera-platform", version = "0.1.0" }
-tessera-shard = { path = "crates/tessera-shard", version = "1.0.0" }
-tessera-ui = { path = "tessera-ui", version = "3.0.0" }
+tessera-build = { path = "crates/tessera-build", version = "1.0.1" }
+tessera-components = { path = "crates/tessera-components", version = "4.1.0" }
+tessera-foundation = { path = "crates/tessera-foundation", version = "0.1.1" }
+tessera-i18n = { path = "crates/tessera-i18n", version = "0.1.1" }
+tessera-macros = { path = "crates/tessera-macros", version = "1.0.1" }
+tessera-platform = { path = "crates/tessera-platform", version = "0.1.1" }
+tessera-shard = { path = "crates/tessera-shard", version = "1.0.1" }
+tessera-ui = { path = "tessera-ui", version = "4.0.0" }
 accesskit = { path = "crates/tessera-accesskit/accesskit", version = "0.25.2" }
-accesskit_winit = { package = "tessera-accesskit-winit", path = "crates/tessera-accesskit/adapters/winit", version = "0.34.2" }
-glyphon = { package = "tessera-glyphon", path = "crates/tessera-glyphon", version = "0.12.0" }
-winit = { package = "tessera-winit", path = "crates/tessera-winit", version = "0.30.13" }
+accesskit_winit = { package = "tessera-accesskit-winit", path = "crates/tessera-accesskit/adapters/winit", version = "0.34.3" }
+winit = { package = "tessera-winit", path = "crates/tessera-winit", version = "0.31.0", default-features = false }
 
 anyhow = "1.0.98"
 arboard = "3.7"
+block2 = { version = "0.6.2", default-features = false }
 bytemuck = "1.25"
 colored = "3.1"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
 console_error_panic_hook = "0.1"
-# Match the minimum required by the macOS text backend.
-core-foundation = "0.10.1"
+core-foundation = "0.10"
 deunicode = "1.6"
-dirs = "7.0"
-downcast-rs = "2.0"
 duct = "1.1"
 dunce = "1.0"
 dyn-clone = "1.0"
@@ -69,24 +64,24 @@ english-numbers = "0.3"
 env_logger = "0.11"
 etagere = "0.3"
 fluent-bundle = "0.16"
-fluent-templates = { version = "0.15", default-features = false }
+fontique = { version = "0.14", default-features = false }
 futures-util = "0.3"
 futures-channel = "0.3"
-globset = "0.4"
+glow = "0.17"
 handlebars = "6.4"
 hashbrown = { version = "0.17.1", default-features = false }
 heck = "0.5"
-hex = "0.4.3"
 home = "0.5"
+icu_segmenter = { version = "2.4", default-features = false }
 ignore = "0.4"
-im = "15.1"
 image = { version = "0.25", default-features = false }
 include_dir = "0.7"
 indextree = "4.9"
 interprocess = "2.4"
 java-properties = "2.0"
 # `tessera-ui` re-exports `jni` types; 0.22 is a breaking API rewrite.
-jni = "0.21"
+jni = "0.21.1"
+khronos-egl = "6.0"
 js-sys = "0.3.107"
 libc = "0.2.191"
 log = "0.4.35"
@@ -94,12 +89,13 @@ lru = "0.19"
 lyon_geom = "1.0.19"
 lyon_path = "1.0.19"
 lyon_tessellation = "1.0"
-material-color-utilities = "1.0.0-dev.18"
-memmap2 = "0.9"
+# `fontique 0.14` requires `memmap2 ^0.9.11`.
+memmap2 = "0.9.11"
 ndk-context = "0.1.1"
 ndk-sys = "0.6"
 objc2 = { version = "0.6.5", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false }
+objc2-core-foundation = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-quartz-core = { version = "0.3.2", default-features = false }
 objc2-ui-kit = { version = "0.3", default-features = false }
@@ -107,44 +103,51 @@ objc2-ui-kit = { version = "0.3", default-features = false }
 once-cell-regex = "0.2.1"
 os_info = "3.15"
 os_pipe = "1.2.2"
-parking_lot = "0.13"
+# `wgpu 30` requires `parking_lot ^0.12.3`.
+parking_lot = "0.12.3"
+parley = { version = "0.14", default-features = false }
 path_abs = "0.5"
 plist = "1.10"
+png = "0.18"
 pollster = "1.0.1"
-# `prettyplease` formats `syn` syntax trees, so both must share a major version.
-prettyplease = "0.3"
 proc-macro2 = "1.0.106"
 quote = "1.0.45"
 syn = "3.0"
 resvg = { version = "0.49", default-features = false }
+roxmltree = "0.21"
 rstest = "0.28"
 rustc-hash = "2.1.3"
 serde = "1.0.229"
 serde_json = "1.0.154"
-sha2 = "0.11"
+skrifa = "0.50"
 slotmap = "1.1"
 smallbox = "0.8"
-smallvec = "1.16"
+# `parley 0.14` requires `smallvec ^1.16.2`.
+smallvec = "1.16.2"
 structopt = "0.3"
+sys-locale = "0.3"
 tempfile = "3.27"
 textwrap = "0.16"
 thiserror = "2.0.15"
+tiny-skia = { version = "0.12", default-features = false }
 tokio = "1.54"
 toml = "1.2.1"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", default-features = false }
-unicode-linebreak = "0.1.5"
-unicode-segmentation = "1.13.3"
+unic-langid = { version = "0.9", default-features = false }
 ureq = { version = "3.5", default-features = false }
 usvg = { version = "0.49", default-features = false }
-uuid = "1.29"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = "0.3.107"
 web-time = "1.1"
 wgpu = "30.0.1"
 which = "8.0"
-windows = "0.62"
+# `fontique 0.14` requires `windows ^0.62.2`.
+windows = "0.62.2"
+x11-dl = "2.21"
+wayland-client = { version = "0.31.13", default-features = false }
+wayland-protocols = { version = "0.32.8", default-features = false }
 wuff = { version = "0.2", default-features = false }
 x509-certificate = "0.25"
 
@@ -158,6 +161,36 @@ opt-level = 1
 
 [profile.dev.package."*"]
 debug = 0
+
+[profile.dev.package.ra_ap_base_db]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_def]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_expand]
+opt-level = 3
+
+[profile.dev.package.ra_ap_hir_ty]
+opt-level = 3
+
+[profile.dev.package.ra_ap_mbe]
+opt-level = 3
+
+[profile.dev.package.ra_ap_parser]
+opt-level = 3
+
+[profile.dev.package.ra_ap_syntax]
+opt-level = 3
+
+[profile.dev.package.rowan]
+opt-level = 3
+
+[profile.dev.package.salsa]
+opt-level = 3
 
 [profile.test]
 debug = 0

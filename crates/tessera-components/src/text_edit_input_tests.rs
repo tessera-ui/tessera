@@ -1,19 +1,21 @@
 use std::time::Duration;
 
-use glyphon::{Action as GlyphonAction, Edit as _};
 use tessera_ui::{
     CallbackWith, ComputedData, Dp, Px, PxPosition, PxSize, accesskit::Role, time::Instant, winit,
 };
 
-use crate::text_edit_core::{
-    ClickType, ImeComposition, PlannedImeEdit, PlannedImeEvent, RectDef, TextEditorController,
-    TextSelection,
+use crate::{
+    pipelines::text::editor::{TextEditAction, TextEditMotion},
+    text_edit_core::{
+        ClickType, ImeComposition, PlannedImeEdit, PlannedImeEvent, RectDef, TextEditorController,
+        TextSelection,
+    },
 };
 
 use super::{
     ClipboardShortcutBehavior, DragSelectionPointerPosition, SingleLineKeyBehavior, TextEditInsets,
     build_ime_request, clipboard_shortcut_for_key, deletion_motion_for_key,
-    drag_selection_pointer_position_with_scroll, handle_editor_escape,
+    drag_selection_pointer_position_in_viewport, handle_editor_escape,
     should_expose_submit_accessibility_action, single_line_key_behavior,
     text_input_accessibility_role, text_viewport_size_from_origin,
 };
@@ -131,7 +133,7 @@ fn pointer_position_for_offset(text: &str, offset: usize) -> PxPosition {
     let mut controller = TextEditorController::new(tessera_ui::Dp(14.0), None);
     controller.set_text_and_selection(text, TextSelection::collapsed(offset));
     let (x, y) = controller
-        .editor()
+        .buffer_mut()
         .cursor_position()
         .expect("cursor position should be available");
     PxPosition::new(Px(x), Px(y))
@@ -150,12 +152,10 @@ fn drag_selection_pointer_position_clamps_and_reports_overflow() {
         height: Px(40),
     };
 
-    let drag_target = drag_selection_pointer_position_with_scroll(
+    let drag_target = drag_selection_pointer_position_in_viewport(
         PxPosition::new(Px(-4), Px(60)),
         size,
         text_origin,
-        Px::ZERO,
-        Px::ZERO,
     );
 
     assert_eq!(
@@ -169,7 +169,7 @@ fn drag_selection_pointer_position_clamps_and_reports_overflow() {
 }
 
 #[test]
-fn drag_selection_pointer_position_applies_vertical_scroll_to_clamped_position() {
+fn drag_selection_pointer_position_maps_interior_coordinates_into_editor_viewport() {
     let text_origin = TextEditInsets {
         horizontal: Dp(8.0),
         vertical: Dp(8.0),
@@ -181,18 +181,16 @@ fn drag_selection_pointer_position_applies_vertical_scroll_to_clamped_position()
         height: Px(40),
     };
 
-    let drag_target = drag_selection_pointer_position_with_scroll(
+    let drag_target = drag_selection_pointer_position_in_viewport(
         PxPosition::new(Px(20), Px(20)),
         size,
         text_origin,
-        Px(5),
-        Px(11),
     );
 
     assert_eq!(
         drag_target,
         DragSelectionPointerPosition {
-            position: PxPosition::new(Px(16), Px(22)),
+            position: PxPosition::new(Px(11), Px(11)),
             overflow_x: Px::ZERO,
             overflow_y: Px::ZERO,
         }
@@ -212,12 +210,10 @@ fn click_selection_pointer_position_clamps_inside_text_viewport() {
         height: Px(40),
     };
 
-    let click_position = drag_selection_pointer_position_with_scroll(
+    let click_position = drag_selection_pointer_position_in_viewport(
         PxPosition::new(Px(2), Px(4)),
         size,
         text_origin,
-        Px::ZERO,
-        Px::ZERO,
     )
     .position;
 
@@ -396,14 +392,14 @@ fn text_input_pointer_sequence_single_click_drag_selects_backward_range() {
 
     let click_type = controller.handle_click(start_position, start_position, click_time);
     assert!(matches!(click_type, ClickType::Single));
-    controller.apply_pointer_action(GlyphonAction::Click {
-        x: start_position.x_px().0,
-        y: start_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Click {
+        x: start_position.x,
+        y: start_position.y,
     });
     controller.start_drag(click_type);
-    controller.apply_pointer_action(GlyphonAction::Drag {
-        x: drag_position.x_px().0,
-        y: drag_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Drag {
+        x: drag_position.x,
+        y: drag_position.y,
     });
 
     assert_eq!(controller.selection(), TextSelection { start: 6, end: 1 });
@@ -425,22 +421,22 @@ fn text_input_pointer_sequence_double_click_drag_selects_word_range() {
     let first_click_type =
         controller.handle_click(first_position, first_position, first_click_time);
     assert!(matches!(first_click_type, ClickType::Single));
-    controller.apply_pointer_action(GlyphonAction::Click {
-        x: first_position.x_px().0,
-        y: first_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Click {
+        x: first_position.x,
+        y: first_position.y,
     });
 
     let second_click_type =
         controller.handle_click(first_position, first_position, second_click_time);
     assert!(matches!(second_click_type, ClickType::Double));
-    controller.apply_pointer_action(GlyphonAction::DoubleClick {
-        x: first_position.x_px().0,
-        y: first_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::DoubleClick {
+        x: first_position.x,
+        y: first_position.y,
     });
     controller.start_drag(second_click_type);
-    controller.apply_pointer_action(GlyphonAction::Drag {
-        x: drag_position.x_px().0,
-        y: drag_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Drag {
+        x: drag_position.x,
+        y: drag_position.y,
     });
 
     assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
@@ -462,29 +458,29 @@ fn text_input_pointer_sequence_triple_click_drag_selects_line_range() {
 
     let first_click_type = controller.handle_click(line_position, line_position, first_click_time);
     assert!(matches!(first_click_type, ClickType::Single));
-    controller.apply_pointer_action(GlyphonAction::Click {
-        x: line_position.x_px().0,
-        y: line_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Click {
+        x: line_position.x,
+        y: line_position.y,
     });
 
     let second_click_type =
         controller.handle_click(line_position, line_position, second_click_time);
     assert!(matches!(second_click_type, ClickType::Double));
-    controller.apply_pointer_action(GlyphonAction::DoubleClick {
-        x: line_position.x_px().0,
-        y: line_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::DoubleClick {
+        x: line_position.x,
+        y: line_position.y,
     });
 
     let third_click_type = controller.handle_click(line_position, line_position, third_click_time);
     assert!(matches!(third_click_type, ClickType::Triple));
-    controller.apply_pointer_action(GlyphonAction::TripleClick {
-        x: line_position.x_px().0,
-        y: line_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::TripleClick {
+        x: line_position.x,
+        y: line_position.y,
     });
     controller.start_drag(third_click_type);
-    controller.apply_pointer_action(GlyphonAction::Drag {
-        x: drag_position.x_px().0,
-        y: drag_position.y_px().0,
+    controller.apply_pointer_action(TextEditAction::Drag {
+        x: drag_position.x,
+        y: drag_position.y,
     });
 
     assert_eq!(controller.selection(), TextSelection { start: 4, end: 11 });
@@ -629,7 +625,7 @@ fn ctrl_backspace_uses_left_word_deletion_motion() {
             winit::event::ElementState::Pressed,
             &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
         ),
-        Some(glyphon::cosmic_text::Motion::LeftWord)
+        Some(TextEditMotion::LeftWord)
     );
 }
 
@@ -641,7 +637,7 @@ fn ctrl_delete_uses_right_word_deletion_motion() {
             winit::event::ElementState::Pressed,
             &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete),
         ),
-        Some(glyphon::cosmic_text::Motion::RightWord)
+        Some(TextEditMotion::RightWord)
     );
 }
 
@@ -712,12 +708,12 @@ fn multi_line_accessibility_uses_multiline_role() {
 
 #[test]
 fn submit_accessibility_action_requires_focused_single_line_handler() {
-    assert!(should_expose_submit_accessibility_action(true, true, true,));
+    assert!(should_expose_submit_accessibility_action(true, true, true));
     assert!(!should_expose_submit_accessibility_action(
-        false, true, true,
+        false, true, true
     ));
     assert!(!should_expose_submit_accessibility_action(
-        true, false, true,
+        true, false, true
     ));
     assert!(!should_expose_submit_accessibility_action(
         true, true, false

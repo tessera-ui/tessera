@@ -156,7 +156,6 @@ fn exercise(scenes: &[usize]) {
         let output = tessera_ui::testing::TestProbe::default();
         let mut renderer = UiTest::new()
             .viewport(640, 800)
-            .rendered(crate::TestPipelines)
             .content(|| fixture(scene, output.clone()));
         renderer.frames(16);
         renderer.inject_pointer(
@@ -215,13 +214,11 @@ fn exercise(scenes: &[usize]) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for canonical dialog figures and real pointer input"]
 fn basic_and_overview_dialogs_keep_canonical_geometry_while_scrolled_and_resized() {
     exercise(&[0, 1, 2, 6]);
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for full dialog figures and real pointer input"]
 fn full_dialog_specs_keep_native_controls_and_annotations_in_one_transform() {
     exercise(&[3, 4, 5]);
 }

@@ -8,7 +8,7 @@ use tessera_ui::{
 
 use crate::md3::{surface::surface, theme::material_theme};
 
-use super::{MenuController, MenuItemSelectionMode, menu_group, menu_item, menu_provider};
+use super::{MenuController, MenuItemSelectionMode, menu_anchor, menu_group, menu_item};
 
 #[tessera]
 fn fixture() {
@@ -20,9 +20,9 @@ fn fixture() {
     let choices = remember(|| [true, false]);
     let radio = remember(|| 0_usize);
     material_theme().child(move || {
-        menu_provider()
+        menu_anchor()
             .controller(controller)
-            .main_content(|| {
+            .anchor_content(|| {
                 surface()
                     .modifier(Modifier::new().fill_max_size())
                     .child(|| {});
@@ -77,12 +77,8 @@ fn action(renderer: &mut UiTest, label: &str, role: Role, action: Action) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn explicit_menu_selection_roles_preserve_independent_checkbox_actions() {
-    let mut renderer = UiTest::new()
-        .viewport(600, 600)
-        .rendered(crate::TesseraComponents)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(600, 600).content(fixture);
     renderer.frames(20);
     let generic = item(&renderer, "Visual selection action", Role::MenuItem).1;
     assert_eq!(generic.toggled(), None);

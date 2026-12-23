@@ -181,6 +181,18 @@ impl WindowInsetsController {
     /// Publishes safe-area and keyboard lengths in density-independent units.
     /// Unchanged values cause no invalidation.
     pub fn set(self, system_bars: Insets, ime: Insets) {
+        let prev_ime = self.peek_ime();
         self.0.set_if_changed((system_bars, ime));
+        if ime.left > prev_ime.left
+            || ime.top > prev_ime.top
+            || ime.right > prev_ime.right
+            || ime.bottom > prev_ime.bottom
+        {
+            crate::focus::request_active_focus_reveal_on_ime_growth();
+        }
+    }
+
+    pub(crate) fn peek_ime(self) -> Insets {
+        self.0.with_untracked(|&(_, ime)| ime)
     }
 }

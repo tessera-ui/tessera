@@ -1,6 +1,6 @@
 [package]
 name = "tessera-i18n"
-version = "0.1.0"
+version = "0.1.1"
 description = "Reactive Fluent localization for Tessera applications"
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ metadata = { tessera = {} }
 
 [dependencies]
 fluent-bundle.workspace = true
-fluent-templates = { workspace = true, features = ["macros", "walkdir"] }
 tessera-ui.workspace = true
+unic-langid.workspace = true
 
 [dev-dependencies]
 tessera-ui = { workspace = true, features = ["testing"] }

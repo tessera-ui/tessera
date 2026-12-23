@@ -62,13 +62,15 @@ pub enum Lint {
     RedundantRenderSlot,
     RememberedStateInModel,
     NamedModifierExtImport,
+    UntrackedRenderSlot,
 }
 
 impl Lint {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::RedundantRenderSlot,
         Self::RememberedStateInModel,
         Self::NamedModifierExtImport,
+        Self::UntrackedRenderSlot,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -76,6 +78,7 @@ impl Lint {
             Self::RedundantRenderSlot => "tessera::redundant_render_slot",
             Self::RememberedStateInModel => "tessera::remembered_state_in_model",
             Self::NamedModifierExtImport => "tessera::named_modifier_ext_import",
+            Self::UntrackedRenderSlot => "tessera::untracked_render_slot",
         }
     }
 

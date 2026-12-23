@@ -7,14 +7,18 @@
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     CallbackWith, Color, CursorEventContent, Dp, KeyboardInput, KeyboardInputModifierNode,
-    Modifier, PointerInput, PointerInputModifierNode, PressKeyEventType, RenderSlot, State,
+    Modifier, PointerInput, PointerInputModifierNode, PressKeyEventType, PxPosition, RenderSlot,
+    State, focus, launch_once,
     layout::{Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    remember, tessera, use_context, winit,
+    remember,
+    system_back::{BackSwipeEdge, SystemBackEvent, system_back_handler},
+    tessera, use_context, visual_layer, winit,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::{run_frames, visibility_motion::BackPreviewMotion},
     boxed::boxed,
     column::column,
     md3::{
@@ -237,17 +241,16 @@ enum SearchBarLayoutKind {
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 /// # #[tessera]
 /// # fn component() {
-/// use tessera_components::md3::search::{SearchBarController, search_bar};
+/// use tessera_components::md3::{search::{SearchBarController, search_bar}, text::text};
 /// use tessera_ui::remember;
 /// material_theme()
 ///     .theme(|| MaterialTheme::default())
 ///     .child(|| {
 ///         search_bar()
 ///             .controller(remember(|| SearchBarController::new(true)))
-///             .content(|| {});
+///             .content(|| text("Recent searches"));
 ///     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn search_bar(
@@ -384,17 +387,16 @@ fn resolve_search_bar(
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 /// # #[tessera]
 /// # fn component() {
-/// use tessera_components::md3::search::{SearchBarController, docked_search_bar};
+/// use tessera_components::md3::{search::{SearchBarController, docked_search_bar}, text::text};
 /// use tessera_ui::remember;
 /// material_theme()
 ///     .theme(|| MaterialTheme::default())
 ///     .child(|| {
 ///         docked_search_bar()
 ///             .controller(remember(|| SearchBarController::new(true)))
-///             .content(|| {});
+///             .content(|| text("Search results"));
 ///     });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn docked_search_bar(
@@ -543,7 +545,7 @@ struct SearchBarRenderArgs {
     content: RenderSlot,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SearchResultsSurfaceArgs {
     kind: SearchBarLayoutKind,
     container_color: Color,
@@ -670,6 +672,31 @@ fn search_bar_inner(
     let line_height = theme.typography.body_large.line_height;
     let input_controller = remember(|| TextInputController::new(font_size, line_height));
     let synced_query = remember(String::new);
+    let is_active = controller.with(SearchBarController::is_active);
+    let was_active = remember(|| is_active);
+    let back_motion = remember(BackPreviewMotion::new);
+    if was_active.get() != is_active {
+        was_active.set(is_active);
+        if is_active {
+            back_motion.with_mut(BackPreviewMotion::on_open);
+        } else {
+            back_motion.with_mut(BackPreviewMotion::reset);
+        }
+    }
+
+    system_back_handler(enabled && is_active).on_back(move |event| {
+        back_motion.with_mut(|motion| motion.preview_back(event));
+        if event == SystemBackEvent::Committed {
+            controller.with_mut(SearchBarController::close);
+            on_active_change.call(false);
+            focus::defer_keyboard_until_layout();
+        }
+    });
+
+    let back = back_motion.with(BackPreviewMotion::sample);
+    if is_active && back.active {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
 
     sync_query(&controller, &input_controller, &synced_query);
 
@@ -696,7 +723,35 @@ fn search_bar_inner(
         content,
     };
 
-    layout(Stack).modifier(modifier).child(move || {
+    let previewing_back = is_active && (back.progress > 0.0 || back.touch_dy.abs() > 0.5);
+    let back_scale = if previewing_back {
+        1.0 - 0.10 * back.progress
+    } else {
+        1.0
+    };
+    let back_translation = if previewing_back {
+        let direction = match back.edge {
+            BackSwipeEdge::Left => 1.0,
+            BackSwipeEdge::Right => -1.0,
+        };
+        let dx = Dp(16.0).to_pixels_f32() * back.progress * direction;
+        let y_range = Dp(240.0).to_pixels_f32().max(1.0);
+        let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
+        let dy = Dp(24.0).to_pixels_f32()
+            * back.progress
+            * (1.0 - (1.0 - y_ratio).powi(2))
+            * back.touch_dy.signum();
+        PxPosition::from_f32_xy(dx, dy)
+    } else {
+        PxPosition::ZERO
+    };
+    let back_corner_radius = if previewing_back && matches!(kind, SearchBarLayoutKind::FullScreen) {
+        Dp(28.0 * f64::from(back.progress))
+    } else {
+        Dp::ZERO
+    };
+
+    let body = RenderSlot::new(move || {
         let placeholder = placeholder.clone();
         let leading_icon = leading_icon;
         let trailing_icon = trailing_icon;
@@ -762,6 +817,19 @@ fn search_bar_inner(
             }
         });
     });
+
+    layout(Stack).modifier(modifier).child(move || {
+        if previewing_back {
+            visual_layer()
+                .scale(back_scale)
+                .pivot([0.5, 0.5])
+                .translation(back_translation)
+                .corner_radius(back_corner_radius)
+                .child_shared(body);
+        } else {
+            body.render();
+        }
+    });
 }
 
 #[derive(Clone, PartialEq)]
@@ -783,7 +851,10 @@ struct SearchFieldArgs {
 fn search_field(args: Option<SearchFieldArgs>) {
     let args = args.expect("search_field requires args");
     let has_icons = args.leading_icon.is_some() || args.trailing_icon.is_some();
-    let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
+    let scheme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get()
+        .color_scheme;
     let color = if args.enabled {
         scheme.on_surface_variant
     } else {
@@ -899,7 +970,88 @@ mod tests {
 
     use crate::{md3::theme::material_theme, spacer::spacer};
 
-    use super::{SearchBarController, docked_search_bar};
+    use super::{SearchBarController, docked_search_bar, search_bar};
+
+    #[tessera]
+    fn full_screen_search_back_fixture(
+        probe: TestProbe<(Option<State<SearchBarController>>, Vec<bool>)>,
+    ) {
+        let controller = remember(|| SearchBarController::new(true));
+        probe.with_mut(|state| state.0 = Some(controller));
+        material_theme().child(move || {
+            let active_probe = probe.clone();
+            search_bar()
+                .controller(controller)
+                .on_active_change(move |active| {
+                    active_probe.with_mut(|state| state.1.push(active));
+                })
+                .content(|| {
+                    spacer().modifier(
+                        Modifier::new()
+                            .fill_max_width()
+                            .height(tessera_ui::Dp(80.0))
+                            .semantics(tessera_foundation::modifier::SemanticsArgs {
+                                test_tag: Some("full-search-results".into()),
+                                ..Default::default()
+                            }),
+                    );
+                });
+        });
+    }
+
+    #[test]
+    fn active_search_bar_intercepts_predictive_back_previews_scale_and_closes_on_commit() {
+        let probe = TestProbe::default();
+        let mut session = UiTest::new()
+            .content(|| full_screen_search_back_fixture(probe.clone()))
+            .viewport(400, 600);
+        session.frame();
+        let initial = session
+            .inspect_components()
+            .tagged("full-search-results")
+            .bounds()
+            .expect("initial search results bounds");
+        let controller = probe.get().0.expect("mounted search controller");
+
+        session.dispatch_system_back_at(
+            tessera_ui::system_back::SystemBackEvent::Started(
+                tessera_ui::system_back::BackSwipeEdge::Left,
+            ),
+            PxPosition::from_f32_xy(8.0, 240.0),
+        );
+        session.dispatch_system_back_at(
+            tessera_ui::system_back::SystemBackEvent::Progress {
+                progress: 1.0,
+                edge: tessera_ui::system_back::BackSwipeEdge::Left,
+            },
+            PxPosition::from_f32_xy(260.0, 320.0),
+        );
+        session.frames(1);
+        let preview = session
+            .inspect_components()
+            .tagged("full-search-results")
+            .bounds()
+            .expect("preview search results bounds");
+        assert!(
+            preview.width < initial.width - 30.0 && preview.x > initial.x + 24.0,
+            "search view must scale down and shift during predictive back: initial={initial:?}, preview={preview:?}"
+        );
+        assert!(session.run(|| controller.with(SearchBarController::is_active)));
+
+        session.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Cancelled);
+        session.frames(24);
+        let restored = session
+            .inspect_components()
+            .tagged("full-search-results")
+            .bounds()
+            .expect("restored search results bounds");
+        assert!((restored.width - initial.width).abs() < 0.5);
+
+        session.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+        session.frames(1);
+        assert!(!session.run(|| controller.with(SearchBarController::is_active)));
+        assert_eq!(probe.get().1, vec![false]);
+    }
 
     #[tessera]
     fn search_fixture(

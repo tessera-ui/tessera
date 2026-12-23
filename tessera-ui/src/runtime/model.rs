@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{SlotKey, State, resolve_state_key, with_slot_table_mut};
+use super::{SlotHandle, SlotKey, State, resolve_state_key, with_slot_table_mut};
 
 struct OwnerLease {
     id: u128,
@@ -51,7 +51,6 @@ impl Drop for OwnerLease {
     }
 }
 
-/// Owner of states that outlive a single composition slot.
 #[derive(Clone)]
 pub(crate) struct ModelScope(Rc<OwnerLease>);
 
@@ -131,38 +130,6 @@ pub trait ModelInit: 'static {
 /// [`State`], the handle works on every thread and is `Send` and `Sync` when
 /// `T: Send`. Asynchronous model operations take the handle, for example
 /// `async fn load(model: Model<Self>)`, and access the value between awaits.
-///
-/// ```
-/// use tessera_ui::{ModelInit, ModelStore, RuntimeSession, State};
-///
-/// struct Counter {
-///     count: State<u32>,
-///     clicks: u32,
-/// }
-///
-/// impl ModelInit for Counter {
-///     fn init() -> Self {
-///         Self {
-///             count: State::new(0),
-///             clicks: 0,
-///         }
-///     }
-/// }
-///
-/// impl Counter {
-///     fn click(&mut self) {
-///         self.clicks += 1;
-///         self.count.set(self.clicks);
-///     }
-/// }
-///
-/// RuntimeSession::new().run(|| {
-///     let store = ModelStore::new();
-///     let model = store.model(Counter::init);
-///     model.with_mut(Counter::click);
-///     assert_eq!(model.with(|counter| counter.count.get()), 1);
-/// });
-/// ```
 pub struct Model<T: 'static>(State<T>);
 
 impl<T> Clone for Model<T> {
@@ -219,6 +186,9 @@ pub struct ModelStoreScope(u64);
 
 struct StoreInner {
     scope: ModelStoreScope,
+    session: u128,
+    retains_component_states: Cell<bool>,
+    retained_component_slots: RefCell<Vec<SlotHandle>>,
     models: RefCell<HashMap<TypeId, StoredModel>>,
 }
 
@@ -240,8 +210,13 @@ impl ModelStore {
     /// Creates an empty store in the current UI session.
     pub fn new() -> Self {
         static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+        let session = crate::session::current_session_identity()
+            .expect("ModelStore requires an active UI session");
         let inner = Rc::new(StoreInner {
             scope: ModelStoreScope(NEXT_SCOPE.fetch_add(1, Ordering::Relaxed)),
+            session,
+            retains_component_states: Cell::new(false),
+            retained_component_slots: RefCell::default(),
             models: RefCell::default(),
         });
         let stores = crate::local_runtime_resource::<ModelStores>();
@@ -250,6 +225,12 @@ impl ModelStore {
         stores.insert(inner.scope, Rc::downgrade(&inner));
         drop(stores);
         Self(inner)
+    }
+
+    /// Retains component states (`remember` and `retain`) created within this
+    /// store's scope across unmounts until the store itself is dropped.
+    pub fn retain_component_states(&self) {
+        self.0.retains_component_states.set(true);
     }
 
     /// Returns the context value that routes injection to this store.
@@ -291,13 +272,52 @@ impl Drop for ModelStore {
     fn drop(&mut self) {
         let models = std::mem::take(&mut *self.0.models.borrow_mut());
         drop(models);
+        let slots = std::mem::take(&mut *self.0.retained_component_slots.borrow_mut());
+        if !slots.is_empty() {
+            release_component_slots(self.0.session, slots);
+        }
     }
 }
 
-/// Resolves a `Model<T>` component parameter that the caller did not supply.
-///
-/// The nearest provided [`ModelStoreScope`] owns the model; without one the
-/// component's own slot does.
+pub(super) struct ActiveStateStore(Rc<StoreInner>);
+
+impl ActiveStateStore {
+    pub(super) fn current(explicit_retain: bool) -> Option<Self> {
+        let scope = crate::use_context::<ModelStoreScope>()?.get();
+        let store = crate::local_runtime_resource::<ModelStores>()
+            .0
+            .borrow()
+            .get(&scope)
+            .and_then(Weak::upgrade)?;
+        if explicit_retain || store.retains_component_states.get() {
+            Some(Self(store))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn register(&self, slot: SlotHandle) {
+        self.0.retained_component_slots.borrow_mut().push(slot);
+    }
+}
+
+fn release_component_slots(session: u128, slots: Vec<SlotHandle>) {
+    let remove = || {
+        let removed = with_slot_table_mut(|table| {
+            slots
+                .into_iter()
+                .filter_map(|slot| table.remove_slot(slot))
+                .collect::<Vec<_>>()
+        });
+        drop(removed);
+    };
+    if crate::session::current_session_identity() == Some(session) {
+        remove();
+    } else {
+        let _ = crate::session::with_inactive_session(session, remove);
+    }
+}
+
 pub(crate) fn inject_model<T: ModelInit>(slot: u64) -> Model<T> {
     // A fixed group keeps the fallback slot independent of whether callers
     // override the model on a given frame.

@@ -31,6 +31,18 @@ impl<T: Copy + Eq + Hash> InlineSet<T> {
         }
     }
 
+    #[inline]
+    pub(crate) fn for_each(&self, mut f: impl FnMut(T)) {
+        match self {
+            Self::One(value) => f(*value),
+            Self::Many(values) => {
+                for &value in values.iter() {
+                    f(value);
+                }
+            }
+        }
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = T> + '_ {
         let (one, many) = match self {
             Self::One(value) => (Some(*value), hash_set::Iter::default()),

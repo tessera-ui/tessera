@@ -1,47 +1,24 @@
 use std::rc::Rc;
 
-use tessera_ui::{State, provide_context, remember, tessera};
+use tessera_ui::{RenderSlot, State, provide_context, remember, tessera};
 
 use crate::router::{RouterController, RouterDestination, back::route_display};
 
-/// # shard_home
+/// Mounts a router at the app root and renders its active destination.
 ///
-/// Provide a router to shard pages and render the active destination.
-///
-/// ## Usage
-///
-/// Mount the root route for an app shell.
 /// On Android, system back pops one route and a predictive gesture previews
-/// the previous route. Android handles back at the root of the stack.
+/// the previous route; on non-Android platforms, a 24dp start-edge swipe drives
+/// the same interactive back preview and pop transition.
 ///
-/// ## Parameters
-///
-/// - `root` — initial destination used when `controller` is omitted
-/// - `controller` — optional external router controller state; descendants
-///   read it with [`crate::use_router`]
-///
-/// ## Examples
-///
-/// ```rust
-/// use tessera_shard::{RouterController, shard, shard_home, use_router};
-/// use tessera_ui::tessera;
-///
-/// #[shard]
-/// fn home_page() {
-///     assert_eq!(use_router().with(RouterController::len), 1);
-/// }
-///
-/// #[tessera]
-/// fn app() {
-///     shard_home().root(HomePageDestination {});
-/// }
-///
-/// tessera_ui::testing::UiTest::new().content(app).frame();
-/// ```
+/// Set `.root(...)` to the initial destination unless supplying a controller.
+/// Pages can access the controller with [`crate::use_router`]. An optional
+/// `.backdrop(...)` slot renders behind the scaled route cards during
+/// predictive-back transitions.
 #[tessera]
 pub fn shard_home(
     #[prop(skip_setter)] root: Option<Rc<dyn RouterDestination>>,
     controller: Option<State<RouterController>>,
+    backdrop: Option<RenderSlot>,
 ) {
     let internal_controller = remember({
         let root = root.clone();
@@ -62,15 +39,14 @@ pub fn shard_home(
         panic!("shard_home requires `root` when `controller` is not provided");
     }
 
-    provide_context(controller, || route_display(controller));
+    provide_context(controller, || {
+        route_display(controller).backdrop_optional(backdrop);
+    });
 }
 
 impl ShardHomeBuilder {
     /// Sets the initial destination used when `controller` is omitted.
     pub fn root(&self, root: impl RouterDestination) -> Self {
-        let value: Option<Rc<dyn RouterDestination>> = Some(Rc::new(root));
-        self.props
-            .configure("root", move |props| props.root = value);
-        Self { props: self.props }
+        self.set_root(Some(Rc::new(root)))
     }
 }

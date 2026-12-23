@@ -250,12 +250,12 @@ pub struct AlertAction {
 }
 
 impl AlertAction {
-    /// Creates an action with a title and a callback.
-    pub fn new(title: impl Into<String>, action: impl Fn() + 'static) -> Self {
+    /// Creates an action with a title and a callback handle.
+    pub fn new(title: impl Into<String>, action: Callback) -> Self {
         Self {
             title: title.into(),
             role: None,
-            action: Callback::new(action),
+            action,
         }
     }
 
@@ -326,22 +326,22 @@ struct AlertExtras {
 ///     presentation::presentation_host,
 ///     presentations::{AlertAction, alert},
 /// };
-/// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{Callback, remember, tessera};
 ///
-/// let shown = remember(|| true);
-/// presentation_host().child(move || {
-///     alert("Delete “Report.pdf”?", shown.get())
-///         .message("You can’t undo this action.")
-///         .actions(vec![
-///             AlertAction::new("Cancel", || {}).role(ButtonRole::Cancel),
-///             AlertAction::new("Delete", || println!("deleted")).role(ButtonRole::Destructive),
-///         ])
-///         .on_dismiss(move || shown.set(false));
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn delete_prompt() {
+///     let shown = remember(|| true);
+///     presentation_host().child(move || {
+///         alert("Delete “Report.pdf”?", shown.get())
+///             .message("You can’t undo this action.")
+///             .actions(vec![
+///                 AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel),
+///                 AlertAction::new("Delete", Callback::new(move || shown.set(false)))
+///                     .role(ButtonRole::Destructive),
+///             ])
+///             .on_dismiss(move || shown.set(false));
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn alert(
@@ -366,7 +366,7 @@ pub fn alert(
         }),
     };
     let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
-    let actions = actions.unwrap_or_else(|| vec![AlertAction::new("OK", || {})]);
+    let actions = actions.unwrap_or_else(|| vec![AlertAction::new("OK", Callback::noop())]);
     let cancel = actions
         .iter()
         .find(|action| action.role == Some(ButtonRole::Cancel))
@@ -555,20 +555,20 @@ fn alert_buttons(
 ///     presentation::presentation_host,
 ///     presentations::{AlertAction, confirmation_dialog},
 /// };
-/// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{Callback, remember, tessera};
 ///
-/// let shown = remember(|| true);
-/// presentation_host().child(move || {
-///     confirmation_dialog("Discard changes?", shown.get())
-///         .actions(vec![
-///             AlertAction::new("Discard", || println!("discarded")).role(ButtonRole::Destructive),
-///         ])
-///         .on_dismiss(move || shown.set(false));
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn discard_prompt() {
+///     let shown = remember(|| true);
+///     presentation_host().child(move || {
+///         confirmation_dialog("Discard changes?", shown.get())
+///             .actions(vec![
+///                 AlertAction::new("Discard", Callback::new(move || shown.set(false)))
+///                     .role(ButtonRole::Destructive),
+///             ])
+///             .on_dismiss(move || shown.set(false));
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn confirmation_dialog(
@@ -588,7 +588,7 @@ pub fn confirmation_dialog(
         .iter()
         .any(|action| action.role == Some(ButtonRole::Cancel))
     {
-        actions.push(AlertAction::new("Cancel", || {}).role(ButtonRole::Cancel));
+        actions.push(AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel));
     }
     let alert = alert(title, is_presented)
         .message_optional(message)

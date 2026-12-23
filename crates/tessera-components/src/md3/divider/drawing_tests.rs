@@ -149,6 +149,7 @@ fn check() {
             .viewport(200, 200)
             .scale_factor(scale)
             .rendered(crate::TesseraComponents)
+            .render_every_frame()
             .content(|| fixture(observed.clone()));
         renderer.frames(3);
         let baseline = renderer.read_pixels();

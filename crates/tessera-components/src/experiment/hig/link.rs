@@ -26,12 +26,17 @@ mod tests;
 /// Provide it with [`tessera_ui::provide_context`] to route links to a browser, a router, or a
 /// help viewer.
 #[derive(Clone, Copy, PartialEq)]
-pub struct OpenUrlAction(CallbackWith<String>);
+pub struct OpenUrlAction(pub CallbackWith<String>);
 
 impl OpenUrlAction {
     /// Creates an action that receives each destination URL.
-    pub fn new(open: impl Fn(String) + 'static) -> Self {
-        Self(CallbackWith::new(open))
+    pub fn new(open: CallbackWith<String>) -> Self {
+        Self(open)
+    }
+
+    /// Invokes the open-URL callback with `url`.
+    pub fn open(self, url: String) {
+        self.0.call(url);
     }
 }
 
@@ -81,16 +86,15 @@ fn srgb_channel_to_linear(channel: u8) -> f32 {
 ///
 /// ```
 /// use tessera_components::experiment::hig::link::{OpenUrlAction, link};
-/// use tessera_ui::provide_context;
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{CallbackWith, provide_context, tessera};
 ///
-/// provide_context(OpenUrlAction::new(|url| println!("open {url}")), || {
-///     link("Privacy policy", "https://example.com/privacy");
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn help_links() {
+///     let open = CallbackWith::new(|url: String| drop(url));
+///     provide_context(OpenUrlAction::new(open), || {
+///         link("Privacy policy", "https://example.com/privacy");
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn link(

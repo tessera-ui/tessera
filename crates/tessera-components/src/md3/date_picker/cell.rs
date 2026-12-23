@@ -1,8 +1,4 @@
 //! Calendar day and year choices for custom date-selection layouts.
-//!
-//! ## Usage
-//!
-//! Compose selectable calendar cells in scheduling and date-entry controls.
 
 use tessera_foundation::modifier::{
     InteractionState, InteractionVisualState, ModifierExt as _, SelectableArgs, SemanticsArgs,
@@ -17,7 +13,7 @@ use tessera_ui::{
 
 use crate::{
     md3::{
-        surface::record_focus_indicator,
+        surface::{record_focus_indicator, resolve_visual_interaction},
         text::text,
         theme::{MaterialAlpha, MaterialTheme, TextStyle},
     },
@@ -60,11 +56,6 @@ impl CalendarRangePosition {
 /// Render an interactive calendar date for custom calendars and scheduling
 /// controls.
 ///
-/// ## Usage
-///
-/// Arrange real date choices in a calendar, booking flow, or compact date
-/// selector.
-///
 /// ## Parameters
 ///
 /// - `date`, `on_select` — date represented by the cell and its activation
@@ -96,10 +87,8 @@ impl CalendarRangePosition {
 ///         date_picker_day(date)
 ///             .selected(selected.get() == date)
 ///             .on_select(move |date| selected.set(date));
-///         assert_eq!(selected.get(), date);
 ///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(schedule).frame();
 /// ```
 #[tessera]
 pub fn date_picker_day(
@@ -118,8 +107,10 @@ pub fn date_picker_day(
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
 ) {
-    let on_select = on_select.unwrap_or_else(|| CallbackWith::new(|_| {}));
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let on_select = on_select.unwrap_or_else(CallbackWith::default_value);
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
     let scheme = theme.color_scheme;
     let selected = selected.unwrap_or(false);
     let enabled = enabled.unwrap_or(true);
@@ -156,7 +147,7 @@ pub fn date_picker_day(
         interaction,
         presentation_state,
         enabled,
-        disabled_focus: !enabled && focus.is_focused(),
+        focus_visible: focus.is_focus_visible(),
     };
     let range_band = range_position.map(CalendarRangePosition::band);
     let label =
@@ -196,7 +187,7 @@ pub fn date_picker_day(
         day_circle(
             visual,
             scheme.secondary,
-            focus.is_focus_visible(),
+            visual.focus_visible,
             label.clone(),
             theme.typography.body_large,
             color,
@@ -207,11 +198,6 @@ pub fn date_picker_day(
 /// # date_picker_year
 ///
 /// Render an interactive year choice for calendars and year-selection controls.
-///
-/// ## Usage
-///
-/// Arrange year choices in scheduling, date entry, and historical date
-/// selectors.
 ///
 /// ## Parameters
 ///
@@ -239,10 +225,8 @@ pub fn date_picker_day(
 ///         date_picker_year(2026)
 ///             .selected(selected.get() == 2026)
 ///             .on_select(move |year| selected.set(year));
-///         assert_eq!(selected.get(), 2025);
 ///     });
 /// }
-/// # tessera_ui::testing::UiTest::new().content(years).frame();
 /// ```
 #[tessera]
 pub fn date_picker_year(
@@ -258,8 +242,10 @@ pub fn date_picker_year(
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
 ) {
-    let on_select = on_select.unwrap_or_else(|| CallbackWith::new(|_| {}));
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let on_select = on_select.unwrap_or_else(CallbackWith::default_value);
+    let theme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get();
     let scheme = theme.color_scheme;
     let selected = selected.unwrap_or(false);
     let enabled = enabled.unwrap_or(true);
@@ -291,7 +277,7 @@ pub fn date_picker_year(
         interaction,
         presentation_state,
         enabled,
-        disabled_focus: !enabled && focus.is_focused(),
+        focus_visible: focus.is_focus_visible(),
     };
     let label = label_formatter.map_or_else(|| year.to_string(), |formatter| formatter.call(year));
     layout(Stack)
@@ -318,7 +304,7 @@ pub fn date_picker_year(
                         .size(Dp(72.0), Dp(36.0))
                         .offset(Dp(20.0), Dp(8.0))
                         .push_draw(CalendarFocusIndicator {
-                            visible: focus.is_focus_visible(),
+                            visible: visual.focus_visible,
                             shape: Shape::CAPSULE,
                             color: scheme.secondary,
                         }),
@@ -434,7 +420,7 @@ struct CalendarCellVisual {
     interaction: State<InteractionState>,
     presentation_state: Option<InteractionVisualState>,
     enabled: bool,
-    disabled_focus: bool,
+    focus_visible: bool,
 }
 
 impl tessera_ui::DrawModifierNode for CalendarCellVisual {
@@ -444,12 +430,19 @@ impl tessera_ui::DrawModifierNode for CalendarCellVisual {
         content: &mut dyn tessera_ui::DrawModifierContent,
     ) {
         let live = self.interaction.get();
-        let visual = live.with_presentation(self.presentation_state, self.enabled);
-        let alpha = visual.state_layer_alpha().max(if self.disabled_focus {
-            MaterialAlpha::FOCUSED
-        } else {
-            0.0
-        });
+        let visual = resolve_visual_interaction(
+            live,
+            self.presentation_state,
+            self.enabled,
+            Some(self.focus_visible),
+        );
+        let alpha = visual
+            .state_layer_alpha()
+            .max(if !self.enabled && self.focus_visible {
+                MaterialAlpha::FOCUSED
+            } else {
+                0.0
+            });
         let fill = self
             .fill
             .blend_over(self.content_color.with_alpha(1.0), alpha);

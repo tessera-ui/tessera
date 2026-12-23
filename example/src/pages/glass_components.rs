@@ -466,11 +466,13 @@ fn glass_lens(
         })
         .corner_radius_optional(values.corner_radius())
         .padding(values.dp(Number::Padding))
-        .on_click_optional(
-            values
-                .click
-                .then(|| Callback::new(move || clicks.set(clicks.get().saturating_add(1)))),
-        )
+        .on_click_optional(if values.click {
+            Some(Callback::new(move || {
+                clicks.set(clicks.get().saturating_add(1))
+            }))
+        } else {
+            None
+        })
         .block_input(values.block_input)
         .accessibility_role_optional(ROLES[values.role].1)
         .accessibility_label_optional(optional_text(editors.label))

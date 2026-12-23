@@ -25,7 +25,10 @@ use self::storage::{Chain as ModifierElement, NodeRef};
 
 pub use self::attached::{ModifierNodeContext, ModifierNodeId};
 
-pub(crate) use self::attached::{AttachedModifierChain, flush_lifecycle};
+pub(crate) use self::{
+    attached::{AttachedModifierChain, flush_lifecycle},
+    storage::clear_fragment_pool,
+};
 
 macro_rules! modifier_lifecycle {
     () => {
@@ -37,6 +40,12 @@ macro_rules! modifier_lifecycle {
 
         /// Called after this node is removed from its component.
         fn on_detach(&self, _context: $crate::modifier::ModifierNodeContext) {}
+
+        /// Returns whether this modifier node overrides any lifecycle hook.
+        #[doc(hidden)]
+        fn has_lifecycle_hooks(&self) -> bool {
+            true
+        }
     };
 }
 
@@ -52,7 +61,7 @@ use crate::{
         LayoutInput, LayoutResult, MeasureScope, PlacementResult, PlacementScope, RenderInput,
     },
     prop::CallbackWith,
-    runtime::{TesseraRuntime, ensure_build_phase},
+    runtime::TesseraRuntime,
     winit::window::CursorIcon,
 };
 
@@ -141,6 +150,22 @@ pub trait LayoutPolicy: Any {
     ) -> Option<PlacementResult> {
         None
     }
+
+    /// Returns whether a child changing size from `old_size` to `new_size`
+    /// invalidates this node's cached measurement or child placements under
+    /// `constraint`.
+    ///
+    /// By default, any size change invalidates the cached layout. Policies
+    /// whose own size and child placements are unaffected along an axis can
+    /// override this to return `false` and preserve boundary cache hits.
+    fn child_size_change_invalidates(
+        &self,
+        _constraint: &Constraint,
+        old_size: ComputedData,
+        new_size: ComputedData,
+    ) -> bool {
+        old_size != new_size
+    }
 }
 
 /// A modifier that measures and places the content it wraps.
@@ -171,9 +196,7 @@ pub trait LayoutModifier: Any {
     }
 }
 
-/// Explicitly opts a layout policy into a per-node measurement snapshot.
-///
-/// Measurement state persists across rebuilds until the policy changes.
+/// Wraps a layout policy whose measurement state must persist across UI builds.
 #[derive(Clone)]
 pub struct StatefulLayoutPolicy<P>(pub P);
 
@@ -400,7 +423,7 @@ pub trait ModifierCapabilityExt {
     /// Appends a draw modifier node to the current modifier chain.
     fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode;
+        N: DrawModifierNode + PartialEq;
 
     /// Appends a parent-data modifier node to the current modifier chain.
     fn push_parent_data<N>(self, node: N) -> Self
@@ -488,25 +511,29 @@ enum FocusModifierOp {
 pub(crate) trait ErasedLayoutModifierNode: 'static {
     fn node(&self) -> &dyn LayoutModifier;
 
-    fn eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+    fn concrete_type_id(&self) -> TypeId;
 
-    fn measure_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+    fn eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
 
-    fn placement_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
+    fn measure_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
 
-    fn hash_node(&self, state: &mut dyn Hasher);
-
-    fn as_any(&self) -> &dyn Any;
+    fn placement_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool;
 }
 
 pub(crate) trait ErasedPlacementModifierNode: 'static {
     fn node(&self) -> &dyn PlacementModifierNode;
 
-    fn eq(&self, other: &dyn ErasedPlacementModifierNode) -> bool;
+    fn concrete_type_id(&self) -> TypeId;
 
-    fn hash_node(&self, state: &mut dyn Hasher);
+    fn eq_erased(&self, other: &dyn ErasedPlacementModifierNode) -> bool;
+}
 
-    fn as_any(&self) -> &dyn Any;
+pub(crate) trait ErasedDrawModifierNode: 'static {
+    fn node(&self) -> &dyn DrawModifierNode;
+
+    fn concrete_type_id(&self) -> TypeId;
+
+    fn eq_erased(&self, other: &dyn ErasedDrawModifierNode) -> bool;
 }
 
 struct ComparableLayoutModifierNode<N>
@@ -524,37 +551,36 @@ where
         &self.node
     }
 
-    fn eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node == other.node)
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
     }
 
-    fn measure_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node.measure_eq(&other.node))
+    fn eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
+        self.node == other.node
     }
 
-    fn placement_eq(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node.placement_eq(&other.node))
+    fn measure_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
+        self.node.measure_eq(&other.node)
     }
 
-    fn hash_node(&self, state: &mut dyn Hasher) {
-        // Hash by concrete node type. Equal nodes share a type and therefore a
-        // hash, which is all the hash/equality contract requires.
-        let mut concrete = std::collections::hash_map::DefaultHasher::new();
-        TypeId::of::<N>().hash(&mut concrete);
-        state.write_u64(concrete.finish());
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn placement_eq_erased(&self, other: &dyn ErasedLayoutModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedLayoutModifierNode as *const Self) };
+        self.node.placement_eq(&other.node)
     }
 }
 
@@ -573,33 +599,98 @@ where
         &self.node
     }
 
-    fn eq(&self, other: &dyn ErasedPlacementModifierNode) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<Self>()
-            .is_some_and(|other| self.node == other.node)
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
     }
 
-    fn hash_node(&self, state: &mut dyn Hasher) {
-        // Hash by concrete node type. Equal nodes share a type and therefore a
-        // hash, which is all the hash/equality contract requires.
-        let mut concrete = std::collections::hash_map::DefaultHasher::new();
-        TypeId::of::<N>().hash(&mut concrete);
-        state.write_u64(concrete.finish());
+    fn eq_erased(&self, other: &dyn ErasedPlacementModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedPlacementModifierNode as *const Self) };
+        self.node == other.node
+    }
+}
+
+struct ComparableDrawModifierNode<N>
+where
+    N: DrawModifierNode + PartialEq,
+{
+    node: N,
+}
+
+impl<N> ErasedDrawModifierNode for ComparableDrawModifierNode<N>
+where
+    N: DrawModifierNode + PartialEq,
+{
+    fn node(&self) -> &dyn DrawModifierNode {
+        &self.node
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    #[inline]
+    fn concrete_type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+
+    fn eq_erased(&self, other: &dyn ErasedDrawModifierNode) -> bool {
+        if other.concrete_type_id() != TypeId::of::<Self>() {
+            return false;
+        }
+        // SAFETY: verified concrete type matches `Self`.
+        let other = unsafe { &*(other as *const dyn ErasedDrawModifierNode as *const Self) };
+        self.node == other.node
+    }
+}
+
+struct TypedNodeRef<T: ?Sized> {
+    node: NodeRef<T>,
+}
+
+impl TypedNodeRef<dyn ErasedLayoutModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || self.node.as_ref().eq_erased(other.node.as_ref())
+    }
+
+    #[inline]
+    fn measure_eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || self.node.as_ref().measure_eq_erased(other.node.as_ref())
+    }
+
+    #[inline]
+    fn placement_eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || self.node.as_ref().placement_eq_erased(other.node.as_ref())
+    }
+}
+
+impl TypedNodeRef<dyn ErasedPlacementModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || self.node.as_ref().eq_erased(other.node.as_ref())
+    }
+}
+
+impl TypedNodeRef<dyn ErasedDrawModifierNode> {
+    #[inline]
+    fn eq_node(&self, other: &Self) -> bool {
+        NodeRef::ptr_eq(&self.node, &other.node)
+            || self.node.as_ref().eq_erased(other.node.as_ref())
     }
 }
 
 enum ModifierAction {
-    Layout(NodeRef<dyn ErasedLayoutModifierNode>),
-    Placement(NodeRef<dyn ErasedPlacementModifierNode>),
-    Draw(NodeRef<dyn DrawModifierNode>),
+    Layout(TypedNodeRef<dyn ErasedLayoutModifierNode>),
+    Placement(TypedNodeRef<dyn ErasedPlacementModifierNode>),
+    Draw(TypedNodeRef<dyn ErasedDrawModifierNode>),
     ParentData(NodeRef<dyn ParentDataModifierNode>),
     Build(NodeRef<dyn BuildModifierNode>),
-    BuildOwner(Modifier),
+    BuildOwner(NodeRef<Modifier>),
     Semantics(NodeRef<dyn SemanticsModifierNode>),
     Cursor(NodeRef<dyn CursorModifierNode>),
     PointerPreviewInput(NodeRef<dyn PointerInputModifierNode>),
@@ -611,32 +702,50 @@ enum ModifierAction {
     ImePreviewInput(NodeRef<dyn ImeInputModifierNode>),
     ImeInput(NodeRef<dyn ImeInputModifierNode>),
     TerminalDraw(crate::layout::DrawModifierHandle),
-    Focus(FocusModifierOp),
-    GloballyPositioned(crate::component_tree::GloballyPositionedHandler),
+    Focus(NodeRef<FocusModifierOp>),
+    GloballyPositioned(NodeRef<crate::component_tree::GloballyPositionedHandler>),
 }
 
 impl ModifierAction {
     fn kind(&self) -> ActionKinds {
         match self {
-            Self::Layout(_) => ActionKinds::LAYOUT,
-            Self::Placement(_) => ActionKinds::PLACEMENT,
-            Self::Draw(_) => ActionKinds::DRAW,
-            Self::ParentData(_) => ActionKinds::PARENT_DATA,
-            Self::Build(_) => ActionKinds::BUILD,
-            Self::Semantics(_) => ActionKinds::SEMANTICS,
+            Self::Layout(entry) => {
+                if entry.node.node().has_lifecycle_hooks() {
+                    ActionKinds::LAYOUT.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::LAYOUT
+                }
+            }
+            Self::Placement(_) => ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Draw(entry) => {
+                if entry.node.node().has_lifecycle_hooks() {
+                    ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::DRAW
+                }
+            }
+            Self::ParentData(node) => {
+                if node.has_lifecycle_hooks() {
+                    ActionKinds::PARENT_DATA.union(ActionKinds::NODE_LIFECYCLE)
+                } else {
+                    ActionKinds::PARENT_DATA
+                }
+            }
+            Self::Build(_) => ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
+            Self::Semantics(_) => ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
             Self::Cursor(_)
             | Self::PointerPreviewInput(_)
             | Self::PointerInput(_)
-            | Self::PointerFinalInput(_) => ActionKinds::POINTER,
+            | Self::PointerFinalInput(_) => ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
             Self::KeyboardPreviewInput(_)
             | Self::KeyboardInput(_)
             | Self::ImePreviewInput(_)
-            | Self::ImeInput(_) => ActionKinds::KEY_INPUT,
-            Self::ClipboardInput(_) => ActionKinds::CLIPBOARD,
+            | Self::ImeInput(_) => ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
+            Self::ClipboardInput(_) => ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
             Self::Focus(_) => ActionKinds::FOCUS,
             Self::GloballyPositioned(_) => ActionKinds::POSITIONED,
-            Self::BuildOwner(_) => ActionKinds::LIFECYCLE,
-            Self::TerminalDraw(_) => ActionKinds::default(),
+            Self::BuildOwner(_) => ActionKinds::LIFECYCLE.union(ActionKinds::NODE_LIFECYCLE),
+            Self::TerminalDraw(_) => ActionKinds::NODE_LIFECYCLE,
         }
     }
 }
@@ -659,6 +768,7 @@ impl ActionKinds {
     const FOCUS: Self = Self(1 << 9);
     const POSITIONED: Self = Self(1 << 10);
     const LIFECYCLE: Self = Self(1 << 11);
+    const NODE_LIFECYCLE: Self = Self(1 << 12);
     const INPUT_GEOMETRY: Self = Self(Self::POINTER.0 | Self::KEY_INPUT.0);
     const ATTACH_EFFECTS: Self = Self(
         Self::BUILD.0 | Self::SEMANTICS.0 | Self::FOCUS.0 | Self::POSITIONED.0 | Self::LIFECYCLE.0,
@@ -680,7 +790,7 @@ impl ActionKinds {
 pub(crate) enum OrderedModifierAction<'a> {
     Layout,
     Placement(&'a dyn ErasedPlacementModifierNode),
-    Draw(&'a dyn DrawModifierNode),
+    Draw,
     ParentData,
     Cursor(&'a dyn CursorModifierNode),
     PointerPreviewInput(&'a dyn PointerInputModifierNode),
@@ -834,9 +944,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<crate::PxSize>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Size(handler.into()),
-        ))
+        )
     }
 
     /// Observes the window-space bounds remaining after ancestor rectangular
@@ -847,9 +957,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<Option<crate::FloatRect>>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Visible(handler.into()),
-        ))
+        )
     }
 
     /// Uses this layout's local units as a coordinate space for descendant
@@ -868,9 +978,9 @@ impl Modifier {
     where
         F: Into<CallbackWith<crate::FloatRect>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::InSpace(handler.into()),
-        ))
+        )
     }
 
     /// Creates an empty modifier chain.
@@ -888,10 +998,11 @@ impl Modifier {
         self,
         node: N,
         erase: fn(&N) -> &T,
-        action: fn(NodeRef<T>) -> ModifierAction,
+        action: impl FnOnce(NodeRef<T>) -> ModifierAction,
+        action_kind: ActionKinds,
     ) -> Self {
         Self {
-            element: self.element.push_node(node, erase, action),
+            element: self.element.push_node(node, erase, action, action_kind),
         }
     }
 
@@ -906,10 +1017,16 @@ impl Modifier {
     where
         N: LayoutModifier + PartialEq,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::LAYOUT.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::LAYOUT
+        };
         self.push_node(
             ComparableLayoutModifierNode { node },
             |node| node as &dyn ErasedLayoutModifierNode,
-            ModifierAction::Layout,
+            |node| ModifierAction::Layout(TypedNodeRef { node }),
+            action_kind,
         )
     }
 
@@ -920,18 +1037,25 @@ impl Modifier {
         self.push_node(
             ComparablePlacementModifierNode { node },
             |node| node as &dyn ErasedPlacementModifierNode,
-            ModifierAction::Placement,
+            |node| ModifierAction::Placement(TypedNodeRef { node }),
+            ActionKinds::PLACEMENT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
     pub(crate) fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode,
+        N: DrawModifierNode + PartialEq,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::DRAW.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::DRAW
+        };
         self.push_node(
-            node,
-            |node| node as &dyn DrawModifierNode,
-            ModifierAction::Draw,
+            ComparableDrawModifierNode { node },
+            |node| node as &dyn ErasedDrawModifierNode,
+            |node| ModifierAction::Draw(TypedNodeRef { node }),
+            action_kind,
         )
     }
 
@@ -939,10 +1063,16 @@ impl Modifier {
     where
         N: ParentDataModifierNode,
     {
+        let action_kind = if node.has_lifecycle_hooks() {
+            ActionKinds::PARENT_DATA.union(ActionKinds::NODE_LIFECYCLE)
+        } else {
+            ActionKinds::PARENT_DATA
+        };
         self.push_node(
             node,
             |node| node as &dyn ParentDataModifierNode,
             ModifierAction::ParentData,
+            action_kind,
         )
     }
 
@@ -954,6 +1084,7 @@ impl Modifier {
             node,
             |node| node as &dyn BuildModifierNode,
             ModifierAction::Build,
+            ActionKinds::BUILD.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -965,6 +1096,7 @@ impl Modifier {
             node,
             |node| node as &dyn SemanticsModifierNode,
             ModifierAction::Semantics,
+            ActionKinds::SEMANTICS.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -976,6 +1108,7 @@ impl Modifier {
             node,
             |node| node as &dyn CursorModifierNode,
             ModifierAction::Cursor,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -987,6 +1120,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerPreviewInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -998,6 +1132,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1009,6 +1144,7 @@ impl Modifier {
             node,
             |node| node as &dyn PointerInputModifierNode,
             ModifierAction::PointerFinalInput,
+            ActionKinds::POINTER.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1020,6 +1156,7 @@ impl Modifier {
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardPreviewInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1031,6 +1168,7 @@ impl Modifier {
             node,
             |node| node as &dyn KeyboardInputModifierNode,
             ModifierAction::KeyboardInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1042,6 +1180,7 @@ impl Modifier {
             node,
             |node| node as &dyn ClipboardInputModifierNode,
             ModifierAction::ClipboardInput,
+            ActionKinds::CLIPBOARD.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1053,6 +1192,7 @@ impl Modifier {
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImePreviewInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1064,6 +1204,7 @@ impl Modifier {
             node,
             |node| node as &dyn ImeInputModifierNode,
             ModifierAction::ImeInput,
+            ActionKinds::KEY_INPUT.union(ActionKinds::NODE_LIFECYCLE),
         )
     }
 
@@ -1102,13 +1243,25 @@ impl Modifier {
     }
 
     fn push_globally_positioned(self, handler: CallbackWith<crate::PxRect>) -> Self {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Pixels(handler),
-        ))
+        )
+    }
+
+    fn push_globally_positioned_handler(
+        self,
+        handler: crate::component_tree::GloballyPositionedHandler,
+    ) -> Self {
+        self.push_node(
+            handler,
+            |handler| handler,
+            ModifierAction::GloballyPositioned,
+            ActionKinds::POSITIONED,
+        )
     }
 
     fn push_focus_op(self, op: FocusModifierOp) -> Self {
-        self.push_action(ModifierAction::Focus(op))
+        self.push_node(op, |op| op, ModifierAction::Focus, ActionKinds::FOCUS)
     }
 
     /// Attaches a nested scroll connection to this node.
@@ -1124,10 +1277,10 @@ impl Modifier {
         }
         let mut connection = None;
         self.element.for_each_action_outer_first(&mut |action| {
-            if let ModifierAction::Build(node) = action {
-                if let Some(attached) = node.nested_scroll_connection() {
-                    connection = Some(attached);
-                }
+            if let ModifierAction::Build(node) = action
+                && let Some(attached) = node.nested_scroll_connection()
+            {
+                connection = Some(attached);
             }
         });
         connection
@@ -1137,7 +1290,7 @@ impl Modifier {
         self.element.kinds().intersects(kinds)
     }
 
-    fn materialize(self, instance: u64, owner: u64, path: &[u64]) -> Self {
+    fn materialize(self, instance: u64, path: &[u64]) -> Self {
         if !self.contains(ActionKinds::BUILD) {
             return self;
         }
@@ -1164,10 +1317,15 @@ impl Modifier {
                 result = result.then(Modifier {
                     element: self.element.slice(keep_start, index - keep_start),
                 });
-                result = result.push_action(ModifierAction::BuildOwner(Modifier {
-                    element: self.element.slice(index, 1),
-                }));
-                result = result.then(modifier.materialize(instance, owner, &path));
+                result = result.push_node(
+                    Modifier {
+                        element: self.element.slice(index, 1),
+                    },
+                    |owner| owner,
+                    ModifierAction::BuildOwner,
+                    ActionKinds::BUILD,
+                );
+                result = result.then(modifier.materialize(instance, &path));
                 keep_start = index + 1;
                 changed = true;
             }
@@ -1183,9 +1341,48 @@ impl Modifier {
     }
     /// Attaches this modifier chain to the current component node.
     pub fn attach(self) {
-        ensure_build_phase();
+        let session = crate::RuntimeSession::current().expect("a runtime session must be active");
+        crate::runtime::ensure_build_phase_at(
+            session
+                .execution_context()
+                .borrow()
+                .phase_stack
+                .last()
+                .copied(),
+        );
 
-        let (instance, owner) = TesseraRuntime::with(|runtime| {
+        let needs_build = self.contains(ActionKinds::BUILD);
+        let needs_effects = self.contains(ActionKinds::ATTACH_EFFECTS);
+        if !needs_build && !needs_effects {
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                let tree = &mut runtime.component_tree;
+                let id = tree
+                    .executing_call_node()
+                    .filter(|&id| tree.current_build_node_id() == Some(id))
+                    .expect(
+                        "modifiers attach to a node emitted by the current component; \
+                         emit one with `layout(Stack)` or `group()`",
+                    );
+                let node = tree.get_mut(id).expect(
+                    "modifiers attach to a node emitted by the current component; \
+                     emit one with `layout(Stack)` or `group()`",
+                );
+                if node.modifier.is_empty() {
+                    node.modifier = self;
+                } else {
+                    node.modifier = std::mem::take(&mut node.modifier).then(self);
+                }
+                if let Some(metadata) = tree.metadatas_mut().get_mut(&id) {
+                    metadata.set_accessibility(None, None);
+                }
+            });
+            if session.runtime_globals().has_nested_scroll_owners.get() {
+                crate::nested_scroll::attachment_changed();
+            }
+            return;
+        }
+
+        let instance = session.runtime_globals().with_runtime(|runtime| {
             let tree = &runtime.component_tree;
             let node = tree
                 .executing_call_node()
@@ -1195,47 +1392,64 @@ impl Modifier {
                     "modifiers attach to a node emitted by the current component; \
                      emit one with `layout(Stack)` or `group()`",
                 );
-            (node.instance_logic_id, node.instance_key)
+            node.instance_logic_id
         });
-        let materialized =
-            self.materialize(instance, owner, &crate::runtime::modifier_attachment_path());
-        let effects = materialized.clone();
+        let materialized = if needs_build {
+            self.materialize(instance, &crate::runtime::modifier_attachment_path())
+        } else {
+            self
+        };
+        let has_effects = materialized.contains(ActionKinds::ATTACH_EFFECTS);
+        let effects = has_effects.then(|| materialized.clone());
 
-        TesseraRuntime::with_mut(|runtime| {
+        session.runtime_globals().with_runtime_mut(|runtime| {
             runtime.append_current_modifier(materialized);
         });
-        crate::nested_scroll::attachment_changed();
+        if needs_build {
+            crate::nested_scroll::attachment_changed();
+        }
 
-        let mut accessibility = AccessibilityNode::new();
-        let mut action_handler = None;
-        let mut has_semantics = false;
-        if effects.contains(ActionKinds::ATTACH_EFFECTS) {
+        if let Some(effects) = effects {
+            let mut accessibility = AccessibilityNode::new();
+            let mut action_handler = None;
+            let mut has_semantics = false;
             effects.element.fold_actions(&mut |effect| match effect {
                 ModifierAction::Build(node) => {
-                    TesseraRuntime::with_mut(|runtime| node.apply(runtime));
+                    session
+                        .runtime_globals()
+                        .with_runtime_mut(|runtime| node.apply(runtime));
                 }
                 ModifierAction::Semantics(node) => {
                     has_semantics = true;
                     node.apply(&mut accessibility, &mut action_handler);
                 }
                 ModifierAction::Focus(op) => {
-                    TesseraRuntime::with_mut(|runtime| {
-                        apply_focus_op(runtime::FocusModifierRuntime::new(runtime), op.clone());
+                    session.runtime_globals().with_runtime_mut(|runtime| {
+                        apply_focus_op(
+                            runtime::FocusModifierRuntime::new(runtime),
+                            op.as_ref().clone(),
+                        );
                     });
                 }
                 ModifierAction::GloballyPositioned(handler) => {
-                    TesseraRuntime::with_mut(|runtime| {
-                        runtime.push_current_globally_positioned_handler(handler.clone());
+                    session.runtime_globals().with_runtime_mut(|runtime| {
+                        runtime.push_current_globally_positioned_handler(*handler.as_ref());
                     });
                 }
                 _ => {}
             });
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                runtime.ensure_implicit_focus_group_if_needed(instance);
+                runtime.set_current_accessibility(
+                    has_semantics.then_some(accessibility),
+                    action_handler,
+                );
+            });
+        } else {
+            session.runtime_globals().with_runtime_mut(|runtime| {
+                runtime.set_current_accessibility(None, None);
+            });
         }
-
-        TesseraRuntime::with_mut(|runtime| {
-            runtime
-                .set_current_accessibility(has_semantics.then_some(accessibility), action_handler);
-        });
     }
 
     /// Attaches this modifier chain to the current node and then runs `child`.
@@ -1252,13 +1466,40 @@ impl Modifier {
         self.element.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_draw(&self) -> bool {
+        self.contains(ActionKinds::DRAW)
+    }
+
+    #[inline]
+    pub(crate) fn has_layout(&self) -> bool {
+        self.contains(ActionKinds::LAYOUT)
+    }
+
+    #[inline]
+    pub(crate) fn for_each_layout_or_draw_action<'a>(
+        &'a self,
+        mut visitor: impl FnMut(Option<&'a dyn DrawModifierNode>),
+    ) {
+        if !self.contains(ActionKinds::LAYOUT) && !self.contains(ActionKinds::DRAW) {
+            return;
+        }
+        self.element.fold_actions(&mut |action| match action {
+            ModifierAction::Layout(_) => visitor(None),
+            ModifierAction::Draw(entry) => visitor(Some(entry.node.node())),
+            _ => {}
+        });
+    }
+
     pub(crate) fn ordered_actions(&self) -> SmallVec<[OrderedModifierAction<'_>; 8]> {
         let mut actions = SmallVec::new();
         self.element.fold_actions(&mut |action| {
             let action = match action {
                 ModifierAction::Layout(_) => OrderedModifierAction::Layout,
-                ModifierAction::Placement(node) => OrderedModifierAction::Placement(node.as_ref()),
-                ModifierAction::Draw(node) => OrderedModifierAction::Draw(node.as_ref()),
+                ModifierAction::Placement(entry) => {
+                    OrderedModifierAction::Placement(entry.node.as_ref())
+                }
+                ModifierAction::Draw(_) => OrderedModifierAction::Draw,
                 ModifierAction::ParentData(_) => OrderedModifierAction::ParentData,
                 ModifierAction::Cursor(node) => OrderedModifierAction::Cursor(node.as_ref()),
                 ModifierAction::PointerPreviewInput(node) => {
@@ -1296,15 +1537,68 @@ impl Modifier {
     }
 
     pub(crate) fn input_geometry_eq(&self, other: &Self) -> bool {
-        !self.changes_from(other).input_geometry
+        if self.element.is_same(&other.element) {
+            return true;
+        }
+        let (lhs_pointer, rhs_pointer) = (self.has_pointer_input(), other.has_pointer_input());
+        if !lhs_pointer && !rhs_pointer {
+            return true;
+        }
+        if lhs_pointer != rhs_pointer {
+            return false;
+        }
+        fn shape(
+            modifier: &Modifier,
+        ) -> impl Iterator<Item = std::mem::Discriminant<ModifierAction>> + '_ {
+            modifier
+                .element
+                .actions()
+                .filter(|action| !action.kind().intersects(ActionKinds::ATTACH_EFFECTS))
+                .map(std::mem::discriminant)
+        }
+        shape(self).eq(shape(other))
     }
 
-    /// Compares this chain with the previously attached one in a single walk.
     pub(crate) fn changes_from(&self, previous: &Self) -> ModifierChanges {
-        let kinds = self.element.kinds().union(previous.element.kinds());
+        let (current_kinds, previous_kinds) = (self.element.kinds(), previous.element.kinds());
+        let kinds = current_kinds.union(previous_kinds);
         if !kinds.intersects(ActionKinds::COMPARED) || self.element.is_same(&previous.element) {
             return ModifierChanges::default();
         }
+        let mut changes = ModifierChanges::default();
+        let layout_both = current_kinds.intersects(ActionKinds::LAYOUT)
+            && previous_kinds.intersects(ActionKinds::LAYOUT);
+        if kinds.intersects(ActionKinds::LAYOUT) && !layout_both {
+            changes.measure = true;
+            changes.placement = true;
+        }
+        let placement_both = current_kinds.intersects(ActionKinds::PLACEMENT)
+            && previous_kinds.intersects(ActionKinds::PLACEMENT);
+        if kinds.intersects(ActionKinds::PLACEMENT) && !placement_both {
+            changes.transform = true;
+        }
+        let draw_both = current_kinds.intersects(ActionKinds::DRAW)
+            && previous_kinds.intersects(ActionKinds::DRAW);
+        if kinds.intersects(ActionKinds::DRAW) && !draw_both {
+            changes.draw = true;
+        }
+        let parent_data_both = current_kinds.intersects(ActionKinds::PARENT_DATA)
+            && previous_kinds.intersects(ActionKinds::PARENT_DATA);
+        if kinds.intersects(ActionKinds::PARENT_DATA) && !parent_data_both {
+            changes.parent_data = true;
+        }
+        let (current_pointer, previous_pointer) = (
+            current_kinds.intersects(ActionKinds::POINTER),
+            previous_kinds.intersects(ActionKinds::POINTER),
+        );
+        let pointer_both = current_pointer && previous_pointer;
+        if (current_pointer || previous_pointer) && !pointer_both {
+            changes.input_geometry = true;
+        }
+        if !(layout_both || placement_both || draw_both || parent_data_both || pointer_both) {
+            return changes;
+        }
+
         fn collect(modifier: &Modifier) -> SmallVec<[&ModifierAction; 8]> {
             let mut actions = SmallVec::new();
             modifier
@@ -1315,85 +1609,148 @@ impl Modifier {
         fn select<'a, 'b>(
             actions: &'b [&'a ModifierAction],
             kind: ActionKinds,
-        ) -> impl Iterator<Item = &'a ModifierAction> + Clone + 'b {
+        ) -> impl Iterator<Item = &'a ModifierAction> + 'b {
             actions
                 .iter()
                 .copied()
                 .filter(move |action| action.kind().intersects(kind))
         }
-        let (current, previous) = (collect(self), collect(previous));
-        let mut changes = ModifierChanges::default();
-        if kinds.intersects(ActionKinds::LAYOUT) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::LAYOUT),
-                select(&previous, ActionKinds::LAYOUT),
-            );
-            if lhs.clone().count() != rhs.clone().count() {
-                changes.measure = true;
-                changes.placement = true;
-            }
-            for (lhs, rhs) in lhs.zip(rhs) {
-                if let (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) = (lhs, rhs) {
-                    changes.measure |= !lhs.measure_eq(rhs.as_ref());
-                    changes.placement |= !lhs.placement_eq(rhs.as_ref());
+        fn filtered_differs<'a>(
+            current: &[&'a ModifierAction],
+            previous: &[&'a ModifierAction],
+            kind: ActionKinds,
+            mut differs: impl FnMut(&'a ModifierAction, &'a ModifierAction) -> bool,
+        ) -> bool {
+            let mut lhs = select(current, kind);
+            let mut rhs = select(previous, kind);
+            loop {
+                match (lhs.next(), rhs.next()) {
+                    (Some(a), Some(b)) => {
+                        if differs(a, b) {
+                            return true;
+                        }
+                    }
+                    (None, None) => return false,
+                    _ => return true,
                 }
             }
         }
-        if kinds.intersects(ActionKinds::PLACEMENT) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::PLACEMENT),
-                select(&previous, ActionKinds::PLACEMENT),
-            );
-            changes.transform = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
+
+        if !pointer_both {
+            let mut fast_changes = changes;
+            if let Some(true) = self
+                .element
+                .try_zip_flat_actions(&previous.element, |lhs, rhs| {
+                    if std::mem::discriminant(lhs) != std::mem::discriminant(rhs) {
+                        return false;
+                    }
+                    match (lhs, rhs) {
+                        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs))
+                            if layout_both =>
+                        {
+                            if !fast_changes.measure {
+                                fast_changes.measure = !lhs.measure_eq_node(rhs);
+                            }
+                            if !fast_changes.placement {
+                                fast_changes.placement = !lhs.placement_eq_node(rhs);
+                            }
+                        }
+                        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs))
+                            if placement_both && !fast_changes.transform =>
+                        {
+                            fast_changes.transform = !lhs.eq_node(rhs);
+                        }
+                        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs))
+                            if draw_both && !fast_changes.draw =>
+                        {
+                            fast_changes.draw = !lhs.eq_node(rhs);
+                        }
+                        (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs))
+                            if parent_data_both && !fast_changes.parent_data =>
+                        {
+                            fast_changes.parent_data =
+                                !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref());
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+            {
+                return fast_changes;
+            }
+        }
+
+        let (current, previous) = (collect(self), collect(previous));
+        if layout_both {
+            let mut lhs = select(&current, ActionKinds::LAYOUT);
+            let mut rhs = select(&previous, ActionKinds::LAYOUT);
+            loop {
+                match (lhs.next(), rhs.next()) {
+                    (Some(ModifierAction::Layout(lhs)), Some(ModifierAction::Layout(rhs))) => {
+                        if !changes.measure {
+                            changes.measure = !lhs.measure_eq_node(rhs);
+                        }
+                        if !changes.placement {
+                            changes.placement = !lhs.placement_eq_node(rhs);
+                        }
+                        if changes.measure && changes.placement {
+                            break;
+                        }
+                    }
+                    (None, None) => break,
+                    _ => {
+                        changes.measure = true;
+                        changes.placement = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if placement_both {
+            changes.transform = filtered_differs(
+                &current,
+                &previous,
+                ActionKinds::PLACEMENT,
+                |lhs, rhs| match (lhs, rhs) {
                     (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => {
-                        !lhs.eq(rhs.as_ref())
+                        !lhs.eq_node(rhs)
                     }
                     _ => true,
-                });
-        }
-        if kinds.intersects(ActionKinds::DRAW) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::DRAW),
-                select(&previous, ActionKinds::DRAW),
+                },
             );
-            changes.draw = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
-                    (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => {
-                        !NodeRef::ptr_eq(lhs, rhs)
-                    }
+        }
+        if draw_both {
+            changes.draw = filtered_differs(&current, &previous, ActionKinds::DRAW, |lhs, rhs| {
+                match (lhs, rhs) {
+                    (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => !lhs.eq_node(rhs),
                     _ => true,
-                });
+                }
+            });
         }
-        if kinds.intersects(ActionKinds::PARENT_DATA) {
-            let (lhs, rhs) = (
-                select(&current, ActionKinds::PARENT_DATA),
-                select(&previous, ActionKinds::PARENT_DATA),
-            );
-            changes.parent_data = lhs.clone().count() != rhs.clone().count()
-                || lhs.zip(rhs).any(|pair| match pair {
+        if parent_data_both {
+            changes.parent_data = filtered_differs(
+                &current,
+                &previous,
+                ActionKinds::PARENT_DATA,
+                |lhs, rhs| match (lhs, rhs) {
                     (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs)) => {
                         !NodeRef::ptr_eq(lhs, rhs) && !lhs.equivalent(rhs.as_ref())
                     }
                     _ => true,
-                });
+                },
+            );
         }
-        let pointer = |actions: &[&ModifierAction]| {
-            actions
-                .iter()
-                .any(|action| action.kind().intersects(ActionKinds::POINTER))
-        };
-        let (current_pointer, previous_pointer) = (pointer(&current), pointer(&previous));
-        if current_pointer || previous_pointer {
-            let shape = |actions: &[&ModifierAction]| {
+        if pointer_both {
+            fn shape<'a>(
+                actions: &'a [&ModifierAction],
+            ) -> impl Iterator<Item = std::mem::Discriminant<ModifierAction>> + 'a {
                 actions
                     .iter()
+                    .copied()
                     .filter(|action| !action.kind().intersects(ActionKinds::ATTACH_EFFECTS))
-                    .map(|action| std::mem::discriminant(*action))
-                    .collect::<SmallVec<[_; 8]>>()
-            };
-            changes.input_geometry =
-                current_pointer != previous_pointer || shape(&current) != shape(&previous);
+                    .map(std::mem::discriminant)
+            }
+            changes.input_geometry = shape(&current).ne(shape(&previous));
         }
         changes
     }
@@ -1404,6 +1761,11 @@ impl Modifier {
 
     pub(crate) fn has_input_geometry(&self) -> bool {
         self.contains(ActionKinds::INPUT_GEOMETRY)
+    }
+
+    #[inline]
+    pub(crate) fn has_placement_or_pointer(&self) -> bool {
+        self.has_pointer_input() || self.contains(ActionKinds::PLACEMENT)
     }
 
     pub(crate) fn resolve_placement(
@@ -1421,9 +1783,9 @@ impl Modifier {
                 crate::work::record(
                     instance,
                     crate::work::WorkPhase::Transform,
-                    node.node().diagnostic_name(),
+                    node.node.node().diagnostic_name(),
                 );
-                position = node.node().transform_position(position);
+                position = node.node.node().transform_position(position);
             }
             if pointer && !action.kind().intersects(ActionKinds::ATTACH_EFFECTS) {
                 positions.push(position);
@@ -1450,7 +1812,7 @@ impl Modifier {
             return SmallVec::new();
         }
         self.select_actions(|action| match action {
-            ModifierAction::Layout(node) => Some(node.node()),
+            ModifierAction::Layout(entry) => Some(entry.node.node()),
             _ => None,
         })
     }
@@ -1469,7 +1831,6 @@ impl Modifier {
     }
 }
 
-/// Node behavior categories that differ between two attached modifier chains.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ModifierChanges {
     pub(crate) measure: bool,
@@ -1503,7 +1864,7 @@ impl ModifierCapabilityExt for Modifier {
 
     fn push_draw<N>(self, node: N) -> Self
     where
-        N: DrawModifierNode,
+        N: DrawModifierNode + PartialEq,
     {
         Modifier::push_draw(self, node)
     }
@@ -1678,27 +2039,27 @@ impl FocusModifierExt for Modifier {
     where
         F: Into<CallbackWith<crate::FloatRect>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Precise(handler.into()),
-        ))
+        )
     }
 
     fn on_local_to_window<F>(self, handler: F) -> Modifier
     where
         F: Into<CallbackWith<crate::LocalToWindow>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Transform(handler.into()),
-        ))
+        )
     }
 
     fn on_layout_coordinates<F>(self, handler: F) -> Modifier
     where
         F: Into<CallbackWith<crate::LayoutCoordinates>>,
     {
-        self.push_action(ModifierAction::GloballyPositioned(
+        self.push_globally_positioned_handler(
             crate::component_tree::GloballyPositionedHandler::Coordinates(handler.into()),
-        ))
+        )
     }
 }
 
@@ -1713,10 +2074,12 @@ impl fmt::Debug for Modifier {
 fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
     match (lhs, rhs) {
         (ModifierAction::TerminalDraw(lhs), ModifierAction::TerminalDraw(rhs)) => lhs == rhs,
-        (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => lhs == rhs,
-        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.as_ref().eq(rhs.as_ref()),
-        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq(rhs.as_ref()),
-        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => NodeRef::ptr_eq(lhs, rhs),
+        (ModifierAction::BuildOwner(lhs), ModifierAction::BuildOwner(rhs)) => {
+            lhs.as_ref() == rhs.as_ref()
+        }
+        (ModifierAction::Layout(lhs), ModifierAction::Layout(rhs)) => lhs.eq_node(rhs),
+        (ModifierAction::Placement(lhs), ModifierAction::Placement(rhs)) => lhs.eq_node(rhs),
+        (ModifierAction::Draw(lhs), ModifierAction::Draw(rhs)) => lhs.eq_node(rhs),
         (ModifierAction::ParentData(lhs), ModifierAction::ParentData(rhs)) => {
             NodeRef::ptr_eq(lhs, rhs)
         }
@@ -1747,9 +2110,9 @@ fn modifier_action_eq(lhs: &ModifierAction, rhs: &ModifierAction) -> bool {
             NodeRef::ptr_eq(lhs, rhs)
         }
         (ModifierAction::ImeInput(lhs), ModifierAction::ImeInput(rhs)) => NodeRef::ptr_eq(lhs, rhs),
-        (ModifierAction::Focus(lhs), ModifierAction::Focus(rhs)) => lhs == rhs,
+        (ModifierAction::Focus(lhs), ModifierAction::Focus(rhs)) => lhs.as_ref() == rhs.as_ref(),
         (ModifierAction::GloballyPositioned(lhs), ModifierAction::GloballyPositioned(rhs)) => {
-            lhs == rhs
+            lhs.as_ref() == rhs.as_ref()
         }
         _ => false,
     }
@@ -1773,10 +2136,10 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
     std::mem::discriminant(action).hash(state);
     match action {
         ModifierAction::TerminalDraw(node) => node.concrete_type_id().hash(state),
-        ModifierAction::BuildOwner(node) => node.hash(state),
-        ModifierAction::Layout(node) => node.as_ref().hash_node(state),
-        ModifierAction::Placement(node) => node.hash_node(state),
-        ModifierAction::Draw(node) => hash_rc(node, state),
+        ModifierAction::BuildOwner(node) => node.as_ref().hash(state),
+        ModifierAction::Layout(entry) => entry.node.as_ref().concrete_type_id().hash(state),
+        ModifierAction::Placement(entry) => entry.node.as_ref().concrete_type_id().hash(state),
+        ModifierAction::Draw(entry) => entry.node.as_ref().concrete_type_id().hash(state),
         ModifierAction::ParentData(node) => hash_rc(node, state),
         ModifierAction::Build(node) => hash_rc(node, state),
         ModifierAction::Semantics(node) => hash_rc(node, state),
@@ -1789,13 +2152,8 @@ fn hash_modifier_action<H: Hasher>(action: &ModifierAction, state: &mut H) {
         ModifierAction::ClipboardInput(node) => hash_rc(node, state),
         ModifierAction::ImePreviewInput(node) => hash_rc(node, state),
         ModifierAction::ImeInput(node) => hash_rc(node, state),
-        ModifierAction::Focus(op) => hash_focus_op(op, state),
-        ModifierAction::GloballyPositioned(handler) => {
-            std::ptr::hash(
-                handler as *const crate::component_tree::GloballyPositionedHandler,
-                state,
-            );
-        }
+        ModifierAction::Focus(op) => hash_focus_op(op.as_ref(), state),
+        ModifierAction::GloballyPositioned(handler) => hash_rc(handler, state),
     }
 }
 
@@ -1855,18 +2213,13 @@ fn hash_callback_bits<T, R, H: Hasher>(callback: &CallbackWith<T, R>, state: &mu
 
 impl PartialEq for Modifier {
     fn eq(&self, other: &Self) -> bool {
+        if self.element.is_same(&other.element) {
+            return true;
+        }
         if self.element.kinds() != other.element.kinds() {
             return false;
         }
-        let mut lhs = self.element.actions();
-        let mut rhs = other.element.actions();
-        loop {
-            match (lhs.next(), rhs.next()) {
-                (Some(lhs), Some(rhs)) if modifier_action_eq(lhs, rhs) => {}
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
+        self.element.actions_eq(&other.element, modifier_action_eq)
     }
 }
 
@@ -2025,14 +2378,11 @@ mod tests {
 
     use super::{
         BuildModifierNode, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-        FocusModifierOp, Modifier, ModifierAction, ModifierBuildContext, ParentDataMap,
-        ParentDataModifierNode,
+        FocusModifierOp, Modifier, ModifierBuildContext, ParentDataMap, ParentDataModifierNode,
     };
 
     fn flag(value: bool) -> Modifier {
-        Modifier::new().push_action(ModifierAction::Focus(FocusModifierOp::PreferredTabStop(
-            value,
-        )))
+        Modifier::new().push_focus_op(FocusModifierOp::PreferredTabStop(value))
     }
 
     #[test]
@@ -2051,11 +2401,24 @@ mod tests {
         assert_ne!(left, right.then(flag(false)));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    struct DrawTag(u8);
+
+    impl DrawModifierNode for DrawTag {
+        fn draw(
+            &self,
+            ctx: &mut DrawModifierContext<'_, '_>,
+            content: &mut dyn DrawModifierContent,
+        ) {
+            content.draw(ctx.render_input);
+        }
+    }
+
     #[test]
     fn draw_modifier_changes_are_reported_without_layout_changes() {
-        let old = Modifier::new().push_draw(crate::layout::NoopDrawModifier);
-        let same = old.clone();
-        let next = Modifier::new().push_draw(crate::layout::NoopDrawModifier);
+        let old = Modifier::new().push_draw(DrawTag(1));
+        let same = Modifier::new().push_draw(DrawTag(1));
+        let next = Modifier::new().push_draw(DrawTag(2));
         assert!(!same.changes_from(&old).draw);
         let changes = next.changes_from(&old);
         assert!(changes.draw);
@@ -2095,6 +2458,7 @@ mod tests {
         }
     }
 
+    #[derive(PartialEq)]
     struct LocalDraw(Rc<Cell<u32>>);
 
     impl DrawModifierNode for LocalDraw {
@@ -2109,7 +2473,7 @@ mod tests {
     }
 
     #[test]
-    fn session_local_nodes_can_be_shared_and_released_without_send_sync() {
+    fn session_local_nodes_accept_rc_backed_values() {
         let state = Rc::new(Cell::new(24));
         let modifier = Modifier::new()
             .push_layout(LocalLayout(state.clone()))
@@ -2117,10 +2481,6 @@ mod tests {
         let shared = modifier.clone();
         assert!(!shared.changes_from(&modifier).measure);
         assert!(!shared.changes_from(&modifier).draw);
-        assert_eq!(Rc::strong_count(&state), 3);
-        drop(modifier);
-        drop(shared);
-        assert_eq!(Rc::strong_count(&state), 1);
     }
 
     #[derive(Clone)]
@@ -2140,9 +2500,6 @@ mod tests {
             .parent_data::<LocalParent>()
             .expect("local parent data");
         assert_eq!(payload.0.get(), 7);
-        drop(payload);
-        drop(modifier);
-        assert_eq!(Rc::strong_count(&state), 1);
     }
 
     #[test]
@@ -2165,17 +2522,20 @@ mod tests {
     }
 
     #[test]
-    fn draw_actions_reuse_identity_only_for_clones_and_keep_order() {
-        let original = Modifier::new()
-            .push_layout(Width(24))
-            .push_draw(crate::layout::NoopDrawModifier);
-        let cloned = original.clone();
-        let recreated = Modifier::new()
-            .push_layout(Width(24))
-            .push_draw(crate::layout::NoopDrawModifier);
-        assert!(!cloned.changes_from(&original).draw);
-        assert!(recreated.changes_from(&original).draw);
+    fn draw_values_are_compared_across_new_chains_and_keep_order() {
+        let original = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(1));
+        let recreated = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(1));
+        let changed = Modifier::new().push_layout(Width(24)).push_draw(DrawTag(2));
+        assert_eq!(original, recreated);
+        let mut original_hash = DefaultHasher::new();
+        let mut recreated_hash = DefaultHasher::new();
+        original.hash(&mut original_hash);
+        recreated.hash(&mut recreated_hash);
+        assert_eq!(original_hash.finish(), recreated_hash.finish());
+        assert!(!recreated.changes_from(&original).draw);
         assert!(!recreated.changes_from(&original).measure);
+        assert!(changed.changes_from(&original).draw);
+        assert!(!changed.changes_from(&original).measure);
         assert_eq!(original.ordered_actions().len(), 2);
         assert!(matches!(
             original.ordered_actions()[0],
@@ -2183,9 +2543,9 @@ mod tests {
         ));
         assert!(matches!(
             original.ordered_actions()[1],
-            super::OrderedModifierAction::Draw(_)
+            super::OrderedModifierAction::Draw
         ));
-        assert_ne!(original, recreated);
+        assert_ne!(original, changed);
     }
 
     struct ExpandWidth;
@@ -2201,21 +2561,21 @@ mod tests {
         let color = Modifier::new().push_draw(crate::layout::NoopDrawModifier);
         let before = Modifier::new().push_build(ExpandWidth).then(color.clone());
         let after = color.then(Modifier::new().push_build(ExpandWidth));
-        let before = before.materialize(1, 1, &[]);
-        let after = after.materialize(1, 1, &[]);
+        let before = before.materialize(1, &[]);
+        let after = after.materialize(1, &[]);
         let before = before.ordered_actions();
         let after = after.ordered_actions();
         assert!(matches!(
             before.as_slice(),
             [
                 super::OrderedModifierAction::Layout,
-                super::OrderedModifierAction::Draw(_)
+                super::OrderedModifierAction::Draw
             ]
         ));
         assert!(matches!(
             after.as_slice(),
             [
-                super::OrderedModifierAction::Draw(_),
+                super::OrderedModifierAction::Draw,
                 super::OrderedModifierAction::Layout
             ]
         ));

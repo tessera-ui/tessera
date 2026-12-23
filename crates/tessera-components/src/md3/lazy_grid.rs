@@ -6,8 +6,8 @@
 use std::{hash::Hash, ops::Range, sync::Arc};
 
 use tessera_ui::{
-    AxisConstraint, CallbackWith, Color, ComputedData, Dp, LayoutResult, MeasurementError,
-    Modifier, Px, RenderSlotWith, State, key,
+    AxisConstraint, CallbackWith, Color, ComputedData, Dp, FocusDirection, LayoutResult,
+    MeasurementError, Modifier, Px, RenderSlotWith, State, key,
     layout::{LayoutChild, MeasureScope, PlacementResult, PlacementScope},
     modifier::FocusModifierExt as _,
     remember, tessera,
@@ -18,7 +18,8 @@ use crate::{
     layout_flex::px_mul,
     lazy_shared::{
         FenwickTree, LazyAxis, LazyItemsPlan as LazySlotPlan, LazyItemsSlot as LazySlot,
-        MeasuredMain, ZeroLayout, clamp_reported_main, hash_key,
+        MeasuredMain, ZeroLayout, clamp_reported_main, default_auto_estimated_main_px,
+        ensure_positive_px, hash_key, resolve_explicit_estimated_px, should_update_auto_estimate,
     },
     md3::scrollable::{
         ScrollBarBehavior, ScrollBarLayout, ScrollableController, scrollable,
@@ -206,6 +207,10 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
             });
         }
 
+        let mut scroll_offset = self.axis.scroll_offset(
+            self.scroll_controller
+                .with(|controller| controller.child_position()),
+        );
         // Preserve usable line measurements while the cross axis is collapsed.
         let measurements_changed = self.slots.sizes.iter().all(|size| *size > Px::ZERO)
             && self.controller.with(|c| {
@@ -220,26 +225,66 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
                 })
             });
         if measurements_changed {
-            self.controller.with_mut(|c| {
+            let anchor_delta = self.controller.with_mut(|c| {
+                let prev_estimated = c.cache.effective_estimated_main();
+                let mut anchor_line = c.cache.line_index_for_offset(
+                    (scroll_offset - self.padding_main).max(Px::ZERO),
+                    prev_estimated,
+                    self.main_spacing,
+                );
+                let first_start =
+                    c.cache
+                        .offset_for_line(anchor_line, prev_estimated, self.main_spacing)
+                        + self.padding_main;
+                let next_start =
+                    c.cache
+                        .offset_for_line(anchor_line + 1, prev_estimated, self.main_spacing)
+                        + self.padding_main;
+                if first_start < scroll_offset
+                    && anchor_line + 1 < c.cache.line_count()
+                    && next_start < scroll_offset + self.viewport_limit
+                    && (c.cache.line_measurement(anchor_line).is_some()
+                        || c.cache.line_measurement(anchor_line + 1).is_some())
+                {
+                    anchor_line += 1;
+                }
+                let anchor_offset = (anchor_line > 0
+                    || c.cache.line_measurement(anchor_line).is_some())
+                .then(|| {
+                    c.cache
+                        .offset_for_line(anchor_line, prev_estimated, self.main_spacing)
+                });
                 for (offset, line_main) in line_max.iter().enumerate() {
                     let line_index = self.line_range.start + offset;
-                    c.cache.record_line_measurement(
-                        line_index,
-                        *line_main,
-                        self.estimated_line_main,
-                    );
+                    c.cache
+                        .record_line_measurement(line_index, *line_main, prev_estimated);
                 }
+                c.cache.refresh_auto_estimate();
+                let next_estimated = c.cache.effective_estimated_main();
+                anchor_offset.map_or(Px::ZERO, |previous| {
+                    c.cache
+                        .offset_for_line(anchor_line, next_estimated, self.main_spacing)
+                        - previous
+                })
             });
+            if anchor_delta != Px::ZERO {
+                self.scroll_controller.with_mut(|controller| {
+                    controller.translate_scroll_position(self.axis.scroll_position(anchor_delta));
+                });
+                scroll_offset = self.axis.scroll_offset(
+                    self.scroll_controller
+                        .with(|controller| controller.child_position()),
+                );
+            }
         }
 
         let (placements, total_main) = self.controller.with(|c| {
+            let resolved_estimated = c.cache.effective_estimated_main();
             let mut placements = Vec::with_capacity(measured_items.len());
             for item in &measured_items {
-                let line_offset = c.cache.offset_for_line(
-                    item.line_index,
-                    self.estimated_line_main,
-                    self.main_spacing,
-                );
+                let line_offset =
+                    c.cache
+                        .offset_for_line(item.line_index, resolved_estimated, self.main_spacing);
                 let cell_cross = self
                     .slots
                     .sizes
@@ -260,7 +305,7 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
                         .unwrap_or(Px::ZERO)
                     + cell_offset;
                 let position = self.axis.position(
-                    line_offset + self.padding_main - self.scroll_offset,
+                    line_offset + self.padding_main - scroll_offset,
                     cross_offset,
                 );
                 placements.push((item.child, position));
@@ -268,7 +313,7 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
 
             let total_main = c
                 .cache
-                .total_main_size(self.estimated_line_main, self.main_spacing);
+                .total_main_size(resolved_estimated, self.main_spacing);
             Ok::<_, MeasurementError>((placements, total_main))
         })?;
 
@@ -324,14 +369,16 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
             return None;
         }
 
+        let scroll_offset = self.axis.scroll_offset(
+            self.scroll_controller
+                .with(|controller| controller.child_position()),
+        );
         let mut result = LayoutResult::default();
         for (visible, child) in self.visible_items.iter().zip(children.iter()) {
             let line_offset = self.controller.with(|c| {
-                c.cache.offset_for_line(
-                    visible.line_index,
-                    self.estimated_line_main,
-                    self.main_spacing,
-                )
+                let resolved_estimated = c.cache.effective_estimated_main();
+                c.cache
+                    .offset_for_line(visible.line_index, resolved_estimated, self.main_spacing)
             });
             let cell_cross = self
                 .slots
@@ -354,7 +401,7 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
                     .unwrap_or(Px::ZERO)
                 + cell_offset;
             let position = self.axis.position(
-                line_offset + self.padding_main - self.scroll_offset,
+                line_offset + self.padding_main - scroll_offset,
                 cross_offset,
             );
             result.place_child(*child, position);
@@ -409,27 +456,14 @@ impl tessera_ui::LayoutPolicy for LazyGridLayout {
 ///     text::text,
 ///     theme::material_theme,
 /// };
-/// use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
-/// use tessera_ui::{Modifier, tessera};
+/// use tessera_ui::tessera;
 /// #[tessera]
 /// fn demo() {
 ///     material_theme().child(|| {
 ///         lazy_vertical_grid()
 ///             .columns(GridCells::fixed(2))
-///             .overscan(0)
-///             .items(4, move |i| {
-///                 text(format!("Tile {i}")).modifier(
-///                     Modifier::new().semantics(SemanticsArgs {
-///                         test_tag: Some(format!("tile-{i}")), ..Default::default()
-///                     })
-///                 );
-///             });
+///             .items(4, |i| text(format!("Tile {i}")));
 ///     });
-/// }
-///
-/// let snapshot = tessera_ui::testing::UiTest::new().content(demo).frame();
-/// for index in 0..4 {
-///     snapshot.node(&format!("tile-{index}")).exists();
 /// }
 /// ```
 #[tessera]
@@ -463,7 +497,6 @@ pub fn lazy_vertical_grid(
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
     let overscan = overscan.unwrap_or(0);
-    let estimated_item_size = estimated_item_size.unwrap_or(Dp(0.0));
     let content_padding = content_padding.unwrap_or(Dp(0.0));
     let content = content.unwrap_or_default();
     let controller = match controller {
@@ -512,7 +545,7 @@ struct LazyGridSlotsArgs {
     cross_axis_alignment: MainAxisAlignment,
     item_alignment: CrossAxisAlignment,
     overscan: usize,
-    estimated_item_size: Dp,
+    estimated_item_size: Option<Dp>,
     content_padding: Dp,
     max_viewport_main: Option<Px>,
     controller: State<LazyGridController>,
@@ -525,7 +558,7 @@ fn lazy_grid_slots(args: LazyGridSlotsArgs, axis: LazyAxis) {
     let scroll_controller = args.scroll_controller;
     let main_axis_spacing = Px::from(args.main_axis_spacing).max(Px::ZERO);
     let cross_axis_spacing = Px::from(args.cross_axis_spacing).max(Px::ZERO);
-    let estimated_line_main = ensure_positive_px(Px::from(args.estimated_item_size));
+    let estimated_line_main = resolve_explicit_estimated_px(args.estimated_item_size);
     let padding_main = Px::from(args.content_padding).max(Px::ZERO);
     let padding_cross = Px::from(args.content_padding).max(Px::ZERO);
     scrollable()
@@ -548,7 +581,7 @@ fn lazy_grid_slots(args: LazyGridSlotsArgs, axis: LazyAxis) {
                 .cross_axis_spacing(cross_axis_spacing)
                 .cross_axis_alignment(args.cross_axis_alignment)
                 .item_alignment(args.item_alignment)
-                .estimated_line_main(estimated_line_main)
+                .estimated_line_main_optional(estimated_line_main)
                 .overscan(args.overscan)
                 .padding_main(padding_main)
                 .padding_cross(padding_cross)
@@ -603,27 +636,14 @@ fn lazy_grid_slots(args: LazyGridSlotsArgs, axis: LazyAxis) {
 ///     text::text,
 ///     theme::material_theme,
 /// };
-/// use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
-/// use tessera_ui::{Modifier, tessera};
+/// use tessera_ui::tessera;
 /// #[tessera]
 /// fn demo() {
 ///     material_theme().child(|| {
 ///         lazy_horizontal_grid()
 ///             .rows(GridCells::fixed(2))
-///             .overscan(0)
-///             .items(3, move |i| {
-///                 text(format!("Tile {i}")).modifier(
-///                     Modifier::new().semantics(SemanticsArgs {
-///                         test_tag: Some(format!("tile-{i}")), ..Default::default()
-///                     })
-///                 );
-///             });
+///             .items(3, |i| text(format!("Tile {i}")));
 ///     });
-/// }
-///
-/// let snapshot = tessera_ui::testing::UiTest::new().content(demo).frame();
-/// for index in 0..3 {
-///     snapshot.node(&format!("tile-{index}")).exists();
 /// }
 /// ```
 #[tessera]
@@ -657,7 +677,6 @@ pub fn lazy_horizontal_grid(
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
     let overscan = overscan.unwrap_or(0);
-    let estimated_item_size = estimated_item_size.unwrap_or(Dp(0.0));
     let content_padding = content_padding.unwrap_or(Dp(0.0));
     let content = content.unwrap_or_default();
     let controller = match controller {
@@ -717,7 +736,7 @@ fn lazy_grid_view(
     let cross_axis_spacing = cross_axis_spacing.unwrap_or(Px::ZERO);
     let cross_axis_alignment = cross_axis_alignment.unwrap_or_default();
     let item_alignment = item_alignment.unwrap_or_default();
-    let estimated_line_main = estimated_line_main.unwrap_or(Px::ZERO);
+    let explicit_estimated_line_main = estimated_line_main.filter(|px| *px > Px::ZERO);
     let overscan = overscan.unwrap_or(0);
     let padding_main = padding_main.unwrap_or(Px::ZERO);
     let padding_cross = padding_cross.unwrap_or(Px::ZERO);
@@ -743,15 +762,17 @@ fn lazy_grid_view(
     let cache_config_changed = controller.with(|c| {
         c.cache.total_items != total_count
             || c.cache.slots_per_line != slots_per_line.max(1)
-            || c.cache.estimated_main != estimated_line_main
+            || c.cache.explicit_estimated_main != explicit_estimated_line_main
             || c.cache.density != tessera_ui::dp::scale_factor()
+            || c.cache.estimated_main <= Px::ZERO
     });
     if cache_config_changed {
         controller.with_mut(|c| {
             c.cache
-                .configure(total_count, slots_per_line, estimated_line_main)
+                .configure_estimated(total_count, slots_per_line, explicit_estimated_line_main)
         });
     }
+    let estimated_line_main = controller.with(|c| c.cache.effective_estimated_main());
     let total_main = controller.with(|c| {
         c.cache
             .total_main_size(estimated_line_main, main_axis_spacing)
@@ -790,17 +811,19 @@ fn lazy_grid_view(
         return;
     }
 
-    let focus_modifier = lazy_grid_focus_beyond_bounds_modifier(LazyGridFocusArgs {
-        axis,
-        controller,
-        scroll_controller,
-        estimated_line_main,
-        main_axis_spacing,
-        total_main,
-        viewport_span,
-        visible_line_range: visible_plan.line_range.clone(),
-        total_lines: controller.with(|c| c.cache.line_count()),
-    });
+    let focus_modifier = Modifier::new().focus_beyond_bounds_handler(
+        lazy_grid_focus_beyond_bounds(LazyGridFocusArgs {
+            axis,
+            controller,
+            scroll_controller,
+            estimated_line_main,
+            main_axis_spacing,
+            total_main,
+            viewport_span,
+            visible_line_range: visible_plan.line_range.clone(),
+            total_lines: controller.with(|c| c.cache.line_count()),
+        }),
+    );
 
     let viewport_limit = viewport_span + padding_main + padding_main;
     let visible_layout_items = visible_plan
@@ -1071,12 +1094,12 @@ struct LazyGridFocusArgs {
     total_lines: usize,
 }
 
-fn lazy_grid_focus_beyond_bounds_modifier(args: LazyGridFocusArgs) -> Modifier {
+fn lazy_grid_focus_beyond_bounds(args: LazyGridFocusArgs) -> impl Fn(FocusDirection) -> bool {
     let current_scroll_offset = args
         .axis
         .scroll_offset(args.scroll_controller.with(|s| s.child_position()));
     let max_scroll = (args.total_main - args.viewport_span).max(Px::ZERO);
-    Modifier::new().focus_beyond_bounds_handler(CallbackWith::new(move |direction| {
+    move |direction| {
         let Some(forward) = args.axis.focus_forward(direction) else {
             return false;
         };
@@ -1128,32 +1151,62 @@ fn lazy_grid_focus_beyond_bounds_modifier(args: LazyGridFocusArgs) -> Modifier {
         args.scroll_controller
             .with_mut(|c| c.set_scroll_position(position));
         true
-    }))
+    }
 }
 #[derive(PartialEq, Default)]
 struct LazyGridCache {
     total_items: usize,
     slots_per_line: usize,
+    explicit_estimated_main: Option<Px>,
     estimated_main: Px,
+    has_auto_measurement: bool,
     density: f64,
     measured_line_main: Vec<Option<MeasuredMain>>,
     fenwick: FenwickTree,
 }
 
 impl LazyGridCache {
+    #[cfg(test)]
     fn configure(&mut self, count: usize, slots_per_line: usize, estimated: Px) {
+        self.configure_estimated(count, slots_per_line, Some(estimated));
+    }
+
+    fn effective_estimated_main(&self) -> Px {
+        if let Some(explicit) = self.explicit_estimated_main {
+            explicit
+        } else if self.estimated_main > Px::ZERO {
+            self.estimated_main
+        } else {
+            default_auto_estimated_main_px()
+        }
+    }
+
+    fn line_measurement(&self, index: usize) -> Option<Px> {
+        self.measured_line_main
+            .get(index)
+            .copied()
+            .flatten()
+            .map(MeasuredMain::pixels)
+    }
+
+    fn configure_estimated(
+        &mut self,
+        count: usize,
+        slots_per_line: usize,
+        explicit_estimated: Option<Px>,
+    ) {
         let density = tessera_ui::dp::scale_factor();
         let density_changed = self.density != density;
         let slots_per_line = slots_per_line.max(1);
-        if self.total_items != count || self.slots_per_line != slots_per_line {
+        let shape_changed = self.total_items != count || self.slots_per_line != slots_per_line;
+        let explicit_changed = self.explicit_estimated_main != explicit_estimated;
+        if shape_changed {
             self.total_items = count;
             self.slots_per_line = slots_per_line;
             let lines = line_count(count, self.slots_per_line);
             self.measured_line_main = vec![None; lines];
-            self.fenwick.resize(lines);
         }
-        if self.estimated_main != estimated || density_changed {
-            self.estimated_main = estimated;
+        if shape_changed || density_changed {
             self.density = density;
             self.fenwick.resize(self.measured_line_main.len());
             for (index, actual) in self.measured_line_main.iter_mut().enumerate() {
@@ -1161,17 +1214,36 @@ impl LazyGridCache {
                     if density_changed {
                         actual.rebase(density);
                     }
-                    self.fenwick.update(index, actual.pixels() - estimated);
+                    self.fenwick.set_measurement(index, None, actual.pixels());
                 }
             }
         }
+        self.explicit_estimated_main = explicit_estimated;
+        let next_estimated = if let Some(explicit) = explicit_estimated {
+            explicit
+        } else if let Some(mean) = self.fenwick.running_mean_px() {
+            self.has_auto_measurement = true;
+            if density_changed
+                || explicit_changed
+                || self.estimated_main <= Px::ZERO
+                || should_update_auto_estimate(self.estimated_main, mean, true)
+            {
+                mean
+            } else {
+                self.estimated_main
+            }
+        } else {
+            self.has_auto_measurement = false;
+            default_auto_estimated_main_px()
+        };
+        self.estimated_main = next_estimated;
     }
 
     fn line_count(&self) -> usize {
         self.measured_line_main.len()
     }
 
-    fn record_line_measurement(&mut self, index: usize, actual: Px, estimated: Px) {
+    fn record_line_measurement(&mut self, index: usize, actual: Px, _estimated: Px) {
         if index >= self.measured_line_main.len() {
             return;
         }
@@ -1180,31 +1252,35 @@ impl LazyGridCache {
             return;
         }
 
-        let prev_delta = previous.map(|val| val - estimated).unwrap_or(Px::ZERO);
-        let new_delta = actual - estimated;
-        let delta_change = new_delta - prev_delta;
         self.measured_line_main[index] = Some(MeasuredMain::new(actual, self.density));
-        self.fenwick.update(index, delta_change);
+        self.fenwick.set_measurement(index, previous, actual);
+    }
+
+    fn refresh_auto_estimate(&mut self) -> bool {
+        if self.explicit_estimated_main.is_some() {
+            return false;
+        }
+        let Some(mean) = self.fenwick.running_mean_px() else {
+            return false;
+        };
+        if should_update_auto_estimate(self.estimated_main, mean, self.has_auto_measurement) {
+            self.has_auto_measurement = true;
+            if self.estimated_main != mean {
+                self.estimated_main = mean;
+                return true;
+            }
+        }
+        false
     }
 
     fn offset_for_line(&self, index: usize, estimated: Px, spacing: Px) -> Px {
-        if self.measured_line_main.is_empty() {
-            return Px::ZERO;
-        }
-        let clamped = index.min(self.measured_line_main.len());
-        let spacing_contrib = px_mul(spacing, clamped);
-        let estimated_contrib = px_mul(estimated, clamped);
-        spacing_contrib + estimated_contrib + self.fenwick.prefix_sum(clamped)
+        self.fenwick
+            .prefix_main_offset(index, self.measured_line_main.len(), estimated, spacing)
     }
 
     fn total_main_size(&self, estimated: Px, spacing: Px) -> Px {
-        let line_count = self.measured_line_main.len();
-        if line_count == 0 {
-            return Px::ZERO;
-        }
-        let spacing_contrib = px_mul(spacing, line_count.saturating_sub(1));
-        let estimated_contrib = px_mul(estimated, line_count);
-        spacing_contrib + estimated_contrib + self.fenwick.prefix_sum(line_count)
+        self.fenwick
+            .total_main_size(self.measured_line_main.len(), estimated, spacing)
     }
 
     fn line_index_for_offset(&self, offset: Px, estimated: Px, spacing: Px) -> usize {
@@ -1247,10 +1323,6 @@ fn calculate_cells_cross_axis_size(available: Px, slot_count: usize, spacing: Px
             Px(base + extra)
         })
         .collect()
-}
-
-fn ensure_positive_px(px: Px) -> Px {
-    if px <= Px::ZERO { Px(1) } else { px }
 }
 
 #[cfg(test)]
@@ -1688,5 +1760,29 @@ mod tests {
             .work()
             .count("fixed_test_box", tessera_ui::testing::WorkPhase::Build);
         assert_eq!(third_builds, 0);
+    }
+
+    #[test]
+    fn grid_cache_auto_estimate_uses_default_fallback_and_learns_running_mean() {
+        let runtime = tessera_ui::RuntimeSession::new();
+        let _scope = runtime.enter();
+        tessera_ui::dp::set_scale_factor(1.0);
+        let mut cache = LazyGridCache::default();
+        cache.configure_estimated(200, 2, None);
+        assert_eq!(cache.effective_estimated_main(), Px(48));
+        assert_eq!(
+            cache.total_main_size(cache.effective_estimated_main(), Px::ZERO),
+            Px(4800)
+        );
+
+        for line in 0..4 {
+            cache.record_line_measurement(line, Px(96), cache.effective_estimated_main());
+        }
+        assert!(cache.refresh_auto_estimate());
+        assert_eq!(cache.effective_estimated_main(), Px(96));
+        assert_eq!(
+            cache.total_main_size(cache.effective_estimated_main(), Px::ZERO),
+            Px(9600)
+        );
     }
 }

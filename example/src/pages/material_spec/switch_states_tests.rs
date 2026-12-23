@@ -38,12 +38,8 @@ fn click(renderer: &mut UiTest, label: &str) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter for switch state illustrations"]
 fn switch_states_keep_twenty_independent_native_controls_and_scaled_pointer_targets() {
-    let mut renderer = UiTest::new()
-        .viewport(1024, 760)
-        .rendered(crate::TestPipelines)
-        .content(fixture);
+    let mut renderer = UiTest::new().viewport(1024, 760).content(fixture);
     renderer.frames(8);
     let tree = renderer.accessibility_snapshot().unwrap();
     assert_eq!(

@@ -6,7 +6,7 @@ use tessera_components::{
         button::button,
         icon::icon,
         material_icons::filled,
-        menus::{MenuController, MenuItemSelectionMode, menu_item, menu_provider},
+        menus::{MenuController, MenuItemSelectionMode, menu_anchor, menu_item},
         text::text,
     },
     row::row,
@@ -87,11 +87,11 @@ fn token_menu(
     controller: State<MenuController>,
     anchor: State<LayoutCoordinates>,
 ) {
-    menu_provider()
+    menu_anchor()
         .controller(controller)
         .window_anchor(anchor)
         .modifier(Modifier::new().fill_max_width())
-        .main_content(move || {
+        .anchor_content(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
@@ -162,7 +162,7 @@ fn token_menu(
                             .child(move || {
                                 let open =
                                     expanded.with(|state| state[selected.get()][group_index]);
-                                text(I18N.format("ui-value-value", [("v0", I18N.text(&(if open { "−" } else { "+" })).into()), ("v1", I18N.text(&group).into())]));
+                                text(I18N.format("ui-value-value", [("v0", I18N.text(if open { "−" } else { "+" }).into()), ("v1", I18N.text(group).into())]));
                             });
                         if open {
                             token_group(selected.get(), group_index);
@@ -200,8 +200,8 @@ fn token_group(index: usize, group_index: usize) {
         text(I18N.format(
             "ui-value-value-format-31",
             [
-                ("v0", I18N.text(&group).into()),
-                ("v1", I18N.text(&section).into()),
+                ("v0", I18N.text(group).into()),
+                ("v1", I18N.text(section).into()),
             ],
         ))
         .style(type_style(14.0, 20.0));

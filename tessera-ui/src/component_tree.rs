@@ -1,7 +1,7 @@
 mod calls;
 mod constraint;
 mod node;
-mod node_map;
+pub(crate) mod node_map;
 mod pointer;
 mod replay;
 mod scene;
@@ -12,6 +12,7 @@ use std::{
     num::NonZero,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -21,12 +22,12 @@ use tracing::{debug, warn};
 use crate::{
     NodeId, PxRect,
     clipboard::{self, ClipboardInput, ClipboardResponse, QueuedClipboardAction},
-    cursor::{CursorEventContent, MOUSE_POINTER_ID, PointerChange},
+    cursor::{CursorEventContent, MOUSE_POINTER_ID, PointerChange, PressKeyEventType},
     focus::{
         FocusDirection, FocusHandleId, FocusOwner, PendingFocusCallbackInvocation, bind_focus_owner,
     },
     keyboard_state::QueuedInput,
-    layout::{LayoutPolicyHandle, LayoutResult, RenderInput},
+    layout::{LayoutPolicyHandle, RenderInput},
     modifier::{
         DrawModifierContent, DrawModifierContext, Modifier, ModifierChanges, OrderedModifierAction,
         PointerInputModifierNode,
@@ -42,8 +43,9 @@ use crate::{
 
 pub use constraint::{AxisConstraint, Constraint, ParentConstraint};
 pub use node::{
-    ComputedData, GloballyPositionedHandler, ImeInput, ImeRequest, ImeSession, KeyboardInput,
-    MeasurementError, PointerEventPass, PointerInput, PointerInputHandlerFn,
+    ComputedData, GloballyPositionedHandler, ImeAction, ImeInput, ImeRequest, ImeSession,
+    KeyboardCapitalization, KeyboardInput, KeyboardType, MeasurementError, PointerEventPass,
+    PointerInput, PointerInputHandlerFn,
 };
 
 pub(crate) use calls::{CallId, EmittedNode, SnapshotUpdate};
@@ -51,20 +53,55 @@ pub(crate) use node::{
     ComponentNode, ComponentNodeMetaData, ComponentNodeMetaDatas, ComponentNodeTree, NodeRole,
     WindowDragRequest, WindowRequests, direct_layout_children, measure_node, sibling_index,
 };
-pub(crate) use scene::SceneRope;
+pub(crate) use scene::RetainedScene;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) use node::encode_android_ime_editor_info;
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use node::{IosImeTraits, encode_ios_ime_traits};
 
 #[cfg(feature = "profiling")]
 use crate::profiler::{NodeMeta, Phase as ProfilerPhase, ScopeGuard as ProfilerScopeGuard};
+
+#[derive(Clone, Default)]
+pub(crate) struct ContainerSnapshotData {
+    children: node::CachedLayoutChildren,
+    pub placements: Vec<(u64, PxPosition)>,
+    pub base_placements: Vec<(u64, PxPosition)>,
+}
 
 #[derive(Clone)]
 pub(crate) struct LayoutSnapshotEntry {
     pub constraint_key: Constraint,
     pub consumed_insets: crate::Insets,
-    children: node::CachedLayoutChildren,
-    pub layout_result: LayoutResult,
-    pub base_placements: Option<Arc<[(u64, PxPosition)]>>,
+    pub size: ComputedData,
+    pub container: Option<Box<ContainerSnapshotData>>,
     pub intrinsic_dependencies: bool,
     pub draw_layout: NodeDrawLayout,
+}
+
+impl LayoutSnapshotEntry {
+    #[inline]
+    pub(crate) fn child_entries(&self) -> &[(u64, crate::layout::ChildMeasure)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.children.entries())
+    }
+
+    #[inline]
+    pub(crate) fn placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.placements.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn base_placements(&self) -> &[(u64, PxPosition)] {
+        self.container
+            .as_deref()
+            .map_or(&[], |c| c.base_placements.as_slice())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,11 +110,49 @@ pub(crate) struct DrawLayoutBounds {
     pub size: ComputedData,
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum DrawLayoutLayers {
+    #[default]
+    Empty,
+    One(Option<DrawLayoutBounds>),
+    Two([Option<DrawLayoutBounds>; 2]),
+    Wide(Arc<[Option<DrawLayoutBounds>]>),
+}
+
+impl DrawLayoutLayers {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Option<DrawLayoutBounds>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(layer) => std::slice::from_ref(layer),
+            Self::Two(layers) => layers.as_slice(),
+            Self::Wide(layers) => layers.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(layers: &[Option<DrawLayoutBounds>], previous: Option<&Self>) -> Self {
+        match layers {
+            [] => Self::Empty,
+            [a] => Self::One(*a),
+            [a, b] => Self::Two([*a, *b]),
+            _ => {
+                if let Some(Self::Wide(prev)) = previous
+                    && prev.as_ref() == layers
+                {
+                    return Self::Wide(Arc::clone(prev));
+                }
+                Self::Wide(Arc::from(layers))
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct NodeDrawLayout {
-    // Cached frames share immutable layer bounds instead of allocating a copy
-    // for every restored node.
-    pub layers: Option<Arc<[Option<DrawLayoutBounds>]>>,
+    // Typical 1-2 modifier chains stay inline; wider chains share an immutable
+    // Arc slice across cached frames.
+    pub layers: DrawLayoutLayers,
     pub base_constraint: Constraint,
     pub base_size: ComputedData,
 }
@@ -85,11 +160,19 @@ pub(crate) struct NodeDrawLayout {
 impl Default for NodeDrawLayout {
     fn default() -> Self {
         Self {
-            layers: None,
+            layers: DrawLayoutLayers::Empty,
             base_constraint: Constraint::NONE,
             base_size: ComputedData::ZERO,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotUpdateResult {
+    Unchanged,
+    Updated,
+    NonCacheable,
+    FallbackInsert,
 }
 
 #[derive(Default)]
@@ -116,21 +199,140 @@ impl LayoutSnapshotMap {
         self.entries.remove(instance_key)
     }
 
-    pub(crate) fn insert(
+    pub(crate) fn insert(&mut self, instance_key: u64, entry: LayoutSnapshotEntry) {
+        self.deferred.remove(&instance_key);
+        if let Some(existing) = self.entries.get_mut(&instance_key)
+            && let Some(slot) = Arc::get_mut(existing)
+        {
+            *slot = entry;
+            return;
+        }
+        self.entries.insert(instance_key, Arc::new(entry));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_in_place(
         &mut self,
         instance_key: u64,
-        entry: LayoutSnapshotEntry,
-    ) -> Option<Arc<LayoutSnapshotEntry>> {
-        self.deferred.remove(&instance_key);
-        self.entries.insert(instance_key, Arc::new(entry))
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
+        intrinsic_dependencies: bool,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> SnapshotUpdateResult {
+        let Some(existing) = self.entries.get_mut(&instance_key) else {
+            return SnapshotUpdateResult::FallbackInsert;
+        };
+        let is_leaf =
+            layout_children.is_empty() && placements.is_empty() && base_placements.is_empty();
+        if is_leaf && existing.container.is_none() {
+            if existing.constraint_key == constraint
+                && existing.consumed_insets == consumed_insets
+                && existing.size == size
+                && existing.intrinsic_dependencies == intrinsic_dependencies
+                && existing.draw_layout == *draw_layout
+            {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
+            let Some(slot) = Arc::get_mut(existing) else {
+                return SnapshotUpdateResult::FallbackInsert;
+            };
+            if !self.deferred.is_empty() {
+                self.deferred.remove(&instance_key);
+            }
+            slot.constraint_key = constraint;
+            slot.consumed_insets = consumed_insets;
+            slot.size = size;
+            slot.intrinsic_dependencies = intrinsic_dependencies;
+            std::mem::swap(&mut slot.draw_layout, draw_layout);
+            return SnapshotUpdateResult::Updated;
+        }
+        let same_scalar = existing.constraint_key == constraint
+            && existing.consumed_insets == consumed_insets
+            && existing.size == size
+            && existing.intrinsic_dependencies == intrinsic_dependencies
+            && existing.placements() == placements.as_slice()
+            && existing.base_placements() == base_placements.as_slice()
+            && existing.draw_layout == *draw_layout;
+        if same_scalar {
+            let children_match = match existing.container.as_deref() {
+                Some(container) => {
+                    container
+                        .children
+                        .matches_measured(layout_children, tree, measured)
+                }
+                None => layout_children.is_empty(),
+            };
+            if children_match {
+                if !self.deferred.is_empty() {
+                    self.deferred.remove(&instance_key);
+                }
+                return SnapshotUpdateResult::Unchanged;
+            }
+        }
+        let Some(slot) = Arc::get_mut(existing) else {
+            return SnapshotUpdateResult::FallbackInsert;
+        };
+        if is_leaf {
+            slot.container = None;
+        } else {
+            let container = slot
+                .container
+                .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+            match container
+                .children
+                .try_update_in_place(layout_children, tree, measured)
+            {
+                None => return SnapshotUpdateResult::NonCacheable,
+                Some(false) => return SnapshotUpdateResult::FallbackInsert,
+                Some(true) => {}
+            }
+            std::mem::swap(&mut container.placements, placements);
+            if base_placements.is_empty() {
+                container.base_placements.clear();
+            } else {
+                std::mem::swap(&mut container.base_placements, base_placements);
+            }
+        }
+        if !self.deferred.is_empty() {
+            self.deferred.remove(&instance_key);
+        }
+        slot.constraint_key = constraint;
+        slot.consumed_insets = consumed_insets;
+        slot.size = size;
+        slot.intrinsic_dependencies = intrinsic_dependencies;
+        std::mem::swap(&mut slot.draw_layout, draw_layout);
+        SnapshotUpdateResult::Updated
     }
 
     pub(crate) fn get_cloned(&self, instance_key: &u64) -> Option<Arc<LayoutSnapshotEntry>> {
         self.entries.get(instance_key).cloned()
     }
+
+    pub(crate) fn update_child_sizes(
+        &mut self,
+        instance_key: u64,
+        updates: &[(usize, ComputedData)],
+    ) {
+        if let Some(existing) = self.entries.get_mut(&instance_key) {
+            let slot = Arc::make_mut(existing);
+            if let Some(container) = slot.container.as_deref_mut() {
+                for &(index, size) in updates {
+                    container.children.update_child_size(index, size);
+                }
+            }
+        }
+    }
 }
 
-/// Returns the key of the call that emitted `node_id`.
 pub(crate) fn nearest_replay_boundary_instance_key(
     node_id: NodeId,
     tree: &ComponentNodeTree,
@@ -144,10 +346,6 @@ pub(crate) fn clear_layout_snapshots() {
     });
 }
 
-/// Invokes globally positioned callbacks collected by the last compute pass.
-///
-/// Must be called after the runtime borrow used by `compute` is released so
-/// callbacks can freely update state.
 pub(crate) fn flush_pending_globally_positioned_callbacks() {
     let invocations = TesseraRuntime::with_mut(|runtime| {
         runtime
@@ -164,8 +362,9 @@ pub(crate) fn flush_pending_globally_positioned_callbacks() {
 pub(crate) struct LayoutContext<'a> {
     pub consumed_insets: &'a Cell<crate::Insets>,
     pub state_reader_instance_key: Option<u64>,
+    pub session: Option<&'a crate::RuntimeSession>,
     snapshots: *mut LayoutSnapshotMap,
-    dirty_paths: Option<&'a HashMap<NodeId, DirtyLayoutPath>>,
+    dirty_paths: Option<&'a node_map::DenseNodeMap<DirtyLayoutPath>>,
     diagnostics: *mut LayoutDiagnosticsCollector,
     pub intrinsic: bool,
 }
@@ -178,55 +377,51 @@ struct DirtyLayoutPath {
 
 #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
-/// Layout work observed during one frame.
-///
-/// Work counts include every settling pass; only pointer dispatch nodes are distinct.
+/// Work counts collected while laying out a frame in a headless UI test.
 pub struct LayoutFrameDiagnostics {
-    /// Number of nodes whose window geometry was resolved in this frame.
+    /// Nodes whose window geometry changed.
     pub geometry_nodes_updated: u64,
-    /// Geometry traversal entries, including entries that immediately reused a
-    /// cache.
+    /// Nodes visited while resolving window geometry.
     pub geometry_nodes_visited: u64,
-    /// Dirty direct children checked for cached size dependencies.
+    /// Child measurements checked for invalidation.
     pub measure_dirty_children_checked: u64,
-    /// Nodes examined while refreshing pointer geometry and dispatch plans.
+    /// Nodes whose pointer state was updated.
     pub pointer_nodes_updated: u64,
-    /// Distinct pointer nodes selected for dispatch in this frame.
+    /// Nodes receiving pointer dispatch.
     pub pointer_nodes_dispatched: u64,
-    /// Spatial candidates checked for exact pointer hits.
+    /// Nodes considered during pointer hit testing.
     pub pointer_hit_test_candidates: u64,
-    /// Nodes whose draw commands were recorded.
+    /// Nodes whose paint commands were recorded.
     pub paint_nodes_recorded: u64,
-    /// Persistent scene branches updated, including affected ancestors.
+    /// Nodes whose retained scene drawing changed.
     pub scene_nodes_updated: u64,
-    /// Nodes examined while updating the semantic index.
+    /// Accessibility nodes whose published data changed.
     pub accessibility_nodes_updated: u64,
-    /// Nodes with changed measurement or child-placement inputs.
+    /// Nodes changed by component parameters.
     pub dirty_nodes_param: u64,
-    /// Nodes whose direct layout children changed.
+    /// Nodes changed by tree structure.
     pub dirty_nodes_structural: u64,
-    /// Invalidated layout nodes and the ancestors that measure them.
+    /// Dirty nodes together with their affected ancestors.
     pub dirty_nodes_with_ancestors: u64,
-    /// Time spent identifying affected ancestors, in nanoseconds.
+    /// Time spent finding affected layout ancestors, in nanoseconds.
     pub dirty_expand_ns: u64,
-    /// Measurement entrypoint calls, including cache lookups.
+    /// Calls made to the layout measurement entry point.
     pub measure_node_calls: u64,
-    /// Cache hits that skipped an unchanged subtree.
+    /// Measurements skipped because the subtree was unchanged.
     pub cache_hits_direct: u64,
-    /// Cache hits after checking changed descendants or updating placements.
+    /// Measurements reused after checking descendant changes.
     pub cache_hits_boundary: u64,
-    /// Cache misses without a reusable size snapshot.
+    /// Measurements without a reusable prior result.
     pub cache_miss_no_entry: u64,
-    /// Cache misses caused by changed parent constraints.
+    /// Measurements invalidated by changed constraints.
     pub cache_miss_constraint: u64,
-    /// Cache misses caused by the node's own layout inputs.
+    /// Measurements invalidated by changed node inputs.
     pub cache_miss_dirty_self: u64,
-    /// Cache misses caused by child size dependencies.
+    /// Measurements invalidated by child size dependencies.
     pub cache_miss_child_size: u64,
-    /// Measured or repositioned layouts saved for reuse.
+    /// Measured or repositioned results stored for reuse.
     pub cache_store_count: u64,
-    /// Layouts excluded from caching because child measurements were incomplete
-    /// or inconsistent.
+    /// Results discarded because their commands cannot be reused.
     pub cache_drop_non_cacheable_count: u64,
 }
 
@@ -327,13 +522,15 @@ impl LayoutContext<'_> {
 
     fn new<'a>(
         consumed_insets: &'a Cell<crate::Insets>,
+        session: Option<&'a crate::RuntimeSession>,
         snapshots: &'a mut LayoutSnapshotMap,
-        dirty_paths: &'a HashMap<NodeId, DirtyLayoutPath>,
+        dirty_paths: &'a node_map::DenseNodeMap<DirtyLayoutPath>,
         diagnostics: &'a mut LayoutDiagnosticsCollector,
     ) -> LayoutContext<'a> {
         LayoutContext {
             consumed_insets,
             state_reader_instance_key: None,
+            session,
             snapshots,
             dirty_paths: Some(dirty_paths),
             diagnostics,
@@ -350,10 +547,23 @@ impl LayoutContext<'_> {
         LayoutContext {
             consumed_insets,
             state_reader_instance_key: crate::runtime::current_measured_node_instance_key(),
+            session: parent.and_then(|parent| parent.session),
             snapshots,
             dirty_paths: None,
             diagnostics: parent.map_or(diagnostics, |parent| parent.diagnostics),
             intrinsic: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_ref(&self, instance_key: u64) -> Option<&LayoutSnapshotEntry> {
+        // SAFETY: Layout snapshots are owned by the single-threaded compute
+        // pass; caller must not mutate `self.snapshots` while holding this ref.
+        unsafe {
+            (*self.snapshots)
+                .entries
+                .get(&instance_key)
+                .map(Arc::as_ref)
         }
     }
 
@@ -366,19 +576,38 @@ impl LayoutContext<'_> {
     }
 
     #[inline]
+    pub(crate) fn update_snapshot_child_sizes(
+        &self,
+        instance_key: u64,
+        updates: &[(usize, ComputedData)],
+    ) {
+        // SAFETY: See `snapshot`.
+        unsafe { (*self.snapshots).update_child_sizes(instance_key, updates) }
+    }
+
+    #[inline]
     pub(crate) fn deferred_invalidation(
         &self,
         instance_key: u64,
     ) -> Option<DeferredLayoutInvalidation> {
         // SAFETY: See `snapshot`.
-        unsafe { (*self.snapshots).deferred.get(&instance_key).cloned() }
+        unsafe {
+            let deferred = &(*self.snapshots).deferred;
+            if deferred.is_empty() {
+                return None;
+            }
+            deferred.get(&instance_key).cloned()
+        }
     }
 
     #[inline]
     pub(crate) fn acknowledge_deferred_invalidation(&self, instance_key: u64) {
         // SAFETY: See `snapshot`.
         unsafe {
-            (*self.snapshots).deferred.remove(&instance_key);
+            let deferred = &mut (*self.snapshots).deferred;
+            if !deferred.is_empty() {
+                deferred.remove(&instance_key);
+            }
         }
     }
 
@@ -387,6 +616,79 @@ impl LayoutContext<'_> {
         // SAFETY: See `snapshot`.
         unsafe {
             (*self.snapshots).insert(instance_key, entry);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_placement_snapshot_in_place(
+        &self,
+        instance_key: u64,
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> bool {
+        // SAFETY: See `snapshot`.
+        unsafe {
+            let Some(arc) = (*self.snapshots).entries.get_mut(&instance_key) else {
+                return false;
+            };
+            let Some(entry) = Arc::get_mut(arc) else {
+                return false;
+            };
+            entry.constraint_key = constraint;
+            entry.consumed_insets = consumed_insets;
+            entry.size = size;
+            if !placements.is_empty() || !base_placements.is_empty() {
+                let container = entry
+                    .container
+                    .get_or_insert_with(|| Box::new(ContainerSnapshotData::default()));
+                std::mem::swap(&mut container.placements, placements);
+                std::mem::swap(&mut container.base_placements, base_placements);
+            } else if let Some(container) = entry.container.as_deref_mut() {
+                container.placements.clear();
+                container.base_placements.clear();
+            }
+            std::mem::swap(&mut entry.draw_layout, draw_layout);
+            (*self.snapshots).deferred.remove(&instance_key);
+            true
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_update_snapshot_in_place(
+        &self,
+        instance_key: u64,
+        constraint: Constraint,
+        consumed_insets: crate::Insets,
+        layout_children: &[NodeId],
+        tree: &ComponentNodeTree,
+        measured: &crate::layout::MeasuredChildren,
+        size: ComputedData,
+        placements: &mut Vec<(u64, PxPosition)>,
+        base_placements: &mut Vec<(u64, PxPosition)>,
+        intrinsic_dependencies: bool,
+        draw_layout: &mut NodeDrawLayout,
+    ) -> SnapshotUpdateResult {
+        // SAFETY: See `snapshot`.
+        unsafe {
+            (*self.snapshots).try_update_in_place(
+                instance_key,
+                constraint,
+                consumed_insets,
+                layout_children,
+                tree,
+                measured,
+                size,
+                placements,
+                base_placements,
+                intrinsic_dependencies,
+                draw_layout,
+            )
         }
     }
 
@@ -473,7 +775,6 @@ impl LayoutContext<'_> {
     }
 }
 
-/// Parameters for the compute function
 pub(crate) struct ComputeParams {
     pub screen_size: PxSize,
     pub cursor_position: Option<PxPosition>,
@@ -484,6 +785,13 @@ pub(crate) struct ComputeParams {
     pub retry_focus_reveal: bool,
     pub modifiers: winit::keyboard::ModifiersState,
     pub layout_dirty_nodes: LayoutDirtyNodes,
+}
+
+#[derive(Default)]
+pub(crate) struct ComputeTimings {
+    pub(crate) record: Duration,
+    pub(crate) scene: Duration,
+    pub(crate) input: Duration,
 }
 
 #[derive(Debug)]
@@ -514,11 +822,77 @@ impl QueuedFocusedInput {
     }
 }
 
-/// Respents a component tree
+pub(super) struct BuildNodeQueue {
+    stack: Vec<indextree::NodeId>,
+    top: std::rc::Rc<std::cell::Cell<Option<indextree::NodeId>>>,
+}
+
+impl BuildNodeQueue {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            top: std::rc::Rc::new(std::cell::Cell::new(None)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn top_cell(&self) -> std::rc::Rc<std::cell::Cell<Option<indextree::NodeId>>> {
+        std::rc::Rc::clone(&self.top)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<&indextree::NodeId> {
+        self.stack.last()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, id: indextree::NodeId) {
+        self.stack.push(id);
+        self.top.set(Some(id));
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<indextree::NodeId> {
+        let popped = self.stack.pop();
+        self.top.set(self.stack.last().copied());
+        popped
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.stack.clear();
+        self.top.set(None);
+    }
+
+    #[inline]
+    pub(super) fn take_vec(&mut self) -> Vec<indextree::NodeId> {
+        let taken = std::mem::take(&mut self.stack);
+        self.top.set(None);
+        taken
+    }
+
+    #[inline]
+    pub(super) fn replace_vec(&mut self, next: Vec<indextree::NodeId>) -> Vec<indextree::NodeId> {
+        let top = next.last().copied();
+        let prev = std::mem::replace(&mut self.stack, next);
+        self.top.set(top);
+        prev
+    }
+
+    #[inline]
+    pub(super) fn set_vec(&mut self, next: Vec<indextree::NodeId>) {
+        self.top.set(next.last().copied());
+        self.stack = next;
+    }
+}
+
 pub struct ComponentTree {
-    /// We use indextree as the tree structure
     tree: indextree::Arena<ComponentNode>,
-    /// Components' metadatas
     metadatas: ComponentNodeMetaDatas,
     layout_snapshots: LayoutSnapshotMap,
     frame_scene: scene::FrameScene,
@@ -529,10 +903,14 @@ pub struct ComponentTree {
     #[cfg(feature = "profiling")]
     profiler_dirty_nodes: HashSet<NodeId>,
     scale_factor_bits: u64,
-    /// Used to remember the current node
-    node_queue: Vec<indextree::NodeId>,
+    node_queue: BuildNodeQueue,
     replay_range: Option<ReplayRange>,
     replay_insertions: ReplayInsertions,
+    recycled_replace_result: ReplayReplaceResult,
+    dirty_layout_paths: node_map::DenseNodeMap<DirtyLayoutPath>,
+    recycled_dirty_path_vecs: Vec<SmallVec<[NodeId; 1]>>,
+    relayout_roots: Vec<NodeId>,
+    previous_replay_retained_count: usize,
     replay_ancestry: replay::ReplayAncestry,
     replay_changed_parents: HashSet<NodeId>,
     calls: calls::CallTable,
@@ -541,16 +919,12 @@ pub struct ComponentTree {
     removed_frame_nodes: HashSet<NodeId>,
     previous_structure_change_counts: [usize; 2],
     removed_focus_owners: HashSet<u64>,
-    /// Active pointer hit paths keyed by pointer id.
-    /// Each path stores node instance keys from root to leaf.
     active_pointer_paths: HashMap<u64, Vec<u64>>,
-    active_pointer_positions: HashMap<u64, Option<PxPosition>>,
+    active_pointers: HashMap<u64, ActivePointer>,
+    unclaimed_touch_taps: HashSet<u64>,
     pointer_work: (u64, HashSet<u64>),
-    /// Per-tree focus owner used for keyboard and IME routing.
     focus_owner: FocusOwner,
     pending_focused_input: VecDeque<QueuedFocusedInput>,
-    /// Last reported window-space bounds for nodes with globally positioned
-    /// callbacks, keyed by instance key.
     last_global_rects: HashMap<u64, GlobalPositionSnapshot>,
     observer_viewport: Option<PxSize>,
     position_observer_nodes: HashSet<NodeId>,
@@ -558,10 +932,31 @@ pub struct ComponentTree {
     pending_position_observers: HashSet<NodeId>,
     observer_spaces: HashMap<NodeId, u64>,
     space_observers: HashMap<u64, HashSet<NodeId>>,
-    /// Globally positioned callbacks collected during compute and invoked
-    /// after the runtime borrow is released.
     pending_globally_positioned_invocations:
         Vec<(GloballyPositionedHandler, node::GeometryObservation)>,
+    /// Nodes configured as popup roots; stale entries are pruned per frame.
+    popups: HashSet<NodeId>,
+    popup_sequence: u64,
+    has_emitted_draw_nodes: bool,
+    popup_layers: PopupLayers,
+}
+
+#[derive(Clone, Copy)]
+struct ActivePointer {
+    position: Option<PxPosition>,
+    button: PressKeyEventType,
+}
+
+/// Popup roots of the current frame in stacking order.
+#[derive(Default)]
+struct PopupLayers {
+    ordered: Vec<NodeId>,
+    /// The topmost placed modal popup; content outside it is blocked.
+    modal: Option<NodeId>,
+    back: HashMap<NodeId, crate::system_back::DismissRegistration>,
+    /// Open modal popups, outermost first, with the focus target to restore
+    /// when each closes.
+    modal_focus: Vec<(NodeId, Option<crate::focus::FocusHandleId>)>,
 }
 
 #[derive(Default)]
@@ -574,12 +969,17 @@ pub(crate) struct ReplayReplaceResult {
 
 impl ReplayReplaceResult {
     fn clear(&mut self) {
+        self.clear_with_retained_limit(MAX_REPLAY_SCRATCH_CAPACITY);
+    }
+
+    fn clear_with_retained_limit(&mut self, retained_limit: usize) {
         clear_replay_set(&mut self.removed_instance_keys);
         clear_replay_set(&mut self.removed_instance_logic_ids);
         self.executed_calls.clear();
-        self.insertions.clear();
+        self.insertions.clear_with_retained_limit(retained_limit);
     }
 
+    #[cfg(test)]
     pub(crate) fn executed_keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.executed_calls.iter().map(|&(key, _)| key)
     }
@@ -589,7 +989,7 @@ impl ReplayReplaceResult {
     }
 
     pub(crate) fn retained_count(&self) -> usize {
-        self.insertions.retained.keys.len()
+        self.insertions.retained.len()
     }
 
     pub(crate) fn inserted_count(&self) -> usize {
@@ -602,7 +1002,11 @@ const MAX_REPLAY_SCRATCH_CAPACITY: usize = 256;
 const INLINE_REPLAY_INSERTIONS: usize = 8;
 
 fn clear_replay_set(set: &mut HashSet<u64>) {
-    if set.capacity() > MAX_REPLAY_SCRATCH_CAPACITY {
+    clear_replay_set_with_limit(set, MAX_REPLAY_SCRATCH_CAPACITY);
+}
+
+fn clear_replay_set_with_limit(set: &mut HashSet<u64>, limit: usize) {
+    if set.capacity() > limit {
         *set = HashSet::default();
     } else {
         set.clear();
@@ -625,18 +1029,25 @@ impl ReplayIdentities {
 #[derive(Default)]
 struct ReplayInsertions {
     rebuilt: SmallVec<[(u64, u64); INLINE_REPLAY_INSERTIONS]>,
-    retained: ReplayIdentities,
+    retained: SmallVec<[(u64, u64); INLINE_REPLAY_INSERTIONS]>,
 }
 
 impl ReplayInsertions {
     fn clear(&mut self) {
+        self.clear_with_retained_limit(MAX_REPLAY_SCRATCH_CAPACITY);
+    }
+
+    fn clear_with_retained_limit(&mut self, retained_limit: usize) {
         if self.rebuilt.capacity() > MAX_REPLAY_SCRATCH_CAPACITY {
             self.rebuilt = SmallVec::new();
         } else {
             self.rebuilt.clear();
         }
-        clear_replay_set(&mut self.retained.keys);
-        clear_replay_set(&mut self.retained.logic_ids);
+        if self.retained.capacity() > retained_limit {
+            self.retained = SmallVec::new();
+        } else {
+            self.retained.clear();
+        }
     }
 }
 
@@ -650,18 +1061,18 @@ pub(crate) struct ReplayReplaceContext {
     previous_queue: Option<Vec<indextree::NodeId>>,
 }
 
-/// Values a rebuilt node replaced in place, kept until the new ones are attached.
 pub(crate) struct PreviousBuildNode {
     pub(crate) modifier: Modifier,
-    pub(crate) policy: LayoutPolicyHandle,
+    pub(crate) policy: Option<LayoutPolicyHandle>,
     pub(crate) draw: crate::layout::DrawModifierHandle,
+    pub(crate) draw_reused: bool,
     fn_name: &'static str,
     children_scale: f32,
     same_parent: bool,
     defer_consumer_change: bool,
+    popup_sequence: Option<u64>,
 }
 
-/// Build inputs of a node emitted by a layout or group primitive.
 pub(crate) struct NodeInput<'a, P = crate::layout::Stack> {
     pub(crate) fn_name: &'static str,
     pub(crate) role: NodeRole,
@@ -680,11 +1091,17 @@ where
             .as_policy()
             .isolate_measurement_state()
             .then(|| policy.as_policy().clone_box());
+        let extras = layout_node.map(|layout_node| {
+            Box::new(node::NodeExtras {
+                layout_node: Some(layout_node),
+                ..Default::default()
+            })
+        });
         ComponentNode {
             instance_logic_id: self.instance_logic_id,
             instance_key: self.instance_key,
             layout_policy_input: policy,
-            layout_node,
+            extras,
             ..ComponentNode::new(self.fn_name, self.role)
         }
     }
@@ -692,7 +1109,7 @@ where
 
 fn has_frame_consumers(node: &ComponentNode) -> bool {
     node.role == NodeRole::Layout
-        || node.interaction.is_some()
+        || node.has_interaction()
         || !node.modifier.is_empty()
         || node.layout_coordinate_space
         || node.children_scale != 1.0
@@ -705,10 +1122,9 @@ impl Default for ComponentTree {
 }
 
 impl ComponentTree {
-    /// Create a new ComponentTree
     pub fn new() -> Self {
         let tree = indextree::Arena::new();
-        let node_queue = Vec::new();
+        let node_queue = BuildNodeQueue::new();
         let metadatas = ComponentNodeMetaDatas::new();
         Self {
             tree,
@@ -725,6 +1141,11 @@ impl ComponentTree {
             scale_factor_bits: crate::dp::scale_factor().to_bits(),
             replay_range: None,
             replay_insertions: ReplayInsertions::default(),
+            recycled_replace_result: ReplayReplaceResult::default(),
+            dirty_layout_paths: node_map::DenseNodeMap::default(),
+            recycled_dirty_path_vecs: Vec::new(),
+            relayout_roots: Vec::new(),
+            previous_replay_retained_count: 0,
             replay_ancestry: replay::ReplayAncestry::default(),
             replay_changed_parents: HashSet::default(),
             calls: calls::CallTable::default(),
@@ -734,7 +1155,8 @@ impl ComponentTree {
             previous_structure_change_counts: [0; 2],
             removed_focus_owners: HashSet::default(),
             active_pointer_paths: HashMap::default(),
-            active_pointer_positions: HashMap::default(),
+            active_pointers: HashMap::default(),
+            unclaimed_touch_taps: HashSet::default(),
             pointer_work: (0, HashSet::default()),
             focus_owner: FocusOwner::new(),
             pending_focused_input: VecDeque::new(),
@@ -746,10 +1168,13 @@ impl ComponentTree {
             observer_spaces: HashMap::default(),
             space_observers: HashMap::default(),
             pending_globally_positioned_invocations: Vec::new(),
+            popups: HashSet::default(),
+            popup_sequence: 0,
+            has_emitted_draw_nodes: false,
+            popup_layers: PopupLayers::default(),
         }
     }
 
-    /// Clear the component tree
     pub fn clear(&mut self) {
         crate::runtime::remove_layout_structure(
             &self.node_ids_by_instance_key.keys().copied().collect(),
@@ -765,6 +1190,7 @@ impl ComponentTree {
             self.profiler_nodes_cache.clear();
             self.profiler_dirty_nodes.clear();
         }
+        self.has_emitted_draw_nodes = false;
         self.tree.clear();
         self.metadatas.clear();
         self.layout_snapshots.clear();
@@ -774,6 +1200,8 @@ impl ComponentTree {
         self.node_queue.clear();
         self.replay_range = None;
         self.replay_insertions.clear();
+        self.recycled_replace_result = ReplayReplaceResult::default();
+        self.previous_replay_retained_count = 0;
         self.replay_ancestry = replay::ReplayAncestry::default();
         self.replay_changed_parents.clear();
         self.calls.clear();
@@ -786,17 +1214,48 @@ impl ComponentTree {
         self.observer_spaces.clear();
         self.space_observers.clear();
         self.pending_globally_positioned_invocations.clear();
+        self.popups.clear();
+        self.popup_layers = PopupLayers::default();
     }
 
-    /// Reset the entire component tree, including focus ownership state.
     pub fn reset(&mut self) {
         self.clear();
         self.active_pointer_paths.clear();
-        self.active_pointer_positions.clear();
+        self.active_pointers.clear();
+        self.unclaimed_touch_taps.clear();
         self.pointer_work.1.clear();
         self.focus_owner.reset();
         self.pending_focused_input.clear();
         clipboard::clear_requests();
+    }
+
+    pub(crate) fn suspend_window_input(&mut self) {
+        // Retained gesture handlers must see cancellation before the window and
+        // its queued input are discarded. A release could activate a control.
+        if let Some(root) = self.tree.get_node_id_at(NonZero::new(1).unwrap()) {
+            let now = Instant::now();
+            let mut cancellations = self
+                .active_pointers
+                .iter()
+                .map(|(&id, pointer)| {
+                    PointerChange::new(
+                        now,
+                        id,
+                        CursorEventContent::Cancelled(pointer.button),
+                        crate::cursor::GestureState::Dragged,
+                    )
+                    .with_position(pointer.position)
+                })
+                .collect::<Vec<_>>();
+            self.dispatch_pointer_input(root, &mut cancellations, &mut None, Default::default());
+        }
+        self.active_pointer_paths.clear();
+        self.active_pointers.clear();
+        self.unclaimed_touch_taps.clear();
+        self.pending_focused_input.clear();
+        self.focus_owner.set_owner_focused(false);
+        clipboard::clear_requests();
+        self.stop_accessibility_updates();
     }
 
     pub(crate) fn begin_frame_diagnostics(&mut self) {
@@ -810,7 +1269,6 @@ impl ComponentTree {
         changed
     }
 
-    /// Get node by NodeId
     pub(crate) fn get(&self, node_id: indextree::NodeId) -> Option<&ComponentNode> {
         self.tree
             .get(node_id)
@@ -818,7 +1276,6 @@ impl ComponentTree {
             .map(|node| node.get())
     }
 
-    /// Get mutable node by NodeId
     pub(crate) fn get_mut(&mut self, node_id: indextree::NodeId) -> Option<&mut ComponentNode> {
         self.tree
             .get_mut(node_id)
@@ -826,7 +1283,6 @@ impl ComponentTree {
             .map(|node| node.get_mut())
     }
 
-    /// Find a node id by stable instance key.
     pub(crate) fn find_node_id_by_instance_key(
         &self,
         instance_key: u64,
@@ -835,12 +1291,18 @@ impl ComponentTree {
     }
 
     fn sync_accessibility(&mut self, root: NodeId, immediate: bool) -> usize {
-        self.accessibility_index
-            .invalidate_geometry(&self.metadatas.geometry_changed);
+        if !immediate && !self.accessibility_index.is_active() {
+            return 0;
+        }
+        self.accessibility_index.invalidate_geometry_slice(
+            self.metadatas.geometry_changed.as_slice(),
+            root,
+            &self.metadatas,
+        );
         self.accessibility_index
             .invalidate_placement_order(&self.metadatas.placement_order_changed);
         self.accessibility_index
-            .invalidate(&self.metadatas.paint_changed, &HashSet::default());
+            .invalidate_changed_slice(self.metadatas.paint_changed.as_slice());
         if immediate {
             self.accessibility_index
                 .update(&self.tree, &self.metadatas, root)
@@ -873,6 +1335,30 @@ impl ComponentTree {
         std::mem::take(&mut self.removed_focus_owners)
     }
 
+    pub(crate) fn take_replay_replace_result(&mut self) -> ReplayReplaceResult {
+        let mut result = std::mem::take(&mut self.recycled_replace_result);
+        if self.replay_insertions.retained.capacity() < result.insertions.retained.capacity() {
+            std::mem::swap(&mut self.replay_insertions, &mut result.insertions);
+        }
+        result
+    }
+
+    pub(crate) fn recycle_replay_replace_result(&mut self, mut result: ReplayReplaceResult) {
+        let retained_count = result.insertions.retained.len();
+        let live_nodes = self.node_ids_by_instance_key.len();
+        // Retain large replay sets only when similar-sized replays recur.
+        let recent_count = retained_count.min(std::mem::replace(
+            &mut self.previous_replay_retained_count,
+            retained_count,
+        ));
+        let retained_limit = recent_count
+            .min(live_nodes)
+            .max(MAX_REPLAY_SCRATCH_CAPACITY / 2)
+            .saturating_mul(2);
+        result.clear_with_retained_limit(retained_limit);
+        self.recycled_replace_result = result;
+    }
+
     pub(crate) fn finish_replace_subtree(
         &mut self,
         context: ReplayReplaceContext,
@@ -900,164 +1386,186 @@ impl ComponentTree {
             executed_calls,
             insertions,
         } = result;
-        removed_instance_keys.extend(self.calls.removed_keys.drain());
-        removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain());
+        if !self.calls.removed_keys.is_empty() {
+            removed_instance_keys.extend(self.calls.removed_keys.drain());
+        }
+        if !self.calls.removed_logic_ids.is_empty() {
+            removed_instance_logic_ids.extend(self.calls.removed_logic_ids.drain());
+        }
         executed_calls.append(&mut self.calls.executed);
-        let rebuilt = &insertions.rebuilt;
-        let retained = &insertions.retained;
-        let rebuilt_index = (!self.replay_ancestry.detached_roots.is_empty()
-            && rebuilt.len() > INLINE_REPLAY_INSERTIONS)
-            .then(|| {
+        if !self.replay_ancestry.detached_roots.is_empty() {
+            let rebuilt = &insertions.rebuilt;
+            let retained = &insertions.retained;
+            let rebuilt_index = (rebuilt.len() > INLINE_REPLAY_INSERTIONS).then(|| {
                 let mut identities = ReplayIdentities::default();
                 for &(key, logic_id) in rebuilt {
                     identities.insert(key, logic_id);
                 }
                 identities
             });
-
-        let mut detached_node_ids = SmallVec::<[_; 8]>::new();
-        for &root in self.replay_ancestry.detached_roots.keys() {
-            detached_node_ids.extend(root.descendants(&self.tree));
-        }
-        for &old_id in &detached_node_ids {
-            let old = &self.tree[old_id];
-            let instance_key = old.get().instance_key;
-            let instance_logic_id = old.get().instance_logic_id;
-            let previous = self.metadatas.remove(&old_id);
-            // A live call that now emits no node keeps its identity and state.
-            let call_survives = self.calls.live_logic_id(instance_key) == Some(instance_logic_id);
-            let logic_id_survives = call_survives
-                || retained.logic_ids.contains(&instance_logic_id)
-                || rebuilt_index.as_ref().map_or_else(
-                    || rebuilt.iter().any(|&(_, id)| id == instance_logic_id),
-                    |index| index.logic_ids.contains(&instance_logic_id),
-                );
-            let key_survives = call_survives
-                || retained.keys.contains(&instance_key)
-                || rebuilt_index.as_ref().map_or_else(
-                    || rebuilt.iter().any(|&(key, _)| key == instance_key),
-                    |index| index.keys.contains(&instance_key),
-                );
-            if !logic_id_survives {
-                removed_instance_logic_ids.insert(instance_logic_id);
-            }
-            if !key_survives {
-                removed_instance_keys.insert(instance_key);
-            } else if self.node_ids_by_instance_key.get(&instance_key) == Some(&old_id) {
-                self.node_ids_by_instance_key.remove(&instance_key);
-            } else if instance_key != 0
-                && let Some(previous) = previous
-                && let Some(&new_id) = self.node_ids_by_instance_key.get(&instance_key)
-            {
-                let new = &self.tree[new_id];
-                let input_geometry_changed =
-                    !old.get().modifier.input_geometry_eq(&new.get().modifier);
-                let old_parent = old
-                    .parent()
-                    .or_else(|| self.replay_ancestry.detached_roots.get(&old_id).copied());
-                let parent_key = |id: NodeId| self.tree[id].get().instance_key;
-                let same_parent = old_parent.map(parent_key) == new.parent().map(parent_key);
-                let metadata = self.metadatas.entry_or_default(new_id);
-                metadata.computed_data = previous.computed_data;
-                metadata.draw_layout = previous.draw_layout;
-                metadata.rel_position = previous.rel_position;
-                metadata.placement_order = previous.placement_order;
-                metadata.base_abs_position = previous.base_abs_position;
-                metadata.local_to_window = previous.local_to_window;
-                metadata.input_transforms = previous.input_transforms;
-                metadata.event_clip_bounds = previous.event_clip_bounds;
-                metadata.abs_position = previous.abs_position;
-                metadata.prepared_layout = previous.prepared_layout;
-                metadata.clip_regions = previous.clip_regions;
-                metadata.geometry_initialized =
-                    previous.geometry_initialized && !input_geometry_changed;
-                metadata.clips_children = previous.clips_children;
-                metadata.opacity = previous.opacity;
-                metadata.has_shape_clipping = previous.has_shape_clipping;
-                if same_parent && metadata.geometry_initialized {
-                    self.metadatas.geometry_dirty.remove(&new_id);
+            let retained_index = (retained.len() > INLINE_REPLAY_INSERTIONS).then(|| {
+                let mut identities = ReplayIdentities::default();
+                for &(key, logic_id) in retained {
+                    identities.insert(key, logic_id);
                 }
+                identities
+            });
+
+            let mut detached_node_ids = SmallVec::<[_; 8]>::new();
+            for &root in self.replay_ancestry.detached_roots.keys() {
+                detached_node_ids.extend(root.descendants(&self.tree));
             }
-            self.remove_position_observer(old_id);
-            self.removed_frame_nodes.insert(old_id);
-            self.changed_frame_nodes.remove(&old_id);
+            for &old_id in &detached_node_ids {
+                let old = &self.tree[old_id];
+                let instance_key = old.get().instance_key;
+                let instance_logic_id = old.get().instance_logic_id;
+                let previous = self.metadatas.remove(&old_id);
+                // A live call that now emits no node keeps its identity and state.
+                let call_survives =
+                    self.calls.live_logic_id(instance_key) == Some(instance_logic_id);
+                let logic_id_survives = call_survives
+                    || retained_index.as_ref().map_or_else(
+                        || retained.iter().any(|&(_, id)| id == instance_logic_id),
+                        |index| index.logic_ids.contains(&instance_logic_id),
+                    )
+                    || rebuilt_index.as_ref().map_or_else(
+                        || rebuilt.iter().any(|&(_, id)| id == instance_logic_id),
+                        |index| index.logic_ids.contains(&instance_logic_id),
+                    );
+                let key_survives = call_survives
+                    || retained_index.as_ref().map_or_else(
+                        || retained.iter().any(|&(key, _)| key == instance_key),
+                        |index| index.keys.contains(&instance_key),
+                    )
+                    || rebuilt_index.as_ref().map_or_else(
+                        || rebuilt.iter().any(|&(key, _)| key == instance_key),
+                        |index| index.keys.contains(&instance_key),
+                    );
+                if !logic_id_survives {
+                    removed_instance_logic_ids.insert(instance_logic_id);
+                }
+                if !key_survives {
+                    removed_instance_keys.insert(instance_key);
+                } else if self.node_ids_by_instance_key.get(&instance_key) == Some(&old_id) {
+                    self.node_ids_by_instance_key.remove(&instance_key);
+                } else if instance_key != 0
+                    && let Some(previous) = previous
+                    && let Some(&new_id) = self.node_ids_by_instance_key.get(&instance_key)
+                {
+                    let new = &self.tree[new_id];
+                    let input_geometry_changed =
+                        !old.get().modifier.input_geometry_eq(&new.get().modifier);
+                    let old_parent = old
+                        .parent()
+                        .or_else(|| self.replay_ancestry.detached_roots.get(&old_id).copied());
+                    let parent_key = |id: NodeId| self.tree[id].get().instance_key;
+                    let same_parent = old_parent.map(parent_key) == new.parent().map(parent_key);
+                    let metadata = self.metadatas.entry_or_default(new_id);
+                    metadata.computed_data = previous.computed_data;
+                    metadata.draw_layout_layers = previous.draw_layout_layers;
+                    metadata.draw_base_size = previous.draw_base_size;
+                    metadata.rel_position = previous.rel_position;
+                    metadata.placement_order = previous.placement_order;
+                    metadata.base_abs_position = previous.base_abs_position;
+                    metadata.input_transforms = previous.input_transforms;
+                    metadata.abs_position = previous.abs_position;
+                    metadata.prepared_layout = previous.prepared_layout;
+                    metadata.clip_regions = previous.clip_regions;
+                    metadata.geometry_initialized =
+                        previous.geometry_initialized && !input_geometry_changed;
+                    metadata.clips_children = previous.clips_children;
+                    metadata.opacity = previous.opacity;
+                    metadata.has_shape_clipping = previous.has_shape_clipping;
+                    if same_parent && metadata.geometry_initialized {
+                        self.metadatas.geometry_dirty.remove(&new_id);
+                    }
+                }
+                self.remove_position_observer(old_id);
+                self.removed_frame_nodes.insert(old_id);
+                self.changed_frame_nodes.remove(&old_id);
+            }
+            for &root in self.replay_ancestry.detached_roots.keys() {
+                root.remove_subtree(&mut self.tree);
+            }
         }
-        for key in removed_instance_keys.iter() {
-            self.last_global_rects.remove(key);
-            self.node_ids_by_instance_key.remove(key);
-        }
-        self.removed_focus_owners
-            .extend(removed_instance_keys.iter().copied());
-        crate::runtime::remove_layout_structure(removed_instance_keys);
-        for &root in self.replay_ancestry.detached_roots.keys() {
-            root.remove_subtree(&mut self.tree);
+        if !removed_instance_keys.is_empty() {
+            for key in removed_instance_keys.iter() {
+                self.last_global_rects.remove(key);
+                self.node_ids_by_instance_key.remove(key);
+            }
+            self.removed_focus_owners
+                .extend(removed_instance_keys.iter().copied());
+            crate::runtime::remove_layout_structure(removed_instance_keys);
         }
         self.replay_ancestry.clear_detached();
 
-        self.replay_changed_parents.insert(parent_id);
+        if self.tree[parent_id].get().layout_children_dirty {
+            self.replay_changed_parents.insert(parent_id);
+        }
     }
 
     pub(crate) fn finish_replay_round(&mut self) {
-        let mut scheduled = std::mem::take(&mut self.replay_changed_parents);
-        // Flattened layout children must be current before refreshing their parent.
-        let mut pending: BinaryHeap<_> = scheduled
-            .iter()
-            .map(|&id| (id.ancestors(&self.tree).count(), id))
-            .collect();
-        while let Some((depth, id)) = pending.pop() {
-            #[cfg(feature = "profiling")]
-            let previous_len = self.tree[id].get().subtree_len;
-            let changed = self.refresh_changed_layout_children(id);
-            let node = &self.tree[id];
-            let propagate = changed && node.get().role == NodeRole::Group;
-            #[cfg(feature = "profiling")]
-            let propagate = propagate || previous_len != node.get().subtree_len;
-            if propagate
-                && let Some(parent) = node.parent()
-                && scheduled.insert(parent)
-            {
-                pending.push((depth - 1, parent));
+        if !self.replay_changed_parents.is_empty() {
+            let mut scheduled = std::mem::take(&mut self.replay_changed_parents);
+            // Flattened layout children must be current before refreshing their parent.
+            let mut pending: BinaryHeap<_> = scheduled
+                .iter()
+                .map(|&id| (id.ancestors(&self.tree).count(), id))
+                .collect();
+            while let Some((depth, id)) = pending.pop() {
+                #[cfg(feature = "profiling")]
+                let previous_len = self.tree[id].get().subtree_len;
+                let changed = self.refresh_changed_layout_children(id);
+                let node = &self.tree[id];
+                let propagate = changed && node.get().role == NodeRole::Group;
+                #[cfg(feature = "profiling")]
+                let propagate = propagate || previous_len != node.get().subtree_len;
+                if propagate
+                    && let Some(parent) = node.parent()
+                    && scheduled.insert(parent)
+                {
+                    pending.push((depth - 1, parent));
+                }
             }
+            scheduled.clear();
+            self.replay_changed_parents = scheduled;
         }
-        scheduled.clear();
-        self.replay_changed_parents = scheduled;
         self.finish_replay_ancestry();
+    }
+
+    pub(crate) fn build_parent_cell(&self) -> std::rc::Rc<std::cell::Cell<Option<NodeId>>> {
+        self.node_queue.top_cell()
     }
 
     pub(crate) fn replace_build_parent(&mut self, parent: Option<NodeId>) -> Option<Vec<NodeId>> {
         if self.node_queue.last().copied() == parent {
             None
         } else {
-            Some(std::mem::replace(
-                &mut self.node_queue,
-                parent.into_iter().collect(),
-            ))
+            Some(self.node_queue.replace_vec(parent.into_iter().collect()))
         }
     }
 
     pub(crate) fn restore_build_queue(&mut self, queue: Vec<NodeId>) {
-        self.node_queue = queue;
+        self.node_queue.set_vec(queue);
     }
 
     pub(crate) fn current_build_node_id(&self) -> Option<NodeId> {
         self.node_queue.last().copied()
     }
 
-    /// Get current node
     pub(crate) fn current_node(&self) -> Option<&ComponentNode> {
         self.node_queue
             .last()
             .and_then(|node_id| self.get(*node_id))
     }
 
-    /// Get mutable current node
     pub(crate) fn current_node_mut(&mut self) -> Option<&mut ComponentNode> {
         let node_id = self.node_queue.last()?;
         self.get_mut(*node_id)
     }
 
-    /// Add a new node to the tree
     pub(crate) fn add_node(&mut self, node_component: ComponentNode) -> indextree::NodeId {
+        self.mark_replay_round_mutated();
         let instance_key = node_component.instance_key;
         let needs_geometry = node_component.role == NodeRole::Layout || self.node_queue.is_empty();
         let new_node_id = self.tree.new_node(node_component);
@@ -1072,7 +1580,6 @@ impl ComponentTree {
         new_node_id
     }
 
-    /// Reuses the matching node in place, or inserts a new one.
     pub(crate) fn rebuild_node<P>(
         &mut self,
         input: NodeInput<'_, P>,
@@ -1100,31 +1607,57 @@ impl ComponentTree {
         self.remove_position_observer(id);
         let had_consumers = has_frame_consumers(self.tree[id].get());
         let old = self.tree[id].get_mut();
-        let role = old.role;
         // Attachment repopulates the remaining node-local state.
-        let interaction = old.interaction.take();
+        let (interaction, previous_draw, popup_sequence) =
+            if let Some(extras) = old.extras.as_deref_mut() {
+                (
+                    extras.interaction.take(),
+                    std::mem::take(&mut extras.draw_node),
+                    extras.popup.take().map(|popup| popup.sequence),
+                )
+            } else {
+                (None, crate::layout::DrawModifierHandle::default(), None)
+            };
         old.layout_coordinate_space = false;
-        let previous_draw = std::mem::take(&mut old.draw_node);
-        let previous_policy = old.layout_policy_input.clone();
-        if old.layout_policy_input.update_if_changed(input.policy) {
-            old.layout_node = old
+        let previous_policy = if !old.layout_policy_input.matches(input.policy) {
+            let prev = old.layout_policy_input.clone();
+            old.layout_policy_input.update_if_changed(input.policy);
+            let layout_node = old
                 .layout_policy_input
                 .as_policy()
                 .isolate_measurement_state()
                 .then(|| old.layout_policy_input.as_policy().clone_box());
-        }
+            if let Some(layout_node) = layout_node {
+                old.extras_mut().layout_node = Some(layout_node);
+            } else if let Some(extras) = old.extras.as_deref_mut() {
+                extras.layout_node = None;
+            }
+            Some(prev)
+        } else {
+            None
+        };
         let mut previous = PreviousBuildNode {
             modifier: std::mem::take(&mut old.modifier),
             policy: previous_policy,
             draw: previous_draw,
+            draw_reused: false,
             fn_name: std::mem::replace(&mut old.fn_name, input.fn_name),
             children_scale: std::mem::replace(&mut old.children_scale, 1.0),
             same_parent,
             defer_consumer_change: false,
+            popup_sequence,
         };
+        if popup_sequence.is_some()
+            && let Some(parent) = self.tree[id].parent()
+        {
+            self.tree[parent].get_mut().layout_children_dirty = true;
+        }
         let metadata = self.metadatas.get_mut(&id);
+        let had_accessibility = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.accessibility().is_some());
         previous.defer_consumer_change =
-            candidate.keeps_link && metadata.is_none() && !had_consumers;
+            candidate.keeps_link && !had_consumers && !had_accessibility;
         if let Some(metadata) = metadata {
             metadata.begin_accessibility_rebuild();
         }
@@ -1133,17 +1666,7 @@ impl ComponentTree {
         } else {
             self.attach_replayed_node(candidate, false);
         }
-        if role == NodeRole::Layout {
-            self.metadatas.mark_paint_dirty(id);
-        } else {
-            // A rebuilt group can leave retained drawing behind rebuilt
-            // overlays. Even an empty fragment may become drawable.
-            for descendant in id.descendants(&self.tree) {
-                if self.tree[descendant].get().role == NodeRole::Layout {
-                    self.metadatas.mark_paint_dirty(descendant);
-                }
-            }
-        }
+
         drop(interaction);
         (id, Some(previous))
     }
@@ -1154,36 +1677,71 @@ impl ComponentTree {
         previous: &PreviousBuildNode,
         changes: ModifierChanges,
     ) {
-        debug_assert!(
-            !changes.draw
-                || self.tree[id].get().role != NodeRole::Layout
-                || self.metadatas.paint_dirty_nodes.contains(&id),
-            "changed draw modifiers must invalidate paint"
-        );
+        self.mark_replay_round_mutated();
         let input_changed = changes.input_geometry;
-        let metadata = self.metadatas.get_mut(&id);
-        let node = self.tree[id].get();
+        let (role, draw_changed, children_scale, fn_name, had_consumers) = {
+            let node = self.tree[id].get_mut();
+            if node
+                .extras
+                .as_deref()
+                .is_some_and(node::NodeExtras::is_empty)
+            {
+                node.extras = None;
+            }
+            let draw_node_changed =
+                !previous.draw_reused && (previous.draw.has_node() || node.has_draw_node());
+            (
+                node.role,
+                changes.draw
+                    || draw_node_changed
+                    || !previous.same_parent
+                    || previous.children_scale != node.children_scale,
+                node.children_scale,
+                node.fn_name,
+                has_frame_consumers(node),
+            )
+        };
+        if draw_changed && role == NodeRole::Layout {
+            self.metadatas.mark_paint_dirty(id);
+        }
+        let mut metadata = self.metadatas.get_mut(&id);
+        let has_accessibility = if let Some(metadata) = metadata.as_deref_mut() {
+            metadata.finish_accessibility_rebuild();
+            metadata.accessibility().is_some()
+        } else {
+            false
+        };
         if previous.defer_consumer_change
-            && (metadata.is_some() || has_frame_consumers(node) || previous.fn_name != node.fn_name)
+            && (draw_changed
+                || input_changed
+                || changes.measure
+                || changes.placement
+                || changes.transform
+                || changes.parent_data
+                || had_consumers
+                || has_accessibility
+                || !previous.same_parent
+                || previous.fn_name != fn_name
+                || previous.children_scale != children_scale)
         {
             self.changed_frame_nodes.insert(id);
         }
         let Some(metadata) = metadata else {
             return;
         };
-        metadata.finish_accessibility_rebuild();
         metadata.geometry_initialized &= !input_changed;
-        if input_changed || !previous.same_parent || previous.children_scale != node.children_scale
-        {
+        if input_changed || !previous.same_parent || previous.children_scale != children_scale {
             self.metadatas.mark_geometry_dirty(id);
         }
     }
     fn attach_replayed_node(&mut self, candidate: replay::ReplayCandidate, retained: bool) {
+        self.mark_replay_round_mutated();
         let replay::ReplayCandidate { id, keeps_link } = candidate;
         if keeps_link {
-            self.enter_build_node(id, retained, true);
+            self.enter_build_node(id, retained, !retained);
             return;
         }
+        self.mark_replay_links_mutated();
         self.replay_ancestry.detached_roots.remove(&id);
         if let Some(parent) = self.tree[id].parent() {
             self.tree[parent].get_mut().layout_children_dirty = true;
@@ -1194,6 +1752,9 @@ impl ComponentTree {
 
     fn attach_build_node(&mut self, id: NodeId, retained: bool) {
         if let Some(&parent) = self.node_queue.last() {
+            if !self.replay_ancestry.links_mutated {
+                self.mark_replay_links_mutated();
+            }
             self.tree[parent].get_mut().layout_children_dirty = true;
             let next = self.next_replay_child(parent).or_else(|| {
                 self.replay_range
@@ -1216,7 +1777,7 @@ impl ComponentTree {
             if retained {
                 self.replay_insertions
                     .retained
-                    .insert(node.instance_key, node.instance_logic_id);
+                    .push((node.instance_key, node.instance_logic_id));
             } else {
                 self.replay_insertions
                     .rebuilt
@@ -1229,7 +1790,6 @@ impl ComponentTree {
         self.node_queue.push(id);
     }
 
-    /// Pop the last node from the queue
     pub(crate) fn pop_node(&mut self) {
         if let Some(node_id) = self.node_queue.pop() {
             self.detach_replay_suffix(node_id);
@@ -1275,7 +1835,7 @@ impl ComponentTree {
         let mut subtree_len = 1_usize;
         let first_child = node_id.first_child(&self.tree);
         let mut next_child = first_child;
-        let mut index = NonZero::<usize>::MIN;
+        let mut index = NonZero::<u32>::MIN;
         while let Some(child_id) = next_child {
             next_child = child_id.next_sibling(&self.tree);
             if self.tree[child_id]
@@ -1293,7 +1853,9 @@ impl ComponentTree {
             {
                 subtree_len = subtree_len.saturating_add(child.subtree_len);
             }
-            if child.role == NodeRole::Layout {
+            if child.has_popup() {
+                continue;
+            } else if child.role == NodeRole::Layout {
                 children.push(child_id);
             } else {
                 let descendants = direct_layout_children(child_id, &self.tree);
@@ -1334,18 +1896,10 @@ impl ComponentTree {
         changed
     }
 
-    /// Get a reference to the underlying tree structure.
-    ///
-    /// This is used for accessibility tree building and other introspection
-    /// needs.
     pub(crate) fn tree(&self) -> &indextree::Arena<ComponentNode> {
         &self.tree
     }
 
-    /// Get a reference to the node metadatas.
-    ///
-    /// This is used for accessibility tree building and other introspection
-    /// needs.
     #[cfg(any(
         test,
         feature = "testing",
@@ -1378,7 +1932,9 @@ impl ComponentTree {
         keys: impl Iterator<Item = u64>,
         placement_only: bool,
     ) {
-        if self.layout_snapshots.entries.is_empty() {
+        if self.layout_snapshots.entries.is_empty()
+            || self.metadatas.unplaced_layout_roots.is_empty()
+        {
             return;
         }
         let mut visited = HashSet::default();
@@ -1413,7 +1969,7 @@ impl ComponentTree {
                         invalidation.children.clear();
                     }
                 }
-                if !visited.insert(id) {
+                if !visited.insert(id) || node.get().has_popup() {
                     break;
                 }
                 child = Some(key);
@@ -1440,10 +1996,18 @@ impl ComponentTree {
     }
 
     fn remove_position_observer(&mut self, node_id: NodeId) {
-        self.position_observer_nodes.remove(&node_id);
-        self.window_observer_nodes.remove(&node_id);
-        self.pending_position_observers.remove(&node_id);
-        self.forget_observer_space(node_id);
+        if !self.position_observer_nodes.is_empty() {
+            self.position_observer_nodes.remove(&node_id);
+        }
+        if !self.window_observer_nodes.is_empty() {
+            self.window_observer_nodes.remove(&node_id);
+        }
+        if !self.pending_position_observers.is_empty() {
+            self.pending_position_observers.remove(&node_id);
+        }
+        if !self.observer_spaces.is_empty() {
+            self.forget_observer_space(node_id);
+        }
     }
 
     fn forget_observer_space(&mut self, node_id: NodeId) {
@@ -1487,6 +2051,14 @@ impl ComponentTree {
     }
 
     fn collect_globally_positioned_invocations(&mut self, viewport: PxSize) {
+        if self.pending_position_observers.is_empty()
+            && self.window_observer_nodes.is_empty()
+            && self.space_observers.is_empty()
+            && self.metadatas.size_changed.is_empty()
+        {
+            self.observer_viewport = Some(viewport);
+            return;
+        }
         let mut candidates = std::mem::take(&mut self.pending_position_observers);
         for &node_id in &candidates {
             self.sync_observer_space(node_id);
@@ -1584,7 +2156,7 @@ impl ComponentTree {
                 width: size.width,
                 height: size.height,
             };
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, position).expect("unit scale is a valid transform")
             });
             let precise = transform.map_rect(crate::FloatRect::from_position_size(
@@ -1599,7 +2171,7 @@ impl ComponentTree {
                 },
                 precise,
                 visible: precise
-                    .intersection(metadata.event_clip_bounds.unwrap_or(precise))
+                    .intersection(metadata.event_clip_bounds().unwrap_or(precise))
                     .and_then(|bounds| {
                         bounds.intersection(crate::FloatRect::from_position_size(
                             PxPosition::ZERO,
@@ -1700,7 +2272,6 @@ impl ComponentTree {
         invocations
     }
 
-    /// Collect per-node metadata for profiling output.
     #[cfg(feature = "profiling")]
     pub fn profiler_nodes(&mut self) -> Vec<NodeMeta> {
         self.profiler_dirty_nodes
@@ -1717,8 +2288,11 @@ impl ComponentTree {
                 node_id,
                 NodeMeta {
                     node_id: node_id.to_string(),
+                    instance_key: node.get().instance_key,
                     parent: node.parent().map(|id| id.to_string()),
                     fn_name: Some(node.get().fn_name.to_owned()),
+                    source: self.call_profile_source(node.get().instance_key),
+                    callsite: self.call_profile_callsite(node.get().instance_key),
                     abs_pos: metadata
                         .and_then(|metadata| metadata.abs_position)
                         .map(|position| (position.x_px().0, position.y_px().0)),
@@ -1732,8 +2306,6 @@ impl ComponentTree {
         self.profiler_nodes_cache.values().cloned().collect()
     }
 
-    /// Dispatches pointer input across the tree and returns the window requests
-    /// raised by the handlers (currently the hover cursor icon).
     fn dispatch_pointer_input(
         &mut self,
         root_node: indextree::NodeId,
@@ -1748,19 +2320,32 @@ impl ComponentTree {
             &self.removed_frame_nodes,
         );
         self.pointer_work.0 = self.pointer_index.update(&self.tree, &self.metadatas) as u64;
-        self.pointer_index.begin_dispatch();
-        self.active_pointer_paths.retain(|_, path| {
-            path.last().is_some_and(|key| {
-                self.node_ids_by_instance_key.get(key).is_some_and(|id| {
-                    self.metadatas
-                        .get(id)
-                        .is_some_and(|metadata| metadata.abs_position.is_some())
-                })
-            })
-        });
-        self.active_pointer_positions
-            .retain(|pointer, _| self.active_pointer_paths.contains_key(pointer));
         let dirty = crate::runtime::take_pointer_dirty_nodes();
+        if pointer_changes.is_empty()
+            && cursor_position.is_none()
+            && self.active_pointer_paths.is_empty()
+            && self.active_pointers.is_empty()
+            && dirty.is_empty()
+            && self.pointer_index.has_no_hover_or_pending()
+        {
+            self.pointer_index.clear_idle_dispatch_cache();
+            return window_requests;
+        }
+        self.pointer_index
+            .begin_dispatch(self.popup_layers.modal, &self.popup_layers.ordered);
+        if !self.active_pointer_paths.is_empty() {
+            self.active_pointer_paths.retain(|_, path| {
+                path.last().is_some_and(|key| {
+                    self.node_ids_by_instance_key.get(key).is_some_and(|id| {
+                        self.metadatas
+                            .get(id)
+                            .is_some_and(|metadata| metadata.abs_position.is_some())
+                    })
+                })
+            });
+            self.active_pointers
+                .retain(|pointer, _| self.active_pointer_paths.contains_key(pointer));
+        }
         let mut selected: HashSet<_> = dirty
             .into_iter()
             .filter_map(|key| self.node_ids_by_instance_key.get(&key).copied())
@@ -1772,11 +2357,16 @@ impl ComponentTree {
             );
         }
         for change in pointer_changes.iter() {
-            selected.extend(self.pointer_index.sample_targets(
-                &self.tree,
-                &self.metadatas,
-                change.resolved_position(*cursor_position),
-            ));
+            selected.extend(
+                self.pointer_index
+                    .sample_targets(
+                        &self.tree,
+                        &self.metadatas,
+                        change.resolved_position(*cursor_position),
+                    )
+                    .iter()
+                    .copied(),
+            );
             selected.extend(self.pointer_index.hit_path(
                 &self.tree,
                 &self.metadatas,
@@ -1799,7 +2389,7 @@ impl ComponentTree {
                     metadata.computed_data?,
                     final_position?,
                     metadata
-                        .local_to_window
+                        .local_to_window()
                         .map_or(1.0, |transform| transform.scale()),
                     metadata.input_transforms.as_deref(),
                 )
@@ -1822,8 +2412,12 @@ impl ComponentTree {
         }
         let mut last_position = None;
         for change in pointer_changes {
+            let mut dismissed_popup = false;
             if matches!(&change.content, CursorEventContent::Pressed(_)) {
                 self.focus_owner.observe_pointer_press(change.timestamp);
+                if let Some(position) = change.resolved_position(final_position) {
+                    dismissed_popup = self.dismiss_popups_outside(position);
+                }
             }
             if matches!(change.content, CursorEventContent::Scroll(_))
                 && change.scroll_discrete.is_none()
@@ -1849,8 +2443,45 @@ impl ComponentTree {
                 &plan,
                 &mut window_requests,
             );
+            if change.pointer_id != crate::cursor::MOUSE_POINTER_ID {
+                match change.content {
+                    CursorEventContent::Pressed(PressKeyEventType::Left) => {
+                        if !dismissed_popup
+                            && change.gesture_state == crate::cursor::GestureState::TapCandidate
+                            && !change.is_consumed()
+                            && !change.is_tap_claimed()
+                        {
+                            self.unclaimed_touch_taps.insert(change.pointer_id);
+                        } else {
+                            self.unclaimed_touch_taps.remove(&change.pointer_id);
+                        }
+                    }
+                    CursorEventContent::Moved(_) => {
+                        if change.gesture_state != crate::cursor::GestureState::TapCandidate
+                            || change.is_consumed()
+                        {
+                            self.unclaimed_touch_taps.remove(&change.pointer_id);
+                        }
+                    }
+                    CursorEventContent::Scroll(_) | CursorEventContent::Cancelled(_) => {
+                        self.unclaimed_touch_taps.remove(&change.pointer_id);
+                    }
+                    CursorEventContent::Released(PressKeyEventType::Left) => {
+                        if self.unclaimed_touch_taps.remove(&change.pointer_id)
+                            && change.gesture_state == crate::cursor::GestureState::TapCandidate
+                            && !change.is_consumed()
+                            && !change.is_tap_claimed()
+                        {
+                            self.focus_owner.clear_focus_global(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        if last_position != Some(final_position) {
+        if last_position != Some(final_position)
+            && !(plan.preorder.is_empty() && self.active_pointer_paths.is_empty())
+        {
             self.dispatch_pointer_sample(
                 root_node,
                 &mut [],
@@ -1887,13 +2518,19 @@ impl ComponentTree {
             &mut self.active_pointer_paths,
         );
         for change in pointer_changes.iter() {
-            if self.active_pointer_paths.contains_key(&change.pointer_id) {
-                self.active_pointer_positions.insert(
-                    change.pointer_id,
-                    change.resolved_position(*cursor_position),
+            let id = change.pointer_id;
+            if !self.active_pointer_paths.contains_key(&id) {
+                self.active_pointers.remove(&id);
+            } else if let CursorEventContent::Pressed(button) = change.content {
+                self.active_pointers.insert(
+                    id,
+                    ActivePointer {
+                        position: change.resolved_position(*cursor_position),
+                        button,
+                    },
                 );
-            } else {
-                self.active_pointer_positions.remove(&change.pointer_id);
+            } else if let Some(pointer) = self.active_pointers.get_mut(&id) {
+                pointer.position = change.resolved_position(*cursor_position);
             }
         }
 
@@ -1909,8 +2546,10 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
+                modal: self.popup_layers.modal,
+                popups: &self.popup_layers.ordered,
                 window_requests: &mut *window_requests,
                 focus_owner: &mut self.focus_owner,
             };
@@ -1929,8 +2568,10 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
+                    modal: self.popup_layers.modal,
+                    popups: &self.popup_layers.ordered,
                     window_requests: &mut *window_requests,
                     focus_owner: &mut self.focus_owner,
                 };
@@ -1955,8 +2596,10 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
+                modal: self.popup_layers.modal,
+                popups: &self.popup_layers.ordered,
                 window_requests: &mut *window_requests,
                 focus_owner: &mut self.focus_owner,
             };
@@ -1975,8 +2618,10 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
+                    modal: self.popup_layers.modal,
+                    popups: &self.popup_layers.ordered,
                     window_requests: &mut *window_requests,
                     focus_owner: &mut self.focus_owner,
                 };
@@ -2001,8 +2646,10 @@ impl ComponentTree {
                 pointer_change_paths: &pointer_change_paths,
                 nodes: &plan.nodes,
                 active_pointer_paths: &self.active_pointer_paths,
-                active_pointer_positions: &self.active_pointer_positions,
+                active_pointers: &self.active_pointers,
                 modifiers,
+                modal: self.popup_layers.modal,
+                popups: &self.popup_layers.ordered,
                 window_requests: &mut *window_requests,
                 focus_owner: &mut self.focus_owner,
             };
@@ -2021,8 +2668,10 @@ impl ComponentTree {
                     pointer_change_paths: &pointer_change_paths,
                     nodes: &plan.nodes,
                     active_pointer_paths: &self.active_pointer_paths,
-                    active_pointer_positions: &self.active_pointer_positions,
+                    active_pointers: &self.active_pointers,
                     modifiers,
+                    modal: self.popup_layers.modal,
+                    popups: &self.popup_layers.ordered,
                     window_requests: &mut *window_requests,
                     focus_owner: &mut self.focus_owner,
                 };
@@ -2084,12 +2733,20 @@ impl ComponentTree {
                 run_keyboard_input_for_node(&mut context, node_id, handler.as_ref());
             }
         }
-        dispatch_default_focus_keyboard_navigation(
+        let retry = dispatch_default_focus_keyboard_navigation(
             context.tree,
             context.keyboard_events,
             context.modifiers,
             context.focus_owner,
-        )
+        );
+        if events.iter().any(|event| {
+            event.state == winit::event::ElementState::Pressed
+                && event.physical_key
+                    == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
+        }) {
+            self.dismiss_popup_on_escape();
+        }
+        retry
     }
 
     fn dispatch_clipboard_action(&mut self, root_node: NodeId, request: QueuedClipboardAction) {
@@ -2144,35 +2801,25 @@ impl ComponentTree {
                     .then_some(event)
             })
             .collect();
+        let mut context = ImeInputDispatchContext {
+            tree: &self.tree,
+            metadatas: &self.metadatas,
+            ime_events: &mut pending,
+            window_requests,
+            focus_owner: &mut self.focus_owner,
+            client,
+        };
         for node_id in path.iter().copied() {
             let Some(node) = self.tree.get(node_id).map(|node| node.get()) else {
                 continue;
             };
             for action in node.modifier.ordered_actions() {
                 if let OrderedModifierAction::ImePreviewInput(modifier) = action {
-                    run_ime_input_for_node(
-                        &self.tree,
-                        &self.metadatas,
-                        node_id,
-                        &mut pending,
-                        window_requests,
-                        &mut self.focus_owner,
-                        client,
-                        |input| modifier.on_ime_input(input),
-                    );
+                    context.run(node_id, |input| modifier.on_ime_input(input));
                 }
             }
             for handler in &node.interaction().ime_preview_handlers {
-                run_ime_input_for_node(
-                    &self.tree,
-                    &self.metadatas,
-                    node_id,
-                    &mut pending,
-                    window_requests,
-                    &mut self.focus_owner,
-                    client,
-                    handler.as_ref(),
-                );
+                context.run(node_id, handler.as_ref());
             }
         }
         for node_id in path.iter().rev().copied() {
@@ -2181,29 +2828,11 @@ impl ComponentTree {
             };
             for action in node.modifier.ordered_actions() {
                 if let OrderedModifierAction::ImeInput(modifier) = action {
-                    run_ime_input_for_node(
-                        &self.tree,
-                        &self.metadatas,
-                        node_id,
-                        &mut pending,
-                        window_requests,
-                        &mut self.focus_owner,
-                        client,
-                        |input| modifier.on_ime_input(input),
-                    );
+                    context.run(node_id, |input| modifier.on_ime_input(input));
                 }
             }
             for handler in &node.interaction().ime_handlers {
-                run_ime_input_for_node(
-                    &self.tree,
-                    &self.metadatas,
-                    node_id,
-                    &mut pending,
-                    window_requests,
-                    &mut self.focus_owner,
-                    client,
-                    handler.as_ref(),
-                );
+                context.run(node_id, handler.as_ref());
             }
         }
     }
@@ -2242,9 +2871,13 @@ impl ComponentTree {
                         let (client, event) = &event.event;
                         (client.is_none_or(|client| {
                             Some(client) == self.focus_owner.active_handle_id()
-                        }) && !matches!(
+                        }) && matches!(
                             event,
-                            winit::event::Ime::Enabled | winit::event::Ime::Disabled
+                            winit::event::Ime::Preedit(_, _)
+                                | winit::event::Ime::Commit(_)
+                                | winit::event::Ime::DeleteSurroundingText { .. }
+                                | winit::event::Ime::TextState(_)
+                                | winit::event::Ime::Action(winit::event::ImeAction::Newline)
                         ))
                         .then_some(winit::event::ImeChangeCause::InputMethod)
                     }
@@ -2372,7 +3005,6 @@ impl ComponentTree {
         }
     }
 
-    /// Computes the frame's render graph, window requests, and diagnostics.
     #[tracing::instrument(level = "debug", skip(self, params))]
     pub(crate) fn compute(
         &mut self,
@@ -2382,7 +3014,7 @@ impl ComponentTree {
         RenderGraph,
         WindowRequests,
         LayoutFrameDiagnostics,
-        std::time::Duration,
+        ComputeTimings,
         Option<FocusDirection>,
         bool,
         bool,
@@ -2390,8 +3022,10 @@ impl ComponentTree {
         let mut stage_timer =
             tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
                 .then(Instant::now);
+        self.metadatas.advance_measure_pass();
         self.metadatas.geometry_visits = 0;
         self.metadatas.geometry_changed.clear();
+        self.metadatas.pure_rigid_translation_root = None;
         self.metadatas.size_changed.clear();
         self.metadatas.placement_order_changed.clear();
         self.metadatas.paint_changed.clear();
@@ -2418,7 +3052,7 @@ impl ComponentTree {
                     pointer_nodes_dispatched: self.pointer_work.1.len() as u64,
                     ..Default::default()
                 },
-                std::time::Duration::ZERO,
+                ComputeTimings::default(),
                 None,
                 false,
                 false,
@@ -2467,12 +3101,47 @@ impl ComponentTree {
         let dirty_nodes_structural = structural_dirty_nodes.len() as u64;
         let dirty_prepare_start = Instant::now();
         // Remeasure structural changes so placements use the current child set.
-        measure_self_nodes.extend(structural_dirty_nodes);
-        let dirty_paths = collect_dirty_layout_paths(
+        let mut structural_dirty_nodes = structural_dirty_nodes;
+        measure_self_nodes.extend(structural_dirty_nodes.drain());
+        crate::runtime::recycle_layout_structure_changes(structural_dirty_nodes, removed_nodes);
+        let mut dirty_paths = std::mem::take(&mut self.dirty_layout_paths);
+        for (_, mut path) in dirty_paths.drain() {
+            if path.children.spilled()
+                && path.children.capacity() <= 512
+                && self.recycled_dirty_path_vecs.len() < 64
+            {
+                path.children.clear();
+                self.recycled_dirty_path_vecs.push(path.children);
+            }
+        }
+        let can_use_relayout_boundaries = self.popup_layers.ordered.is_empty()
+            && self.popups.is_empty()
+            && self.layout_snapshots.deferred.is_empty()
+            && (!measure_self_nodes.is_empty()
+                || !layout_dirty_nodes.placement_self_nodes.is_empty())
+            && self
+                .tree
+                .get(root_node)
+                .and_then(|node| self.layout_snapshots.entries.get(&node.get().instance_key))
+                .is_some_and(|entry| {
+                    entry.constraint_key == screen_constraint
+                        && self
+                            .metadatas
+                            .get(&root_node)
+                            .is_some_and(|m| m.computed_data == Some(entry.size))
+                });
+        let mut relayout_roots = std::mem::take(&mut self.relayout_roots);
+        relayout_roots.clear();
+        collect_dirty_layout_paths(
+            root_node,
             &self.tree,
             &self.node_ids_by_instance_key,
             &measure_self_nodes,
             &layout_dirty_nodes.placement_self_nodes,
+            &mut dirty_paths,
+            &mut self.recycled_dirty_path_vecs,
+            can_use_relayout_boundaries.then_some((&self.layout_snapshots, &self.metadatas)),
+            &mut relayout_roots,
         );
         let dirty_expand_ns = dirty_prepare_start.elapsed().as_nanos() as u64;
         record_frame_stage(&mut stage_timer, "layout_dirty_paths");
@@ -2491,8 +3160,7 @@ impl ComponentTree {
                 .extend(self.changed_frame_nodes.iter().copied());
             self.profiler_dirty_nodes
                 .extend(self.removed_frame_nodes.iter().copied());
-            self.profiler_dirty_nodes
-                .extend(dirty_paths.keys().copied());
+            self.profiler_dirty_nodes.extend(dirty_paths.keys());
             self.profiler_dirty_nodes.insert(root_node);
         }
         self.pointer_index.invalidate(
@@ -2508,60 +3176,161 @@ impl ComponentTree {
             &self.removed_frame_nodes,
         );
         self.focus_owner.commit_pending();
+        self.refresh_popup_layers();
 
         record_frame_stage(&mut stage_timer, "consumer_attachments");
         {
+            let active_session = crate::RuntimeSession::current();
             let consumed_insets = Cell::new(crate::Insets::default());
-            let layout_ctx = LayoutContext::new(
-                &consumed_insets,
-                &mut self.layout_snapshots,
-                &dirty_paths,
-                &mut diagnostics,
-            );
-
-            let measure_timer = Instant::now();
-            debug!("Start measuring the component tree...");
-
-            match measure_node(
-                root_node,
-                &screen_constraint,
-                &self.tree,
-                &mut self.metadatas,
-                Some(&layout_ctx),
-            ) {
-                Ok(_root_computed_data) => {
-                    debug!("Component tree measured in {:?}", measure_timer.elapsed());
+            let mut escalated = SmallVec::<[NodeId; 4]>::new();
+            let used_boundaries = can_use_relayout_boundaries
+                && self.popup_layers.ordered.is_empty()
+                && !relayout_roots.is_empty()
+                && !dirty_paths.contains_key(root_node);
+            if used_boundaries {
+                let layout_ctx = LayoutContext::new(
+                    &consumed_insets,
+                    active_session.as_ref(),
+                    &mut self.layout_snapshots,
+                    &dirty_paths,
+                    &mut diagnostics,
+                );
+                for &boundary_id in &relayout_roots {
+                    let key = self.tree[boundary_id].get().instance_key;
+                    let Some((constraint, insets, expected_size)) = layout_ctx
+                        .snapshot(key)
+                        .map(|entry| (entry.constraint_key, entry.consumed_insets, entry.size))
+                    else {
+                        escalated.push(boundary_id);
+                        continue;
+                    };
+                    match layout_ctx.with_consumed_insets(insets, || {
+                        measure_node(
+                            boundary_id,
+                            &constraint,
+                            &self.tree,
+                            &mut self.metadatas,
+                            Some(&layout_ctx),
+                        )
+                    }) {
+                        Ok(size) if size == expected_size => {}
+                        Ok(_) => escalated.push(boundary_id),
+                        Err(e) => {
+                            panic!(
+                                "Relayout boundary ({boundary_id:?}) measurement failed: {e:?}."
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    panic!(
-                        "Root node ({root_node:?}) measurement failed: {e:?}. Aborting draw command computation."
-                    );
+            }
+            if !used_boundaries || !escalated.is_empty() {
+                if !used_boundaries && !relayout_roots.is_empty() {
+                    expand_escalated_boundaries(&self.tree, &relayout_roots, &mut dirty_paths);
+                } else if !escalated.is_empty() {
+                    expand_escalated_boundaries(&self.tree, &escalated, &mut dirty_paths);
+                }
+                let layout_ctx = LayoutContext::new(
+                    &consumed_insets,
+                    active_session.as_ref(),
+                    &mut self.layout_snapshots,
+                    &dirty_paths,
+                    &mut diagnostics,
+                );
+
+                let measure_timer = Instant::now();
+                debug!("Start measuring the component tree...");
+
+                match measure_node(
+                    root_node,
+                    &screen_constraint,
+                    &self.tree,
+                    &mut self.metadatas,
+                    Some(&layout_ctx),
+                ) {
+                    Ok(_root_computed_data) => {
+                        debug!("Component tree measured in {:?}", measure_timer.elapsed());
+                    }
+                    Err(e) => {
+                        panic!(
+                            "Root node ({root_node:?}) measurement failed: {e:?}. Aborting draw command computation."
+                        );
+                    }
+                }
+                let popup_constraint = Constraint::new(
+                    AxisConstraint::at_most(screen_size.width),
+                    AxisConstraint::at_most(screen_size.height),
+                );
+                for &popup in &self.popup_layers.ordered {
+                    consumed_insets.set(crate::Insets::default());
+                    if let Err(e) = measure_node(
+                        popup,
+                        &popup_constraint,
+                        &self.tree,
+                        &mut self.metadatas,
+                        Some(&layout_ctx),
+                    ) {
+                        panic!("Popup node ({popup:?}) measurement failed: {e:?}.");
+                    }
                 }
             }
         }
 
         record_frame_stage(&mut stage_timer, "measure");
+        let dirty_paths_len = dirty_paths.len() as u64;
+        for (_, mut path) in dirty_paths.drain() {
+            if path.children.spilled()
+                && path.children.capacity() <= 512
+                && self.recycled_dirty_path_vecs.len() < 64
+            {
+                path.children.clear();
+                self.recycled_dirty_path_vecs.push(path.children);
+            }
+        }
+        if dirty_paths.capacity() <= 16_384 {
+            self.dirty_layout_paths = dirty_paths;
+        }
+        if relayout_roots.capacity() <= 4096 {
+            relayout_roots.clear();
+            self.relayout_roots = relayout_roots;
+        }
         let mut diagnostics_snapshot = diagnostics.snapshot(
             dirty_nodes_param,
             dirty_nodes_structural,
-            dirty_paths.len() as u64,
+            dirty_paths_len,
             dirty_expand_ns,
         );
-        diagnostics_snapshot.geometry_nodes_updated =
-            populate_layout_metadata(root_node, &self.tree, &mut self.metadatas);
+        diagnostics_snapshot.geometry_nodes_updated = populate_layers(
+            root_node,
+            &self.popup_layers.ordered,
+            screen_size,
+            &self.tree,
+            &mut self.metadatas,
+        );
+        if self.refresh_popup_modality() {
+            self.apply_modal_change(root_node);
+        }
         self.defer_unplaced_layout_paths(measure_self_nodes.iter().copied(), false);
         self.defer_unplaced_layout_paths(
             layout_dirty_nodes.placement_self_nodes.iter().copied(),
             true,
         );
-        for key in &layout_dirty_nodes.transform_nodes {
-            if let Some(id) = self.node_ids_by_instance_key.get(key)
-                && let Some(metadata) = self.metadatas.get_mut(id)
-                && metadata.abs_position.is_none()
-            {
-                metadata.geometry_initialized = false;
+        if !self.metadatas.unplaced_layout_roots.is_empty() {
+            for key in &layout_dirty_nodes.transform_nodes {
+                if let Some(id) = self.node_ids_by_instance_key.get(key)
+                    && let Some(metadata) = self.metadatas.get_mut(id)
+                    && metadata.abs_position.is_none()
+                {
+                    metadata.geometry_initialized = false;
+                }
             }
         }
+        crate::runtime::recycle_layout_dirty_nodes(crate::runtime::LayoutDirtyNodes {
+            measure_self_nodes,
+            placement_self_nodes: layout_dirty_nodes.placement_self_nodes,
+            parent_data_nodes: layout_dirty_nodes.parent_data_nodes,
+            transform_nodes: layout_dirty_nodes.transform_nodes,
+            paint_nodes: layout_dirty_nodes.paint_nodes,
+        });
         record_frame_stage(&mut stage_timer, "geometry");
 
         match mode {
@@ -2598,13 +3367,26 @@ impl ComponentTree {
                         retry_focus_move,
                         &mut window_requests,
                     );
+                let pending_focus_reveal_retry = if pending_focus_move_retry.is_none()
+                    && !self.focus_owner.keyboard_is_deferred()
+                {
+                    dispatch_pending_focus_reveal_request(
+                        &self.tree,
+                        &self.metadatas,
+                        &mut self.focus_owner,
+                        retry_focus_reveal,
+                        screen_size,
+                    )
+                } else {
+                    false
+                };
                 return (
                     RenderGraph::default(),
                     window_requests,
                     diagnostics_snapshot,
-                    std::time::Duration::ZERO,
+                    ComputeTimings::default(),
                     pending_focus_move_retry,
-                    false,
+                    pending_focus_reveal_retry,
                     pending_keyboard_retry,
                 );
             }
@@ -2615,8 +3397,16 @@ impl ComponentTree {
         record_layout_commands(root_node, &self.tree, &mut self.metadatas);
         let record_cost = record_timer.elapsed();
         record_frame_stage(&mut stage_timer, "paint");
-        diagnostics_snapshot.geometry_nodes_updated +=
-            populate_layout_metadata(root_node, &self.tree, &mut self.metadatas);
+        diagnostics_snapshot.geometry_nodes_updated += populate_layers(
+            root_node,
+            &self.popup_layers.ordered,
+            screen_size,
+            &self.tree,
+            &mut self.metadatas,
+        );
+        if self.refresh_popup_modality() {
+            self.apply_modal_change(root_node);
+        }
         record_frame_stage(&mut stage_timer, "geometry_after_paint");
         tracing::debug!(
             target: "tessera_ui::frame_cost",
@@ -2640,6 +3430,7 @@ impl ComponentTree {
             &self.removed_frame_nodes,
             screen_size,
         );
+        let scene_cost = compute_draw_timer.elapsed();
         diagnostics_snapshot.scene_nodes_updated = scene_updates;
         record_frame_stage(&mut stage_timer, "scene");
         self.focus_owner.sync_geometry_changes(
@@ -2664,6 +3455,21 @@ impl ComponentTree {
             &mut cursor_position,
             modifiers,
         );
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))]
+        let graph = if self.metadatas.platform_view_nodes.is_empty() {
+            graph
+        } else {
+            graph.with_platform_input_blockers(
+                self.pointer_index
+                    .platform_view_input_blockers(&self.platform_view_order_paths(root_node)),
+            )
+        };
         record_frame_stage(&mut stage_timer, "pointer");
 
         diagnostics_snapshot.geometry_nodes_visited = self.metadatas.geometry_visits;
@@ -2684,25 +3490,209 @@ impl ComponentTree {
                     &self.metadatas,
                     &mut self.focus_owner,
                     retry_focus_reveal,
+                    screen_size,
                 )
             } else {
                 false
             };
 
-        debug!(
-            "Typed input dispatch executed in {:?}",
-            input_dispatch_timer.elapsed()
-        );
+        let input_cost = input_dispatch_timer.elapsed();
+        debug!("Typed input dispatch executed in {input_cost:?}");
         record_frame_stage(&mut stage_timer, "focused_input");
         (
             graph,
             window_requests,
             diagnostics_snapshot,
-            record_cost,
+            ComputeTimings {
+                record: record_cost,
+                scene: scene_cost,
+                input: input_cost,
+            },
             pending_focus_move_retry,
             pending_focus_reveal_retry,
             pending_keyboard_retry,
         )
+    }
+
+    /// Orders the live popup roots.
+    fn refresh_popup_layers(&mut self) {
+        if self.popups.is_empty()
+            && self.popup_layers.ordered.is_empty()
+            && self.popup_layers.back.is_empty()
+        {
+            return;
+        }
+        let tree = &self.tree;
+        self.popups.retain(|&id| {
+            tree.get(id).is_some_and(|node| !node.is_removed()) && is_popup(tree, id)
+        });
+        let mut keyed: Vec<_> = self
+            .popups
+            .iter()
+            .map(|&id| (layer_order_prefix(tree, id), id))
+            .collect();
+        keyed.sort_unstable();
+        self.popup_layers.ordered = keyed.into_iter().map(|(_, id)| id).collect();
+        self.frame_scene.set_popups(&self.popup_layers.ordered);
+        self.popup_layers
+            .back
+            .retain(|id, _| self.popups.contains(id));
+    }
+
+    /// Selects the topmost placed modal popup and synchronizes popup dismissal
+    /// through system back.
+    fn refresh_popup_modality(&mut self) -> bool {
+        let metadatas = &self.metadatas;
+        let placed = |id: &NodeId| {
+            metadatas
+                .get(id)
+                .is_some_and(|metadata| metadata.abs_position.is_some())
+        };
+        let modal = self.popup_layers.ordered.iter().rev().copied().find(|id| {
+            placed(id)
+                && self.tree[*id]
+                    .get()
+                    .popup()
+                    .is_some_and(|popup| popup.modal)
+        });
+        for &id in &self.popup_layers.ordered {
+            let popup = self.tree[id].get().popup().expect("popup root");
+            let callback = popup
+                .dismisses_on_back()
+                .then_some(popup.on_dismiss_request)
+                .flatten()
+                .map(|dismiss| (dismiss, popup.on_back_preview))
+                .filter(|_| placed(&id) && !blocked_by_modal(&self.tree, modal, id));
+            match (callback, self.popup_layers.back.get(&id)) {
+                (Some(callback), Some(registration)) => registration.set(Some(callback)),
+                (Some(callback), None) => {
+                    let registration = crate::system_back::DismissRegistration::new();
+                    registration.set(Some(callback));
+                    self.popup_layers.back.insert(id, registration);
+                }
+                (None, Some(registration)) => registration.set(None),
+                (None, None) => {}
+            }
+        }
+        let changed = modal != self.popup_layers.modal;
+        self.popup_layers.modal = modal;
+        changed
+    }
+
+    fn dismissible_popups(
+        &self,
+        dismisses: fn(&crate::popup::PopupConfig) -> bool,
+    ) -> impl DoubleEndedIterator<Item = (NodeId, crate::Callback)> + '_ {
+        self.popup_layers.ordered.iter().filter_map(move |&id| {
+            let config = self.tree.get(id)?.get().popup()?;
+            self.metadatas.get(&id)?.abs_position?;
+            if !dismisses(config) || blocked_by_modal(&self.tree, self.popup_layers.modal, id) {
+                return None;
+            }
+            Some((id, config.on_dismiss_request?))
+        })
+    }
+
+    fn dismiss_popups_outside(&mut self, position: PxPosition) -> bool {
+        let callbacks: Vec<_> = self
+            .dismissible_popups(crate::popup::PopupConfig::dismisses_on_outside_press)
+            .rev()
+            .filter(|&(id, _)| {
+                pointer::PointerIndex::is_outside_popup(
+                    &self.tree,
+                    &self.metadatas,
+                    &self.popup_layers.ordered,
+                    id,
+                    position,
+                )
+            })
+            .map(|(_, callback)| callback)
+            .collect();
+        let dismissed = !callbacks.is_empty();
+        for callback in callbacks {
+            self.dispatch_popup_dismissal(callback);
+        }
+        dismissed
+    }
+
+    /// Offers an unhandled Escape press to the topmost dismissible popup.
+    fn dismiss_popup_on_escape(&mut self) -> bool {
+        let Some((_, callback)) = self
+            .dismissible_popups(crate::popup::PopupConfig::dismisses_on_escape)
+            .next_back()
+        else {
+            return false;
+        };
+        self.dispatch_popup_dismissal(callback);
+        true
+    }
+
+    fn dispatch_popup_dismissal(&mut self, callback: crate::Callback) {
+        let _phase = push_phase(RuntimePhase::Input);
+        let _focus = bind_focus_owner(&mut self.focus_owner);
+        callback.call();
+    }
+
+    fn apply_modal_change(&mut self, root: NodeId) {
+        let modal = self.popup_layers.modal;
+        let saved = self.focus_owner.active_requestable();
+        self.focus_owner.set_modal_root(&self.tree, modal);
+        let tree = &self.tree;
+        let still_open = |id: NodeId| {
+            modal.is_some_and(|modal| modal.ancestors(tree).any(|ancestor| ancestor == id))
+        };
+        while let Some(&(closed, target)) = self.popup_layers.modal_focus.last() {
+            if still_open(closed) {
+                break;
+            }
+            self.popup_layers.modal_focus.pop();
+            if let Some(target) = target {
+                self.focus_owner.restore_unless_focused(target);
+            }
+        }
+        if let Some(modal) = modal
+            && self
+                .popup_layers
+                .modal_focus
+                .last()
+                .is_none_or(|&(top, _)| top != modal)
+        {
+            self.popup_layers.modal_focus.push((modal, saved));
+            self.focus_owner.focus_first_available();
+        }
+        self.focus_owner.commit_pending();
+        self.accessibility_index.set_modal(&self.tree, root, modal);
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))]
+    fn platform_view_order_paths(&self, root_node: indextree::NodeId) -> Vec<(u64, Vec<usize>)> {
+        if self.metadatas.platform_view_nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut views = Vec::new();
+        for node_id in root_node.descendants(&self.tree) {
+            let Some(metadata) = self.metadatas.get(&node_id) else {
+                continue;
+            };
+            let ids = metadata
+                .fragment
+                .ops()
+                .iter()
+                .filter_map(|op| match &op.command {
+                    crate::render::Command::PlatformView(id) => Some(*id),
+                    _ => None,
+                });
+            for id in ids {
+                views.push((id, layer_order_path(&self.tree, node_id)));
+            }
+        }
+        views
     }
 }
 
@@ -2776,11 +3766,11 @@ fn resolve_node_input_context(
     let parent_id = node_ref.parent();
 
     Some(NodeInputContext {
-        local_to_window: metadata.local_to_window.unwrap_or_else(|| {
+        local_to_window: metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
         }),
         input_transforms: metadata.input_transforms.as_deref().cloned(),
-        event_clip_bounds: metadata.event_clip_bounds,
+        event_clip_bounds: metadata.event_clip_bounds(),
         base_abs_pos,
         abs_pos,
         event_clip_rect,
@@ -2833,14 +3823,14 @@ fn inside_shape_clips(
     {
         return true;
     }
-    node_id.ancestors(tree).all(|ancestor| {
+    layer_ancestors(tree, node_id).all(|ancestor| {
         let Some(metadata) = metadatas.get(&ancestor) else {
             return true;
         };
         let (Some(&region), Some(origin)) = (metadata.clip_region(), metadata.abs_position) else {
             return true;
         };
-        let transform = metadata.local_to_window.unwrap_or_else(|| {
+        let transform = metadata.local_to_window().unwrap_or_else(|| {
             crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
         });
         map_clip_region(region, transform).contains(position)
@@ -2865,7 +3855,7 @@ fn bounds_hit_path(
         return None;
     }
     if metadata
-        .event_clip_bounds
+        .event_clip_bounds()
         .is_some_and(|bounds| !bounds.contains(position))
     {
         return None;
@@ -2878,7 +3868,7 @@ fn bounds_hit_path(
     if !inside_shape_clips(tree, metadatas, node_id, position) {
         return None;
     }
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, abs_pos).expect("unit scale is a valid transform")
     });
     let bounds = transform.map_rect(crate::FloatRect::from_position_size(
@@ -3096,7 +4086,7 @@ struct PointerNodePlan {
 struct PointerDispatchPlan {
     preorder: Vec<indextree::NodeId>,
     postorder: Vec<indextree::NodeId>,
-    nodes: HashMap<indextree::NodeId, Arc<PointerNodePlan>>,
+    nodes: HashMap<indextree::NodeId, Rc<PointerNodePlan>>,
 }
 
 struct PointerInputDispatchContext<'a> {
@@ -3105,10 +4095,12 @@ struct PointerInputDispatchContext<'a> {
     cursor_position: &'a mut Option<PxPosition>,
     pointer_changes: &'a mut [PointerChange],
     pointer_change_paths: &'a [Vec<u64>],
-    nodes: &'a HashMap<indextree::NodeId, Arc<PointerNodePlan>>,
+    nodes: &'a HashMap<indextree::NodeId, Rc<PointerNodePlan>>,
     active_pointer_paths: &'a HashMap<u64, Vec<u64>>,
-    active_pointer_positions: &'a HashMap<u64, Option<PxPosition>>,
+    active_pointers: &'a HashMap<u64, ActivePointer>,
     modifiers: winit::keyboard::ModifiersState,
+    modal: Option<indextree::NodeId>,
+    popups: &'a [indextree::NodeId],
     window_requests: &'a mut WindowRequests,
     focus_owner: &'a mut FocusOwner,
 }
@@ -3266,9 +4258,9 @@ fn run_pointer_input_for_node<F>(
                     return None;
                 }
                 dispatch_ctx
-                    .active_pointer_positions
+                    .active_pointers
                     .get(&pointer_id)
-                    .map(|position| (pointer_id, *position))
+                    .map(|pointer| (pointer_id, pointer.position))
             })
             .min_by_key(|(pointer_id, _)| *pointer_id)
             .map(|(_, position)| position)
@@ -3290,10 +4282,10 @@ fn run_pointer_input_for_node<F>(
     {
         cursor_position_ref = &mut dummy_cursor_position;
     }
-    if let (Some(position), Some(bounds)) = (*cursor_position_ref, *event_clip_bounds) {
-        if !bounds.contains(position) {
-            cursor_position_ref = &mut dummy_cursor_position;
-        }
+    if let (Some(position), Some(bounds)) = (*cursor_position_ref, *event_clip_bounds)
+        && !bounds.contains(position)
+    {
+        cursor_position_ref = &mut dummy_cursor_position;
     }
     let mut selected_change_indices = Vec::new();
     let mut local_pointer_changes = Vec::new();
@@ -3329,7 +4321,20 @@ fn run_pointer_input_for_node<F>(
             local_pointer_changes.push(local_change);
         }
     }
-    if owns_sample && propagation_blocked && local_pointer_changes.is_empty() {
+    if (owns_sample && propagation_blocked && local_pointer_changes.is_empty())
+        || (!owns_sample
+            && captured_position.is_none()
+            && cursor_position_ref.is_some_and(|position| {
+                pointer::pointer_occluded(
+                    dispatch_ctx.tree,
+                    dispatch_ctx.metadatas,
+                    dispatch_ctx.modal,
+                    dispatch_ctx.popups,
+                    node_id,
+                    position,
+                )
+            }))
+    {
         cursor_position_ref = &mut dummy_cursor_position;
     }
     let current_cursor_position = cursor_position_ref.map(|pos| transform.inverse_point(pos));
@@ -3479,69 +4484,69 @@ fn run_keyboard_input_for_node<F>(
     );
 }
 
-fn run_ime_input_for_node<F>(
-    tree: &ComponentNodeTree,
-    metadatas: &ComponentNodeMetaDatas,
-    node_id: indextree::NodeId,
-    ime_events: &mut Vec<winit::event::Ime>,
-    window_requests: &mut WindowRequests,
-    focus_owner: &mut FocusOwner,
-    ime_client: Option<FocusHandleId>,
-    dispatch: F,
-) where
-    F: FnOnce(ImeInput<'_>),
-{
-    let Some(NodeInputContext {
-        local_to_window: transform,
-        abs_pos,
-        event_clip_rect: _,
-        node_computed_data,
-        instance_logic_id,
-        instance_key: _,
-        fn_name,
-        parent_id,
-        ..
-    }) = resolve_node_input_context(tree, metadatas, node_id)
-    else {
-        return;
-    };
-    #[cfg(not(feature = "profiling"))]
-    let _ = (parent_id, abs_pos);
+struct ImeInputDispatchContext<'a> {
+    tree: &'a ComponentNodeTree,
+    metadatas: &'a ComponentNodeMetaDatas,
+    ime_events: &'a mut Vec<winit::event::Ime>,
+    window_requests: &'a mut WindowRequests,
+    focus_owner: &'a mut FocusOwner,
+    client: Option<FocusHandleId>,
+}
 
-    #[cfg(feature = "profiling")]
-    let mut profiler_guard = Some(ProfilerScopeGuard::new(
-        ProfilerPhase::Input,
-        Some(node_id),
-        parent_id,
-        Some(fn_name),
-    ));
-    let replay_boundary_instance_key = nearest_replay_boundary_instance_key(node_id, tree);
-    let _node_ctx_guard =
-        push_current_node_with_instance_logic_id(node_id, instance_logic_id, fn_name);
-    let _instance_ctx_guard = push_current_component_instance_key(replay_boundary_instance_key);
-    let _phase_guard = push_phase(RuntimePhase::Input);
-    let _focus_owner_guard = bind_focus_owner(focus_owner);
-    let input = ImeInput {
-        computed_data: node_computed_data,
-        ime_events,
-        ime_request: &mut window_requests.ime_request,
-    };
-    dispatch(input);
+impl ImeInputDispatchContext<'_> {
+    fn run(&mut self, node_id: NodeId, dispatch: impl FnOnce(ImeInput<'_>)) {
+        let Some(NodeInputContext {
+            local_to_window: transform,
+            abs_pos,
+            event_clip_rect: _,
+            node_computed_data,
+            instance_logic_id,
+            instance_key: _,
+            fn_name,
+            parent_id,
+            ..
+        }) = resolve_node_input_context(self.tree, self.metadatas, node_id)
+        else {
+            return;
+        };
+        #[cfg(not(feature = "profiling"))]
+        let _ = (parent_id, abs_pos);
 
-    #[cfg(feature = "profiling")]
-    {
-        let abs_tuple = (abs_pos.x_px().0, abs_pos.y_px().0);
-        if let Some(g) = &mut profiler_guard {
-            g.set_positions(Some(abs_tuple));
+        #[cfg(feature = "profiling")]
+        let mut profiler_guard = Some(ProfilerScopeGuard::new(
+            ProfilerPhase::Input,
+            Some(node_id),
+            parent_id,
+            Some(fn_name),
+        ));
+        let replay_boundary_instance_key = nearest_replay_boundary_instance_key(node_id, self.tree);
+        let _node_ctx_guard =
+            push_current_node_with_instance_logic_id(node_id, instance_logic_id, fn_name);
+        let _instance_ctx_guard = push_current_component_instance_key(replay_boundary_instance_key);
+        let _phase_guard = push_phase(RuntimePhase::Input);
+        let _focus_owner_guard = bind_focus_owner(self.focus_owner);
+        let input = ImeInput {
+            computed_data: node_computed_data,
+            ime_events: self.ime_events,
+            ime_request: &mut self.window_requests.ime_request,
+        };
+        dispatch(input);
+
+        #[cfg(feature = "profiling")]
+        {
+            let abs_tuple = (abs_pos.x_px().0, abs_pos.y_px().0);
+            if let Some(g) = &mut profiler_guard {
+                g.set_positions(Some(abs_tuple));
+            }
+            let _ = profiler_guard.take();
         }
-        let _ = profiler_guard.take();
+        attach_ime_position_if_needed(
+            self.window_requests,
+            transform,
+            self.client,
+            self.focus_owner.active_handle_id(),
+        );
     }
-    attach_ime_position_if_needed(
-        window_requests,
-        transform,
-        ime_client,
-        focus_owner.active_handle_id(),
-    );
 }
 
 fn dispatch_default_focus_keyboard_navigation(
@@ -3638,8 +4643,10 @@ fn dispatch_focus_beyond_bounds_request(
     direction: FocusDirection,
     focus_owner: &FocusOwner,
 ) -> bool {
-    let mut current = focus_owner.active_component_node_id();
-    while let Some(node_id) = current {
+    let Some(active) = focus_owner.active_component_node_id() else {
+        return false;
+    };
+    for node_id in layer_ancestors(tree, active) {
         let Some(node_ref) = tree.get(node_id) else {
             break;
         };
@@ -3649,7 +4656,6 @@ fn dispatch_focus_beyond_bounds_request(
         {
             return true;
         }
-        current = node_ref.parent();
     }
     false
 }
@@ -3663,6 +4669,7 @@ pub(crate) fn dispatch_pending_focus_reveal_request(
     metadatas: &ComponentNodeMetaDatas,
     focus_owner: &mut FocusOwner,
     retry_active_focus: bool,
+    screen_size: PxSize,
 ) -> bool {
     let handle_id = focus_owner.take_pending_reveal().or_else(|| {
         retry_active_focus
@@ -3672,7 +4679,31 @@ pub(crate) fn dispatch_pending_focus_reveal_request(
     let Some(handle_id) = handle_id else {
         return false;
     };
-    dispatch_focus_reveal_request(tree, metadatas, focus_owner, handle_id)
+    dispatch_focus_reveal_request(tree, metadatas, focus_owner, handle_id, screen_size)
+}
+
+fn visible_window_bounds_excluding_ime(screen_size: PxSize) -> Option<crate::FloatRect> {
+    if screen_size.width <= crate::Px::ZERO || screen_size.height <= crate::Px::ZERO {
+        return None;
+    }
+    let ime = crate::WindowInsetsController::current().peek_ime();
+    if ime.left <= crate::Dp::ZERO
+        && ime.top <= crate::Dp::ZERO
+        && ime.right <= crate::Dp::ZERO
+        && ime.bottom <= crate::Dp::ZERO
+    {
+        return None;
+    }
+    let left = ime.left.to_pixels_f32().max(0.0);
+    let top = ime.top.to_pixels_f32().max(0.0);
+    let right = (screen_size.width.to_f32() - ime.right.to_pixels_f32().max(0.0)).max(left);
+    let bottom = (screen_size.height.to_f32() - ime.bottom.to_pixels_f32().max(0.0)).max(top);
+    Some(crate::FloatRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
 }
 
 fn dispatch_focus_reveal_request(
@@ -3680,21 +4711,26 @@ fn dispatch_focus_reveal_request(
     metadatas: &ComponentNodeMetaDatas,
     focus_owner: &FocusOwner,
     handle_id: FocusHandleId,
+    screen_size: PxSize,
 ) -> bool {
     let Some(target_node_id) = focus_owner.component_node_id_of(handle_id) else {
         return false;
     };
-    let Some(target_bounds) = component_node_bounds_precise(metadatas, target_node_id) else {
+    let target_bounds = if let Some(local_rect) = focus_owner.reveal_subrect_for(handle_id) {
+        component_node_subrect_bounds_precise(metadatas, target_node_id, local_rect)
+    } else {
+        component_node_bounds_precise(metadatas, target_node_id)
+    };
+    let Some(target_bounds) = target_bounds else {
         return false;
     };
+    let unoccluded_window = visible_window_bounds_excluding_ime(screen_size);
 
-    let mut current = Some(target_node_id);
-    while let Some(node_id) = current {
+    for node_id in layer_ancestors(tree, target_node_id) {
         let Some(node_ref) = tree.get(node_id) else {
             break;
         };
         let Some(viewport_rect) = component_node_viewport_rect(metadatas, node_id) else {
-            current = node_ref.parent();
             continue;
         };
         let node = node_ref.get();
@@ -3703,16 +4739,21 @@ fn dispatch_focus_reveal_request(
                 .get(&node_id)
                 .expect("Reveal container must have metadata");
             let origin = metadata.abs_position.unwrap_or(PxPosition::ZERO);
-            let transform = metadata.local_to_window.unwrap_or_else(|| {
+            let transform = metadata.local_to_window().unwrap_or_else(|| {
                 crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
             });
             let viewport_bounds = component_node_bounds_precise(metadatas, node_id)
                 .and_then(|bounds| {
                     metadata
-                        .event_clip_bounds
+                        .event_clip_bounds()
                         .map_or(Some(bounds), |clip| clip.intersection(bounds))
                 })
                 .unwrap_or_else(|| viewport_rect.into());
+            let viewport_bounds = unoccluded_window.map_or(viewport_bounds, |visible| {
+                viewport_bounds
+                    .intersection(visible)
+                    .unwrap_or(viewport_bounds)
+            });
             let handled = handler.call(crate::focus::FocusRevealRequest::with_geometry(
                 target_bounds,
                 viewport_bounds,
@@ -3722,9 +4763,22 @@ fn dispatch_focus_reveal_request(
                 return true;
             }
         }
-        current = node_ref.parent();
     }
     false
+}
+
+fn component_node_subrect_bounds_precise(
+    metadatas: &ComponentNodeMetaDatas,
+    node_id: NodeId,
+    local_rect: crate::FloatRect,
+) -> Option<crate::FloatRect> {
+    let metadata = metadatas.get(&node_id)?;
+    let origin = metadata.abs_position?;
+    let _ = metadata.computed_data?;
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
+        crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
+    });
+    Some(transform.map_rect(local_rect))
 }
 
 fn component_node_bounds_precise(
@@ -3734,7 +4788,7 @@ fn component_node_bounds_precise(
     let metadata = metadatas.get(&node_id)?;
     let origin = metadata.abs_position?;
     let size = metadata.computed_data?;
-    let transform = metadata.local_to_window.unwrap_or_else(|| {
+    let transform = metadata.local_to_window().unwrap_or_else(|| {
         crate::LocalToWindow::new(1.0, origin).expect("unit scale is a valid transform")
     });
     Some(transform.map_rect(crate::FloatRect::from_position_size(
@@ -3766,15 +4820,72 @@ fn component_node_viewport_rect(
     )
 }
 
+fn is_relayout_boundary(
+    node_id: NodeId,
+    instance_key: u64,
+    snapshots: &LayoutSnapshotMap,
+    metadatas: &ComponentNodeMetaDatas,
+) -> bool {
+    let Some(entry) = snapshots.entries.get(&instance_key) else {
+        return false;
+    };
+    if entry.intrinsic_dependencies {
+        return false;
+    }
+    let base = entry.draw_layout.base_constraint;
+    if base.width.max != Some(base.width.min) || base.height.max != Some(base.height.min) {
+        return false;
+    }
+    metadatas
+        .get(&node_id)
+        .is_some_and(|m| m.computed_data == Some(entry.size) && m.abs_position.is_some())
+}
+
+fn expand_escalated_boundaries(
+    tree: &ComponentNodeTree,
+    escalated: &[NodeId],
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
+) {
+    for &boundary_id in escalated {
+        let mut layout_child = boundary_id;
+        let mut current = tree
+            .get(boundary_id)
+            .and_then(|node| node.parent().filter(|_| !node.get().has_popup()));
+        while let Some(node_id) = current {
+            let Some(node) = tree.get(node_id) else { break };
+            let data = node.get();
+            current = node.parent().filter(|_| !data.has_popup());
+            if data.role != NodeRole::Layout && current.is_some() {
+                continue;
+            }
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: false,
+                placement: false,
+                children: SmallVec::new(),
+            });
+            if !path.measure && !path.children.contains(&layout_child) {
+                path.children.push(layout_child);
+            }
+            if !new {
+                break;
+            }
+            layout_child = node_id;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_dirty_layout_paths(
+    root_node: NodeId,
     tree: &ComponentNodeTree,
     node_ids: &HashMap<u64, indextree::NodeId>,
     measure_self: &HashSet<u64>,
     placement_self: &HashSet<u64>,
-) -> HashMap<NodeId, DirtyLayoutPath> {
-    use std::collections::hash_map::Entry;
-
-    let mut paths: HashMap<_, DirtyLayoutPath> = HashMap::default();
+    paths: &mut node_map::DenseNodeMap<DirtyLayoutPath>,
+    recycled_vecs: &mut Vec<SmallVec<[NodeId; 1]>>,
+    boundary_check: Option<(&LayoutSnapshotMap, &ComponentNodeMetaDatas)>,
+    relayout_roots: &mut Vec<NodeId>,
+) {
     for dirty_key in measure_self
         .iter()
         .chain(placement_self.difference(measure_self))
@@ -3784,34 +4895,44 @@ fn collect_dirty_layout_paths(
         while let Some(node_id) = current {
             let Some(node) = tree.get(node_id) else { break };
             let data = node.get();
-            current = node.parent();
+            current = node.parent().filter(|_| !data.has_popup());
             if data.role != NodeRole::Layout && current.is_some() {
                 continue;
             }
-            let (path, new) = match paths.entry(node_id) {
-                Entry::Occupied(entry) => (entry.into_mut(), false),
-                Entry::Vacant(entry) => (
-                    entry.insert(DirtyLayoutPath {
-                        measure: measure_self.contains(&data.instance_key),
-                        placement: placement_self.contains(&data.instance_key),
-                        children: SmallVec::new(),
-                    }),
-                    true,
-                ),
-            };
+            let (path, new) = paths.get_or_insert_with_flag(node_id, || DirtyLayoutPath {
+                measure: measure_self.contains(&data.instance_key),
+                placement: placement_self.contains(&data.instance_key),
+                children: SmallVec::new(),
+            });
             if let Some(child) = layout_child
                 && !path.measure
             {
+                if path.children.len() == 1
+                    && !path.children.spilled()
+                    && let Some(mut buf) = recycled_vecs.pop()
+                {
+                    buf.push(path.children[0]);
+                    path.children = buf;
+                }
                 path.children.push(child);
             }
             // A previously visited parent already carries its own path to the root.
             if !new {
                 break;
             }
+            if layout_child.is_some()
+                && node_id != root_node
+                && !path.measure
+                && !path.placement
+                && let Some((snapshots, metadatas)) = boundary_check
+                && is_relayout_boundary(node_id, data.instance_key, snapshots, metadatas)
+            {
+                relayout_roots.push(node_id);
+                break;
+            }
             layout_child = Some(node_id);
         }
     }
-    paths
 }
 
 fn record_layout_commands(
@@ -3822,7 +4943,7 @@ fn record_layout_commands(
     struct DrawModifierChainContent<'a> {
         instance: u64,
         draw_nodes: &'a [(&'a dyn crate::modifier::DrawModifierNode, DrawLayoutBounds)],
-        node_draw: &'a dyn crate::modifier::DrawModifierNode,
+        node_draw: Option<&'a dyn crate::modifier::DrawModifierNode>,
         node_bounds: Option<DrawLayoutBounds>,
         parent_bounds: DrawLayoutBounds,
         pending_start: usize,
@@ -3858,7 +4979,7 @@ fn record_layout_commands(
                 );
                 draw_modifier.draw(&mut draw_ctx, &mut next);
                 input.finish_draw_range(next.pending_start, *bounds);
-            } else if let Some(bounds) = self.node_bounds {
+            } else if let (Some(node_draw), Some(bounds)) = (self.node_draw, self.node_bounds) {
                 input.draw_bounds = bounds;
                 let start = input.recorded_op_count();
                 let mut draw_ctx = DrawModifierContext {
@@ -3867,9 +4988,9 @@ fn record_layout_commands(
                 crate::work::record(
                     self.instance,
                     crate::work::WorkPhase::Paint,
-                    self.node_draw.diagnostic_name(),
+                    node_draw.diagnostic_name(),
                 );
-                self.node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
+                node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
                 input.finish_draw_range(start, bounds);
             }
             input.draw_bounds = self.parent_bounds;
@@ -3877,27 +4998,104 @@ fn record_layout_commands(
         }
     }
 
-    let pending = std::mem::take(&mut metadatas.paint_dirty_nodes);
-    for node_id in pending {
+    let mut pending = std::mem::take(&mut metadatas.paint_dirty_nodes);
+    if pending.is_empty() {
+        metadatas.paint_dirty_nodes = pending;
+        return;
+    }
+    let active_session = crate::RuntimeSession::current();
+    let _phase = push_phase(RuntimePhase::Paint);
+    for node_id in pending.drain() {
         let Some(node) = tree.get(node_id).filter(|node| !node.is_removed()) else {
             continue;
         };
-        let visible = node_id.ancestors(tree).all(|ancestor| {
-            tree[ancestor].get().role != NodeRole::Layout
-                || metadatas.get(&ancestor).is_some_and(|metadata| {
-                    metadata.computed_data.is_some()
-                        && (ancestor == root_node || metadata.rel_position.is_some())
-                })
-        });
+        let visible = metadatas
+            .get(&node_id)
+            .is_some_and(|metadata| metadata.abs_position.is_some())
+            || layer_ancestors(tree, node_id).all(|ancestor| {
+                tree[ancestor].get().role != NodeRole::Layout
+                    || metadatas.get(&ancestor).is_some_and(|metadata| {
+                        metadata.computed_data.is_some()
+                            && (ancestor == root_node || metadata.rel_position.is_some())
+                    })
+            });
         if !visible {
             continue;
         }
-        let _phase = push_phase(RuntimePhase::Paint);
-        let _instance = push_current_component_instance_key(node.get().instance_key);
-        crate::runtime::clear_phase_state_reads(
-            node.get().instance_key,
-            crate::runtime::ReadPhase::Paint,
-        );
+        let node_ref = node.get();
+        let has_modifier_draw = node_ref.modifier.has_draw();
+        let node_draw = node_ref.draw_node().and_then(|draw| draw.as_optional_ref());
+        if !has_modifier_draw && node_draw.is_none() {
+            let (had_ops, visual_changed) = if let Some(metadata) = metadatas.get_mut(&node_id) {
+                let had_ops = !metadata.fragment.ops().is_empty();
+                let visual_changed = metadata.clips_children
+                    || metadata.clip_region().is_some()
+                    || metadata.opacity != 1.0;
+                if had_ops {
+                    metadata.fragment = Default::default();
+                }
+                if visual_changed {
+                    metadata.clips_children = false;
+                    metadata.set_clip_region(None);
+                    metadata.opacity = 1.0;
+                }
+                metadata.paint_dirty = false;
+                (had_ops, visual_changed)
+            } else {
+                (false, false)
+            };
+            if had_ops {
+                metadatas.paint_changed.insert(node_id);
+                if !metadatas.platform_view_nodes.is_empty() {
+                    metadatas.platform_view_nodes.remove(&node_id);
+                }
+            }
+            if visual_changed {
+                metadatas.mark_geometry_dirty(node_id);
+            }
+            continue;
+        }
+        struct PaintInstanceGuard<'a> {
+            session: Option<&'a crate::RuntimeSession>,
+            _fallback: Option<crate::runtime::CurrentComponentInstanceGuard>,
+        }
+        impl Drop for PaintInstanceGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(session) = self.session {
+                    session
+                        .execution_context()
+                        .borrow_mut()
+                        .current_component_instance_stack
+                        .pop();
+                }
+            }
+        }
+        let _instance = if let Some(session) = active_session.as_ref() {
+            session
+                .execution_context()
+                .borrow_mut()
+                .current_component_instance_stack
+                .push(node_ref.instance_key);
+            crate::runtime::clear_phase_state_reads_in(
+                session,
+                node_ref.instance_key,
+                crate::runtime::ReadPhase::Paint,
+            );
+            PaintInstanceGuard {
+                session: Some(session),
+                _fallback: None,
+            }
+        } else {
+            let guard = push_current_component_instance_key(node_ref.instance_key);
+            crate::runtime::clear_phase_state_reads(
+                node_ref.instance_key,
+                crate::runtime::ReadPhase::Paint,
+            );
+            PaintInstanceGuard {
+                session: None,
+                _fallback: Some(guard),
+            }
+        };
         #[cfg(feature = "profiling")]
         let _record_profiler_guard = {
             let parent_id = node.parent();
@@ -3905,67 +5103,126 @@ fn record_layout_commands(
                 ProfilerPhase::Record,
                 Some(node_id),
                 parent_id,
-                Some(node.get().fn_name),
+                Some(node_ref.fn_name),
             ))
         };
         // Recording also runs on layout cache hits, so visual state must be
         // reset independently of measurement invalidation.
-        let previous_visual = metadatas.get(&node_id).map(|metadata| {
-            (
+        let previous_visual = metadatas.get_mut(&node_id).map(|metadata| {
+            let prev = (
                 metadata.clips_children,
                 metadata.clip_region().copied(),
                 metadata.opacity,
-            )
-        });
-        if let Some(metadata) = metadatas.get_mut(&node_id) {
+            );
             metadata.fragment = Default::default();
             metadata.clips_children = false;
             metadata.set_clip_region(None);
             metadata.opacity = 1.0;
-        }
+            prev
+        });
         let mut input = RenderInput::new(node_id, metadatas);
-        let node_ref = node.get();
         let mut bounds = Some(input.draw_bounds);
-        let mut layer_index = 0;
-        let mut draw_nodes = Vec::new();
-        let layers = input.draw_layers();
-        for action in node_ref.modifier.ordered_actions() {
-            match action {
-                OrderedModifierAction::Layout => {
+        let mut draw_nodes = SmallVec::<[_; 4]>::new();
+        if has_modifier_draw || node_ref.modifier.has_layout() {
+            let mut layer_index = 0;
+            let layers = input.draw_layers();
+            node_ref.modifier.for_each_layout_or_draw_action(|action| {
+                if let Some(draw) = action {
+                    if let Some(bounds) = bounds {
+                        draw_nodes.push((draw, bounds));
+                    }
+                } else {
                     bounds = layers.get(layer_index).copied().flatten();
                     layer_index += 1;
                 }
-                OrderedModifierAction::Draw(node) => {
-                    if let Some(bounds) = bounds {
-                        draw_nodes.push((node, bounds));
-                    }
-                }
-                _ => {}
+            });
+        }
+        if draw_nodes.len() == 1 && node_draw.is_none() {
+            let (draw_modifier, draw_bounds) = draw_nodes[0];
+            input.draw_bounds = draw_bounds;
+            let mut draw_ctx = DrawModifierContext {
+                render_input: &mut input,
+            };
+            if let Some(session) = active_session.as_ref() {
+                crate::work::record_in(
+                    session,
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    draw_modifier.diagnostic_name(),
+                );
+            } else {
+                crate::work::record(
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    draw_modifier.diagnostic_name(),
+                );
             }
+            draw_modifier.draw(&mut draw_ctx, &mut TerminalDrawContent);
+            input.finish_draw_range(0, draw_bounds);
+        } else if draw_nodes.is_empty()
+            && let (Some(node_draw), Some(draw_bounds)) = (node_draw, bounds)
+        {
+            input.draw_bounds = draw_bounds;
+            let mut draw_ctx = DrawModifierContext {
+                render_input: &mut input,
+            };
+            if let Some(session) = active_session.as_ref() {
+                crate::work::record_in(
+                    session,
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    node_draw.diagnostic_name(),
+                );
+            } else {
+                crate::work::record(
+                    node_ref.instance_logic_id,
+                    crate::work::WorkPhase::Paint,
+                    node_draw.diagnostic_name(),
+                );
+            }
+            node_draw.draw(&mut draw_ctx, &mut TerminalDrawContent);
+            input.finish_draw_range(0, draw_bounds);
+        } else if !draw_nodes.is_empty() || node_draw.is_some() {
+            let mut content = DrawModifierChainContent {
+                instance: node_ref.instance_logic_id,
+                draw_nodes: &draw_nodes,
+                node_draw,
+                node_bounds: bounds,
+                parent_bounds: input.draw_bounds,
+                pending_start: 0,
+            };
+            content.draw(&mut input);
         }
-        let mut content = DrawModifierChainContent {
-            instance: node_ref.instance_logic_id,
-            draw_nodes: &draw_nodes,
-            node_draw: node_ref.draw_node.as_ref(),
-            node_bounds: bounds,
-            parent_bounds: input.draw_bounds,
-            pending_start: 0,
-        };
-        content.draw(&mut input);
         metadatas.paint_changed.insert(node_id);
-        if let Some(metadata) = metadatas.get_mut(&node_id) {
+        let (has_platform_view, next_visual) = if let Some(metadata) = metadatas.get_mut(&node_id) {
             metadata.paint_dirty = false;
-        }
-        let next_visual = metadatas.get(&node_id).map(|metadata| {
-            (
+            let ops = metadata.fragment.ops();
+            let has_pv = if ops.len() == 1 {
+                matches!(ops[0].command, crate::render::Command::PlatformView(_))
+            } else {
+                ops.iter()
+                    .any(|op| matches!(op.command, crate::render::Command::PlatformView(_)))
+            };
+            let next_vis = Some((
                 metadata.clips_children,
                 metadata.clip_region().copied(),
                 metadata.opacity,
-            )
-        });
+            ));
+            (has_pv, next_vis)
+        } else {
+            (false, None)
+        };
+        if has_platform_view {
+            metadatas.platform_view_nodes.insert(node_id);
+        } else if !metadatas.platform_view_nodes.is_empty() {
+            metadatas.platform_view_nodes.remove(&node_id);
+        }
         if previous_visual != next_visual {
             metadatas.mark_geometry_dirty(node_id);
         }
+    }
+    if pending.capacity() <= 16_384 {
+        metadatas.paint_dirty_nodes = pending;
     }
 }
 
@@ -3974,7 +5231,6 @@ struct PreparedLayoutMetadata {
     local_position: PxPosition,
     local_to_window: crate::LocalToWindow,
     child_local_to_window: crate::LocalToWindow,
-    child_clip_bounds: Option<crate::FloatRect>,
     size: PxSize,
     clips_children: bool,
     cumulative_opacity: f32,
@@ -3984,7 +5240,6 @@ struct PreparedLayoutMetadata {
 impl PreparedLayoutMetadata {
     fn child_geometry_eq(&self, other: &Self) -> bool {
         self.child_local_to_window == other.child_local_to_window
-            && self.child_clip_bounds == other.child_clip_bounds
             && self.cumulative_opacity == other.cumulative_opacity
             && self.has_shape_clipping == other.has_shape_clipping
     }
@@ -4015,10 +5270,89 @@ fn record_frame_stage(timer: &mut Option<Instant>, stage: &'static str) {
 }
 
 fn geometry_parent(tree: &ComponentNodeTree, node_id: NodeId) -> Option<NodeId> {
+    if is_popup(tree, node_id) {
+        return None;
+    }
+    popup_anchor(tree, node_id)
+}
+
+/// The nearest layout ancestor, or the build root.
+fn popup_anchor(tree: &ComponentNodeTree, node_id: NodeId) -> Option<NodeId> {
     node_id
         .ancestors(tree)
         .skip(1)
         .find(|&id| tree[id].get().role == NodeRole::Layout || tree[id].parent().is_none())
+}
+
+pub(crate) fn is_popup(tree: &ComponentNodeTree, node_id: NodeId) -> bool {
+    tree.get(node_id).is_some_and(|node| node.get().has_popup())
+}
+
+/// Ancestors of `node_id` up to and including the root of its layer, from
+/// the node upwards.
+pub(crate) fn layer_ancestors(
+    tree: &ComponentNodeTree,
+    node_id: NodeId,
+) -> impl Iterator<Item = NodeId> + '_ {
+    let mut done = false;
+    node_id.ancestors(tree).take_while(move |&id| {
+        if done {
+            return false;
+        }
+        done = is_popup(tree, id);
+        true
+    })
+}
+
+/// The popup roots containing `node_id`, outermost first.
+pub(crate) fn popup_chain(tree: &ComponentNodeTree, node_id: NodeId) -> SmallVec<[NodeId; 2]> {
+    let mut chain: SmallVec<[NodeId; 2]> = node_id
+        .ancestors(tree)
+        .filter(|&id| is_popup(tree, id))
+        .collect();
+    chain.reverse();
+    chain
+}
+
+/// Orders the layer containing `node_id` before positions within that layer.
+///
+/// Comparing `prefix ++ path` lexicographically places main content below
+/// every popup, a popup's content below the popups it declares, and sibling
+/// popups by modality and then opening order.
+pub(crate) fn layer_order_prefix(
+    tree: &ComponentNodeTree,
+    node_id: NodeId,
+) -> SmallVec<[usize; 4]> {
+    let mut prefix = SmallVec::new();
+    for popup in popup_chain(tree, node_id) {
+        let config = tree[popup].get().popup().expect("popup root");
+        prefix.extend([
+            1,
+            usize::from(config.modal),
+            usize::try_from(config.sequence).unwrap_or(usize::MAX),
+        ]);
+    }
+    prefix.push(0);
+    prefix
+}
+
+/// The stacking order of `node_id`: its layer, then its sibling path within
+/// that layer. Later paths are drawn and hit-tested above earlier ones.
+pub(crate) fn layer_order_path(tree: &ComponentNodeTree, node_id: NodeId) -> Vec<usize> {
+    let mut path = layer_order_prefix(tree, node_id).to_vec();
+    let start = path.len();
+    path.extend(layer_ancestors(tree, node_id).map(|id| sibling_index(id, tree)));
+    path[start..].reverse();
+    path
+}
+
+/// Whether a modal popup blocks `node_id`.
+pub(crate) fn blocked_by_modal(
+    tree: &ComponentNodeTree,
+    modal: Option<NodeId>,
+    node_id: NodeId,
+) -> bool {
+    modal.is_some_and(|modal| !node_id.ancestors(tree).any(|id| id == modal))
 }
 
 fn layout_rect_in_space(
@@ -4029,10 +5363,24 @@ fn layout_rect_in_space(
     let size = metadata.get(&node_id)?.prepared_layout?.size;
     let mut transform = crate::LocalToWindow::IDENTITY;
     let mut child_position = None;
-    for id in node_id.ancestors(tree) {
+    let mut ancestors = node_id.ancestors(tree);
+    while let Some(id) = ancestors.next() {
         let node = tree[id].get();
         if node.role != NodeRole::Layout {
             continue;
+        }
+        if node.has_popup() && !node.layout_coordinate_space {
+            // Popup layers are placed in window coordinates rather than
+            // relative to their parent, so map across them through the window.
+            let space = ancestors.find(|&id| {
+                let node = tree[id].get();
+                node.role == NodeRole::Layout && node.layout_coordinate_space
+            })?;
+            let rect = metadata
+                .get(&node_id)?
+                .local_to_window()?
+                .map_rect(crate::FloatRect::from_position_size(PxPosition::ZERO, size));
+            return Some(metadata.get(&space)?.local_to_window()?.inverse_rect(rect));
         }
         let prepared = metadata.get(&id)?.prepared_layout?;
         if let Some(position) = child_position {
@@ -4050,32 +5398,73 @@ fn layout_rect_in_space(
     None
 }
 
+#[derive(Clone, Copy)]
+struct InheritedGeometry {
+    transform: crate::LocalToWindow,
+    clip_bounds: Option<crate::FloatRect>,
+    opacity: f32,
+    has_shape_clipping: bool,
+}
+
 fn prepare_layout_metadata_for_node(
     node: &ComponentNode,
     metadata: &mut ComponentNodeMetaData,
-    parent_transform: crate::LocalToWindow,
+    parent: InheritedGeometry,
     is_root: bool,
-    parent_clip_bounds: Option<crate::FloatRect>,
-    current_opacity: f32,
-    parent_has_shape_clipping: bool,
     reuse_local_placement: bool,
-) -> (Option<PreparedLayoutMetadata>, bool) {
-    metadata.has_shape_clipping = parent_has_shape_clipping || metadata.clip_region().is_some();
+) -> (
+    Option<PreparedLayoutMetadata>,
+    Option<crate::FloatRect>,
+    bool,
+) {
+    if reuse_local_placement
+        && parent.transform.scale() == 1.0
+        && node.children_scale == 1.0
+        && !metadata.clips_children
+        && !metadata.has_clip_regions()
+        && metadata.input_transforms.is_none()
+        && metadata.opacity == 1.0
+        && let Some(rel_pos) = metadata.rel_position
+        && let Some(previous) = metadata.prepared_layout
+    {
+        let local_position = previous.local_position;
+        let base_self_position = parent.transform.translation() + rel_pos;
+        let local_to_window = parent.transform.with_local_origin(local_position);
+        let self_position = local_to_window.translation();
+        metadata.has_shape_clipping = parent.has_shape_clipping;
+        metadata.base_abs_position = Some(base_self_position);
+        metadata.abs_position = Some(self_position);
+        metadata.set_event_clip_bounds(parent.clip_bounds);
+        metadata.set_child_clip_bounds(parent.clip_bounds);
+        let prepared = PreparedLayoutMetadata {
+            local_position,
+            local_to_window,
+            child_local_to_window: local_to_window,
+            size: previous.size,
+            clips_children: false,
+            cumulative_opacity: parent.opacity,
+            has_shape_clipping: parent.has_shape_clipping,
+        };
+        metadata.prepared_layout = Some(prepared);
+        metadata.geometry_initialized = true;
+        return (Some(prepared), parent.clip_bounds, false);
+    }
+    metadata.has_shape_clipping = parent.has_shape_clipping || metadata.clip_region().is_some();
     let rel_pos = match metadata.rel_position {
         Some(pos) => pos,
         None if is_root => PxPosition::ZERO,
         _ => {
             metadata.base_abs_position = None;
             metadata.abs_position = None;
-            metadata.local_to_window = None;
-            metadata.event_clip_bounds = None;
+            metadata.set_event_clip_bounds(None);
+            metadata.set_child_clip_bounds(None);
             metadata.prepared_layout = None;
             metadata.set_prepared_clip_region(None);
             metadata.geometry_initialized = true;
-            return (None, false);
+            return (None, None, false);
         }
     };
-    let base_self_position = parent_transform.map_point(rel_pos);
+    let base_self_position = parent.transform.map_point(rel_pos);
     let cached_position = reuse_local_placement
         .then(|| {
             metadata
@@ -4086,10 +5475,23 @@ fn prepare_layout_metadata_for_node(
         .flatten();
     let local_position = if let Some(position) = cached_position {
         if let Some(transforms) = &mut metadata.input_transforms {
-            transforms.parent = parent_transform;
+            transforms.parent = parent.transform;
         }
         position
+    } else if !node.modifier.has_placement_or_pointer() {
+        if metadata.has_placement_reads {
+            crate::runtime::clear_phase_state_reads(
+                node.instance_key,
+                crate::runtime::ReadPhase::Transform,
+            );
+            metadata.has_placement_reads = false;
+        }
+        if metadata.input_transforms.is_some() {
+            metadata.set_input_transforms(parent.transform, Vec::new());
+        }
+        rel_pos
     } else {
+        metadata.has_placement_reads = true;
         let _phase = push_phase(RuntimePhase::Place);
         let _instance = push_current_component_instance_key(node.instance_key);
         crate::runtime::clear_phase_state_reads(
@@ -4099,10 +5501,10 @@ fn prepare_layout_metadata_for_node(
         let (position, inputs) = node
             .modifier
             .resolve_placement(rel_pos, node.instance_logic_id);
-        metadata.set_input_transforms(parent_transform, inputs);
+        metadata.set_input_transforms(parent.transform, inputs);
         position
     };
-    let local_to_window = parent_transform.with_local_origin(local_position);
+    let local_to_window = parent.transform.with_local_origin(local_position);
     let self_position = local_to_window.translation();
     let child_scale = node.children_scale;
     let child_local_to_window = if child_scale == 1.0 {
@@ -4115,11 +5517,10 @@ fn prepare_layout_metadata_for_node(
             )
             .expect("Composed child transform must remain finite and invertible")
     };
-    metadata.local_to_window = Some(local_to_window);
-    let cumulative_opacity = current_opacity * metadata.opacity;
+    let cumulative_opacity = parent.opacity * metadata.opacity;
     metadata.base_abs_position = Some(base_self_position);
     metadata.abs_position = Some(self_position);
-    metadata.event_clip_bounds = parent_clip_bounds;
+    metadata.set_event_clip_bounds(parent.clip_bounds);
 
     let size = metadata
         .computed_data
@@ -4129,16 +5530,25 @@ fn prepare_layout_metadata_for_node(
         })
         .unwrap_or_default();
     let clips_children = metadata.clips_children;
-    let clip_region = metadata
-        .clip_region()
-        .map(|&region| map_clip_region(region, local_to_window));
-    let previous_shape = metadata
-        .prepared_layout
-        .as_ref()
-        .filter(|layout| layout.clips_children)
-        .and(metadata.prepared_clip_region());
-    let next_shape = clips_children.then_some(clip_region.as_ref()).flatten();
-    let shape_changed = previous_shape != next_shape;
+    let (clip_region, shape_changed) = if clips_children {
+        let clip_region = metadata
+            .clip_region()
+            .map(|&region| map_clip_region(region, local_to_window));
+        let previous_shape = metadata
+            .prepared_layout
+            .as_ref()
+            .filter(|layout| layout.clips_children)
+            .and(metadata.prepared_clip_region());
+        let shape_changed = previous_shape != clip_region.as_ref();
+        (clip_region, shape_changed)
+    } else {
+        let had_shape = metadata
+            .prepared_layout
+            .as_ref()
+            .is_some_and(|layout| layout.clips_children)
+            && metadata.prepared_clip_region().is_some();
+        (None, had_shape)
+    };
     let child_clip_bounds = if clips_children {
         let own_clip_bounds = clip_region
             .map(|region| crate::FloatRect {
@@ -4151,257 +5561,560 @@ fn prepare_layout_metadata_for_node(
                 local_to_window
                     .map_rect(crate::FloatRect::from_position_size(PxPosition::ZERO, size))
             });
-        Some(parent_clip_bounds.map_or(own_clip_bounds, |parent| {
+        Some(parent.clip_bounds.map_or(own_clip_bounds, |parent| {
             parent
                 .intersection(own_clip_bounds)
                 .unwrap_or(crate::FloatRect::ZERO)
         }))
     } else {
-        parent_clip_bounds
+        parent.clip_bounds
     };
     let prepared = PreparedLayoutMetadata {
         local_position,
         local_to_window,
         child_local_to_window,
-        child_clip_bounds,
         size,
         clips_children,
         cumulative_opacity,
         has_shape_clipping: metadata.has_shape_clipping,
     };
     metadata.prepared_layout = Some(prepared);
+    metadata.set_child_clip_bounds(child_clip_bounds);
     metadata.set_prepared_clip_region(clip_region);
     metadata.geometry_initialized = true;
-    (Some(prepared), shape_changed)
+    (Some(prepared), child_clip_bounds, shape_changed)
 }
 
+fn popup_position(
+    tree: &ComponentNodeTree,
+    metadatas: &ComponentNodeMetaDatas,
+    popup: NodeId,
+    window_size: PxSize,
+) -> Option<PxPosition> {
+    let config = tree.get(popup)?.get().popup()?;
+    let anchor = popup_anchor(tree, popup)?;
+    let anchor_metadata = metadatas.get(&anchor)?;
+    anchor_metadata.abs_position?;
+    let prepared = anchor_metadata.prepared_layout?;
+    let size = metadatas.get(&popup)?.computed_data?;
+    let anchor = crate::LayoutCoordinates {
+        local_size: prepared.size,
+        local_to_window: prepared.local_to_window,
+    };
+    let bounds = crate::FloatRect::from_position_size(PxPosition::ZERO, window_size);
+    let anchor_bounds = anchor.window_bounds();
+    let visible_anchor = anchor_metadata
+        .event_clip_bounds()
+        .map_or(Some(anchor_bounds), |clip| clip.intersection(anchor_bounds))
+        .and_then(|visible| visible.intersection(bounds));
+    Some(config.position.position(&crate::popup::PopupPositionInput {
+        anchor,
+        visible_anchor,
+        bounds,
+        popup_size: PxSize::new(size.width, size.height),
+    }))
+}
+
+#[cfg(test)]
 fn populate_layout_metadata(
     root_node: indextree::NodeId,
     tree: &ComponentNodeTree,
     metadatas: &mut ComponentNodeMetaDatas,
 ) -> u64 {
-    let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
-    for id in order_dirty {
-        if let Some(node) = tree.get(id).filter(|node| !node.is_removed()) {
-            let id = if node.get().role == NodeRole::Layout || id == root_node {
-                Some(id)
-            } else {
-                geometry_parent(tree, id)
+    populate_layers(root_node, &[], PxSize::default(), tree, metadatas)
+}
+
+fn populate_layers(
+    root_node: indextree::NodeId,
+    popups: &[NodeId],
+    window_size: PxSize,
+    tree: &ComponentNodeTree,
+    metadatas: &mut ComponentNodeMetaDatas,
+) -> u64 {
+    if popups.is_empty()
+        && metadatas.placement_order_dirty.is_empty()
+        && metadatas.geometry_dirty.is_empty()
+        && metadatas
+            .get(&root_node)
+            .is_some_and(|m| m.geometry_initialized)
+    {
+        return 0;
+    }
+    if !metadatas.placement_order_dirty.is_empty() {
+        let order_dirty = std::mem::take(&mut metadatas.placement_order_dirty);
+        for id in order_dirty {
+            if let Some(node) = tree.get(id).filter(|node| !node.is_removed()) {
+                let id = if node.get().role == NodeRole::Layout || id == root_node {
+                    Some(id)
+                } else {
+                    geometry_parent(tree, id)
+                };
+                if let Some(id) = id {
+                    metadatas.placement_order_dirty.insert(id);
+                    metadatas.geometry_dirty.insert(id);
+                }
+            }
+        }
+    }
+    let had_prior_rigid = metadatas.pure_rigid_translation_root.take().is_some();
+    let mut dirty = std::mem::take(&mut metadatas.geometry_dirty);
+    dirty.retain(|&id| {
+        tree.get(id)
+            .filter(|node| !node.is_removed())
+            .is_some_and(|node| node.get().role == NodeRole::Layout || id == root_node)
+    });
+    let mut dirty_children = std::mem::take(&mut metadatas.geometry_dirty_children);
+    if dirty_children.len() <= 64 {
+        for children in dirty_children.values_mut() {
+            children.clear();
+        }
+    } else {
+        dirty_children.clear();
+    }
+    if !dirty.is_empty() {
+        let mut routed = std::mem::take(&mut metadatas.geometry_routed);
+        routed.clear();
+        for &seed in &dirty {
+            let mut id = seed;
+            while let Some(parent) = geometry_parent(tree, id) {
+                dirty_children
+                    .get_or_insert_with(parent, || metadatas.take_dirty_children_vec())
+                    .push(id);
+                if dirty.contains(&parent) || !routed.insert(parent) {
+                    break;
+                }
+                id = parent;
+            }
+        }
+        routed.clear();
+        metadatas.geometry_routed = routed;
+    }
+    struct PureTranslationCtx {
+        parent_clip: Option<crate::FloatRect>,
+        parent_opacity: f32,
+        parent_shape_clip: bool,
+    }
+    struct LayoutVisit<'a> {
+        tree: &'a ComponentNodeTree,
+        metadatas: &'a mut ComponentNodeMetaDatas,
+        dirty: &'a mut node_map::DenseNodeSet,
+        dirty_children: &'a node_map::DenseNodeMap<SmallVec<[NodeId; 8]>>,
+        root: NodeId,
+        updates: u64,
+        allow_rigid_translation: bool,
+        rigid_translation_root: Option<(NodeId, PxPosition)>,
+    }
+
+    impl LayoutVisit<'_> {
+        fn push_direct_layout_children_rev(
+            tree: &ComponentNodeTree,
+            parent_ref: &indextree::Node<ComponentNode>,
+            self_position: PxPosition,
+            stack: &mut SmallVec<[(NodeId, PxPosition); 64]>,
+        ) {
+            let mut cur = parent_ref.last_child();
+            while let Some(child_id) = cur {
+                let Some(child_ref) = tree.get(child_id) else {
+                    break;
+                };
+                cur = child_ref.previous_sibling();
+                let child = child_ref.get();
+                if child.has_popup() {
+                    continue;
+                }
+                if child.role == NodeRole::Layout {
+                    stack.push((child_id, self_position));
+                } else if child_ref.last_child().is_some() {
+                    Self::push_direct_layout_children_rev(tree, child_ref, self_position, stack);
+                }
+            }
+        }
+
+        fn visit_pure_translation_stack(
+            &mut self,
+            mut stack: SmallVec<[(NodeId, PxPosition); 64]>,
+            ctx: &PureTranslationCtx,
+            all_rigid: &mut bool,
+            visits: &mut u64,
+        ) {
+            let tree = self.tree;
+            while let Some((node_id, parent_tx)) = stack.pop() {
+                let Some(node_ref) = tree.get(node_id) else {
+                    continue;
+                };
+                let node = node_ref.get();
+                if node.children_scale == 1.0
+                    && let Some(metadata) = self.metadatas.get_mut(&node_id)
+                    && metadata.geometry_initialized
+                    && !metadata.clips_children
+                    && metadata.opacity == 1.0
+                    && !metadata.observes_size
+                    && !metadata.paint_dirty
+                    && !metadata.has_clip_regions()
+                    && metadata.input_transforms.is_none()
+                    && let Some(rel_pos) = metadata.rel_position
+                    && let Some(previous) = metadata.prepared_layout.as_mut()
+                {
+                    let local_position = previous.local_position;
+                    let base_self_position = parent_tx + rel_pos;
+                    let self_position = parent_tx + local_position;
+                    let local_to_window =
+                        crate::LocalToWindow::IDENTITY.with_local_origin(self_position);
+                    metadata.base_abs_position = Some(base_self_position);
+                    metadata.abs_position = Some(self_position);
+                    previous.local_to_window = local_to_window;
+                    previous.child_local_to_window = local_to_window;
+                    debug_assert_eq!(previous.cumulative_opacity, ctx.parent_opacity);
+                    debug_assert_eq!(previous.has_shape_clipping, ctx.parent_shape_clip);
+                    debug_assert_eq!(metadata.child_clip_bounds(), ctx.parent_clip);
+                    let publishes = !metadata.fragment.ops().is_empty()
+                        || metadata.observes_geometry
+                        || metadata.accessibility_data.is_some();
+                    *visits += 1;
+                    if publishes {
+                        self.metadatas.geometry_changed.insert(node_id);
+                    }
+                    if let Some(children) = node.layout_children.as_ref() {
+                        for &child in children.iter().rev() {
+                            stack.push((child, self_position));
+                        }
+                    } else if node_ref.last_child().is_some() {
+                        Self::push_direct_layout_children_rev(
+                            tree,
+                            node_ref,
+                            self_position,
+                            &mut stack,
+                        );
+                    }
+                    continue;
+                }
+                *all_rigid = false;
+                self.visit(
+                    node_id,
+                    InheritedGeometry {
+                        transform: crate::LocalToWindow::IDENTITY.with_local_origin(parent_tx),
+                        clip_bounds: ctx.parent_clip,
+                        opacity: ctx.parent_opacity,
+                        has_shape_clipping: ctx.parent_shape_clip,
+                    },
+                    false,
+                    false,
+                    true,
+                );
+            }
+        }
+
+        fn visit(
+            &mut self,
+            node_id: NodeId,
+            parent: InheritedGeometry,
+            inherited_order_changed: bool,
+            inherited_shape_clip_changed: bool,
+            inherited_changed: bool,
+        ) {
+            let tree = self.tree;
+            let metadatas = &mut *self.metadatas;
+            metadatas.geometry_visits += 1;
+            let Some(node) = tree.get(node_id).map(|node| node.get()) else {
+                return;
             };
-            if let Some(id) = id {
-                metadatas.placement_order_dirty.insert(id);
-                metadatas.geometry_dirty.insert(id);
-            }
-        }
-    }
-    let requested = std::mem::take(&mut metadatas.geometry_dirty);
-    let mut dirty: HashSet<_> = requested
-        .into_iter()
-        .filter_map(|id| {
-            let node = tree.get(id).filter(|node| !node.is_removed())?;
-            if node.get().role == NodeRole::Layout || id == root_node {
-                Some(id)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut dirty_children: HashMap<NodeId, HashSet<NodeId>> = HashMap::default();
-    for mut id in dirty.iter().copied().collect::<Vec<_>>() {
-        while let Some(parent) = geometry_parent(tree, id) {
-            dirty_children.entry(parent).or_default().insert(id);
-            if !dirty.insert(parent) {
-                break;
-            }
-            id = parent;
-        }
-    }
-    fn visit(
-        tree: &ComponentNodeTree,
-        metadatas: &mut ComponentNodeMetaDatas,
-        dirty: &HashSet<indextree::NodeId>,
-        dirty_children: &HashMap<NodeId, HashSet<NodeId>>,
-        parent_transform: crate::LocalToWindow,
-        is_root: bool,
-        node_id: indextree::NodeId,
-        clip_bounds: Option<crate::FloatRect>,
-        current_opacity: f32,
-        parent_has_shape_clipping: bool,
-        inherited_order_changed: bool,
-        inherited_shape_clip_changed: bool,
-        inherited_changed: bool,
-        updates: &mut u64,
-    ) {
-        metadatas.geometry_visits += 1;
-        let Some(node) = tree.get(node_id).map(|node| node.get()) else {
-            return;
-        };
-        let self_dirty = dirty.contains(&node_id);
-        let (
-            previous,
-            was_hidden,
-            initialized,
-            paint_dirty,
-            prepared,
-            publishes_geometry,
-            size_changed,
-            own_shape_changed,
-        ) = if let Some(metadata) = metadatas.get_mut(&node_id) {
-            let initialized = metadata.geometry_initialized;
-            if initialized && !inherited_changed && !self_dirty {
+            let self_dirty = !self.dirty.is_empty() && self.dirty.contains(&node_id);
+            if !inherited_changed
+                && !self_dirty
+                && let Some(metadata) = metadatas.get(&node_id)
+                && metadata.geometry_initialized
+            {
+                if let Some(children) = self.dirty_children.get(node_id) {
+                    let child_geometry =
+                        metadata
+                            .prepared_layout
+                            .map_or(parent, |prepared| InheritedGeometry {
+                                transform: prepared.child_local_to_window,
+                                clip_bounds: metadata.child_clip_bounds(),
+                                opacity: prepared.cumulative_opacity,
+                                has_shape_clipping: prepared.has_shape_clipping,
+                            });
+                    for &child in children {
+                        self.visit(child, child_geometry, false, false, false);
+                    }
+                }
                 return;
             }
-            let previous = metadata.prepared_layout;
-            let was_placed = metadata.abs_position.is_some();
-            let was_hidden = metadata.prepared_layout.is_none();
-            let paint_dirty = metadata.paint_dirty;
-            let (prepared, own_shape_changed) = prepare_layout_metadata_for_node(
-                node,
-                metadata,
-                parent_transform,
-                is_root,
-                clip_bounds,
-                current_opacity,
-                parent_has_shape_clipping,
-                initialized && !self_dirty,
-            );
-            let publishes_geometry = metadata.observes_geometry
-                || metadata.accessibility.is_some()
-                || metadata.clips_children
-                || !metadata.fragment.ops().is_empty();
-            let size_changed = metadata.observes_size
-                && (was_placed != prepared.is_some()
-                    || previous.map(|layout| layout.size) != prepared.map(|layout| layout.size));
-            (
+            let (
                 previous,
+                previous_child_clip_bounds,
                 was_hidden,
                 initialized,
                 paint_dirty,
                 prepared,
+                child_clip_bounds,
                 publishes_geometry,
                 size_changed,
                 own_shape_changed,
-            )
-        } else {
-            (None, true, false, false, None, false, false, false)
-        };
-        *updates += 1;
-        if size_changed {
-            metadatas.size_changed.insert(node_id);
-        }
-        if initialized && was_hidden && prepared.is_none() && !self_dirty {
-            return;
-        }
-        let order_changed = metadatas.placement_order_dirty.remove(&node_id);
-        let order_changed = order_changed || inherited_order_changed;
-        if order_changed {
-            metadatas.placement_order_changed.insert(node_id);
-        }
-        let changed = inherited_changed
-            || !initialized
-            || prepared != previous
-            || order_changed
-            || own_shape_changed;
-        if changed && publishes_geometry {
-            metadatas.geometry_changed.insert(node_id);
-        }
-        if prepared.is_some() && paint_dirty {
-            metadatas.paint_dirty_nodes.insert(node_id);
-        }
-        if prepared.is_none() && node.role == NodeRole::Layout {
-            for descendant in node_id.descendants(tree) {
-                let size_hidden = if let Some(metadata) = metadatas.get_mut(&descendant) {
-                    let size_hidden = metadata.observes_size && metadata.abs_position.is_some();
-                    metadata.base_abs_position = None;
-                    metadata.abs_position = None;
-                    metadata.local_to_window = None;
-                    metadata.event_clip_bounds = None;
-                    size_hidden
-                } else {
-                    false
-                };
-                if size_hidden {
-                    metadatas.size_changed.insert(descendant);
+            ) = if let Some(metadata) = metadatas.get_mut(&node_id) {
+                let initialized = metadata.geometry_initialized;
+                if initialized && !inherited_changed && !self_dirty {
+                    return;
                 }
-                metadatas.geometry_changed.insert(descendant);
-            }
-            return;
-        }
-        let (transform, clip, opacity) = prepared.map_or(
-            (parent_transform, clip_bounds, current_opacity),
-            |prepared| {
+                let previous = metadata.prepared_layout;
+                let previous_child_clip_bounds = metadata.child_clip_bounds();
+                let was_placed = metadata.abs_position.is_some();
+                let was_hidden = metadata.prepared_layout.is_none();
+                let paint_dirty = metadata.paint_dirty;
+                let (prepared, child_clip_bounds, own_shape_changed) =
+                    prepare_layout_metadata_for_node(
+                        node,
+                        metadata,
+                        parent,
+                        node_id == self.root,
+                        initialized && !self_dirty,
+                    );
+                let publishes_geometry = metadata.observes_geometry
+                    || metadata.accessibility().is_some()
+                    || metadata.clips_children
+                    || !metadata.fragment.ops().is_empty()
+                    || was_hidden != prepared.is_none();
+                let size_changed = metadata.observes_size
+                    && (was_placed != prepared.is_some()
+                        || previous.map(|layout| layout.size)
+                            != prepared.map(|layout| layout.size));
                 (
-                    prepared.child_local_to_window,
-                    prepared.child_clip_bounds,
-                    prepared.cumulative_opacity,
+                    previous,
+                    previous_child_clip_bounds,
+                    was_hidden,
+                    initialized,
+                    paint_dirty,
+                    prepared,
+                    child_clip_bounds,
+                    publishes_geometry,
+                    size_changed,
+                    own_shape_changed,
                 )
-            },
-        );
-        let has_shape_clipping = prepared.map_or(parent_has_shape_clipping, |prepared| {
-            prepared.has_shape_clipping
-        });
-        // Shape changes can invalidate descendant hit tests without changing
-        // their rectangular clip bounds or coordinate transforms.
-        let shape_clip_changed = inherited_shape_clip_changed || own_shape_changed;
-        let children_changed = !initialized
-            || order_changed
-            || shape_clip_changed
-            || match (previous, prepared) {
-                (Some(previous), Some(prepared)) => !previous.child_geometry_eq(&prepared),
-                (None, None) => false,
-                _ => true,
-            };
-        let mut visit_child = |child| {
-            visit(
-                tree,
-                metadatas,
-                dirty,
-                dirty_children,
-                transform,
-                false,
-                child,
-                clip,
-                opacity,
-                has_shape_clipping,
-                order_changed,
-                shape_clip_changed,
-                children_changed,
-                updates,
-            );
-        };
-        if children_changed {
-            if let Some(children) = node.layout_children.as_ref() {
-                for &child in children.iter() {
-                    visit_child(child);
-                }
             } else {
-                for &child in direct_layout_children(node_id, tree).iter() {
-                    visit_child(child);
+                (
+                    None, None, true, false, false, None, None, false, false, false,
+                )
+            };
+            self.updates += 1;
+            if size_changed {
+                metadatas.size_changed.insert(node_id);
+            }
+            if initialized && was_hidden && prepared.is_none() && !self_dirty {
+                return;
+            }
+            let order_changed = !metadatas.placement_order_dirty.is_empty()
+                && metadatas.placement_order_dirty.remove(&node_id);
+            let order_changed = order_changed || inherited_order_changed;
+            if order_changed {
+                metadatas.placement_order_changed.insert(node_id);
+            }
+            let changed = inherited_changed
+                || !initialized
+                || prepared != previous
+                || child_clip_bounds != previous_child_clip_bounds
+                || order_changed
+                || own_shape_changed;
+            if changed && publishes_geometry {
+                metadatas.geometry_changed.insert(node_id);
+            }
+            if prepared.is_some() {
+                if !metadatas.unplaced_layout_roots.is_empty() {
+                    metadatas.unplaced_layout_roots.remove(&node_id);
+                }
+                if paint_dirty {
+                    metadatas.paint_dirty_nodes.insert(node_id);
                 }
             }
-        } else if let Some(children) = dirty_children.get(&node_id) {
-            for &child in children {
-                visit_child(child);
+            if prepared.is_none() && node.role == NodeRole::Layout {
+                metadatas.unplaced_layout_roots.insert(node_id);
+                for descendant in node_id.descendants(tree) {
+                    let size_hidden = if let Some(metadata) = metadatas.get_mut(&descendant) {
+                        let size_hidden = metadata.observes_size && metadata.abs_position.is_some();
+                        metadata.base_abs_position = None;
+                        metadata.abs_position = None;
+                        metadata.set_event_clip_bounds(None);
+                        size_hidden
+                    } else {
+                        false
+                    };
+                    if size_hidden {
+                        metadatas.size_changed.insert(descendant);
+                    }
+                    metadatas.geometry_changed.insert(descendant);
+                }
+                return;
+            }
+            let child_geometry = prepared.map_or(parent, |prepared| InheritedGeometry {
+                transform: prepared.child_local_to_window,
+                clip_bounds: child_clip_bounds,
+                opacity: prepared.cumulative_opacity,
+                has_shape_clipping: prepared.has_shape_clipping,
+            });
+            // Shape changes can invalidate descendant hit tests without changing
+            // their rectangular clip bounds or coordinate transforms.
+            let shape_clip_changed = inherited_shape_clip_changed || own_shape_changed;
+            let children_changed = !initialized
+                || order_changed
+                || shape_clip_changed
+                || child_clip_bounds != previous_child_clip_bounds
+                || match (previous, prepared) {
+                    (Some(previous), Some(prepared)) => !previous.child_geometry_eq(&prepared),
+                    (None, None) => false,
+                    _ => true,
+                };
+            let dirty_children = self.dirty_children;
+            if children_changed {
+                if self.allow_rigid_translation
+                    && self_dirty
+                    && initialized
+                    && !order_changed
+                    && !shape_clip_changed
+                    && !size_changed
+                    && let (Some(prev), Some(curr)) = (previous, prepared)
+                    && prev.size == curr.size
+                    && !prev.clips_children
+                    && !curr.clips_children
+                    && prev.cumulative_opacity == curr.cumulative_opacity
+                    && prev.has_shape_clipping == curr.has_shape_clipping
+                    && previous_child_clip_bounds == child_clip_bounds
+                    && prev.local_to_window.scale() == 1.0
+                    && curr.local_to_window.scale() == 1.0
+                    && prev.child_local_to_window.scale() == 1.0
+                    && curr.child_local_to_window.scale() == 1.0
+                {
+                    let delta = curr.child_local_to_window.translation()
+                        - prev.child_local_to_window.translation();
+                    if delta != PxPosition::ZERO {
+                        let parent_tx = curr.child_local_to_window.translation();
+                        let ctx = PureTranslationCtx {
+                            parent_clip: child_clip_bounds,
+                            parent_opacity: curr.cumulative_opacity,
+                            parent_shape_clip: curr.has_shape_clipping,
+                        };
+                        let mut all_rigid = true;
+                        let mut visits = 0u64;
+                        let mut stack = SmallVec::<[(NodeId, PxPosition); 64]>::new();
+                        if let Some(children) = node.layout_children.as_ref() {
+                            for &child in children.iter().rev() {
+                                stack.push((child, parent_tx));
+                            }
+                        } else if let Some(node_ref) = tree.get(node_id)
+                            && node_ref.last_child().is_some()
+                        {
+                            Self::push_direct_layout_children_rev(
+                                tree, node_ref, parent_tx, &mut stack,
+                            );
+                        }
+                        self.visit_pure_translation_stack(stack, &ctx, &mut all_rigid, &mut visits);
+                        self.metadatas.geometry_visits += visits;
+                        self.updates += visits;
+                        if all_rigid {
+                            self.rigid_translation_root = Some((node_id, delta));
+                        }
+                        return;
+                    }
+                }
+                if let Some(children) = node.layout_children.as_ref() {
+                    for &child in children.iter() {
+                        self.visit(
+                            child,
+                            child_geometry,
+                            order_changed,
+                            shape_clip_changed,
+                            children_changed,
+                        );
+                    }
+                } else {
+                    for &child in direct_layout_children(node_id, tree).iter() {
+                        self.visit(
+                            child,
+                            child_geometry,
+                            order_changed,
+                            shape_clip_changed,
+                            children_changed,
+                        );
+                    }
+                }
+            } else if let Some(children) = dirty_children.get(node_id) {
+                for &child in children {
+                    self.visit(
+                        child,
+                        child_geometry,
+                        order_changed,
+                        shape_clip_changed,
+                        children_changed,
+                    );
+                }
             }
         }
     }
-    let mut updates = 0;
-    visit(
+    let allow_rigid_translation = !had_prior_rigid
+        && popups.is_empty()
+        && dirty.len() == 1
+        && metadatas.placement_order_dirty.is_empty()
+        && metadatas.placement_order_changed.is_empty()
+        && metadatas.size_changed.is_empty();
+    let mut visit = LayoutVisit {
         tree,
         metadatas,
-        &dirty,
-        &dirty_children,
-        crate::LocalToWindow::IDENTITY,
-        true,
+        dirty: &mut dirty,
+        dirty_children: &dirty_children,
+        root: root_node,
+        updates: 0,
+        allow_rigid_translation,
+        rigid_translation_root: None,
+    };
+    visit.visit(
         root_node,
-        None,
-        1.0,
+        InheritedGeometry {
+            transform: crate::LocalToWindow::IDENTITY,
+            clip_bounds: None,
+            opacity: 1.0,
+            has_shape_clipping: false,
+        },
         false,
         false,
         false,
-        false,
-        &mut updates,
     );
+    // Anchors precede the popups they position, either in the main tree or
+    // in an earlier popup.
+    for &popup in popups {
+        let position = popup_position(tree, visit.metadatas, popup, window_size);
+        if let Some(metadata) = visit.metadatas.get_mut(&popup)
+            && metadata.rel_position != position
+        {
+            metadata.rel_position = position;
+            visit.dirty.insert(popup);
+        }
+        visit.visit(
+            popup,
+            InheritedGeometry {
+                transform: crate::LocalToWindow::IDENTITY,
+                clip_bounds: None,
+                opacity: 1.0,
+                has_shape_clipping: false,
+            },
+            false,
+            false,
+            false,
+        );
+    }
+    let updates = visit.updates;
+    let rigid_translation_root = visit.rigid_translation_root;
+    metadatas.pure_rigid_translation_root = rigid_translation_root;
+    if metadatas.geometry_dirty.is_empty() && dirty.capacity() <= 16_384 {
+        dirty.clear();
+        metadatas.geometry_dirty = dirty;
+    }
+    if dirty_children.capacity() <= 16_384 {
+        for (_, mut list) in dirty_children.drain() {
+            if list.spilled() && list.capacity() <= 512 {
+                list.clear();
+                metadatas.recycle_dirty_children_vec(list);
+            }
+        }
+        metadatas.geometry_dirty_children = dirty_children;
+    }
     updates
 }
 
@@ -4712,7 +6425,8 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &mut tree.focus_owner,
-            false
+            false,
+            PxSize::ZERO,
         ));
         assert_eq!(
             probe.scroll.get(),
@@ -4741,7 +6455,8 @@ mod tests {
             &tree.tree,
             &tree.metadatas,
             &mut tree.focus_owner,
-            true
+            true,
+            PxSize::ZERO,
         ));
         assert_eq!(
             probe.scroll.get(),
@@ -4778,7 +6493,8 @@ mod tests {
                 &tree.tree,
                 &tree.metadatas,
                 &mut tree.focus_owner,
-                false
+                false,
+                PxSize::ZERO,
             ),
             "an ordinary pointer frame must not repeat a reveal already handled by the retry"
         );
@@ -4793,7 +6509,8 @@ mod tests {
                 &tree.tree,
                 &tree.metadatas,
                 &mut tree.focus_owner,
-                true
+                true,
+                PxSize::ZERO,
             ),
             "an explicit retry without a new request still visits the active target"
         );
@@ -4874,6 +6591,7 @@ mod tests {
                         &tree.metadatas,
                         &mut tree.focus_owner,
                         false,
+                        PxSize::ZERO,
                     ),
                     newer_request_before_attach || delta_y == 0.0,
                     "a zero scroll must preserve the deferred reveal; a newer nonzero scroll must suppress it"
@@ -4894,6 +6612,7 @@ mod tests {
                     &tree.metadatas,
                     &mut tree.focus_owner,
                     false,
+                    PxSize::ZERO,
                 ));
                 let revealed_y = if newer_request_before_attach {
                     500
@@ -5154,10 +6873,11 @@ mod tests {
                 &HashSet::default(),
                 viewport,
             );
+            let expected_clones = if opacity == 1.0 { 0 } else { 1 };
             assert_eq!(
                 clones.get(),
-                1,
-                "translation must copy the command only into the frame output"
+                expected_clones,
+                "translation must share unchanged commands and only copy when applying opacity"
             );
             let op = graph
                 .ops()
@@ -5624,7 +7344,7 @@ mod tests {
         tree.metadatas
             .get_mut(&target)
             .expect("test fixture entry exists")
-            .event_clip_bounds = Some(crate::FloatRect::ZERO);
+            .set_event_clip_bounds(Some(crate::FloatRect::ZERO));
         tree.metadatas.geometry_changed.insert(target);
         log.lock().expect("test lock is not poisoned").clear();
         let mut release = [PointerChange::new(
@@ -5654,22 +7374,86 @@ mod tests {
     }
 
     #[test]
+    fn surface_suspend_cancels_the_captured_pointer_without_releasing_it() {
+        use crate::cursor::GestureState;
+
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut target = node("target", 1, 1);
+        let events = Arc::clone(&log);
+        target
+            .interaction_mut()
+            .pointer_handlers
+            .push(Box::new(move |input| {
+                events.lock().unwrap().extend(
+                    input
+                        .pointer_changes
+                        .iter()
+                        .map(|change| (change.content.clone(), change.gesture_state)),
+                );
+            }));
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(target);
+        tree.pop_node();
+        let metadata = tree.metadatas.get_mut(&root).unwrap();
+        metadata.base_abs_position = Some(PxPosition::ZERO);
+        metadata.abs_position = Some(PxPosition::ZERO);
+        metadata.computed_data = Some(ComputedData {
+            width: Px(100),
+            height: Px(100),
+        });
+        let button = PressKeyEventType::Right;
+        let position = PxPosition::new(Px(20), Px(20));
+        let mut press = [PointerChange::new(
+            Instant::now(),
+            MOUSE_POINTER_ID,
+            CursorEventContent::Pressed(button),
+            GestureState::TapCandidate,
+        )
+        .with_position(position)];
+        tree.dispatch_pointer_input(root, &mut press, &mut Some(position), Default::default());
+
+        tree.suspend_window_input();
+        tree.suspend_window_input();
+
+        assert!(matches!(
+            log.lock().unwrap().as_slice(),
+            [
+                (
+                    CursorEventContent::Pressed(PressKeyEventType::Right),
+                    GestureState::TapCandidate
+                ),
+                (
+                    CursorEventContent::Cancelled(PressKeyEventType::Right),
+                    GestureState::Dragged
+                ),
+            ]
+        ));
+    }
+
+    #[test]
     fn recomposition_preserves_pointer_capture_but_runtime_reset_discards_it() {
         let _runtime_session = crate::RuntimeSession::new();
         let _runtime_scope = _runtime_session.enter();
         let mut tree = ComponentTree::new();
         tree.active_pointer_paths.insert(7, vec![1, 2]);
-        tree.active_pointer_positions
-            .insert(7, Some(PxPosition::ZERO));
+        tree.active_pointers.insert(
+            7,
+            ActivePointer {
+                position: Some(PxPosition::ZERO),
+                button: PressKeyEventType::Left,
+            },
+        );
         tree.clear();
         assert_eq!(tree.active_pointer_paths.get(&7), Some(&vec![1, 2]));
         assert_eq!(
-            tree.active_pointer_positions.get(&7),
-            Some(&Some(PxPosition::ZERO))
+            tree.active_pointers.get(&7).map(|pointer| pointer.position),
+            Some(Some(PxPosition::ZERO))
         );
         tree.reset();
         assert!(tree.active_pointer_paths.is_empty());
-        assert!(tree.active_pointer_positions.is_empty());
+        assert!(tree.active_pointers.is_empty());
     }
 
     fn focus_targets(attach: bool) -> (ComponentTree, Vec<(NodeId, FocusHandleId)>) {
@@ -5875,6 +7659,46 @@ mod tests {
     }
 
     #[test]
+    fn native_focus_slot_joins_tab_order_only_when_the_host_reports_it_focusable() {
+        use crate::focus::{FocusNode, FocusRegistration};
+
+        let session = crate::RuntimeSession::new();
+        let _session = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(node("root", 1, 1));
+        let platform_id = crate::PlatformViewId::new();
+        let [before, native, after] = std::array::from_fn(|index| {
+            let mut item = node("target", index as u64 + 2, index as u64 + 2);
+            let mut target = FocusRegistration::target(FocusNode::new());
+            target.platform_view = (index == 1).then_some(platform_id);
+            item.interaction_mut().focus_registration = Some(target);
+            let id = tree.add_node(item);
+            tree.pop_node();
+            id
+        });
+        tree.pop_node();
+        let owner = &mut tree.focus_owner;
+        owner.sync_from_component_tree(root, &tree.tree);
+        assert!(owner.move_focus(FocusDirection::Next));
+        assert_eq!(owner.active_component_node_id(), Some(before));
+        assert!(owner.move_focus(FocusDirection::Next));
+        assert_eq!(owner.active_component_node_id(), Some(after));
+
+        let id = platform_id.as_raw();
+        owner.sync_native_focus(&[id], 0, 0);
+        assert!(owner.move_focus(FocusDirection::Previous));
+        assert_eq!(owner.native_focus_target(), Some((id, true)));
+        assert!(owner.move_focus(FocusDirection::Previous));
+        owner.sync_native_focus(&[id], 0, id);
+        assert_eq!(owner.active_component_node_id(), Some(before));
+
+        owner.sync_native_focus(&[id], id, 0);
+        assert_eq!(owner.active_component_node_id(), Some(native));
+        owner.sync_native_focus(&[], 0, id);
+        assert_eq!(owner.active_component_node_id(), None);
+    }
+
+    #[test]
     fn skipped_focus_targets_anchor_navigation_without_becoming_destinations() {
         let _runtime_session = crate::RuntimeSession::new();
         let _runtime_scope = _runtime_session.enter();
@@ -5982,7 +7806,10 @@ mod tests {
         let mut target = node("survivor", 4, 4);
         target.interaction_mut().focus_registration =
             Some(FocusRegistration::target(FocusNode::new()));
-        target.interaction_mut().focus_requester_binding = Some(fallback);
+        target
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(fallback);
         let survivor = tree.add_node(target);
         tree.pop_node();
         tree.pop_node();
@@ -5996,6 +7823,107 @@ mod tests {
         tree.focus_owner
             .remove_handles(&[removed.id].into_iter().collect(), &HashSet::default());
         assert_eq!(tree.focus_owner.active_component_node_id(), Some(survivor));
+    }
+
+    #[test]
+    fn focus_requester_supports_multiple_bindings_implicit_wrapper_groups_and_pre_sync_requests() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        use crate::focus::{FocusGroupNode, FocusNode, FocusRegistration, FocusRequester};
+
+        let mut tree = ComponentTree::new();
+        let outer_requester = FocusRequester::new();
+        let primary_requester = FocusRequester::new();
+        let secondary_requester = FocusRequester::new();
+
+        // Request focus before the requester has been bound by `sync_changes`
+        // (simulating startup auto-focus during initial build / setup).
+        outer_requester.request_focus();
+        tree.focus_owner
+            .request_focus_by_requester(outer_requester.requester_id());
+
+        let root = tree.add_node(node("root", 1, 1));
+        let mut wrapper = node("wrapper", 2, 2);
+        wrapper.interaction_mut().focus_registration =
+            Some(FocusRegistration::implicit_group(FocusGroupNode::new()));
+        wrapper
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(outer_requester);
+        tree.add_node(wrapper);
+
+        let mut inner = node("inner_target", 3, 3);
+        inner.interaction_mut().focus_registration =
+            Some(FocusRegistration::target(FocusNode::new()));
+        inner
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(primary_requester);
+        inner
+            .interaction_mut()
+            .focus_requester_bindings
+            .push(secondary_requester);
+        let inner_node = tree.add_node(inner);
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        tree.focus_owner.sync_from_component_tree(root, &tree.tree);
+        tree.focus_owner.commit_pending();
+
+        assert_eq!(
+            tree.focus_owner.active_component_node_id(),
+            Some(inner_node),
+            "startup pre-sync request on an implicit wrapper group must focus its descendant target"
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_focused()
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(primary_requester.requester_id())
+                .is_focused()
+        );
+        assert!(
+            tree.focus_owner
+                .state_of_requester(secondary_requester.requester_id())
+                .is_focused()
+        );
+
+        tree.focus_owner
+            .capture_focus_by_requester(outer_requester.requester_id());
+        assert!(
+            tree.focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_captured()
+        );
+        tree.focus_owner
+            .free_focus_by_requester(outer_requester.requester_id());
+        assert!(
+            !tree
+                .focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .is_captured()
+        );
+
+        tree.focus_owner
+            .clear_focus_by_requester(outer_requester.requester_id());
+        assert_eq!(tree.focus_owner.active_component_node_id(), None);
+        assert!(
+            !tree
+                .focus_owner
+                .state_of_requester(outer_requester.requester_id())
+                .has_focus()
+        );
+
+        tree.focus_owner
+            .request_focus_by_requester(secondary_requester.requester_id());
+        assert_eq!(
+            tree.focus_owner.active_component_node_id(),
+            Some(inner_node)
+        );
     }
 
     #[test]
@@ -6547,12 +8475,17 @@ mod tests {
         tree.pop_node();
         let host = host(&tree, 3);
         let roots = [(3, tree.call_id(3).unwrap()), (4, tree.call_id(4).unwrap())];
-        assert_eq!(tree.group_replay_roots(roots.to_vec()), [roots.to_vec()]);
+        let mut batches = Vec::new();
+        tree.group_replay_roots(&roots, &mut batches);
         assert_eq!(
-            tree.group_replay_roots(vec![roots[0], (5, tree.call_id(5).unwrap())])
-                .len(),
-            2
+            batches
+                .iter()
+                .map(|batch| batch.to_vec())
+                .collect::<Vec<_>>(),
+            [roots.to_vec()]
         );
+        tree.group_replay_roots(&[roots[0], (5, tree.call_id(5).unwrap())], &mut batches);
+        assert_eq!(batches.len(), 2);
 
         let context = tree.begin_replace_batch(&roots);
         assert_eq!(emit(&mut tree, 3, NodeRole::Layout), first);
@@ -6636,7 +8569,7 @@ mod tests {
         let _runtime_scope = _runtime_session.enter();
         let mut tree = built_tree();
         let outer = emit(&mut tree, 2, NodeRole::Layout);
-        let group = emit(&mut tree, 3, NodeRole::Group);
+        emit(&mut tree, 3, NodeRole::Group);
         let first = leaf(&mut tree, 4);
         let second = leaf(&mut tree, 5);
         end_call(&mut tree, 3);
@@ -6648,23 +8581,19 @@ mod tests {
         );
 
         replay(&mut tree, 3, |tree| {
-            assert_eq!(emit(tree, 3, NodeRole::Group), group);
+            emit(tree, 3, NodeRole::Group);
             assert!(retain(tree, 5));
             assert!(retain(tree, 4));
             end_call(tree, 3);
         });
 
-        let actual = direct_layout_children(outer, tree.tree());
-        assert_eq!(actual.as_ref(), &[second, first]);
-        match (actual, direct_layout_children(group, tree.tree())) {
-            (node::LayoutChildren::Shared(outer), node::LayoutChildren::Shared(group)) => {
-                assert!(Arc::ptr_eq(&outer, &group));
-            }
-            _ => panic!("a single group child shares its wider layout children"),
-        }
+        assert_eq!(
+            direct_layout_children(outer, tree.tree()).as_ref(),
+            &[second, first]
+        );
     }
 }
 
 #[cfg(all(test, feature = "testing"))]
-#[path = "replay_journal_tests.rs"]
-mod replay_journal_tests;
+#[path = "component_tree_behavior_tests.rs"]
+mod component_tree_behavior_tests;

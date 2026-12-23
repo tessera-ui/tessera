@@ -25,6 +25,7 @@ pub fn execute(
     binary: Option<&str>,
     profiling_output: Option<&Path>,
     debug_dirty_overlay: bool,
+    headless: bool,
     asset_backend_override: Option<AssetBackend>,
 ) -> Result<Vec<PathBuf>> {
     let android = target.is_some_and(|target| target.contains("android"));
@@ -36,7 +37,7 @@ pub fn execute(
     } else {
         AssetBackend::Embed
     });
-    let features = build_tessera_ui_features(profiling_output, None, debug_dirty_overlay);
+    let features = build_tessera_ui_features(profiling_output, None, debug_dirty_overlay, headless);
     call_guard::run(call_guard::CheckOptions {
         features: call_guard::FeatureSelection::Selected {
             features: &features,

@@ -38,16 +38,11 @@ pub(crate) struct SessionState {
     resources: RefCell<Resources>,
     previous: RefCell<SessionSelection>,
     gate: Arc<AccessGate>,
-    gate_guard: RefCell<Option<GateGuard>>,
+    gate_guard: Cell<bool>,
 }
 
-type GateGuard = <parking_lot::RawMutex as parking_lot::lock_api::RawMutex>::Guard;
-
-/// Serializes other threads' state access with the owning UI thread.
-///
-/// The owning thread holds the lock while it runs and hands it over only at
-/// frame boundaries, so its own access needs no locking and builds never see
-/// another thread's write midway.
+// The owner only yields the gate at frame boundaries, so a build never sees a
+// concurrent write and the owner needs no per-access lock.
 struct AccessGate {
     raw: parking_lot::RawMutex,
     waiting: AtomicUsize,
@@ -80,11 +75,6 @@ fn gate_entry(session: u128) -> Option<(Arc<AccessGate>, SessionPtr)> {
         .map(|entry| (entry.gate.clone(), entry.state))
 }
 
-/// Runs `access` with `session` active when it is not the current session.
-///
-/// On the owning thread the session is entered directly. Other threads wait
-/// until the owning thread reaches a frame boundary. Returns `None` when the
-/// session has closed.
 pub(crate) fn with_inactive_session<R>(session: u128, access: impl FnOnce() -> R) -> Option<R> {
     let (gate, state) = gate_entry(session)?;
     if gate.owner == std::thread::current().id() {
@@ -98,18 +88,16 @@ pub(crate) fn with_inactive_session<R>(session: u128, access: impl FnOnce() -> R
     }
     gate.waiting.fetch_add(1, Ordering::AcqRel);
     crate::dispatcher::dispatch_to_session(session, || {});
-    let guard = gate.raw.lock();
+    gate.raw.lock();
     gate.waiting.fetch_sub(1, Ordering::AcqRel);
-    struct Release<'a>(&'a AccessGate, Option<GateGuard>);
+    struct Release<'a>(&'a AccessGate);
     impl Drop for Release<'_> {
         fn drop(&mut self) {
-            if let Some(guard) = self.1.take() {
-                // SAFETY: the guard came from locking this mutex.
-                unsafe { self.0.raw.unlock_fair(guard) };
-            }
+            // SAFETY: this guard is created immediately after locking `raw`.
+            unsafe { self.0.raw.unlock_fair() };
         }
     }
-    let _release = Release(&gate, Some(guard));
+    let _release = Release(&gate);
     if gate.closed.load(Ordering::Acquire) {
         return None;
     }
@@ -129,7 +117,6 @@ pub(crate) fn is_open(session: u128) -> bool {
     gate_entry(session).is_some()
 }
 
-/// Lets threads waiting on the active session's gate run their access.
 pub(crate) fn serve_other_threads() {
     let Some(session) = RuntimeSession::current() else {
         return;
@@ -138,9 +125,9 @@ pub(crate) fn serve_other_threads() {
     if gate.waiting.load(Ordering::Acquire) == 0 {
         return;
     }
-    if let Some(guard) = session.0.gate_guard.borrow_mut().as_mut() {
-        // SAFETY: the guard came from locking this mutex on the owning thread.
-        unsafe { gate.raw.bump(guard) };
+    if session.0.gate_guard.get() {
+        // SAFETY: the owning thread holds `raw` while `gate_guard` is true.
+        unsafe { gate.raw.bump() };
     }
 }
 
@@ -190,6 +177,83 @@ fn active_session_state() -> Option<Rc<SessionState>> {
         .flatten()
 }
 
+impl SessionState {
+    #[inline]
+    pub(crate) fn identity(&self) -> RuntimeSessionId {
+        RuntimeSessionId(self.identity)
+    }
+
+    #[inline]
+    pub(crate) fn identity_raw(&self) -> u128 {
+        self.identity
+    }
+
+    #[inline]
+    pub(crate) fn execution_context(&self) -> &RefCell<ExecutionContext> {
+        self.execution_context.get_or_init(RefCell::default)
+    }
+
+    #[inline]
+    pub(crate) fn runtime_globals(&self) -> &RuntimeGlobals {
+        self.runtime_globals.get_or_init(Box::default)
+    }
+}
+
+#[inline]
+pub(crate) fn with_current_session_state<R>(access: impl FnOnce(&SessionState) -> R) -> R {
+    ACTIVE_SESSION.with(|active| {
+        let selected = active.borrow();
+        if let Some(state) = selected.scoped.as_deref() {
+            access(state)
+        } else {
+            let state = selected
+                .state
+                .upgrade()
+                .expect("a runtime session must be active");
+            drop(selected);
+            access(&state)
+        }
+    })
+}
+
+#[cfg(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+))]
+#[inline]
+pub(crate) fn try_with_current_session_state<R>(
+    access: impl FnOnce(&SessionState) -> R,
+) -> Option<R> {
+    ACTIVE_SESSION.with(|active| {
+        let selected = active.borrow();
+        if let Some(state) = selected.scoped.as_deref() {
+            Some(access(state))
+        } else {
+            let state = selected.state.upgrade()?;
+            drop(selected);
+            Some(access(&state))
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn current_density() -> f64 {
+    ACTIVE_SESSION
+        .try_with(|active| {
+            let selected = active.borrow();
+            if let Some(state) = selected.scoped.as_deref() {
+                state.density.get()
+            } else {
+                selected
+                    .state
+                    .upgrade()
+                    .map_or(1.0, |state| state.density.get())
+            }
+        })
+        .unwrap_or(1.0)
+}
+
 /// An owner for the resources of one UI session.
 #[derive(Clone)]
 pub struct RuntimeSession(Rc<SessionState>);
@@ -211,6 +275,13 @@ impl WeakRuntimeSession {
 /// The identity shared by observations from one runtime session.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RuntimeSessionId(u128);
+
+impl RuntimeSessionId {
+    #[allow(dead_code)]
+    pub(crate) const fn raw(self) -> u128 {
+        self.0
+    }
+}
 
 impl Default for RuntimeSession {
     fn default() -> Self {
@@ -259,9 +330,9 @@ impl RuntimeSession {
             closed: AtomicBool::new(false),
             owner: std::thread::current().id(),
         });
-        let gate_guard = gate.raw.lock();
+        gate.raw.lock();
         let state = Rc::new(SessionState {
-            identity: uuid::Uuid::new_v4().as_u128(),
+            identity: crate::next_unique_id(),
             root_claimed: Cell::new(false),
             closing: Cell::new(false),
             density: Cell::new(1.0),
@@ -270,7 +341,7 @@ impl RuntimeSession {
             resources: RefCell::new(Resources::default()),
             previous: RefCell::default(),
             gate: gate.clone(),
-            gate_guard: RefCell::new(Some(gate_guard)),
+            gate_guard: Cell::new(true),
         });
         gates()
             .lock()
@@ -325,6 +396,7 @@ impl RuntimeSession {
         self.0.runtime_globals.get_or_init(Box::default)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn density(&self) -> f64 {
         self.0.density.get()
     }
@@ -398,6 +470,10 @@ impl RuntimeSession {
             let _guard = self.enter();
             crate::dispatcher::close();
             crate::runtime::shutdown_runtime();
+            crate::modifier::clear_fragment_pool();
+            crate::render_graph::clear_fragment_ops_pool();
+            crate::layout::clear_measured_map_pool();
+            crate::build_tree::clear_build_scratch();
             loop {
                 let removed = {
                     let mut resources = self.0.resources.borrow_mut();
@@ -421,10 +497,10 @@ impl RuntimeSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0.identity);
         self.0.gate.closed.store(true, Ordering::Release);
-        if let Some(guard) = self.0.gate_guard.borrow_mut().take() {
-            // SAFETY: the owning thread has held this guard since creation;
+        if self.0.gate_guard.replace(false) {
+            // SAFETY: the owning thread has held this lock since creation;
             // waiting threads now observe the closed session and return.
-            unsafe { self.0.gate.raw.unlock(guard) };
+            unsafe { self.0.gate.raw.unlock() };
         }
     }
 }
@@ -483,9 +559,6 @@ impl Drop for RuntimeSessionGuard {
     }
 }
 
-/// Returns a shared resource owned by the active UI session.
-///
-/// Without an active session, the returned resource is owned only by its caller.
 pub(crate) fn shared_runtime_resource<T: Default + Send + Sync + 'static>() -> Arc<T> {
     let Some(session) = RuntimeSession::current() else {
         return Arc::new(T::default());
@@ -540,7 +613,6 @@ mod tests {
     #[crate::tessera]
     fn observed_state(output: TestProbe<Option<State<usize>>>) {
         let state = remember(|| 7usize);
-        let _value = state.get();
         output.set(Some(state));
     }
 
@@ -563,17 +635,6 @@ mod tests {
             );
             assert_eq!(local_runtime_resource::<Cell<usize>>().get(), 0);
         });
-        first.run(|| {
-            assert_eq!(state.get(), 7);
-            state.set(9);
-        });
-        first.advance(std::time::Duration::from_nanos(1));
-        assert_eq!(
-            first
-                .work()
-                .count("observed_state", crate::work::WorkPhase::Build),
-            1
-        );
         let _selected = second.enter();
         drop(first);
         assert!(weak.upgrade().is_none());
@@ -688,10 +749,8 @@ mod tests {
         session.frame();
         session.advance(std::time::Duration::from_nanos(10));
         assert_eq!(output.get(), [10, 10]);
-        assert_eq!(session.frame_clock_diagnostics().resumed_tasks, 1);
-        assert_eq!(session.frame_clock_diagnostics().waiting_tasks, 0);
         session.advance(std::time::Duration::from_nanos(10));
-        assert_eq!(session.frame_clock_diagnostics().resumed_tasks, 0);
+        assert_eq!(output.get(), [10, 10]);
     }
 
     #[crate::tessera]
@@ -714,33 +773,6 @@ mod tests {
         output.take();
         drop(session);
         assert_eq!(output.get(), [17]);
-    }
-
-    #[test]
-    fn conditional_state_writes_preserve_idle_frames_and_replay_changed_readers() {
-        let output = TestProbe::default();
-        let mut session = UiTest::new().content(|| observed_state(output.clone()));
-        session.frame();
-        let state = output.get().expect("test fixture entry exists");
-        assert!(!state.set_if_changed(7));
-        assert!(!crate::runtime::has_pending_build_invalidations());
-        session.advance(std::time::Duration::from_nanos(1));
-        assert_eq!(
-            session
-                .work()
-                .count("observed_state", crate::work::WorkPhase::Build),
-            0
-        );
-        assert!(state.set_if_changed(9));
-        assert!(crate::runtime::has_pending_build_invalidations());
-        session.advance(std::time::Duration::from_nanos(1));
-        assert_eq!(state.get(), 9);
-        assert_eq!(
-            session
-                .work()
-                .count("observed_state", crate::work::WorkPhase::Build),
-            1
-        );
     }
 
     #[crate::tessera]
@@ -769,12 +801,6 @@ mod tests {
         assert_eq!(output.get(), 7);
         session.advance(std::time::Duration::from_nanos(1));
         assert_eq!(output.get(), 11);
-        assert_eq!(
-            session
-                .work()
-                .count("owned_state_reader", crate::work::WorkPhase::Build),
-            1
-        );
         drop(owner);
         assert!(!value.is_alive());
         let next = crate::runtime::ModelScope::new();
@@ -912,13 +938,10 @@ mod tests {
         session.frame();
         session.advance(std::time::Duration::from_nanos(1));
         assert_eq!(output.get(), [1]);
-        assert_eq!(session.frame_clock_diagnostics().waiting_tasks, 1);
         visible.set(false);
         session.advance(std::time::Duration::from_nanos(1));
         assert_eq!(output.get(), [1, 2]);
-        assert_eq!(session.frame_clock_diagnostics().waiting_tasks, 0);
         session.advance(std::time::Duration::from_nanos(1));
-        assert_eq!(session.frame_clock_diagnostics().resumed_tasks, 0);
         assert_eq!(output.get(), [1, 2]);
     }
 

@@ -723,11 +723,6 @@ pub(super) fn segmented_control(
     } else {
         None
     };
-    let is_selected = move |index| match tracking {
-        SegmentTracking::SelectOne => selected == Some(index),
-        SegmentTracking::SelectAny => selected_indices.contains(&index),
-        SegmentTracking::Momentary => false,
-    };
     let segment_count = segments.len();
     let mut momentary_presses = Vec::new();
     if tracking == SegmentTracking::Momentary {
@@ -739,6 +734,11 @@ pub(super) fn segmented_control(
         }
     }
     layout(SegmentsLayout).modifier(modifier).child(move || {
+        let is_selected = |index| match tracking {
+            SegmentTracking::SelectOne => selected == Some(index),
+            SegmentTracking::SelectAny => selected_indices.contains(&index),
+            SegmentTracking::Momentary => false,
+        };
         for (index, mut item) in segments.clone().into_iter().enumerate() {
             item.enabled &= enabled;
             let selected = is_selected(index);

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Color, Dp, Modifier, State, key, remember, tessera,
@@ -7,11 +9,9 @@ use tessera_ui::{
 use crate::{
     alignment::Alignment,
     boxed::boxed,
-    experiment::hig::{
-        text::{text, write_font_system},
-        theme::TextStyle,
-    },
+    experiment::hig::{text::text, theme::TextStyle},
     modifier::ModifierExt as _,
+    pipelines::text::pipeline::register_font_bytes,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,8 +38,9 @@ impl Default for Presentation {
 #[tessera]
 fn fixture(probe: TestProbe<Option<State<Presentation>>>) {
     remember(|| {
-        write_font_system().db_mut().load_font_data(
-            include_bytes!("../../../../tessera-cosmic-text/fonts/InterVariable.ttf").to_vec(),
+        register_font_bytes(
+            "Roboto",
+            Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec()),
         );
     });
     let state = remember(Presentation::default);
@@ -62,7 +63,7 @@ fn fixture(probe: TestProbe<Option<State<Presentation>>>) {
             key(presentation.generation, move || {
                 text("Retained text wraps and clips to the allocated width.")
                     .style(TextStyle {
-                        font_family: Some("Inter Variable"),
+                        font_family: Some("Roboto"),
                         ..Default::default()
                     })
                     .color(foreground.with_alpha(presentation.opacity))

@@ -1,9 +1,3 @@
-//! Consumer ancestry across retained component replay.
-//!
-//! ## Usage
-//!
-//! Preserve interaction and semantics when retained controls move.
-
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 
@@ -24,7 +18,18 @@ pub(super) struct ReplayAncestry {
     pending_children: Vec<(NodeId, PendingChildren)>,
     pub(super) detached_roots: HashMap<NodeId, NodeId>,
     replaced: HashMap<NodeId, Ancestor>,
-    reused: HashMap<NodeId, ConsumerAncestry>,
+    reused: Vec<ReusedNode>,
+    last_captured: Option<(Option<NodeId>, NodeId, usize)>,
+    prev_ancestors: HashMap<NodeId, Ancestor>,
+    same_parent_diff: HashMap<NodeId, (bool, bool)>,
+    pub(super) round_mutated: bool,
+    pub(super) links_mutated: bool,
+}
+
+struct ReusedNode {
+    root: NodeId,
+    prev_parent: Option<NodeId>,
+    prev_order: usize,
 }
 
 struct PendingChildren {
@@ -32,6 +37,7 @@ struct PendingChildren {
     end: Option<NodeId>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Ancestor {
     parent: Option<NodeId>,
     order: usize,
@@ -40,26 +46,27 @@ struct Ancestor {
     coordinate_space: Option<u64>,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ConsumerAncestry {
     // Retained roots are captured every frame; typical depths stay inline.
-    order: SmallVec<[usize; 32]>,
-    semantics: Vec<(u64, bool, Option<String>)>,
-    focus: Vec<(FocusHandleId, FocusRegistrationKind)>,
+    order: SmallVec<[usize; 16]>,
+    semantics: SmallVec<[(u64, bool, Option<String>); 2]>,
+    focus: SmallVec<[(FocusHandleId, FocusRegistrationKind); 2]>,
     coordinate_space: Option<u64>,
+}
+
+fn recycle_node_map<T>(entries: &mut HashMap<NodeId, T>) {
+    if entries.capacity() > 2048 {
+        *entries = HashMap::default();
+    } else {
+        entries.clear();
+    }
 }
 
 impl ReplayAncestry {
     pub(super) fn clear_detached(&mut self) {
-        fn recycle<T>(entries: &mut HashMap<NodeId, T>) {
-            if entries.capacity() > 256 {
-                *entries = HashMap::default();
-            } else {
-                entries.clear();
-            }
-        }
-        recycle(&mut self.detached_roots);
-        recycle(&mut self.replaced);
+        recycle_node_map(&mut self.detached_roots);
+        self.last_captured = None;
         self.pending_children.clear();
         if self.pending_children.capacity() > 256 {
             self.pending_children.shrink_to(256);
@@ -86,8 +93,11 @@ impl ComponentTree {
         if let Some(first) = self.tree[id].first_child() {
             // Retained descendants need the ancestor's old inherited metadata
             // even when the ancestor keeps its arena ID.
-            let previous = self.ancestor(id, true);
-            self.replay_ancestry.replaced.insert(id, previous);
+            self.mark_replay_round_mutated();
+            if !self.replay_ancestry.replaced.contains_key(&id) {
+                let previous = self.ancestor(id, true);
+                self.replay_ancestry.replaced.insert(id, previous);
+            }
             self.queue_replay_children(id, first, None);
         }
     }
@@ -106,6 +116,7 @@ impl ComponentTree {
             return;
         };
         let (_, pending) = children.remove(index);
+        self.mark_replay_links_mutated();
         self.tree[parent].get_mut().layout_children_dirty = true;
         let mut next = Some(pending.first);
         while let Some(child) = next.filter(|&child| Some(child) != pending.end) {
@@ -170,9 +181,81 @@ impl ComponentTree {
         })
     }
 
+    pub(super) fn claim_retained_node_candidate(&mut self, id: NodeId) -> ReplayCandidate {
+        if !self.replay_ancestry.pending_children.is_empty()
+            && let Some(parent) = self.current_build_node_id()
+            && let Some(index) = self
+                .replay_ancestry
+                .pending_children
+                .iter()
+                .rposition(|(pid, _)| *pid == parent)
+            && self.replay_ancestry.pending_children[index].1.first == id
+        {
+            let pending = &mut self.replay_ancestry.pending_children[index].1;
+            match id.next_sibling(&self.tree) {
+                Some(next) if Some(next) != pending.end => pending.first = next,
+                _ => {
+                    self.replay_ancestry.pending_children.remove(index);
+                }
+            }
+            return ReplayCandidate {
+                id,
+                keeps_link: true,
+            };
+        }
+        let mut branch = id;
+        while !self.replay_ancestry.detached_roots.contains_key(&branch) {
+            let Some(parent) = self.tree[branch].parent() else {
+                break;
+            };
+            self.detach_replay_suffix(parent);
+            if self.replay_ancestry.detached_roots.contains_key(&branch) {
+                break;
+            }
+            branch = parent;
+        }
+        ReplayCandidate {
+            id,
+            keeps_link: false,
+        }
+    }
+
     pub(super) fn capture_reused_ancestry(&mut self, root: NodeId) {
-        let ancestry = self.consumer_ancestry(root, true);
-        self.replay_ancestry.reused.insert(root, ancestry);
+        let entry = &self.tree[root];
+        let prev_parent = entry
+            .parent()
+            .or_else(|| self.replay_ancestry.detached_roots.get(&root).copied());
+        let (prev_order, same_parent_as_last) = if !self.replay_ancestry.links_mutated {
+            let same_parent = matches!(
+                self.replay_ancestry.last_captured,
+                Some((last_parent, _, _)) if last_parent == prev_parent
+            );
+            (0, same_parent)
+        } else {
+            match self.replay_ancestry.last_captured {
+                Some((last_parent, last_node, last_order)) if last_parent == prev_parent => (
+                    if entry.previous_sibling() == Some(last_node) {
+                        last_order + 1
+                    } else {
+                        sibling_index(root, &self.tree)
+                    },
+                    true,
+                ),
+                _ => (sibling_index(root, &self.tree), false),
+            }
+        };
+        self.replay_ancestry.last_captured = Some((prev_parent, root, prev_order));
+        if self.replay_ancestry.links_mutated
+            && !same_parent_as_last
+            && let Some(parent) = prev_parent
+        {
+            self.ensure_prev_ancestors(parent);
+        }
+        self.replay_ancestry.reused.push(ReusedNode {
+            root,
+            prev_parent,
+            prev_order,
+        });
     }
 
     fn ancestor(&self, id: NodeId, previous: bool) -> Ancestor {
@@ -185,18 +268,22 @@ impl ComponentTree {
         });
         Ancestor {
             parent,
-            order: sibling_index(id, &self.tree),
+            order: if self.replay_ancestry.links_mutated {
+                sibling_index(id, &self.tree)
+            } else {
+                0
+            },
             semantics: self
                 .metadatas
                 .get(&id)
-                .and_then(|metadata| metadata.accessibility.as_ref())
+                .and_then(|metadata| metadata.accessibility())
                 .map(|semantics| {
                     let (traverses, tooltip) = semantics.descendant_context();
                     (node.instance_key, traverses, tooltip.map(str::to_owned))
                 }),
             focus: node
-                .interaction()
-                .focus_registration
+                .interaction_opt()
+                .and_then(|interaction| interaction.focus_registration)
                 .map(|focus| (focus.id, focus.kind)),
             coordinate_space: (node.layout_coordinate_space && node.role == NodeRole::Layout)
                 .then_some(node.instance_key),
@@ -208,7 +295,12 @@ impl ComponentTree {
         let mut next = Some(root);
         while let Some(id) = next {
             let saved = previous
-                .then(|| self.replay_ancestry.replaced.get(&id))
+                .then(|| {
+                    self.replay_ancestry
+                        .prev_ancestors
+                        .get(&id)
+                        .or_else(|| self.replay_ancestry.replaced.get(&id))
+                })
                 .flatten();
             let live;
             let ancestor = match saved {
@@ -229,34 +321,224 @@ impl ComponentTree {
         result
     }
 
+    fn ensure_prev_ancestors(&mut self, root: NodeId) {
+        let mut next = Some(root);
+        while let Some(id) = next {
+            if self.replay_ancestry.prev_ancestors.contains_key(&id) {
+                break;
+            }
+            let ancestor = self
+                .replay_ancestry
+                .replaced
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| self.ancestor(id, true));
+            next = ancestor.parent;
+            self.replay_ancestry.prev_ancestors.insert(id, ancestor);
+        }
+    }
+
+    fn diff_same_parent(
+        &self,
+        parent: NodeId,
+        same_parent_diff: &mut HashMap<NodeId, (bool, bool)>,
+    ) -> (bool, bool) {
+        if let Some(&cached) = same_parent_diff.get(&parent) {
+            return cached;
+        }
+        if !self.replay_ancestry.links_mutated {
+            let entry = &self.tree[parent];
+            let (anc_changed, anc_coord_changed) = match entry.parent() {
+                Some(grandparent) => self.diff_same_parent(grandparent, same_parent_diff),
+                None => (false, false),
+            };
+            let diff = if let Some(prev) = self.replay_ancestry.replaced.get(&parent) {
+                let curr = self.ancestor(parent, false);
+                let changed = anc_changed || *prev != curr;
+                let coord_changed =
+                    if prev.coordinate_space.is_some() || curr.coordinate_space.is_some() {
+                        prev.coordinate_space != curr.coordinate_space
+                    } else {
+                        anc_coord_changed
+                    };
+                (changed, coord_changed)
+            } else {
+                let node = entry.get();
+                let own_coord = node.layout_coordinate_space && node.role == NodeRole::Layout;
+                (anc_changed, !own_coord && anc_coord_changed)
+            };
+            same_parent_diff.insert(parent, diff);
+            return diff;
+        }
+        let curr = self.ancestor(parent, false);
+        let diff = match self.replay_ancestry.prev_ancestors.get(&parent) {
+            Some(prev) if prev.parent == curr.parent => {
+                let (anc_changed, anc_coord_changed) = match curr.parent {
+                    Some(grandparent) => self.diff_same_parent(grandparent, same_parent_diff),
+                    None => (false, false),
+                };
+                let changed = anc_changed || *prev != curr;
+                let coord_changed =
+                    if prev.coordinate_space.is_some() || curr.coordinate_space.is_some() {
+                        prev.coordinate_space != curr.coordinate_space
+                    } else {
+                        anc_coord_changed
+                    };
+                (changed, coord_changed)
+            }
+            Some(_) => {
+                let prev_full = self.consumer_ancestry(parent, true);
+                let curr_full = self.consumer_ancestry(parent, false);
+                (
+                    prev_full != curr_full,
+                    prev_full.coordinate_space != curr_full.coordinate_space,
+                )
+            }
+            None => {
+                let curr_full = self.consumer_ancestry(parent, false);
+                (true, curr_full.coordinate_space.is_some())
+            }
+        };
+        same_parent_diff.insert(parent, diff);
+        diff
+    }
+
+    pub(super) fn mark_replay_links_mutated(&mut self) {
+        self.replay_ancestry.round_mutated = true;
+        if self.replay_ancestry.links_mutated {
+            return;
+        }
+        self.replay_ancestry.links_mutated = true;
+        for (&id, anc) in &mut self.replay_ancestry.replaced {
+            if self.tree.get(id).is_some_and(|n| !n.is_removed()) {
+                anc.order = sibling_index(id, &self.tree);
+            }
+        }
+        for entry in &mut self.replay_ancestry.reused {
+            if self.tree.get(entry.root).is_some_and(|n| !n.is_removed()) {
+                entry.prev_order = sibling_index(entry.root, &self.tree);
+            }
+        }
+        if !self.replay_ancestry.reused.is_empty() {
+            let mut last_parent: Option<NodeId> = None;
+            let parents: SmallVec<[NodeId; 16]> = self
+                .replay_ancestry
+                .reused
+                .iter()
+                .filter_map(|entry| {
+                    let parent = entry.prev_parent?;
+                    if last_parent == Some(parent) {
+                        return None;
+                    }
+                    last_parent = Some(parent);
+                    Some(parent)
+                })
+                .collect();
+            for parent in parents {
+                self.ensure_prev_ancestors(parent);
+            }
+        }
+        self.replay_ancestry.last_captured = None;
+    }
+
+    pub(super) fn mark_replay_round_mutated(&mut self) {
+        self.replay_ancestry.round_mutated = true;
+    }
+
     pub(super) fn finish_replay_ancestry(&mut self) {
+        let round_mutated = std::mem::take(&mut self.replay_ancestry.round_mutated);
+        let links_mutated = self.replay_ancestry.links_mutated;
+        self.replay_ancestry.last_captured = None;
+        if !round_mutated {
+            self.replay_ancestry.links_mutated = false;
+            self.replay_ancestry.reused.clear();
+            if self.replay_ancestry.reused.capacity() > 2048 {
+                self.replay_ancestry.reused.shrink_to(2048);
+            }
+            recycle_node_map(&mut self.replay_ancestry.prev_ancestors);
+            recycle_node_map(&mut self.replay_ancestry.replaced);
+            return;
+        }
         let mut reused = std::mem::take(&mut self.replay_ancestry.reused);
-        for (root, previous) in reused.drain() {
+        let mut same_parent_diff = std::mem::take(&mut self.replay_ancestry.same_parent_diff);
+        same_parent_diff.clear();
+        let mut last_checked: Option<(Option<NodeId>, NodeId, usize)> = None;
+        for ReusedNode {
+            root,
+            prev_parent,
+            prev_order,
+        } in reused.drain(..)
+        {
             if self.tree.get(root).is_none_or(|node| node.is_removed()) {
                 continue;
             }
-            let current = self.consumer_ancestry(root, false);
-            if current.coordinate_space != previous.coordinate_space {
-                self.pending_position_observers.extend(
-                    root.descendants(&self.tree)
-                        .filter(|id| self.position_observer_nodes.contains(id)),
-                );
+            let entry = &self.tree[root];
+            let curr_parent = entry.parent();
+            let curr_order = if !links_mutated {
+                0
+            } else {
+                let order = match last_checked {
+                    Some((last_parent, last_node, last_order))
+                        if last_parent == curr_parent
+                            && entry.previous_sibling() == Some(last_node) =>
+                    {
+                        last_order + 1
+                    }
+                    _ => sibling_index(root, &self.tree),
+                };
+                last_checked = Some((curr_parent, root, order));
+                order
+            };
+
+            let (parent_changed, parent_coord_changed) = if prev_parent == curr_parent {
+                if let Some(parent) = curr_parent {
+                    self.diff_same_parent(parent, &mut same_parent_diff)
+                } else {
+                    (false, false)
+                }
+            } else {
+                let prev_full = prev_parent.map(|p| self.consumer_ancestry(p, true));
+                let curr_full = curr_parent.map(|p| self.consumer_ancestry(p, false));
+                let prev_coord = prev_full.as_ref().and_then(|a| a.coordinate_space);
+                let curr_coord = curr_full.as_ref().and_then(|a| a.coordinate_space);
+                (prev_full != curr_full, prev_coord != curr_coord)
+            };
+
+            if parent_coord_changed {
+                let node = self.tree[root].get();
+                let own_coord = node.layout_coordinate_space && node.role == NodeRole::Layout;
+                if !own_coord {
+                    self.pending_position_observers.extend(
+                        root.descendants(&self.tree)
+                            .filter(|id| self.position_observer_nodes.contains(id)),
+                    );
+                }
             }
-            if current != previous {
+            if parent_changed || curr_order != prev_order {
                 tracing::debug!(
                     target: "tessera_ui::replay",
                     fn_name = %self.tree[root].get().fn_name,
-                    previous_order = ?previous.order,
-                    current_order = ?current.order,
-                    previous_semantics = ?previous.semantics,
-                    current_semantics = ?current.semantics,
-                    focus_changed = current.focus != previous.focus,
+                    prev_order,
+                    curr_order,
+                    parent_changed,
                     "retained_ancestry_changed"
                 );
                 self.changed_frame_nodes
                     .extend(root.descendants(&self.tree));
             }
         }
+        if reused.capacity() > 2048 {
+            reused.shrink_to(2048);
+        }
+        if same_parent_diff.capacity() > 2048 {
+            same_parent_diff = HashMap::default();
+        } else {
+            same_parent_diff.clear();
+        }
+        self.replay_ancestry.same_parent_diff = same_parent_diff;
         self.replay_ancestry.reused = reused;
+        recycle_node_map(&mut self.replay_ancestry.prev_ancestors);
+        recycle_node_map(&mut self.replay_ancestry.replaced);
+        self.replay_ancestry.links_mutated = false;
     }
 }

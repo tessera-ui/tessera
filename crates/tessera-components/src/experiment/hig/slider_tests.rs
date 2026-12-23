@@ -96,15 +96,17 @@ fn dragging_preserves_grab_offset_and_rejected_values_remain_controlled() {
     assert_eq!(*controls.requests.get().last().unwrap(), 1.0);
 }
 
+#[tessera]
+fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
+    scaled_box(1.25).child(move || fixture(probe.clone()));
+}
+
 fn check_transformed_drag() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(600, 120)
         .scale_factor(1.5)
-        .content(|| {
-            let probe = probe.clone();
-            scaled_box(1.25).child(move || fixture(probe.clone()));
-        });
+        .content(|| scaled_fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().unwrap();
     let (_, node) = ui.accessibility_node("Volume");

@@ -1,14 +1,74 @@
 //! Shared pure layout math for row and column.
 
-use tessera_ui::{AxisConstraint, Px};
+use smallvec::SmallVec;
+use tessera_ui::{AxisConstraint, Px, layout::LayoutChild};
+
+const MAX_POOLED_CHILDREN_BUFS: usize = 8;
+const MAX_POOLED_CHILDREN_CAP: usize = 1024;
+
+thread_local! {
+    static LAYOUT_CHILDREN_POOL: std::cell::RefCell<Vec<Vec<LayoutChild>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct PooledLayoutChildren(Vec<LayoutChild>);
+
+impl PooledLayoutChildren {
+    pub(crate) fn from_iter(iter: impl ExactSizeIterator<Item = LayoutChild>) -> Self {
+        let len = iter.len();
+        if len == 0 {
+            return Self(Vec::new());
+        }
+        let mut buf = LAYOUT_CHILDREN_POOL
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < len {
+            buf.reserve(len);
+        }
+        buf.extend(iter);
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for PooledLayoutChildren {
+    type Target = [LayoutChild];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a PooledLayoutChildren {
+    type Item = &'a LayoutChild;
+    type IntoIter = std::slice::Iter<'a, LayoutChild>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Drop for PooledLayoutChildren {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_CHILDREN_CAP {
+            buf.clear();
+            let _ = LAYOUT_CHILDREN_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_CHILDREN_BUFS {
+                    pool.push(buf);
+                }
+            });
+        }
+    }
+}
 
 use crate::alignment::{CrossAxisAlignment, MainAxisAlignment};
 
-/// Returns the cross-axis constraint offered to a child of a flex container.
-///
-/// `Stretch` makes the child fill the container along the cross axis, while
-/// every other alignment measures the child intrinsically so that the
-/// cross-axis offset computed for `Center` or `End` stays meaningful.
 pub(crate) fn cross_axis_child_constraint(
     container_cross: AxisConstraint,
     alignment: CrossAxisAlignment,
@@ -18,9 +78,11 @@ pub(crate) fn cross_axis_child_constraint(
         _ => container_cross.without_min(),
     }
 }
-pub(crate) fn classify_children(child_weights: &[f32]) -> (Vec<usize>, Vec<usize>, f32) {
-    let mut weighted_indices = Vec::new();
-    let mut unweighted_indices = Vec::new();
+pub(crate) fn classify_children(
+    child_weights: &[f32],
+) -> (SmallVec<[usize; 8]>, SmallVec<[usize; 8]>, f32) {
+    let mut weighted_indices = SmallVec::new();
+    let mut unweighted_indices = SmallVec::new();
     let mut total_weight = 0.0;
     for (i, &weight) in child_weights.iter().enumerate() {
         if weight > 0.0 {
@@ -33,7 +95,6 @@ pub(crate) fn classify_children(child_weights: &[f32]) -> (Vec<usize>, Vec<usize
     (weighted_indices, unweighted_indices, total_weight)
 }
 
-/// Returns the main-axis start offset and the gap between children.
 pub(crate) fn main_axis_offsets(
     container: Px,
     children_total: Px,
@@ -44,7 +105,6 @@ pub(crate) fn main_axis_offsets(
     alignment_offsets(available_space, child_count, alignment)
 }
 
-/// Returns the cross-axis offset for one child.
 pub(crate) fn cross_axis_offset(
     child_cross: Px,
     container_cross: Px,

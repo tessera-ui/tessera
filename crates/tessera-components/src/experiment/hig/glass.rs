@@ -180,7 +180,6 @@ impl GlassMaterial {
 ///     text("Content on glass");
 /// });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn glass(

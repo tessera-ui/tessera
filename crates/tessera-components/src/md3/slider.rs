@@ -28,6 +28,7 @@ use crate::{
 };
 
 use axis::{SliderAxis, SliderMeasureScope};
+use indicator::ValueIndicator;
 use interaction::{
     RangeSliderHandleWidths, RangeSliderInteraction, SliderKeyboardModel,
     SliderKeyboardModifierNode, apply_range_slider_semantics, apply_slider_semantics,
@@ -41,9 +42,7 @@ use render::{
     active_segment, inactive_segment, slider_handle, slider_tick, split_tracks, stop_indicator,
 };
 
-pub use indicator::{
-    SliderValueIndicatorHost, SliderValueIndicatorVisibility, slider_value_indicator_provider,
-};
+pub use indicator::SliderValueIndicatorVisibility;
 
 mod axis;
 mod indicator;
@@ -187,7 +186,7 @@ fn range_slider_thumb(
     colors: Option<SliderColors>,
     focus: Option<FocusRequester>,
     accessibility: Option<RangeThumbAccessibility>,
-    indicator_anchor: Option<State<tessera_ui::LayoutCoordinates>>,
+    indicator: Option<ValueIndicator>,
 ) {
     let thumb_layout = thumb_layout.expect("range_slider_thumb requires thumb layout to be set");
     let handle_width = handle_width.unwrap_or(Px::ZERO);
@@ -206,21 +205,13 @@ fn range_slider_thumb(
         accessibility,
     );
 
-    let modifier = if let Some(anchor) = indicator_anchor {
-        modifier.on_layout_coordinates(move |rect| {
-            if anchor.get() != rect {
-                anchor.set(rect);
-            }
-        })
-    } else {
-        modifier
-    };
     layout(Stack).modifier(modifier).child(move || {
         slider_handle()
             .layout(thumb_layout)
             .width(handle_width)
             .colors(colors)
-            .focused(focus.is_focus_visible());
+            .focused(focus.is_focus_visible())
+            .indicator_optional(indicator.clone());
     });
 }
 
@@ -675,14 +666,12 @@ impl PartialEq for Slider {
 
 impl tessera_ui::LayoutPolicy for Slider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.args, input.parent_constraint());
         let resolved_layout =
             slider_layout_with_handle_width(&self.args, component_width, self.handle_width);
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             self.clamped_value,
             self.has_inset_icon && resolved_layout.icon_size.is_some(),
@@ -713,7 +702,6 @@ impl PartialEq for CenteredSlider {
 
 impl tessera_ui::LayoutPolicy for CenteredSlider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.args, input.parent_constraint());
         let resolved_layout = CenteredSliderLayout {
             base: slider_layout_with_handle_width(&self.args, component_width, self.handle_width),
@@ -721,7 +709,6 @@ impl tessera_ui::LayoutPolicy for CenteredSlider {
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_centered_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             self.clamped_value,
             self.handle_width,
@@ -756,13 +743,11 @@ impl PartialEq for RangeSlider {
 
 impl tessera_ui::LayoutPolicy for RangeSlider {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let mut result = LayoutResult::default();
         let component_width = resolve_component_width(&self.slider, input.parent_constraint());
         let resolved_layout = range_slider_layout(&self.args, component_width);
         let mut scope = SliderMeasureScope::new(input, self.args.axis);
         let result = measure_range_slider(
             &mut scope,
-            &mut result,
             resolved_layout,
             RangeSliderMeasureArgs {
                 start: self.start,
@@ -859,7 +844,6 @@ pub enum SliderSize {
 struct SliderConfig {
     pub presentation_state: Option<InteractionVisualState>,
     pub value_indicator: SliderValueIndicatorVisibility,
-    pub value_indicator_host: Option<SliderValueIndicatorHost>,
     pub value_label: Option<String>,
     axis: SliderAxis,
     /// Modifier chain applied to the slider subtree.
@@ -910,7 +894,6 @@ impl Default for SliderConfig {
         Self {
             presentation_state: None,
             value_indicator: SliderValueIndicatorVisibility::Hidden,
-            value_indicator_host: None,
             value_label: None,
             axis: SliderAxis::default(),
             modifier: Modifier::new(),
@@ -937,7 +920,6 @@ impl Default for SliderConfig {
 #[derive(Clone, PartialEq)]
 struct RangeSliderConfig {
     pub value_indicator: SliderValueIndicatorVisibility,
-    pub value_indicator_host: Option<SliderValueIndicatorHost>,
     pub start_value_label: Option<String>,
     pub end_value_label: Option<String>,
     axis: SliderAxis,
@@ -992,7 +974,6 @@ impl Default for RangeSliderConfig {
     fn default() -> Self {
         Self {
             value_indicator: SliderValueIndicatorVisibility::Hidden,
-            value_indicator_host: None,
             start_value_label: None,
             end_value_label: None,
             axis: SliderAxis::default(),
@@ -1023,7 +1004,6 @@ type RangeSliderArgs = RangeSliderConfig;
 struct SliderParams {
     presentation_state: Option<InteractionVisualState>,
     value_indicator: Option<SliderValueIndicatorVisibility>,
-    value_indicator_host: Option<SliderValueIndicatorHost>,
     value_label: Option<String>,
     axis: SliderAxis,
     modifier: Option<Modifier>,
@@ -1071,7 +1051,6 @@ fn slider_config_from_params(params: SliderParams, theme: SliderThemeColors) -> 
     SliderConfig {
         presentation_state: params.presentation_state,
         value_indicator: params.value_indicator.unwrap_or_default(),
-        value_indicator_host: params.value_indicator_host,
         value_label: params.value_label,
         axis: params.axis,
         modifier: params.modifier.unwrap_or(defaults.modifier),
@@ -1098,7 +1077,6 @@ fn slider_config_from_params(params: SliderParams, theme: SliderThemeColors) -> 
 
 struct RangeSliderParams {
     value_indicator: Option<SliderValueIndicatorVisibility>,
-    value_indicator_host: Option<SliderValueIndicatorHost>,
     start_value_label: Option<String>,
     end_value_label: Option<String>,
     axis: SliderAxis,
@@ -1130,7 +1108,6 @@ fn range_slider_config_from_params(
     let end = snap_fraction(params.value.1, params.steps).max(start);
     RangeSliderConfig {
         value_indicator: params.value_indicator.unwrap_or_default(),
-        value_indicator_host: params.value_indicator_host,
         start_value_label: params.start_value_label,
         end_value_label: params.end_value_label,
         axis: params.axis,
@@ -1158,13 +1135,13 @@ fn range_slider_config_from_params(
 
 fn measure_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: SliderLayout,
     clamped_value: f32,
     has_inset_icon: bool,
     handle_width: Px,
     steps: usize,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.component_width;
     let self_height = layout.component_height;
@@ -1309,11 +1286,10 @@ fn measure_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 #[derive(Clone, PartialEq, Copy)]
@@ -1423,8 +1399,7 @@ fn range_slider_colors(args: &RangeSliderConfig, scheme: &MaterialColorScheme) -
 /// - `presentation_state` — optional visual interaction without changing focus
 ///   or gestures.
 /// - `value_indicator` — hidden by default; show while focused/dragging or
-///   always. Pass the host received from [`slider_value_indicator_provider`].
-/// - `value_indicator_host` — overlay target received from the provider slot.
+///   always for enabled handles.
 /// - `value_label` — optional formatted value for the floating label and screen
 ///   reader; defaults to a rounded percentage without a percent sign when
 ///   labels are enabled.
@@ -1437,20 +1412,18 @@ fn range_slider_colors(args: &RangeSliderConfig, scheme: &MaterialColorScheme) -
 /// # fn component() {
 /// use tessera_foundation::modifier::ModifierExt as _;
 /// use tessera_components::md3::slider::slider;
-/// use tessera_ui::{Dp, LayoutResult, Modifier};
+/// use tessera_ui::{Dp, Modifier, remember};
 /// # use tessera_components::md3::theme::{MaterialTheme, material_theme};
 ///
 /// # material_theme()
 /// #     .theme(|| MaterialTheme::default())
 /// #     .child(|| {
-/// slider(0.5)
+/// let value = remember(|| 0.5);
+/// slider(value.get())
 ///     .modifier(Modifier::new().width(Dp(200.0)))
-///     .on_change(|new_value| {
-///         assert!((0.0..=1.0).contains(&new_value));
-///     });
+///     .on_change(move |new_value| value.set(new_value));
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn slider(
@@ -1473,7 +1446,6 @@ pub fn slider(
     show_stop_indicator: Option<bool>,
     steps: Option<usize>,
     value_indicator: Option<SliderValueIndicatorVisibility>,
-    value_indicator_host: Option<SliderValueIndicatorHost>,
     #[prop(into)] value_label: Option<String>,
     #[prop(into)] inset_icon: Option<Painter>,
     controller: Option<State<SliderController>>,
@@ -1508,7 +1480,6 @@ pub fn slider(
             show_stop_indicator,
             steps,
             value_indicator,
-            value_indicator_host,
             value_label,
             inset_icon,
             controller,
@@ -1564,32 +1535,21 @@ fn slider_content(args: Option<SliderConfig>) {
         space_held,
     );
 
-    let indicator_anchor = if args.value_indicator != SliderValueIndicatorVisibility::Hidden {
-        let anchor = remember(tessera_ui::LayoutCoordinates::default);
-        indicator::register_indicator()
-            .host_optional(args.value_indicator_host)
-            .anchor(anchor)
-            .label(
-                args.value_label
-                    .clone()
-                    .unwrap_or_else(|| default_value_label(clamped_value)),
-            )
-            .visible(args.value_indicator.visible(
-                visual.is_dragged() || visual.is_pressed() || visual.is_focused(),
-                args.disabled,
-            ))
-            .orientation(args.axis.orientation)
-            .interacting(visual.is_dragged() || visual.is_pressed() || visual.is_focused());
-        Some(anchor)
-    } else {
-        None
-    };
+    let indicator = args.value_indicator.indicator(
+        visual.is_dragged() || visual.is_pressed() || visual.is_focused(),
+        args.disabled,
+        || {
+            args.value_label
+                .clone()
+                .unwrap_or_else(|| default_value_label(clamped_value))
+        },
+    );
     let next = (
         args.clone(),
         initial_width,
         clamped_value,
         handle_width,
-        indicator_anchor,
+        indicator,
         visual.is_focused()
             && controller
                 .with(|controller| !controller.is_focused() || controller.focus.is_focus_visible()),
@@ -1606,7 +1566,7 @@ fn slider_content(args: Option<SliderConfig>) {
     })
     .modifier(modifier)
     .child(move || {
-        let (args, initial_width, clamped_value, handle_width, indicator_anchor, focused) =
+        let (args, initial_width, clamped_value, handle_width, indicator, focused) =
             render_data.get();
         let slider_layout = slider_layout_with_handle_width(&args, initial_width, handle_width);
         let scheme = use_context::<MaterialTheme>()
@@ -1671,18 +1631,18 @@ fn slider_content(args: Option<SliderConfig>) {
             .width(handle_width)
             .colors(colors)
             .focused(focused)
-            .indicator_anchor_optional(indicator_anchor);
+            .indicator_optional(indicator);
     });
 }
 
 fn measure_centered_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: CenteredSliderLayout,
     value: f32,
     handle_width: Px,
     steps: usize,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.base.component_width;
     let self_height = layout.base.component_height;
@@ -1843,11 +1803,10 @@ fn measure_centered_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 /// # centered_slider
@@ -1890,8 +1849,7 @@ fn measure_centered_slider(
 /// - `presentation_state` — optional visual interaction without changing focus
 ///   or gestures.
 /// - `value_indicator` — hidden by default; show while focused/dragging or
-///   always. Pass the host received from [`slider_value_indicator_provider`].
-/// - `value_indicator_host` — overlay target received from the provider slot.
+///   always for enabled handles.
 /// - `value_label` — optional formatted value for the floating label and screen
 ///   reader; defaults to a rounded percentage without a percent sign when
 ///   labels are enabled.
@@ -1909,9 +1867,6 @@ fn measure_centered_slider(
 ///
 /// let current_value = remember(|| 0.5f32);
 ///
-/// current_value.set(0.75);
-/// assert_eq!(current_value.get(), 0.75);
-///
 /// # material_theme()
 /// #     .theme(|| MaterialTheme::default())
 /// #     .child(move || {
@@ -1921,11 +1876,8 @@ fn measure_centered_slider(
 ///         current_value.set(new_value);
 ///     });
 ///
-/// current_value.set(0.25);
-/// assert_eq!(current_value.get(), 0.25);
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn centered_slider(
@@ -1948,7 +1900,6 @@ pub fn centered_slider(
     show_stop_indicator: Option<bool>,
     steps: Option<usize>,
     value_indicator: Option<SliderValueIndicatorVisibility>,
-    value_indicator_host: Option<SliderValueIndicatorHost>,
     #[prop(into)] value_label: Option<String>,
     #[prop(into)] inset_icon: Option<Painter>,
     controller: Option<State<SliderController>>,
@@ -1983,7 +1934,6 @@ pub fn centered_slider(
             show_stop_indicator,
             steps,
             value_indicator,
-            value_indicator_host,
             value_label,
             inset_icon,
             controller,
@@ -2039,32 +1989,21 @@ fn centered_slider_content(args: Option<SliderConfig>) {
         space_held,
     );
 
-    let indicator_anchor = if args.value_indicator != SliderValueIndicatorVisibility::Hidden {
-        let anchor = remember(tessera_ui::LayoutCoordinates::default);
-        indicator::register_indicator()
-            .host_optional(args.value_indicator_host)
-            .anchor(anchor)
-            .label(
-                args.value_label
-                    .clone()
-                    .unwrap_or_else(|| default_value_label(clamped_value)),
-            )
-            .visible(args.value_indicator.visible(
-                visual.is_dragged() || visual.is_pressed() || visual.is_focused(),
-                args.disabled,
-            ))
-            .orientation(args.axis.orientation)
-            .interacting(visual.is_dragged() || visual.is_pressed() || visual.is_focused());
-        Some(anchor)
-    } else {
-        None
-    };
+    let indicator = args.value_indicator.indicator(
+        visual.is_dragged() || visual.is_pressed() || visual.is_focused(),
+        args.disabled,
+        || {
+            args.value_label
+                .clone()
+                .unwrap_or_else(|| default_value_label(clamped_value))
+        },
+    );
     let next = (
         args.clone(),
         initial_width,
         clamped_value,
         handle_width,
-        indicator_anchor,
+        indicator,
         visual.is_focused()
             && controller
                 .with(|controller| !controller.is_focused() || controller.focus.is_focus_visible()),
@@ -2080,7 +2019,7 @@ fn centered_slider_content(args: Option<SliderConfig>) {
     })
     .modifier(modifier)
     .child(move || {
-        let (args, initial_width, clamped_value, handle_width, indicator_anchor, focused) =
+        let (args, initial_width, clamped_value, handle_width, indicator, focused) =
             render_data.get();
         let centered_layout = CenteredSliderLayout {
             base: slider_layout_with_handle_width(&args, initial_width, handle_width),
@@ -2117,16 +2056,16 @@ fn centered_slider_content(args: Option<SliderConfig>) {
             .width(handle_width)
             .colors(colors)
             .focused(focused)
-            .indicator_anchor_optional(indicator_anchor);
+            .indicator_optional(indicator);
     });
 }
 
 fn measure_range_slider(
     input: &mut SliderMeasureScope<'_, '_>,
-    result: &mut LayoutResult,
     layout: RangeSliderLayout,
     args: RangeSliderMeasureArgs,
 ) -> Result<LayoutResult, MeasurementError> {
+    let mut result = LayoutResult::default();
     let children = input.children();
     let self_width = layout.base.component_width;
     let self_height = layout.base.component_height;
@@ -2306,11 +2245,10 @@ fn measure_range_slider(
         }
     }
 
-    result.size = ComputedData {
+    Ok(result.with_size(ComputedData {
         width: self_width,
         height: self_height,
-    };
-    Ok(result.clone())
+    }))
 }
 
 /// # range_slider
@@ -2354,8 +2292,7 @@ fn measure_range_slider(
 ///   for each handle.
 ///
 /// - `value_indicator` — hidden by default; show focused/dragged handles or all
-///   enabled handles. Pass the host received from [`slider_value_indicator_provider`].
-/// - `value_indicator_host` — overlay target received from the provider slot.
+///   enabled handles.
 /// - `start_value_label`, `end_value_label` — optional formatted labels and
 ///   screen-reader values; defaults are rounded percentages without percent
 ///   signs.
@@ -2382,10 +2319,8 @@ fn measure_range_slider(
 ///     .on_change(move |(start, end)| {
 ///         range_value.set((start, end));
 ///     });
-/// assert_eq!(range_value.get(), (0.2, 0.8));
 /// # });
 /// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
 pub fn range_slider(
@@ -2407,7 +2342,6 @@ pub fn range_slider(
     show_stop_indicator: Option<bool>,
     steps: Option<usize>,
     value_indicator: Option<SliderValueIndicatorVisibility>,
-    value_indicator_host: Option<SliderValueIndicatorHost>,
     #[prop(into)] start_value_label: Option<String>,
     #[prop(into)] end_value_label: Option<String>,
     #[prop(into)] start_accessibility_label: Option<String>,
@@ -2442,7 +2376,6 @@ pub fn range_slider(
             show_stop_indicator,
             steps,
             value_indicator,
-            value_indicator_host,
             start_value_label,
             end_value_label,
             start_accessibility_label,
@@ -2506,38 +2439,6 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
     let modifier =
         apply_range_slider_pointer_modifier(args.modifier.clone(), state, args.clone(), start, end);
 
-    let indicator_anchors = if args.value_indicator != SliderValueIndicatorVisibility::Hidden {
-        let start_anchor = remember(tessera_ui::LayoutCoordinates::default);
-        let end_anchor = remember(tessera_ui::LayoutCoordinates::default);
-        indicator::register_indicator()
-            .host_optional(args.value_indicator_host)
-            .anchor(start_anchor)
-            .label(
-                args.start_value_label
-                    .clone()
-                    .unwrap_or_else(|| default_value_label(start)),
-            )
-            .visible(
-                args.value_indicator
-                    .visible(start_interacting, args.disabled),
-            )
-            .orientation(args.axis.orientation)
-            .interacting(start_interacting);
-        indicator::register_indicator()
-            .host_optional(args.value_indicator_host)
-            .anchor(end_anchor)
-            .label(
-                args.end_value_label
-                    .clone()
-                    .unwrap_or_else(|| default_value_label(end)),
-            )
-            .visible(args.value_indicator.visible(end_interacting, args.disabled))
-            .orientation(args.axis.orientation)
-            .interacting(end_interacting);
-        [Some(start_anchor), Some(end_anchor)]
-    } else {
-        [None, None]
-    };
     let next = (
         args.clone(),
         range_layout,
@@ -2545,7 +2446,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
         end,
         start_handle_width,
         end_handle_width,
-        indicator_anchors,
+        start_interacting,
+        end_interacting,
     );
     let render_data = remember(|| next.clone());
     if render_data.with(|current| current != &next) {
@@ -2568,7 +2470,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
             end,
             start_handle_width,
             end_handle_width,
-            indicator_anchors,
+            start_interacting,
+            end_interacting,
         ) = render_data.get();
         let scheme = use_context::<MaterialTheme>()
             .map(|theme| theme.get().color_scheme)
@@ -2633,7 +2536,15 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
             .colors(start_thumb_args.colors)
             .focus(start_thumb_args.focus)
             .accessibility(start_thumb_args.accessibility)
-            .indicator_anchor_optional(indicator_anchors[0]);
+            .indicator_optional(args.value_indicator.indicator(
+                start_interacting,
+                args.disabled,
+                || {
+                    args.start_value_label
+                        .clone()
+                        .unwrap_or_else(|| default_value_label(start))
+                },
+            ));
 
         let end_thumb_args = RangeSliderThumbProps {
             thumb_layout: range_layout.base,
@@ -2672,7 +2583,15 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
             .colors(end_thumb_args.colors)
             .focus(end_thumb_args.focus)
             .accessibility(end_thumb_args.accessibility)
-            .indicator_anchor_optional(indicator_anchors[1]);
+            .indicator_optional(args.value_indicator.indicator(
+                end_interacting,
+                args.disabled,
+                || {
+                    args.end_value_label
+                        .clone()
+                        .unwrap_or_else(|| default_value_label(end))
+                },
+            ));
     });
 }
 

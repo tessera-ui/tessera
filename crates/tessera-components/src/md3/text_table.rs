@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use icu_segmenter::LineSegmenter;
 use parking_lot::Mutex;
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
@@ -15,7 +16,6 @@ use tessera_ui::{
     layout::{MeasureScope, PlacementResult, PlacementScope, group},
     remember, remember_with_key, tessera, use_context,
 };
-use unicode_linebreak::linebreaks;
 
 use crate::{
     alignment::Alignment,
@@ -138,7 +138,6 @@ impl From<TextStyle> for ShapingStyleKey {
 ///     };
 ///     text_table(vec![heading, value]).columns(1);
 /// }
-/// # tessera_ui::testing::UiTest::new().content(comparison).frame();
 /// ```
 #[tessera]
 pub fn text_table(
@@ -373,7 +372,11 @@ fn measure_intrinsics(
             let maximum = shaped_width(&cell.text, style) + padding_width;
             let mut start = 0;
             let mut minimum = 0;
-            for (end, _) in linebreaks(&cell.text) {
+            let segmenter = LineSegmenter::new_auto(Default::default());
+            for end in segmenter.segment_str(&cell.text) {
+                if end == 0 {
+                    continue;
+                }
                 let segment = cell.text[start..end].trim_end_matches(char::is_whitespace);
                 minimum = minimum.max(shaped_width(segment, style));
                 start = end;

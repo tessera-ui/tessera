@@ -137,7 +137,9 @@ async fn async_clickable_detector(
     detect_tap_gestures(&mut scope, tap_config, |gesture| match gesture {
         TapGesture::Pressed(down) => {
             if let Some(state) = interaction_state {
-                focus_requester.request_focus();
+                if down.change.pointer_id == tessera_ui::MOUSE_POINTER_ID {
+                    focus_requester.request_focus();
+                }
                 state.with_mut(|state| state.set_pressed(true));
             }
             if let Some(callback) = on_press {

@@ -45,12 +45,12 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Color, Dp, Modifier, State, remember, tessera, use_context};
+use tessera_ui::{Callback, Color, Dp, Modifier, State, remember, tessera, use_context};
 
 use crate::res::I18N;
 
 /// One article: a titled set of sections rendered side by side in light and dark windows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Component {
     pub title: &'static str,
     pub description: &'static str,
@@ -59,7 +59,7 @@ pub(super) struct Component {
 }
 
 /// A grid of examples. An empty row or column label hides that header.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Section {
     pub title: &'static str,
     pub columns: &'static [&'static str],
@@ -1109,11 +1109,12 @@ fn interactive(index: usize, state: ExampleState, appearance: Appearance) {
                 alert(I18N.text("ui-hig-delete-title"), values.expanded)
                     .message(I18N.text("ui-hig-delete-message"))
                     .actions(vec![
-                        AlertAction::new(I18N.text("ui-hig-cancel"), || {})
+                        AlertAction::new(I18N.text("ui-hig-cancel"), Callback::noop())
                             .role(ButtonRole::Cancel),
-                        AlertAction::new(I18N.text("ui-hig-delete"), move || {
-                            state.with_mut(|v| v.clicks += 1)
-                        })
+                        AlertAction::new(
+                            I18N.text("ui-hig-delete"),
+                            Callback::new(move || state.with_mut(|v| v.clicks += 1)),
+                        )
                         .role(ButtonRole::Destructive),
                     ])
                     .severity(DialogSeverity::Critical)
@@ -1124,7 +1125,7 @@ fn interactive(index: usize, state: ExampleState, appearance: Appearance) {
                     .on_dismiss(move || state.with_mut(|v| v.expanded = false));
                 confirmation_dialog(I18N.text("ui-hig-discard-title"), values.on)
                     .actions(vec![
-                        AlertAction::new(I18N.text("ui-hig-discard"), || {})
+                        AlertAction::new(I18N.text("ui-hig-discard"), Callback::noop())
                             .role(ButtonRole::Destructive),
                     ])
                     .on_dismiss(move || state.with_mut(|v| v.on = false));

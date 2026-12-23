@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 
-use crate::{PxPosition, time::Instant};
+use crate::{Dp, PxPosition, time::Instant};
 
 /// Pointer identifier used by input changes.
 pub type PointerId = u64;
@@ -33,15 +33,14 @@ struct TouchPointState {
 
 #[derive(Debug, Clone)]
 struct TouchScrollConfig {
-    min_move_threshold: f32,
+    min_move_threshold: Dp,
     enabled: bool,
 }
 
 impl Default for TouchScrollConfig {
     fn default() -> Self {
         Self {
-            // Reduced threshold for more responsive touch
-            min_move_threshold: 5.0,
+            min_move_threshold: Dp(8.0),
             enabled: true,
         }
     }
@@ -65,7 +64,6 @@ pub struct CursorState {
 }
 
 impl CursorState {
-    /// Cleans up the cursor state at the end of a frame.
     pub(crate) fn frame_cleanup(&mut self) {
         if self.clear_position_on_next_frame {
             self.position = None;
@@ -82,7 +80,7 @@ impl CursorState {
                 .pointer_positions
                 .get(&event.pointer_id)
                 .copied()
-                .unwrap_or_else(|| {
+                .unwrap_or({
                     if event.pointer_id == MOUSE_POINTER_ID {
                         None
                     } else {
@@ -158,9 +156,18 @@ impl CursorState {
     /// Handles the start of a touch gesture.
     ///
     /// Registers a touch point and generates a press event.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_start(&mut self, touch_id: u64, position: PxPosition) {
+        self.handle_touch_start_at(touch_id, position, Instant::now());
+    }
+
+    pub(crate) fn handle_touch_start_at(
+        &mut self,
+        touch_id: u64,
+        position: PxPosition,
+        now: Instant,
+    ) {
         self.clear_position_on_next_frame = false;
-        let now = Instant::now();
         let mut pointer_id = self.next_touch_pointer_id.wrapping_add(1);
         while pointer_id == MOUSE_POINTER_ID
             || self
@@ -195,12 +202,21 @@ impl CursorState {
     /// Handles touch movement and generates scroll events when appropriate.
     ///
     /// Returns a scroll event after the movement threshold when scrolling is enabled.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_move(
         &mut self,
         touch_id: u64,
         current_position: PxPosition,
     ) -> Option<PointerChange> {
-        let now = Instant::now();
+        self.handle_touch_move_at(touch_id, current_position, Instant::now())
+    }
+
+    pub(crate) fn handle_touch_move_at(
+        &mut self,
+        touch_id: u64,
+        current_position: PxPosition,
+        now: Instant,
+    ) -> Option<PointerChange> {
         let touch_state = self.touch_points.get_mut(&touch_id)?;
         let pointer_id = touch_state.pointer_id;
         let mut delta_x = current_position.x - touch_state.last_position.x;
@@ -208,12 +224,13 @@ impl CursorState {
         let cumulative_x = current_position.x - touch_state.start_position.x;
         let cumulative_y = current_position.y - touch_state.start_position.y;
         let distance = cumulative_x.hypot(cumulative_y);
+        let min_move_threshold = self.touch_scroll_config.min_move_threshold.to_pixels_f32();
         if self.touch_scroll_config.enabled
             && !touch_state.generated_scroll_event
-            && distance >= self.touch_scroll_config.min_move_threshold
+            && distance >= min_move_threshold
         {
             touch_state.generated_scroll_event = true;
-            let beyond_slop = (distance - self.touch_scroll_config.min_move_threshold) / distance;
+            let beyond_slop = (distance - min_move_threshold) / distance;
             delta_x = cumulative_x * beyond_slop;
             delta_y = cumulative_y * beyond_slop;
         }
@@ -249,17 +266,26 @@ impl CursorState {
     }
 
     /// Ends a touch as a completed gesture and emits a release event.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_end(&mut self, touch_id: u64) {
-        self.finish_touch(touch_id, false);
+        self.handle_touch_end_at(touch_id, Instant::now());
+    }
+
+    pub(crate) fn handle_touch_end_at(&mut self, touch_id: u64, now: Instant) {
+        self.finish_touch(touch_id, false, now);
     }
 
     /// Cancels a touch gesture. Cancellation never produces a tap or fling.
+    #[cfg(any(test, all(feature = "headless", not(target_family = "wasm"))))]
     pub fn handle_touch_cancel(&mut self, touch_id: u64) {
-        self.finish_touch(touch_id, true);
+        self.handle_touch_cancel_at(touch_id, Instant::now());
     }
 
-    fn finish_touch(&mut self, touch_id: u64, cancelled: bool) {
-        let now = Instant::now();
+    pub(crate) fn handle_touch_cancel_at(&mut self, touch_id: u64, now: Instant) {
+        self.finish_touch(touch_id, true, now);
+    }
+
+    fn finish_touch(&mut self, touch_id: u64, cancelled: bool, now: Instant) {
         let touch_state = match self.touch_points.remove(&touch_id) {
             Some(state) => state,
             None => return,
@@ -308,7 +334,6 @@ pub struct PointerChange {
     ///
     /// Touch scrolling reports [`GestureState::Dragged`].
     pub gesture_state: GestureState,
-    /// Whether this change has been consumed by a handler.
     pub(crate) consumed: bool,
     pub(crate) tap_claimed: bool,
     pub(crate) scroll_discrete: Option<bool>,
@@ -433,6 +458,13 @@ impl PointerChange {
         }
         self.tap_claimed = true;
         true
+    }
+
+    pub(crate) fn is_tap_claimed(&self) -> bool {
+        self.tap_claimed
+            || self.live_consumption.as_ref().is_some_and(|consumption| {
+                consumption.borrow().tap_claimed.contains(&self.pointer_id)
+            })
     }
 }
 
@@ -603,7 +635,7 @@ mod queue_tests {
                 _ => None,
             })
             .sum();
-        assert!((distance - 295.0).abs() < 0.001);
+        assert!((distance - 292.0).abs() < 0.001);
     }
 }
 #[cfg(test)]
@@ -717,19 +749,43 @@ mod tests {
         let _runtime_scope = _runtime_session.enter();
         let mut cursor = CursorState::default();
         cursor.handle_touch_start(1, position(0));
-        assert!(cursor.handle_touch_move(1, position(2)).is_none());
         assert!(cursor.handle_touch_move(1, position(4)).is_none());
+        assert!(cursor.handle_touch_move(1, position(7)).is_none());
         let first = cursor
-            .handle_touch_move(1, position(6))
+            .handle_touch_move(1, position(9))
             .expect("slop crossed");
         assert_eq!(first.gesture_state, GestureState::Dragged);
         let second = cursor
-            .handle_touch_move(1, position(7))
+            .handle_touch_move(1, position(10))
             .expect("drag remains active");
         assert_eq!(second.gesture_state, GestureState::Dragged);
         assert!(
             matches!(second.content, CursorEventContent::Scroll(scroll) if scroll.delta_x == 1.0)
         );
+    }
+
+    #[test]
+    fn touch_slop_scales_with_display_density() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let prev_scale = crate::dp::scale_factor();
+        crate::dp::set_scale_factor(3.5);
+        let mut cursor = CursorState::default();
+        cursor.handle_touch_start(1, position(0));
+        assert!(cursor.handle_touch_move(1, position(20)).is_none());
+        cursor.handle_touch_end(1);
+        let tap_events = cursor.take_events();
+        assert_eq!(
+            tap_events.last().map(|event| event.gesture_state),
+            Some(GestureState::TapCandidate)
+        );
+
+        cursor.handle_touch_start(2, position(0));
+        let drag = cursor
+            .handle_touch_move(2, position(29))
+            .expect("8dp (28px at 3.5x) slop crossed");
+        assert_eq!(drag.gesture_state, GestureState::Dragged);
+        crate::dp::set_scale_factor(prev_scale);
     }
 
     #[test]

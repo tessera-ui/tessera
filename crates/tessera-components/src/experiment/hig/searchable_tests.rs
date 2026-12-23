@@ -9,7 +9,7 @@ use crate::column::column;
 
 use super::{super::presentation::presentation_host, searchable};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Controls {
     query: State<String>,
     tokens: State<Vec<String>>,

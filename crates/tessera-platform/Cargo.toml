@@ -1,6 +1,6 @@
 [package]
 name = "tessera-platform"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,7 +20,27 @@ arboard.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["Clipboard", "ClipboardEvent", "DataTransfer", "Document", "Event", "EventTarget", "HtmlCanvasElement", "KeyboardEvent", "Navigator", "Window"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+
 [target.'cfg(target_os = "ios")'.dependencies]
+block2 = { workspace = true, features = ["alloc"] }
 objc2 = { workspace = true, features = ["std"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSString"] }
-objc2-ui-kit = { workspace = true, features = ["UIPasteboard"] }
+objc2-core-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSString"] }
+objc2-ui-kit = { workspace = true, features = [
+    "UIAction",
+    "UIEditMenuInteraction",
+    "UIFeedbackGenerator",
+    "UIImage",
+    "UIImpactFeedbackGenerator",
+    "UIInteraction",
+    "UIMenu",
+    "UIMenuElement",
+    "UIMenuLeaf",
+    "UIPasteboard",
+    "UIResponder",
+    "UIView",
+    "block2",
+    "objc2-core-foundation",
+] }

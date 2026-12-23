@@ -42,12 +42,10 @@ fn assert_message(renderer: &UiTest, message: &str) {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn queued_article_message_only_timeout_advances_to_persistent_action_without_moving_focus() {
     let mut renderer = UiTest::new()
         .viewport(900, 500)
         .frame_step(Duration::from_millis(100))
-        .rendered(crate::TestPipelines)
         .content(fixture);
     renderer.frames(3);
     assert_message(&renderer, "Photo saved");
@@ -107,14 +105,12 @@ fn renderer<Output: 'static>(root: fn() -> Output) -> UiTest<'static> {
     let mut renderer = UiTest::new()
         .viewport(900, 1400)
         .frame_step(Duration::from_millis(100))
-        .rendered(crate::TestPipelines)
         .content(root);
     renderer.frames(3);
     renderer
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn configuration_figure_uses_native_one_two_and_stacked_line_heights() {
     let renderer = renderer(configurations_fixture);
     for (name, height) in [
@@ -130,7 +126,6 @@ fn configuration_figure_uses_native_one_two_and_stacked_line_heights() {
 }
 
 #[test]
-#[ignore = "requires a native GPU adapter"]
 fn inline_feedback_keeps_saved_label_after_message_only_snackbar_times_out() {
     let mut renderer = renderer(inline_feedback_fixture);
     action(&mut renderer, "Save", Action::Click);

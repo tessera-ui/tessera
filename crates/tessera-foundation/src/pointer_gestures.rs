@@ -1,36 +1,4 @@
-//! Compose-style asynchronous gesture detectors.
-//!
-//! ```
-//! use tessera_foundation::{
-//!     modifier::ModifierExt as _,
-//!     pointer_gestures::{TapGesture, TapGestureConfig, detect_tap_gestures},
-//! };
-//! use tessera_ui::{
-//!     Dp, Modifier, PxPosition, State, tessera,
-//!     layout::{Stack, layout}, testing::UiTest,
-//! };
-//!
-//! #[tessera]
-//! fn tap_target(count: State<usize>) {
-//!     layout(Stack).modifier(
-//!         Modifier::new().size(Dp(80.0), Dp(80.0))
-//!             .pointer_input_once(move |mut scope| async move {
-//!                 detect_tap_gestures(&mut scope, TapGestureConfig::default(), |gesture| {
-//!                     if matches!(gesture, TapGesture::Tapped(_, _)) {
-//!                         count.with_mut(|count| *count += 1);
-//!                     }
-//!                 }).await;
-//!             }),
-//!     );
-//! }
-//!
-//! let test = UiTest::new();
-//! let count = test.state(0);
-//! let mut test = test.content(|| tap_target(count));
-//! test.frame();
-//! test.click_at(PxPosition::from_f32_xy(10.0, 10.0));
-//! assert_eq!(count.get(), 1);
-//! ```
+//! Asynchronous detectors for common pointer gestures.
 
 #[cfg(test)]
 mod tests;
@@ -38,8 +6,8 @@ mod tests;
 use std::time::Duration;
 
 use tessera_ui::{
-    CursorEventContent, DownRequirement, GestureEnd, LongPressResult, PointerChange, PointerDown,
-    PointerEvent, PointerEventPass, PointerInputScope, PressKeyEventType, PxPosition,
+    CursorEventContent, DownRequirement, Dp, GestureEnd, LongPressResult, PointerChange,
+    PointerDown, PointerEvent, PointerEventPass, PointerInputScope, PressKeyEventType, PxPosition,
     ScrollEventContent,
 };
 
@@ -68,7 +36,7 @@ impl Default for TapGestureConfig {
         Self {
             pass: PointerEventPass::Main,
             button: PressKeyEventType::Left,
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             cancel_on_exit: true,
             consume_down: false,
             consume_up: false,
@@ -249,7 +217,7 @@ impl Default for LongPressGestureConfig {
             down_requirement: DownRequirement::Unconsumed,
             button: PressKeyEventType::Left,
             threshold: Duration::from_millis(500),
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             consume_trigger: false,
         }
     }
@@ -313,7 +281,7 @@ pub enum DragAxis {
 impl Default for DragGestureConfig {
     fn default() -> Self {
         Self {
-            slop_px: 8.0,
+            slop_px: Dp(8.0).to_pixels_f32(),
             axis: None,
             consume: true,
         }
@@ -395,12 +363,20 @@ pub async fn detect_drag_gestures(
                         let travel = position - *start.get_or_insert(position);
                         let mut delta = position - previous.replace(position).unwrap_or(position);
                         if !cancellation.active {
-                            let distance = match config.axis {
-                                Some(DragAxis::Horizontal) => travel.x.abs(),
-                                Some(DragAxis::Vertical) => travel.y.abs(),
-                                None => travel.x.hypot(travel.y),
+                            let (main_dist, cross_dist) = match config.axis {
+                                Some(DragAxis::Horizontal) => (travel.x.abs(), travel.y.abs()),
+                                Some(DragAxis::Vertical) => (travel.y.abs(), travel.x.abs()),
+                                None => (travel.x.hypot(travel.y), 0.0),
                             };
-                            if distance < config.slop_px {
+                            if config.axis.is_some()
+                                && cross_dist >= config.slop_px
+                                && cross_dist > main_dist
+                            {
+                                break 'gesture;
+                            }
+                            if main_dist < config.slop_px
+                                || (config.axis.is_some() && main_dist < cross_dist)
+                            {
                                 continue;
                             }
                             on_start(&down);
@@ -415,6 +391,17 @@ pub async fn detect_drag_gestures(
                         if config.consume {
                             change.consume();
                         }
+                    }
+                    CursorEventContent::Scroll(ref scroll)
+                        if cancellation.active
+                            && config.consume
+                            && scroll.source == tessera_ui::ScrollEventSource::Touch =>
+                    {
+                        let mut cleared = scroll.clone();
+                        cleared.delta_x = 0.0;
+                        cleared.delta_y = 0.0;
+                        event.set_scroll_remainder(change.pointer_id, cleared);
+                        change.consume();
                     }
                     CursorEventContent::Released(PressKeyEventType::Left) => {
                         if cancellation.active && !change.is_consumed() {

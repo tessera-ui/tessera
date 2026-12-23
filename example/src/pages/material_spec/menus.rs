@@ -10,8 +10,8 @@ use tessera_components::{
         icon::icon,
         material_icons::filled,
         menus::{
-            MenuColorStyle, MenuController, MenuItemSelectionMode, MenuPosition, menu_group,
-            menu_item, menu_provider,
+            MenuColorStyle, MenuController, MenuItemSelectionMode, MenuPosition, menu_anchor,
+            menu_group, menu_item,
         },
         split_buttons::{SplitButtonDefaults, SplitButtonSize},
         text::text,
@@ -914,11 +914,11 @@ fn launch() {
     boxed()
         .modifier(Modifier::new().fill_max_width().height(Dp(280.0)))
         .children(move || {
-            menu_provider()
+            menu_anchor()
                 .controller(menu)
                 .grouped(true)
                 .window_anchor(anchor)
-                .main_content(move || {
+                .anchor_content(move || {
                     column().children(move || {
                         button()
                             .outlined()
@@ -1328,8 +1328,8 @@ fn menu_color_figure(style: MenuColorStyle, dark: bool) {
                     label: Some(I18N.format(
                         "ui-value-value-menu-color-roles",
                         [
-                            ("v0", I18N.text(&mode).into()),
-                            ("v1", I18N.text(&emphasis).into()),
+                            ("v0", I18N.text(mode).into()),
+                            ("v1", I18N.text(emphasis).into()),
                         ],
                     )),
                     ..Default::default()
@@ -1667,12 +1667,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU adapter"]
     fn contextual_menu_executes_action_and_closes_its_popup() {
-        let mut renderer = UiTest::new()
-            .viewport(600, 500)
-            .rendered(crate::TestPipelines)
-            .content(fixture);
+        let mut renderer = UiTest::new().viewport(600, 500).content(fixture);
         renderer.frames(4);
         click(&mut renderer, "Open menu");
         assert!(

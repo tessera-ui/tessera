@@ -1,5 +1,5 @@
 use tessera_ui::{
-    KeyboardEvent, MOUSE_POINTER_ID, PressKeyEventType, PxPosition, State,
+    CallbackWith, KeyboardEvent, MOUSE_POINTER_ID, PressKeyEventType, PxPosition, State,
     accesskit::{Action, Role},
     provide_context, remember, tessera,
     testing::{TestProbe, UiTest},
@@ -39,10 +39,10 @@ fn fixture(probe: TestProbe<Option<(State<bool>, State<u32>, State<Vec<String>>)
     let overridden = remember(Vec::new);
     probe.set(Some((enabled, opened, overridden)));
     provide_context(
-        OpenUrlAction::new(move |url| {
+        OpenUrlAction::new(CallbackWith::new(move |url| {
             assert_eq!(url, "https://example.com/help");
             opened.set(opened.get() + 1);
-        }),
+        })),
         move || {
             column().children(move || {
                 link("Learn more", "https://example.com/help")
