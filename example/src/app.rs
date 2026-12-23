@@ -2,11 +2,6 @@ use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
     boxed::boxed,
     column::column,
-    experiment::hig::{
-        navigation_stack::navigation_stack,
-        theme::{Appearance, HigTheme, hig_theme},
-        toolbar::{ToolbarSymbol, toolbar_button},
-    },
     md3::{
         app_bar::top_app_bar,
         button::button,
@@ -27,17 +22,15 @@ use tessera_foundation::modifier::ModifierExt as _;
 use tessera_i18n::{I18n, langid};
 use tessera_shard::{RouterController, RouterDestination, shard_home};
 use tessera_ui::{
-    Asset, Color, Dp, Modifier, RenderSlotWith, State, WindowInsets, launch, remember, tessera,
-    use_context, with_frame_time,
+    Asset, Callback, Color, Dp, Modifier, RenderSlotWith, State, WindowInsets, launch,
+    provide_context, remember, tessera, use_context, with_frame_time,
 };
 
 use crate::{
     pages::{
         custom_shader::CustomShaderPageDestination,
         glass_components::GlassComponentsPageDestination,
-        hig_components::{
-            HigComponentsPageDestination, article_title, current_article as current_hig_article,
-        },
+        hig_components::{AppDrawerOpener, HigComponentsPageDestination},
         home::HomePageDestination,
         material_components::{MaterialComponentsPageDestination, current_article},
     },
@@ -82,16 +75,13 @@ pub(crate) fn app(
                     ..handles
                 });
             }
-            scaffold()
-                .window_insets(WindowInsets::SafeDrawing)
-                .top_bar(move || {
-                    if nav_controller.with(|router| {
-                        router.current_is::<HigComponentsPageDestination>()
-                            || current_hig_article(router).is_some()
-                    }) {
-                        hig_top_bar(nav_controller, side_sheet_controller);
-                        return;
-                    }
+            let is_hig =
+                nav_controller.with(RouterController::current_is::<HigComponentsPageDestination>);
+            let app_scaffold = scaffold().window_insets(WindowInsets::SafeDrawing);
+            let app_scaffold = if is_hig {
+                app_scaffold
+            } else {
+                app_scaffold.top_bar(move || {
                     let app_bar = top_app_bar()
                         .window_chrome(true)
                         .title(I18N.text(
@@ -143,62 +133,76 @@ pub(crate) fn app(
                         });
                     }
                 })
-                .content(move || {
-                    surface()
-                        .modifier(Modifier::new().fill_max_size())
-                        .child(move || {
-                            shard_home().controller(nav_controller);
-                            modal_side_sheet(side_sheet_controller).side_sheet_content(move || {
-                                column()
-                                    .modifier(Modifier::new().fill_max_width())
-                                    .children(move || {
-                                        drawer_header();
-                                        nav_item(
-                                            "ui-home",
-                                            HomePageDestination {},
-                                            nav_controller,
-                                            side_sheet_controller,
-                                        )
-                                        .icon_asset(outlined::HOME_SVG)
-                                        .selected_icon_asset(filled::HOME_SVG);
-                                        nav_item(
-                                            "ui-material-components",
-                                            MaterialComponentsPageDestination {
-                                                sessions: Some(sessions),
-                                            },
-                                            nav_controller,
-                                            side_sheet_controller,
-                                        )
-                                        .icon_asset(outlined::WIDGETS_SVG)
-                                        .selected_icon_asset(filled::WIDGETS_SVG);
-                                        nav_item(
-                                            "ui-hig-components",
-                                            HigComponentsPageDestination {},
-                                            nav_controller,
-                                            side_sheet_controller,
-                                        )
-                                        .icon_asset(outlined::WIDGETS_SVG)
-                                        .selected_icon_asset(filled::WIDGETS_SVG);
-                                        nav_item(
-                                            "ui-glass-components",
-                                            GlassComponentsPageDestination {},
-                                            nav_controller,
-                                            side_sheet_controller,
-                                        )
-                                        .icon_asset(outlined::WATER_DROP_SVG)
-                                        .selected_icon_asset(filled::WATER_DROP_SVG);
-                                        nav_item(
-                                            "ui-custom-shader",
-                                            CustomShaderPageDestination {},
-                                            nav_controller,
-                                            side_sheet_controller,
-                                        )
-                                        .icon_asset(outlined::PALETTE_SVG)
-                                        .selected_icon_asset(filled::PALETTE_SVG);
-                                    });
-                            });
+            };
+            app_scaffold.content(move || {
+                surface()
+                    .modifier(Modifier::new().fill_max_size())
+                    .child(move || {
+                        provide_context(
+                            AppDrawerOpener(Callback::new(move || {
+                                side_sheet_controller.with_mut(|c| {
+                                    if c.is_open() {
+                                        c.close();
+                                    } else {
+                                        c.open();
+                                    }
+                                });
+                            })),
+                            move || {
+                                shard_home().controller(nav_controller);
+                            },
+                        );
+                        modal_side_sheet(side_sheet_controller).side_sheet_content(move || {
+                            column()
+                                .modifier(Modifier::new().fill_max_width())
+                                .children(move || {
+                                    drawer_header();
+                                    nav_item(
+                                        "ui-home",
+                                        HomePageDestination {},
+                                        nav_controller,
+                                        side_sheet_controller,
+                                    )
+                                    .icon_asset(outlined::HOME_SVG)
+                                    .selected_icon_asset(filled::HOME_SVG);
+                                    nav_item(
+                                        "ui-material-components",
+                                        MaterialComponentsPageDestination {
+                                            sessions: Some(sessions),
+                                        },
+                                        nav_controller,
+                                        side_sheet_controller,
+                                    )
+                                    .icon_asset(outlined::WIDGETS_SVG)
+                                    .selected_icon_asset(filled::WIDGETS_SVG);
+                                    nav_item(
+                                        "ui-hig-components",
+                                        HigComponentsPageDestination {},
+                                        nav_controller,
+                                        side_sheet_controller,
+                                    )
+                                    .icon_asset(outlined::WIDGETS_SVG)
+                                    .selected_icon_asset(filled::WIDGETS_SVG);
+                                    nav_item(
+                                        "ui-glass-components",
+                                        GlassComponentsPageDestination {},
+                                        nav_controller,
+                                        side_sheet_controller,
+                                    )
+                                    .icon_asset(outlined::WATER_DROP_SVG)
+                                    .selected_icon_asset(filled::WATER_DROP_SVG);
+                                    nav_item(
+                                        "ui-custom-shader",
+                                        CustomShaderPageDestination {},
+                                        nav_controller,
+                                        side_sheet_controller,
+                                    )
+                                    .icon_asset(outlined::PALETTE_SVG)
+                                    .selected_icon_asset(filled::PALETTE_SVG);
+                                });
                         });
-                });
+                    });
+            });
         });
         crate::pages::live_drawer_host(
             side_sheet_controller,
@@ -224,76 +228,6 @@ pub(crate) fn app(
             }),
         );
     });
-}
-
-/// The macOS window toolbar shown above the HIG pages.
-#[tessera]
-fn hig_top_bar(router: State<RouterController>, drawer: State<SideSheetController>) {
-    let dark = use_context::<MaterialTheme>()
-        .unwrap()
-        .get()
-        .color_scheme
-        .is_dark;
-    hig_theme()
-        .theme(HigTheme {
-            appearance: if dark {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            },
-        })
-        .child(move || {
-            let article = router.with(current_hig_article);
-            let stack = navigation_stack(I18N.text("ui-hig-components"))
-                .window_chrome(true)
-                .path(article.map(article_title).into_iter().collect())
-                .back_label(I18N.text("ui-back-to-components"))
-                .on_back(move || {
-                    router.with_mut(RouterController::pop);
-                })
-                .leading(move || {
-                    toolbar_button()
-                        .symbol(ToolbarSymbol::Sidebar)
-                        .accessibility_label(I18N.text("ui-open-navigation-drawer"))
-                        .on_click(move || {
-                            drawer.with_mut(|drawer| {
-                                if drawer.is_open() {
-                                    drawer.close();
-                                } else {
-                                    drawer.open();
-                                }
-                            });
-                        });
-                });
-            if let Some(locale) = I18n::try_current() {
-                stack.actions(move || {
-                    let chinese = locale.locale() == langid!("zh-CN");
-                    toolbar_button()
-                        .label(if chinese { "English" } else { "简体中文" })
-                        .accessibility_label(
-                            I18N.format(
-                                "ui-switch-language",
-                                [(
-                                    "language",
-                                    I18N.text(if chinese {
-                                        "ui-english"
-                                    } else {
-                                        "ui-language-chinese"
-                                    })
-                                    .into(),
-                                )],
-                            ),
-                        )
-                        .on_click(move || {
-                            locale.set_locale(if chinese {
-                                langid!("en")
-                            } else {
-                                langid!("zh-CN")
-                            });
-                        });
-                });
-            }
-        });
 }
 
 #[tessera]
@@ -602,15 +536,13 @@ mod tests {
     }
 
     #[test]
-    fn hig_toolbar_titles_the_open_article_and_its_back_button_returns_to_the_directory() {
-        use crate::pages::hig_components::{
-            HigArticlePageDestination, HigComponentsPageDestination,
-        };
+    fn hig_showcase_switches_screens_and_opens_the_app_drawer() {
+        use crate::pages::hig_components::HigComponentsPageDestination;
 
         let navigation = TestProbe::default();
         let mut session = UiTest::new()
             .content(|| app_fixture(navigation.clone()))
-            .viewport(1200, 1600);
+            .viewport(1200, 900);
         session.run(|| tessera_ui::EntryRegistry::new().register_package(crate::res::i18n()));
         session.frame();
         let handles = navigation.get().unwrap();
@@ -619,39 +551,45 @@ mod tests {
             handles.directory.with_mut(SideSheetController::close);
             router.with_mut(|router| {
                 router.push(HigComponentsPageDestination {});
-                router.push(HigArticlePageDestination { index: 0 });
-            })
+            });
         });
         session.advance(std::time::Duration::from_millis(1_000));
         session.advance(std::time::Duration::from_millis(500));
         session.advance(std::time::Duration::from_millis(500));
-        let title = session.run(|| article_title(0));
+
         let snapshot = session.inspect_accessibility().unwrap();
         assert!(
             snapshot
                 .nodes()
                 .iter()
-                .any(|(_, node)| crate::has_label(node, &title) && node.role() != Role::Button),
-            "the toolbar titles the open article"
+                .any(|(_, node)| crate::has_label(node, "Liquid Glass")
+                    && node.role() == Role::Heading),
+            "the showcase opens on the Liquid Glass screen"
         );
-        let back = snapshot
-            .find("Back to components", Role::Button)
+        let settings = snapshot
+            .find("System Settings", Role::ListBoxOption)
             .map(|(id, _)| id)
-            .expect("back button");
-        assert!(session.accessibility_action(back, Action::Click));
-        session.advance(std::time::Duration::from_millis(500));
+            .expect("System Settings sidebar option");
+        assert!(session.accessibility_action(settings, Action::Click));
+        session.advance(std::time::Duration::from_millis(300));
+        let snapshot = session.inspect_accessibility().unwrap();
         assert!(
-            session.run(|| {
-                router.with(RouterController::current_is::<HigComponentsPageDestination>)
-            })
+            snapshot
+                .nodes()
+                .iter()
+                .any(|(_, node)| crate::has_label(node, "System Settings")
+                    && node.role() == Role::Heading),
+            "clicking System Settings switches the detail pane"
         );
+        let drawer = snapshot
+            .find("Open navigation drawer", Role::Button)
+            .map(|(id, _)| id)
+            .expect("drawer button");
+        assert!(session.accessibility_action(drawer, Action::Click));
+        session.advance(std::time::Duration::from_millis(300));
         assert!(
-            session
-                .inspect_accessibility()
-                .unwrap()
-                .find("Back to components", Role::Button)
-                .is_none(),
-            "the directory shows the sidebar button instead"
+            session.run(|| handles.directory.with(SideSheetController::is_open)),
+            "the showcase sidebar button opens the app drawer"
         );
     }
 

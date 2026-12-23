@@ -1,26 +1,18 @@
-use tessera_components::experiment::hig::button::button;
+use std::{fs, path::Path};
+
+use tessera_components::experiment::hig::theme::{Appearance, HigIdiom};
 use tessera_ui::{
-    MOUSE_POINTER_ID,
-    accesskit::{Action, Node, Role, Toggled},
-    testing::{TestProbe, UiTest},
+    accesskit::{Action, Node, Role},
+    testing::UiTest,
 };
 
 use super::*;
-
-#[tessera]
-fn directory_fixture() {
-    hig_catalog(
-        remember(ScrollState::default),
-        remember(|| Dp(900.0)),
-        CallbackWith::new(|_| {}),
-    );
-}
 
 fn setup(ui: &UiTest) {
     ui.run(|| tessera_ui::EntryRegistry::new().register_package(crate::res::i18n()));
 }
 
-fn control(ui: &UiTest, label: &str, role: Role) -> (tessera_ui::accesskit::NodeId, Node) {
+fn find_node(ui: &UiTest, label: &str, role: Role) -> (tessera_ui::accesskit::NodeId, Node) {
     ui.inspect_accessibility()
         .unwrap()
         .nodes()
@@ -30,279 +22,209 @@ fn control(ui: &UiTest, label: &str, role: Role) -> (tessera_ui::accesskit::Node
         .unwrap_or_else(|| panic!("missing {role:?}: {label}"))
 }
 
-fn activate(ui: &mut UiTest, label: &str, role: Role) {
-    let (id, _) = control(ui, label, role);
-    assert!(ui.accessibility_action(id, Action::Click));
-    ui.frames(2);
+fn has_heading(ui: &UiTest, label: &str) -> bool {
+    ui.inspect_accessibility()
+        .unwrap()
+        .nodes()
+        .iter()
+        .any(|(_, node)| node.role() == Role::Heading && crate::has_label(node, label))
 }
 
 #[tessera]
-fn article_fixture(index: usize) {
-    hig_article(index, CallbackWith::new(|_| {}));
+fn shell_fixture(appearance: Appearance, idiom: HigIdiom) {
+    hig_showcase_preview(ShowcaseScreen::LiquidGlass, appearance, idiom);
 }
 
 #[test]
-fn directory_cards_follow_the_breakpoints_and_margins_after_resize() {
-    let mut ui = UiTest::new().viewport(900, 800).content(directory_fixture);
-    setup(&ui);
-    for (width, columns) in [(900, 2), (600, 1), (601, 2), (1294, 2), (1295, 3), (320, 1)] {
-        ui.resize(width, 800);
-        ui.frames(3);
-        let cards = (0..3)
-            .map(|index| ui.node(&format!("hig-component-card-{index}")).bounds())
-            .collect::<Vec<_>>();
-        for (index, card) in cards.iter().enumerate() {
-            let margin = MARGIN as i32;
-            assert!(card.x.0 >= margin && card.x.0 + card.width.0 <= width as i32 - margin);
-            if index > 0 {
-                if index % columns == 0 {
-                    assert!(card.y.0 > cards[index - 1].y.0);
-                    assert_eq!(card.x, cards[0].x);
-                } else {
-                    assert_eq!(card.y, cards[index - 1].y);
-                    assert_eq!(
-                        card.x.0,
-                        cards[index - 1].x.0 + cards[index - 1].width.0 + GAP as i32
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[tessera]
-fn scroll_fixture(focus: TestProbe<Option<tessera_ui::FocusRequester>>) {
-    let requester = remember(tessera_ui::FocusRequester::new).get();
-    focus.set(Some(requester));
-    hig_theme().child(move || {
-        viewport().child(move || {
-            column()
-                .modifier(Modifier::new().fill_max_width())
-                .children(move || {
-                    button("Top");
-                    gap(Dp(1000.0));
-                    button("Bottom").focus_requester(requester).modifier(
-                        Modifier::new().semantics(SemanticsArgs {
-                            test_tag: Some("bottom".into()),
-                            ..Default::default()
-                        }),
-                    );
-                });
-        });
-    });
-}
-
-#[test]
-#[cfg(not(target_family = "wasm"))]
-#[ignore = "requires a native GPU adapter for focus reveal"]
-fn viewport_clamps_wheel_overshoot_and_reveals_keyboard_focus() {
-    let probe = TestProbe::default();
+fn responsive_shell_switches_between_split_sidebar_and_floating_tab_bar() {
     let mut ui = UiTest::new()
-        .viewport(400, 300)
-        .rendered(crate::TestPipelines)
-        .content(|| scroll_fixture(probe.clone()));
-    ui.frames(2);
-    let point = PxPosition::from_f32_xy(200.0, 150.0);
-    ui.pointer_scroll(MOUSE_POINTER_ID, point, 0.0, -100_000.0);
-    ui.frames(2);
-    let bottom = ui.node("bottom").bounds();
-    assert_eq!(bottom.y.0 + bottom.height.0, 300);
-    ui.pointer_scroll(MOUSE_POINTER_ID, point, 0.0, 10.0);
-    ui.frames(2);
-    assert_eq!(ui.node("bottom").bounds().y.0, bottom.y.0 + 10);
-    ui.pointer_scroll(MOUSE_POINTER_ID, point, 0.0, 100_000.0);
-    ui.frames(2);
-    assert!(ui.node("bottom").bounds().y.0 > 300);
-    ui.press_key(NamedKey::Tab);
-    ui.frames(1);
-    ui.press_key(NamedKey::Tab);
+        .viewport(1024, 768)
+        .content(|| shell_fixture(Appearance::Light, HigIdiom::Touch));
+    setup(&ui);
     ui.frames(3);
-    let bottom = ui.node("bottom").bounds();
     assert!(
-        bottom.y.0 >= 0 && bottom.y.0 + bottom.height.0 <= 300,
-        "revealed bounds: {bottom:?}; focused: {}",
-        ui.run(|| probe.get().unwrap().is_focused())
+        ui.inspect_accessibility()
+            .unwrap()
+            .nodes()
+            .iter()
+            .any(|(_, node)| { crate::has_label(node, "Tessera HIG") })
     );
-    ui.press_key(NamedKey::Home);
-    ui.frames(2);
-    assert!(ui.node("bottom").bounds().y.0 > 300);
-    ui.press_key(NamedKey::End);
-    ui.frames(2);
-    assert_eq!(ui.node("bottom").bounds().y.0 + bottom.height.0, 300);
+    assert!(has_heading(&ui, "Liquid Glass"));
+
+    ui.resize(402, 874);
+    ui.frames(3);
+    assert!(
+        ui.inspect_accessibility()
+            .unwrap()
+            .nodes()
+            .iter()
+            .any(|(_, node)| { crate::has_label(node, "Catalog") })
+    );
+    assert!(has_heading(&ui, "Liquid Glass"));
 }
 
 #[test]
-fn article_examples_update_values_and_state_grids_publish_disabled_controls() {
-    for index in 0..COMPONENTS.len() {
-        let title = COMPONENTS[index].title;
-        let mut ui = UiTest::new().viewport(600, 1200).content(move || {
-            article_fixture(index);
-        });
-        setup(&ui);
+fn sidebar_selects_all_seven_screens_and_settings_controls_update_theme() {
+    let mut ui = UiTest::new()
+        .viewport(1024, 1200)
+        .content(|| shell_fixture(Appearance::Light, HigIdiom::Touch));
+    setup(&ui);
+    ui.frames(3);
+
+    for screen in ShowcaseScreen::ALL {
+        let title = ui.run(|| screen.title());
+        let (row_id, _) = find_node(&ui, &title, Role::ListBoxOption);
+        assert!(ui.accessibility_action(row_id, Action::Click));
         ui.frames(3);
-        match title {
-            "ui-buttons" => {
-                activate(&mut ui, "Continue", Role::Button);
-                assert!(
-                    ui.inspect_accessibility()
-                        .unwrap()
-                        .nodes()
-                        .iter()
-                        .any(|(_, node)| crate::has_label(node, "1"))
-                );
-            }
-            "ui-hig-links" => {
-                activate(&mut ui, "Privacy policy", Role::Link);
-                assert!(
-                    ui.inspect_accessibility()
-                        .unwrap()
-                        .nodes()
-                        .iter()
-                        .any(|(_, node)| crate::has_label(node, "1"))
-                );
-            }
-            "ui-hig-help-links" => {
-                activate(&mut ui, "Help links", Role::Button);
-                assert!(
-                    ui.inspect_accessibility()
-                        .unwrap()
-                        .nodes()
-                        .iter()
-                        .any(|(_, node)| crate::has_label(
-                            node,
-                            "Change an option to try the control."
-                        ))
-                );
-            }
-            "ui-hig-disclosure-buttons" => {
-                activate(&mut ui, "Additional information", Role::DisclosureTriangle);
-                assert_eq!(
-                    control(&ui, "Additional information", Role::DisclosureTriangle)
-                        .1
-                        .is_expanded(),
-                    Some(true)
-                );
-            }
-            "ui-hig-toggles" => {
-                assert_eq!(
-                    control(&ui, "Select all", Role::CheckBox).1.toggled(),
-                    Some(Toggled::Mixed)
-                );
-                activate(&mut ui, "Select all", Role::CheckBox);
-                assert_eq!(
-                    control(&ui, "Select all", Role::CheckBox).1.toggled(),
-                    Some(Toggled::True)
-                );
-                assert_eq!(
-                    control(&ui, "Enable notifications", Role::Switch)
-                        .1
-                        .toggled(),
-                    Some(Toggled::True)
-                );
-                activate(&mut ui, "Enable notifications", Role::Switch);
-                assert_eq!(
-                    control(&ui, "Select all", Role::CheckBox).1.toggled(),
-                    Some(Toggled::False)
-                );
-            }
-            "ui-hig-pickers" => {
-                assert!(
-                    ui.inspect_accessibility()
-                        .unwrap()
-                        .nodes()
-                        .iter()
-                        .any(|(_, node)| node.role() == Role::RadioGroup
-                            && crate::has_label(node, "Delivery method"))
-                );
-                activate(&mut ui, "Express", Role::RadioButton);
-                let expressed = ui
-                    .inspect_accessibility()
-                    .unwrap()
-                    .nodes()
-                    .iter()
-                    .filter(|(_, node)| {
-                        node.role() == Role::RadioButton
-                            && crate::has_label(node, "Express")
-                            && node.toggled() == Some(Toggled::True)
-                    })
-                    .count();
-                assert_eq!(
-                    expressed, 2,
-                    "the radio pickers in both windows follow the selection"
-                );
-                assert!(
-                    ui.inspect_accessibility()
-                        .unwrap()
-                        .nodes()
-                        .iter()
-                        .any(|(_, node)| node.role() == Role::Button
-                            && crate::has_label(node, "View")
-                            && node.has_popup().is_some()),
-                    "the automatic picker is a pop-up button"
-                );
-            }
-            "ui-sliders" | "ui-hig-steppers" | "ui-progress-indicators" | "ui-hig-gauges" => {
-                let label = match title {
-                    "ui-progress-indicators" => "Completion",
-                    "ui-hig-gauges" => "Capacity",
-                    _ => "Value",
-                };
-                let role = if title == "ui-hig-steppers" {
-                    Role::SpinButton
-                } else {
-                    Role::Slider
-                };
-                let (id, before) = control(&ui, label, role);
-                assert!(ui.accessibility_action(id, Action::Increment));
-                ui.frames(2);
-                assert!(
-                    control(&ui, label, role).1.numeric_value().unwrap()
-                        > before.numeric_value().unwrap()
-                );
-                if title == "ui-progress-indicators" {
-                    assert_eq!(
-                        control(&ui, "Value", Role::ProgressIndicator)
-                            .1
-                            .numeric_value(),
-                        control(&ui, label, role).1.numeric_value()
-                    );
-                }
-            }
-            _ => {}
-        }
-        if COMPONENTS[index].sections[1..].iter().any(|section| {
-            section.title == "ui-hig-disabled" || section.rows.contains(&"ui-hig-disabled")
-        }) {
-            assert!(
-                ui.inspect_accessibility()
-                    .unwrap()
-                    .nodes()
-                    .iter()
-                    .any(|(_, node)| node.is_disabled())
-            );
+        assert!(has_heading(&ui, &title), "missing heading for {title}");
+    }
+
+    let (settings_id, _) = find_node(&ui, "System Settings", Role::ListBoxOption);
+    assert!(ui.accessibility_action(settings_id, Action::Click));
+    ui.frames(3);
+
+    let (airplane_id, _) = find_node(&ui, "Airplane Mode", Role::Switch);
+    assert!(ui.accessibility_action(airplane_id, Action::Click));
+    ui.frames(2);
+    let (_, airplane) = find_node(&ui, "Airplane Mode", Role::Switch);
+    assert_eq!(
+        airplane.toggled(),
+        Some(tessera_ui::accesskit::Toggled::True)
+    );
+
+    let (dark_id, _) = find_node(&ui, "Dark", Role::RadioButton);
+    assert!(ui.accessibility_action(dark_id, Action::Click));
+    ui.frames(2);
+    let (_, dark) = find_node(&ui, "Dark", Role::RadioButton);
+    assert_eq!(dark.toggled(), Some(tessera_ui::accesskit::Toggled::True));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native GPU adapter for headless showcase renders"]
+fn render_all_seven_hig_showcase_screens_in_light_and_dark() {
+    let capture_dir = std::env::var("TESSERA_HIG_CAPTURE_DIR").ok();
+    if let Some(dir) = &capture_dir {
+        fs::create_dir_all(dir).expect("create capture directory");
+    }
+
+    for screen in ShowcaseScreen::ALL {
+        let light_pixels = render_screen_pixels(screen, Appearance::Light, 1024, 1366);
+        let dark_pixels = render_screen_pixels(screen, Appearance::Dark, 402, 874);
+
+        assert!(
+            light_pixels.chunks_exact(4).any(|p| p[3] > 0),
+            "{} light render must not be empty",
+            screen.id()
+        );
+        assert!(
+            dark_pixels.chunks_exact(4).any(|p| p[3] > 0),
+            "{} dark render must not be empty",
+            screen.id()
+        );
+        assert_ne!(
+            &light_pixels[..400],
+            &dark_pixels[..400],
+            "{} light and dark renders should differ",
+            screen.id()
+        );
+
+        if let Some(dir) = &capture_dir {
+            let light_path = Path::new(dir).join(format!("ipad_{}_light.png", screen.id()));
+            let dark_path = Path::new(dir).join(format!("iphone_{}_dark.png", screen.id()));
+            write_rgba_png(&light_path, 1024, 1366, &light_pixels);
+            write_rgba_png(&dark_path, 402, 874, &dark_pixels);
         }
     }
 }
 
-#[test]
-fn app_drawer_opens_hig_articles_and_back_returns_to_the_directory() {
-    let navigation = TestProbe::default();
+#[cfg(not(target_family = "wasm"))]
+fn render_screen_pixels(
+    screen: ShowcaseScreen,
+    appearance: Appearance,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let session = tessera_ui::RuntimeSession::new();
+    let _session = session.enter();
+    let mut registry = tessera_ui::EntryRegistry::new();
+    registry.register_package(tessera_components::ComponentsPackage);
+    registry.register_package(crate::res::i18n());
+    registry.register_package(crate::pages::FONTS);
     let mut ui = UiTest::new()
-        .viewport(1200, 1600)
-        .content(|| crate::app::app_fixture(navigation.clone()));
-    setup(&ui);
-    ui.frames(2);
-    activate(&mut ui, "HIG components", Role::Tab);
-    ui.advance(std::time::Duration::from_secs(1));
-    let router = navigation.get().unwrap().router;
-    assert!(ui.run(|| router.with(RouterController::current_is::<HigComponentsPageDestination>)));
-    activate(&mut ui, "Open Buttons specifications", Role::Button);
-    ui.advance(std::time::Duration::from_millis(400));
-    assert_eq!(ui.run(|| router.with(current_article)), Some(0));
-    activate(&mut ui, "Next", Role::Button);
-    ui.advance(std::time::Duration::from_millis(400));
-    assert_eq!(ui.run(|| router.with(current_article)), Some(1));
-    activate(&mut ui, "Back to components", Role::Button);
-    ui.advance(std::time::Duration::from_millis(400));
-    assert!(ui.run(|| router.with(RouterController::current_is::<HigComponentsPageDestination>)));
+        .viewport(width, height)
+        .scale_factor(1.0)
+        .rendered(registry.finish())
+        .content(move || hig_showcase_preview(screen, appearance, HigIdiom::Touch));
+    ui.frames(4);
+    ui.read_pixels()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
+    let stride = (width * 4) as usize;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for row in 0..height as usize {
+        raw.push(0); // filter type None
+        let start = row * stride;
+        raw.extend_from_slice(&rgba[start..start + stride]);
+    }
+    let zlib = zlib_store(&raw);
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &zlib);
+    push_png_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).expect("write PNG capture");
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zlib_store(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 65535 * 5 + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let chunks = data.chunks(65535);
+    let count = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        let is_final = u8::from(idx + 1 == count);
+        let len = chunk.len() as u16;
+        out.push(is_final);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
 }

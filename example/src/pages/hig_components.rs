@@ -1,707 +1,653 @@
-//! HIG component directory and articles that compare each control in light and dark windows.
+//! Responsive 7-screen Apple HIG 27 showcase mirroring the native SwiftUI reference oracle.
 
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
     boxed::boxed,
     column::column,
     experiment::hig::{
-        presentation::presentation_host,
+        list::{ListStyle, list, list_row, list_section},
+        navigation_split_view::{NavigationSplitViewVisibility, navigation_split_view},
+        navigation_stack::{NavigationTitleDisplayMode, navigation_stack},
+        picker::{PickerStyle, picker},
+        tab_view::{TabItem, TabViewStyle, tab_view},
         text::text,
-        theme::{Appearance, HigTheme, TextStyle, hig_theme},
+        theme::{Appearance, HigIdiom, HigTheme, TextStyle, hig_theme},
+        toolbar::{ToolbarSymbol, toolbar_button, toolbar_group},
     },
-    flow_row::flow_row,
+    md3::theme::MaterialTheme,
     modifier::ModifierExt as _,
     row::row,
-    shape_def::Shape,
     spacer::spacer,
 };
-use tessera_foundation::{
-    modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs},
-    pointer_gestures::{ScrollGestureConfig, detect_scroll_gestures},
-};
-use tessera_shard::{RouterController, shard, use_router};
+use tessera_foundation::modifier::ModifierExt as _;
+use tessera_i18n::{I18n, langid};
+use tessera_shard::shard;
 use tessera_ui::{
-    AxisConstraint, Callback, CallbackWith, Color, Dp, KeyboardInput, KeyboardInputModifierNode,
-    LayoutCoordinates, LayoutModifier, LayoutModifierChild, LayoutModifierInput, LayoutResult,
-    MeasurementError, Model, ModelInit, Modifier, PxPosition, RenderSlot, State,
-    accesskit::Role,
-    focus::{FocusProperties, FocusRevealRequest},
-    key,
-    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
-    winit::{
-        event::ElementState,
-        keyboard::{Key, NamedKey},
-    },
+    Callback, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, State,
+    modifier::FocusModifierExt as _, provide_context, remember, tessera, use_context,
 };
 
 use crate::res::I18N;
 
-use self::examples::{
-    CATEGORIES, COMPONENTS, ExampleState, ExampleValues, cell, label, label_colors,
+use self::{
+    collections_screen::collections_screen,
+    controls_and_menus_screen::controls_and_menus_screen,
+    indicators_and_empty_screen::indicators_and_empty_screen,
+    liquid_glass_screen::liquid_glass_screen,
+    presentations_screen::presentations_screen,
+    search_and_inputs_screen::search_and_inputs_screen,
+    shared::{HigSymbol, hig_symbol},
+    system_settings_screen::system_settings_screen,
 };
 
-mod examples;
+pub(crate) mod collections_screen;
+pub(crate) mod controls_and_menus_screen;
+pub(crate) mod indicators_and_empty_screen;
+pub(crate) mod liquid_glass_screen;
+pub(crate) mod presentations_screen;
+pub(crate) mod search_and_inputs_screen;
+pub(crate) mod shared;
+pub(crate) mod system_settings_screen;
 
 #[cfg(test)]
 #[path = "hig_components_tests.rs"]
 mod tests;
 
-/// Horizontal page margin.
-const MARGIN: f64 = 32.0;
-/// Space between directory cards and between the light and dark windows.
-const GAP: f64 = 24.0;
-const PREVIEW_HEIGHT: f64 = 180.0;
-const ROW_LABEL_WIDTH: f64 = 88.0;
-const MIN_CELL_WIDTH: f64 = 132.0;
-const WINDOW_PADDING: f64 = 16.0;
+const COMPACT_BREAKPOINT: Dp = Dp(680.0);
 
-struct DirectoryModel {
-    scroll: State<ScrollState>,
-    width: State<Dp>,
+/// Context callback provided by the host app so the HIG shell can toggle the app drawer.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct AppDrawerOpener(pub Callback);
+
+/// The seven Apple HIG 27 showcase screens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShowcaseScreen {
+    #[default]
+    LiquidGlass,
+    SystemSettings,
+    ControlsAndMenus,
+    SearchAndInputs,
+    Collections,
+    IndicatorsAndEmpty,
+    Presentations,
 }
 
-impl ModelInit for DirectoryModel {
+impl ShowcaseScreen {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::LiquidGlass,
+        Self::SystemSettings,
+        Self::ControlsAndMenus,
+        Self::SearchAndInputs,
+        Self::Collections,
+        Self::IndicatorsAndEmpty,
+        Self::Presentations,
+    ];
+
+    #[cfg(test)]
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "01_liquid_glass",
+            Self::SystemSettings => "02_system_settings",
+            Self::ControlsAndMenus => "03_controls_and_menus",
+            Self::SearchAndInputs => "04_search_and_inputs",
+            Self::Collections => "05_collections",
+            Self::IndicatorsAndEmpty => "06_indicators_and_empty",
+            Self::Presentations => "07_presentations",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::LiquidGlass => 0,
+            Self::SystemSettings => 1,
+            Self::ControlsAndMenus => 2,
+            Self::SearchAndInputs => 3,
+            Self::Collections => 4,
+            Self::IndicatorsAndEmpty => 5,
+            Self::Presentations => 6,
+        }
+    }
+
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::LiquidGlass)
+    }
+
+    pub(crate) fn title(self) -> String {
+        let key = match self {
+            Self::LiquidGlass => "ui-hig-screen-liquid-glass-title",
+            Self::SystemSettings => "ui-hig-screen-system-settings-title",
+            Self::ControlsAndMenus => "ui-hig-screen-controls-title",
+            Self::SearchAndInputs => "ui-hig-screen-inputs-title",
+            Self::Collections => "ui-hig-screen-collections-title",
+            Self::IndicatorsAndEmpty => "ui-hig-screen-indicators-title",
+            Self::Presentations => "ui-hig-screen-presentations-title",
+        };
+        I18N.text(key)
+    }
+
+    pub(crate) fn subtitle(self) -> String {
+        let key = match self {
+            Self::LiquidGlass => "ui-hig-screen-liquid-glass-subtitle",
+            Self::SystemSettings => "ui-hig-screen-system-settings-subtitle",
+            Self::ControlsAndMenus => "ui-hig-screen-controls-subtitle",
+            Self::SearchAndInputs => "ui-hig-screen-inputs-subtitle",
+            Self::Collections => "ui-hig-screen-collections-subtitle",
+            Self::IndicatorsAndEmpty => "ui-hig-screen-indicators-subtitle",
+            Self::Presentations => "ui-hig-screen-presentations-subtitle",
+        };
+        I18N.text(key)
+    }
+
+    pub(crate) fn symbol(self) -> HigSymbol {
+        match self {
+            Self::LiquidGlass => HigSymbol::SparklesStack,
+            Self::SystemSettings => HigSymbol::Gear,
+            Self::ControlsAndMenus => HigSymbol::SliderGrid,
+            Self::SearchAndInputs => HigSymbol::SearchCircle,
+            Self::Collections => HigSymbol::SidebarSquares,
+            Self::IndicatorsAndEmpty => HigSymbol::GaugeNeedle,
+            Self::Presentations => HigSymbol::StackedSheets,
+        }
+    }
+
+    pub(crate) fn accent_color(self, theme: HigTheme) -> Color {
+        match self {
+            Self::LiquidGlass => theme.system_cyan(),
+            Self::SystemSettings => theme.system_blue(),
+            Self::ControlsAndMenus => theme.system_indigo(),
+            Self::SearchAndInputs => theme.system_purple(),
+            Self::Collections => theme.system_teal(),
+            Self::IndicatorsAndEmpty => theme.system_orange(),
+            Self::Presentations => theme.system_pink(),
+        }
+    }
+}
+
+/// Appearance override selectable from the showcase toolbar and Settings screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    Automatic,
+}
+
+/// Live environment shared by the showcase shell and its seven screens.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct ShowcaseEnv {
+    pub screen: State<ShowcaseScreen>,
+    pub theme_mode: State<ThemeMode>,
+    pub idiom: State<HigIdiom>,
+    pub custom_accent: State<Option<Color>>,
+    pub viewport_width: State<Dp>,
+    pub system_dark: bool,
+}
+
+struct ShowcaseModel {
+    screen: State<ShowcaseScreen>,
+    theme_mode: State<ThemeMode>,
+    idiom: State<HigIdiom>,
+    custom_accent: State<Option<Color>>,
+    viewport_width: State<Dp>,
+    visibility: State<NavigationSplitViewVisibility>,
+    catalog_screen: State<ShowcaseScreen>,
+}
+
+impl ModelInit for ShowcaseModel {
     fn init() -> Self {
         Self {
-            scroll: State::new(ScrollState::default()),
-            width: State::new(Dp(900.0)),
+            screen: State::new(ShowcaseScreen::LiquidGlass),
+            theme_mode: State::new(ThemeMode::Automatic),
+            idiom: State::new(HigIdiom::Touch),
+            custom_accent: State::new(None),
+            viewport_width: State::new(Dp(1024.0)),
+            visibility: State::new(NavigationSplitViewVisibility::All),
+            catalog_screen: State::new(ShowcaseScreen::Collections),
         }
     }
 }
 
 #[shard]
-pub fn hig_components_page(model: Model<DirectoryModel>) {
-    let router = use_router();
-    let (scroll, width) = model.with(|model| (model.scroll, model.width));
-    hig_catalog(
-        scroll,
-        width,
-        CallbackWith::new(move |index| {
-            router.with_mut(|router| router.push(HigArticlePageDestination { index }));
-        }),
-    );
-}
-
-#[shard]
-pub fn hig_article_page(index: usize) {
-    let router = use_router();
-    key(index, move || {
-        hig_article(
-            index,
-            CallbackWith::new(move |index| {
-                router.with_mut(|router| router.replace(HigArticlePageDestination { index }));
-            }),
-        );
-    });
-}
-
-/// The localized title of the article at `index`.
-pub(crate) fn article_title(index: usize) -> String {
-    label(COMPONENTS[index].title)
-}
-
-pub(crate) fn current_article(router: &RouterController) -> Option<usize> {
-    (router.last()? as &dyn std::any::Any)
-        .downcast_ref::<HigArticlePageDestination>()
-        .map(|article| article.index)
-}
-
-/// An sRGB-encoded color; [Color] holds linear components.
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    let channel = |value: u8| {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
+pub fn hig_components_page(model: Model<ShowcaseModel>) {
+    let (screen, theme_mode, idiom, custom_accent, viewport_width, visibility, catalog_screen) =
+        model.with(|m| {
+            (
+                m.screen,
+                m.theme_mode,
+                m.idiom,
+                m.custom_accent,
+                m.viewport_width,
+                m.visibility,
+                m.catalog_screen,
+            )
+        });
+    let system_dark = match use_context::<MaterialTheme>() {
+        Some(theme) => theme.get().color_scheme.is_dark,
+        None => false,
     };
-    Color::from_rgb(channel(r), channel(g), channel(b))
+    let env = ShowcaseEnv {
+        screen,
+        theme_mode,
+        idiom,
+        custom_accent,
+        viewport_width,
+        system_dark,
+    };
+    hig_showcase_shell(env, visibility, catalog_screen);
 }
 
-fn preview_fill() -> Color {
-    srgb(246, 246, 246)
-}
-
-fn directory_columns(width: Dp) -> usize {
-    if width.0 <= 600.0 {
-        1
-    } else if width.0 < 1295.0 {
-        2
-    } else {
-        3
-    }
-}
-
-fn track_width(width: State<Dp>) -> Modifier {
-    Modifier::new()
-        .fill_max_width()
-        .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
-            let next = Dp::from(coordinates.local_size.width);
-            if width.get() != next {
-                width.set(next);
-            }
-        })
-}
-
-fn type_style(size: f64, line_height: f64, weight: u16) -> TextStyle {
-    TextStyle {
-        font_size: Dp(size),
-        line_height: Dp(line_height),
-        font_weight: weight,
-        ..Default::default()
-    }
+/// Renders a single HIG 27 showcase screen deterministically for tests and visual verification.
+#[tessera]
+pub(crate) fn hig_showcase_preview(
+    screen_value: ShowcaseScreen,
+    appearance: Appearance,
+    idiom_value: HigIdiom,
+) {
+    let screen = remember(|| screen_value);
+    let theme_mode = remember(|| match appearance {
+        Appearance::Light => ThemeMode::Light,
+        Appearance::Dark => ThemeMode::Dark,
+    });
+    let idiom = remember(|| idiom_value);
+    let custom_accent = remember(|| None::<Color>);
+    let viewport_width = remember(|| Dp(1024.0));
+    let visibility = remember(|| NavigationSplitViewVisibility::All);
+    let catalog_screen = remember(|| match screen_value {
+        ShowcaseScreen::Collections
+        | ShowcaseScreen::IndicatorsAndEmpty
+        | ShowcaseScreen::Presentations => screen_value,
+        _ => ShowcaseScreen::Collections,
+    });
+    let env = ShowcaseEnv {
+        screen,
+        theme_mode,
+        idiom,
+        custom_accent,
+        viewport_width,
+        system_dark: appearance == Appearance::Dark,
+    };
+    hig_showcase_shell(env, visibility, catalog_screen);
 }
 
 #[tessera]
-fn hig_catalog(scroll: State<ScrollState>, width: State<Dp>, on_open: CallbackWith<usize>) {
-    hig_theme().child(move || {
-        presentation_host().child(move || {
-            viewport().scroll(scroll).child(move || {
-                column().modifier(track_width(width)).children(move || {
-                    header("ui-hig-components".into(), "ui-hig-introduction".into());
-                    for (category, title) in CATEGORIES.into_iter().enumerate() {
-                        gap(Dp(48.0));
-                        padded(move || heading(title.into(), 22.0, 2));
-                        gap(Dp(16.0));
-                        directory_group(category, width.get(), on_open);
-                    }
-                    gap(Dp(64.0));
-                });
-            });
+fn hig_showcase_shell(
+    env: ShowcaseEnv,
+    visibility: State<NavigationSplitViewVisibility>,
+    catalog_screen: State<ShowcaseScreen>,
+) {
+    let appearance = match env.theme_mode.get() {
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+        ThemeMode::Automatic => {
+            if env.system_dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            }
+        }
+    };
+    let theme = HigTheme { appearance };
+    let idiom = env.idiom.get();
+    let accent = env.custom_accent.get();
+
+    let theme_builder = hig_theme().theme(theme).idiom(idiom);
+    let theme_builder = if let Some(accent) = accent {
+        theme_builder.accent_color(accent)
+    } else {
+        theme_builder
+    };
+
+    theme_builder.child(move || {
+        provide_context(env, move || {
+            showcase_responsive_root(env, theme, visibility, catalog_screen);
         });
     });
 }
 
 #[tessera]
-fn directory_group(category: usize, width: Dp, on_open: CallbackWith<usize>) {
-    let columns = directory_columns(width) as f64;
-    let card_width = Dp(((width.0 - 2.0 * MARGIN - (columns - 1.0) * GAP) / columns).max(0.0));
-    flow_row()
+fn showcase_responsive_root(
+    env: ShowcaseEnv,
+    theme: HigTheme,
+    visibility: State<NavigationSplitViewVisibility>,
+    catalog_screen: State<ShowcaseScreen>,
+) {
+    let width = env.viewport_width.get();
+    let current = env.screen.get();
+    let is_compact = width < COMPACT_BREAKPOINT;
+    let drawer_opener = use_context::<AppDrawerOpener>().map(|opener| opener.get());
+
+    let root_bg = match current {
+        ShowcaseScreen::SystemSettings => theme.system_grouped_background(),
+        ShowcaseScreen::Collections if is_compact => theme.system_grouped_background(),
+        _ => theme.system_background(),
+    };
+
+    boxed()
+        .alignment(Alignment::TopStart)
         .modifier(
             Modifier::new()
-                .fill_max_width()
-                .padding_symmetric(Dp(MARGIN), Dp::ZERO),
+                .fill_max_size()
+                .background(root_bg)
+                .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+                    let next = Dp::from(coordinates.local_size.width);
+                    if next.0 > 0.0 && (env.viewport_width.get().0 - next.0).abs() > 0.5 {
+                        env.viewport_width.set(next);
+                    }
+                }),
         )
-        .item_spacing(Dp(GAP))
-        .line_spacing(Dp(32.0))
         .children(move || {
-            for (index, component) in COMPONENTS.iter().enumerate() {
-                if component.category == category {
-                    component_card(index, card_width, on_open);
+            if is_compact {
+                let shell = compact_tab_shell(env, theme, catalog_screen);
+                if let Some(opener) = drawer_opener {
+                    shell.drawer_opener_shared(opener.0);
+                }
+            } else {
+                let shell = split_shell(env, theme, visibility);
+                if let Some(opener) = drawer_opener {
+                    shell.drawer_opener_shared(opener.0);
                 }
             }
         });
 }
 
 #[tessera]
-fn component_card(index: usize, width: Dp, on_open: CallbackWith<usize>) {
-    let component = COMPONENTS[index];
-    let state = remember(ExampleValues::default);
-    let colors = label_colors(Appearance::Light);
-    column()
-        .modifier(
-            Modifier::new()
-                .width(width)
-                .semantics(SemanticsArgs {
-                    test_tag: Some(format!("hig-component-card-{index}")),
-                    ..Default::default()
-                })
-                .clickable(ClickableArgs {
-                    on_click: Callback::new(move || on_open.call(index)),
-                    role: Some(Role::Button),
-                    label: Some(I18N.format(
-                        "ui-open-value-specifications",
-                        [("v0", I18N.text(component.title).into())],
-                    )),
-                    ..Default::default()
-                }),
-        )
-        .children(move || {
-            boxed()
-                .alignment(Alignment::Center)
-                .modifier(
-                    Modifier::new()
-                        .size(width, Dp(PREVIEW_HEIGHT))
-                        .clip_shape(Shape::rounded_rectangle(Dp(12.0)))
-                        .background(preview_fill())
-                        .clear_and_set_semantics(SemanticsArgs {
-                            hidden: true,
-                            ..Default::default()
-                        }),
-                )
-                .children(move || {
-                    cell(index, 0, 0, 0, state, width, Dp(PREVIEW_HEIGHT));
-                    // The preview is a picture of the control; clicks open the article instead.
-                    spacer().modifier(Modifier::new().fill_max_size().clickable(ClickableArgs {
-                        on_click: Callback::new(move || on_open.call(index)),
-                        keyboard_activation: false,
-                        focus_properties: Some(FocusProperties {
-                            can_focus: false,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }));
-                });
-            gap(Dp(12.0));
-            text(I18N.text(component.title))
-                .style(type_style(17.0, 22.0, 600))
-                .color(colors[0]);
-            gap(Dp(4.0));
-            text(I18N.text(component.description))
-                .style(type_style(13.0, 18.0, 400))
-                .color(colors[1]);
-        });
-}
+fn split_shell(
+    env: ShowcaseEnv,
+    theme: HigTheme,
+    visibility: State<NavigationSplitViewVisibility>,
+    drawer_opener: Option<Callback>,
+) {
+    let current = env.screen.get();
+    let sidebar_collapsed = matches!(
+        visibility.get(),
+        NavigationSplitViewVisibility::DoubleColumn | NavigationSplitViewVisibility::DetailOnly
+    );
 
-#[tessera]
-fn hig_article(index: usize, on_open: CallbackWith<usize>) {
-    let component = COMPONENTS[index];
-    let state = remember(ExampleValues::default);
-    let width = remember(|| Dp(900.0));
-    hig_theme().child(move || {
-        presentation_host().child(move || {
-            viewport().child(move || {
-                column().modifier(track_width(width)).children(move || {
-                    header(component.title.into(), component.description.into());
-                    for section in 0..component.sections.len() {
-                        gap(Dp(40.0));
-                        padded(move || heading(component.sections[section].title.into(), 22.0, 2));
-                        gap(Dp(16.0));
-                        windows(index, section, state, width.get());
-                    }
-                    gap(Dp(56.0));
-                    padded(move || {
-                        row()
-                            .modifier(Modifier::new().fill_max_width())
-                            .children(move || {
-                                neighbour(index, false, on_open);
-                                spacer().modifier(Modifier::new().width(Dp(GAP)));
-                                neighbour(index, true, on_open);
-                            });
-                    });
-                    gap(Dp(64.0));
-                });
-            });
-        });
-    });
-}
-
-/// The light and dark windows of one section, side by side when both fit.
-#[tessera]
-fn windows(index: usize, section: usize, state: ExampleState, width: Dp) {
-    let spec = COMPONENTS[index].sections[section];
-    let unlabelled = spec.rows[0].is_empty();
-    let label_width = if unlabelled { 0.0 } else { ROW_LABEL_WIDTH };
-    let content = (width.0 - 2.0 * MARGIN).max(0.0);
-    let needed = label_width + spec.columns.len() as f64 * MIN_CELL_WIDTH + 2.0 * WINDOW_PADDING;
-    let side_by_side = (content - GAP) / 2.0 >= needed;
-    let window_width = Dp(if side_by_side {
-        (content - GAP) / 2.0
-    } else {
-        content
-    });
-    padded(move || {
-        if side_by_side {
-            row().children(move || {
-                window_pair(index, section, state, window_width, true);
-            });
-        } else {
-            column().children(move || {
-                window_pair(index, section, state, window_width, false);
-            });
-        }
-    });
-}
-
-#[tessera]
-fn window_pair(index: usize, section: usize, state: ExampleState, width: Dp, horizontal: bool) {
-    window(index, section, Appearance::Light, state, width);
-    gap_both(Dp(GAP), horizontal);
-    window(index, section, Appearance::Dark, state, width);
-}
-
-#[tessera]
-fn window(index: usize, section: usize, appearance: Appearance, state: ExampleState, width: Dp) {
-    let title = if appearance == Appearance::Dark {
-        "ui-hig-dark"
-    } else {
-        "ui-hig-light"
-    };
-    let spec = COMPONENTS[index].sections[section];
-    let dark = appearance == Appearance::Dark;
-    let shape = Shape::rounded_rectangle(Dp(10.0));
-    let label_width = if spec.rows[0].is_empty() {
-        0.0
-    } else {
-        ROW_LABEL_WIDTH
-    };
-    let cell_width =
-        Dp(((width.0 - 2.0 * WINDOW_PADDING - label_width) / spec.columns.len() as f64).max(0.0));
-    hig_theme().theme(HigTheme { appearance }).child(move || {
-        let colors = label_colors(appearance);
-        column()
-            .modifier(
-                Modifier::new()
-                    .width(width)
-                    .clip_shape(shape)
-                    .background(if dark { srgb(30, 30, 30) } else { Color::WHITE })
-                    .border_with_shape(
-                        Dp(1.0),
-                        if dark {
-                            Color::WHITE.with_alpha(0.16)
-                        } else {
-                            Color::BLACK.with_alpha(0.12)
-                        },
-                        shape,
-                    )
-                    .semantics(SemanticsArgs {
-                        role: Some(Role::Group),
-                        label: Some(I18N.text(title)),
-                        test_tag: Some(format!("hig-window-{section}-{}", dark as u8)),
-                        ..Default::default()
-                    }),
-            )
-            .children(move || {
-                title_bar(I18N.text(title), colors[1]);
-                column()
-                    .modifier(Modifier::new().padding_all(Dp(WINDOW_PADDING)))
-                    .children(move || {
-                        if !spec.columns[0].is_empty() {
-                            row().children(move || {
-                                spacer().modifier(Modifier::new().width(Dp(label_width)));
-                                for column in spec.columns {
-                                    grid_label(label(column), cell_width, colors[1], true);
-                                }
-                            });
-                            gap(Dp(4.0));
-                        }
-                        for row_index in 0..spec.rows.len() {
-                            row()
-                                .cross_axis_alignment(CrossAxisAlignment::Center)
-                                .children(move || {
-                                    if label_width > 0.0 {
-                                        grid_label(
-                                            label(spec.rows[row_index]),
-                                            Dp(label_width),
-                                            colors[1],
-                                            false,
-                                        );
-                                    }
-                                    for column in 0..spec.columns.len() {
-                                        cell(
-                                            index,
-                                            section,
-                                            row_index,
-                                            column,
-                                            state,
-                                            cell_width,
-                                            Dp(spec.height),
-                                        );
-                                    }
-                                });
-                        }
-                    });
-            });
-    });
-}
-
-#[tessera]
-fn title_bar(title: String, color: Color) {
-    boxed()
-        .modifier(Modifier::new().fill_max_width().height(Dp(28.0)))
-        .children(move || {
-            row()
-                .modifier(
-                    Modifier::new()
-                        .align(Alignment::CenterStart)
-                        .padding_symmetric(Dp(12.0), Dp::ZERO),
-                )
-                .children(|| {
-                    for (position, color) in [
-                        srgb(0xFF, 0x5F, 0x57),
-                        srgb(0xFE, 0xBC, 0x2E),
-                        srgb(0x28, 0xC8, 0x40),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if position > 0 {
-                            spacer().modifier(Modifier::new().width(Dp(8.0)));
-                        }
-                        spacer().modifier(
-                            Modifier::new()
-                                .size(Dp(12.0), Dp(12.0))
-                                .background_with_shape(color, Shape::Ellipse),
-                        );
-                    }
-                });
-            text(title.clone())
-                .style(type_style(13.0, 16.0, 600))
-                .color(color)
-                .modifier(Modifier::new().align(Alignment::Center));
-        });
-}
-
-#[tessera]
-fn grid_label(content: String, width: Dp, color: Color, centered: bool) {
-    boxed()
-        .alignment(if centered {
-            Alignment::Center
-        } else {
-            Alignment::CenterStart
+    let split = navigation_split_view()
+        .sidebar_width(Dp(280.0))
+        .sidebar_title("Tessera HIG")
+        .column_visibility(visibility.get())
+        .on_column_visibility_change(move |next| visibility.set(next))
+        .sidebar(move || {
+            sidebar_list(env, theme);
         })
-        .modifier(Modifier::new().width(width))
-        .children(move || {
-            text(content.clone())
-                .style(type_style(11.0, 14.0, 500))
-                .color(color);
-        });
-}
-
-#[tessera]
-fn neighbour(index: usize, next: bool, on_open: CallbackWith<usize>) {
-    let target = if next {
-        (index + 1 < COMPONENTS.len()).then_some(index + 1)
-    } else {
-        index.checked_sub(1)
-    };
-    let direction = if next {
-        "ui-hig-next"
-    } else {
-        "ui-hig-previous"
-    };
-    let colors = label_colors(Appearance::Light);
-    let mut modifier = Modifier::new().weight(1.0);
-    if let Some(target) = target {
-        modifier = modifier
-            .clip_shape(Shape::rounded_rectangle(Dp(12.0)))
-            .background(preview_fill())
-            .clickable(ClickableArgs {
-                on_click: Callback::new(move || on_open.call(target)),
-                role: Some(Role::Button),
-                label: Some(I18N.text(direction)),
-                ..Default::default()
-            });
-    }
-    column().modifier(modifier).children(move || {
-        if let Some(target) = target {
-            column()
-                .modifier(Modifier::new().padding_all(Dp(16.0)))
-                .children(move || {
-                    text(I18N.text(direction))
-                        .style(type_style(13.0, 18.0, 400))
-                        .color(colors[1]);
-                    gap(Dp(4.0));
-                    text(I18N.text(COMPONENTS[target].title))
-                        .style(type_style(17.0, 22.0, 600))
-                        .color(colors[0]);
-                });
-        }
-    });
-}
-
-#[tessera]
-fn header(title: String, description: String) {
-    let colors = label_colors(Appearance::Light);
-    column()
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .padding_symmetric(Dp(MARGIN), Dp::ZERO),
-        )
-        .children(move || {
-            gap(Dp(48.0));
-            text(I18N.text(&title))
-                .style(type_style(34.0, 41.0, 700))
-                .color(colors[0])
-                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-                    role: Some(Role::Heading),
-                    heading_level: Some(1),
-                    ..Default::default()
-                }));
-            gap(Dp(8.0));
-            text(I18N.text(&description))
-                .style(type_style(17.0, 24.0, 400))
-                .color(colors[1]);
-        });
-}
-
-#[tessera]
-fn heading(key: String, size: f64, level: u32) {
-    text(I18N.text(&key))
-        .style(type_style(size, size + 6.0, 700))
-        .color(label_colors(Appearance::Light)[0])
-        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-            role: Some(Role::Heading),
-            heading_level: Some(level),
-            ..Default::default()
-        }));
-}
-
-#[tessera]
-fn padded(child: RenderSlot) {
-    boxed()
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .padding_symmetric(Dp(MARGIN), Dp::ZERO),
-        )
-        .children_shared(child);
-}
-
-#[tessera]
-fn gap(height: Dp) {
-    spacer().modifier(Modifier::new().height(height));
-}
-
-#[tessera]
-fn gap_both(size: Dp, horizontal: bool) {
-    spacer().modifier(if horizontal {
-        Modifier::new().width(size)
-    } else {
-        Modifier::new().height(size)
-    });
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-struct ScrollState {
-    offset: f32,
-    limit: f32,
-    viewport: f32,
-}
-
-impl ScrollState {
-    fn move_to(&mut self, offset: f32) -> f32 {
-        let previous = self.offset;
-        self.offset = offset.clamp(0.0, self.limit);
-        self.offset - previous
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct ScrollLayout(State<ScrollState>);
-
-impl LayoutModifier for ScrollLayout {
-    fn measure(
-        &self,
-        input: &LayoutModifierInput<'_>,
-        child: &mut dyn LayoutModifierChild,
-    ) -> Result<LayoutResult, MeasurementError> {
-        let parent = input.layout_input.parent_constraint();
-        let mut constraints = *parent.as_ref();
-        constraints.height = AxisConstraint::NONE;
-        let measured = child.measure(&constraints)?;
-        let width = parent.width().clamp(measured.width);
-        let height = parent.height().clamp(measured.height);
-        let offset = input.placement(|| {
-            let limit = (measured.height.0 - height.0).max(0) as f32;
-            if self
-                .0
-                .with(|scroll| scroll.limit != limit || scroll.viewport != height.to_f32())
-            {
-                self.0.with_mut(|scroll| {
-                    scroll.limit = limit;
-                    scroll.viewport = height.to_f32();
-                    scroll.move_to(scroll.offset);
-                });
+        .detail(move || {
+            let detail = showcase_detail_stack(env, theme, current, false);
+            if sidebar_collapsed && let Some(opener) = drawer_opener {
+                detail.drawer_opener_shared(opener);
             }
-            self.0.with(|scroll| scroll.offset)
-        });
-        child.place(PxPosition::from_f32_xy(0.0, -offset));
-        Ok(LayoutResult::new(tessera_ui::ComputedData {
-            width,
-            height,
-        }))
-    }
-}
+        })
+        .modifier(Modifier::new().fill_max_size());
 
-#[derive(Clone, Copy, PartialEq)]
-struct ScrollKeys(State<ScrollState>);
-
-impl KeyboardInputModifierNode for ScrollKeys {
-    fn on_keyboard_input(&self, input: KeyboardInput<'_>) {
-        if input.key_modifiers.control_key()
-            || input.key_modifiers.alt_key()
-            || input.key_modifiers.super_key()
-        {
-            return;
-        }
-        input.keyboard_events.retain(|event| {
-            let Key::Named(key) = event.logical_key else {
-                return true;
-            };
-            if !matches!(
-                key,
-                NamedKey::PageDown | NamedKey::PageUp | NamedKey::Home | NamedKey::End
-            ) {
-                return true;
-            }
-            if event.state == ElementState::Pressed {
-                self.0.with_mut(|scroll| {
-                    let next = match key {
-                        NamedKey::PageDown => scroll.offset + scroll.viewport * 0.9,
-                        NamedKey::PageUp => scroll.offset - scroll.viewport * 0.9,
-                        NamedKey::Home => 0.0,
-                        NamedKey::End => scroll.limit,
-                        _ => unreachable!(),
-                    };
-                    scroll.move_to(next);
-                });
-            }
-            false
+    if let Some(opener) = drawer_opener {
+        split.sidebar_leading(move || {
+            toolbar_button()
+                .symbol(ToolbarSymbol::More)
+                .accessibility_label(I18N.text("ui-open-navigation-drawer"))
+                .on_click_shared(opener);
         });
     }
 }
 
 #[tessera]
-fn viewport(scroll: Option<State<ScrollState>>, child: Option<RenderSlot>) {
-    let child = child.unwrap_or_default();
-    let scroll = if let Some(scroll) = scroll {
-        scroll
-    } else {
-        remember(ScrollState::default)
-    };
-    let dark = use_context::<HigTheme>().unwrap().get().appearance == Appearance::Dark;
-    boxed()
-        .modifier(
-            Modifier::new()
-                .fill_max_size()
-                .background(if dark { srgb(30, 30, 30) } else { Color::WHITE })
-                .clip_to_bounds()
-                .focus_group(None)
-                .focus_reveal_handler(move |request: FocusRevealRequest| {
-                    let target = request.local_target_bounds();
-                    let viewport = request.local_viewport_bounds();
-                    scroll.with_mut(|scroll| {
-                        let delta = if target.y < viewport.y {
-                            target.y - viewport.y
-                        } else if target.y + target.height > viewport.y + viewport.height {
-                            target.y + target.height - viewport.y - viewport.height
+fn sidebar_list(env: ShowcaseEnv, theme: HigTheme) {
+    let selected = env.screen.get();
+    let section_title = I18N.text("ui-hig-reference-section");
+    let secondary = theme.secondary_label_color();
+
+    list()
+        .style(ListStyle::Sidebar)
+        .selection(selected.index())
+        .on_select(move |idx| {
+            env.screen.set(ShowcaseScreen::from_index(idx));
+        })
+        .accessibility_label(section_title.clone())
+        .modifier(Modifier::new().fill_max_size())
+        .content(move || {
+            list_section()
+                .header(section_title.clone())
+                .content(move || {
+                    for item in ShowcaseScreen::ALL {
+                        let is_selected = selected == item;
+                        let title = item.title();
+                        let subtitle = item.subtitle();
+                        let icon_color = if is_selected {
+                            Color::WHITE
                         } else {
-                            0.0
+                            item.accent_color(theme)
                         };
-                        scroll.move_to(scroll.offset + delta) != 0.0
-                    })
-                })
-                .push_keyboard_input(ScrollKeys(scroll))
-                .push_layout(ScrollLayout(scroll))
-                .pointer_input(scroll, move |mut scope| async move {
-                    detect_scroll_gestures(
-                        &mut scope,
-                        ScrollGestureConfig::default(),
-                        move |pointer, _, event| {
-                            event.normalize_to_pixels();
-                            let scale = pointer.local_to_window.scale();
-                            event.delta_y += scale
-                                * scroll.with_mut(|scroll| {
-                                    scroll.move_to(scroll.offset - event.delta_y / scale)
+                        let subtitle_color = if is_selected {
+                            Color::WHITE.with_alpha(0.82)
+                        } else {
+                            secondary
+                        };
+                        list_row(item.index())
+                            .accessibility_label(title.clone())
+                            .content(move || {
+                                row()
+                                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                                    .modifier(Modifier::new().fill_max_width())
+                                    .children(move || {
+                                        hig_symbol(item.symbol(), Dp(20.0)).color(icon_color);
+                                        spacer().modifier(Modifier::new().width(Dp(12.0)));
+                                        column().modifier(Modifier::new().weight(1.0)).children(
+                                            move || {
+                                                text(title.clone())
+                                                    .style(TextStyle::body())
+                                                    .single_line(true);
+                                                text(subtitle.clone())
+                                                    .style(TextStyle::caption1())
+                                                    .color(subtitle_color)
+                                                    .single_line(true);
+                                            },
+                                        );
+                                    });
+                            });
+                    }
+                });
+        });
+}
+
+#[tessera]
+fn compact_tab_shell(
+    env: ShowcaseEnv,
+    theme: HigTheme,
+    catalog_screen: State<ShowcaseScreen>,
+    drawer_opener: Option<Callback>,
+) {
+    let current = env.screen.get();
+    let active_tab = match current {
+        ShowcaseScreen::LiquidGlass => 0,
+        ShowcaseScreen::SystemSettings => 1,
+        ShowcaseScreen::ControlsAndMenus => 2,
+        ShowcaseScreen::SearchAndInputs => 3,
+        ShowcaseScreen::Collections
+        | ShowcaseScreen::IndicatorsAndEmpty
+        | ShowcaseScreen::Presentations => 4,
+    };
+
+    let items = vec![
+        TabItem::new(I18N.text("ui-hig-tab-glass")).symbol(ToolbarSymbol::Appearance),
+        TabItem::new(I18N.text("ui-hig-tab-settings")).symbol(ToolbarSymbol::Filter),
+        TabItem::new(I18N.text("ui-hig-tab-controls")).symbol(ToolbarSymbol::Inspector),
+        TabItem::new(I18N.text("ui-hig-tab-inputs")).symbol(ToolbarSymbol::Search),
+        TabItem::new(I18N.text("ui-hig-tab-catalog")).symbol(ToolbarSymbol::More),
+    ];
+    let titles: Vec<String> = items.iter().map(|item| item.title.clone()).collect();
+
+    tab_view(active_tab, titles)
+        .items(items)
+        .style(TabViewStyle::FloatingBar)
+        .on_select(move |index| match index {
+            0 => env.screen.set(ShowcaseScreen::LiquidGlass),
+            1 => env.screen.set(ShowcaseScreen::SystemSettings),
+            2 => env.screen.set(ShowcaseScreen::ControlsAndMenus),
+            3 => env.screen.set(ShowcaseScreen::SearchAndInputs),
+            _ => {
+                let target = catalog_screen.get();
+                env.screen.set(target);
+            }
+        })
+        .modifier(Modifier::new().fill_max_size())
+        .content(move |tab_index| {
+            let shown = match tab_index {
+                0 => ShowcaseScreen::LiquidGlass,
+                1 => ShowcaseScreen::SystemSettings,
+                2 => ShowcaseScreen::ControlsAndMenus,
+                3 => ShowcaseScreen::SearchAndInputs,
+                _ => match env.screen.get() {
+                    ShowcaseScreen::Collections
+                    | ShowcaseScreen::IndicatorsAndEmpty
+                    | ShowcaseScreen::Presentations => env.screen.get(),
+                    _ => catalog_screen.get(),
+                },
+            };
+            if tab_index == 4 && catalog_screen.get() != shown {
+                catalog_screen.set(shown);
+            }
+            let detail = showcase_detail_stack(env, theme, shown, tab_index == 4);
+            if let Some(opener) = drawer_opener {
+                detail.drawer_opener_shared(opener);
+            }
+        });
+}
+
+#[tessera]
+fn showcase_detail_stack(
+    env: ShowcaseEnv,
+    theme: HigTheme,
+    current: ShowcaseScreen,
+    drawer_opener: Option<Callback>,
+    show_catalog_bar: bool,
+) {
+    let is_compact = env.viewport_width.get() < COMPACT_BREAKPOINT;
+    let detail_bg = match current {
+        ShowcaseScreen::SystemSettings => theme.system_grouped_background(),
+        ShowcaseScreen::Collections if is_compact => theme.system_grouped_background(),
+        _ => theme.system_background(),
+    };
+    let locale = I18n::try_current();
+
+    column()
+        .modifier(Modifier::new().fill_max_size().background(detail_bg))
+        .children(move || {
+            let stack = navigation_stack(current.title())
+                .title_display_mode(NavigationTitleDisplayMode::Large)
+                .actions(move || {
+                    toolbar_group().content(move || {
+                        toolbar_button()
+                            .symbol(ToolbarSymbol::Filter)
+                            .accessibility_label(I18N.text("ui-hig-filter"))
+                            .on_click(|| {});
+                        toolbar_button()
+                            .symbol(ToolbarSymbol::Share)
+                            .accessibility_label(I18N.text("ui-hig-share"))
+                            .on_click(|| {});
+                        toolbar_button()
+                            .symbol(ToolbarSymbol::Appearance)
+                            .accessibility_label(I18N.text("ui-hig-toggle-appearance"))
+                            .on_click(move || {
+                                let next = match env.theme_mode.get() {
+                                    ThemeMode::Light => ThemeMode::Dark,
+                                    ThemeMode::Dark => ThemeMode::Automatic,
+                                    ThemeMode::Automatic => ThemeMode::Light,
+                                };
+                                env.theme_mode.set(next);
+                            });
+                        if let Some(locale) = locale.clone() {
+                            let chinese = locale.locale() == langid!("zh-CN");
+                            toolbar_button()
+                                .label(if chinese { "EN" } else { "中" })
+                                .accessibility_label(
+                                    I18N.format(
+                                        "ui-switch-language",
+                                        [(
+                                            "language",
+                                            I18N.text(if chinese {
+                                                "ui-english"
+                                            } else {
+                                                "ui-language-chinese"
+                                            })
+                                            .into(),
+                                        )],
+                                    ),
+                                )
+                                .on_click(move || {
+                                    let next_locale = if chinese {
+                                        langid!("en")
+                                    } else {
+                                        langid!("zh-CN")
+                                    };
+                                    locale.set_locale(next_locale);
                                 });
-                        },
+                        }
+                    });
+                });
+
+            let stack = if let Some(opener) = drawer_opener {
+                stack.leading(move || {
+                    toolbar_button()
+                        .symbol(ToolbarSymbol::More)
+                        .accessibility_label(I18N.text("ui-open-navigation-drawer"))
+                        .on_click_shared(opener);
+                })
+            } else {
+                stack
+            };
+
+            if show_catalog_bar {
+                let catalog_idx = match current {
+                    ShowcaseScreen::IndicatorsAndEmpty => 1,
+                    ShowcaseScreen::Presentations => 2,
+                    _ => 0,
+                };
+                stack.bottom_accessory(move || {
+                    picker(
+                        catalog_idx,
+                        vec![
+                            I18N.text("ui-hig-catalog-collections"),
+                            I18N.text("ui-hig-catalog-progress"),
+                            I18N.text("ui-hig-catalog-sheets"),
+                        ],
                     )
-                    .await;
-                }),
-        )
-        .children_shared(child);
+                    .style(PickerStyle::Segmented)
+                    .accessibility_label(I18N.text("ui-hig-tab-catalog"))
+                    .on_select(move |index| {
+                        let next = match index {
+                            1 => ShowcaseScreen::IndicatorsAndEmpty,
+                            2 => ShowcaseScreen::Presentations,
+                            _ => ShowcaseScreen::Collections,
+                        };
+                        env.screen.set(next);
+                    })
+                    .modifier(Modifier::new().fill_max_width());
+                });
+            }
+
+            boxed()
+                .modifier(Modifier::new().fill_max_width().weight(1.0))
+                .children(move || match current {
+                    ShowcaseScreen::LiquidGlass => {
+                        liquid_glass_screen();
+                    }
+                    ShowcaseScreen::SystemSettings => {
+                        system_settings_screen();
+                    }
+                    ShowcaseScreen::ControlsAndMenus => {
+                        controls_and_menus_screen();
+                    }
+                    ShowcaseScreen::SearchAndInputs => {
+                        search_and_inputs_screen();
+                    }
+                    ShowcaseScreen::Collections => {
+                        collections_screen();
+                    }
+                    ShowcaseScreen::IndicatorsAndEmpty => {
+                        indicators_and_empty_screen();
+                    }
+                    ShowcaseScreen::Presentations => {
+                        presentations_screen();
+                    }
+                });
+        });
 }
