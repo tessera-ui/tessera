@@ -226,6 +226,7 @@ pub fn toggle(
                 provide_context(AccentColor(tint_color), move || {
                     push_button(label.clone())
                         .toggled(on)
+                        .icon_optional(icon)
                         .control_size_optional(control_size)
                         .on_click(move || {
                             if let Some(callback) = on_value_change {
@@ -242,6 +243,7 @@ pub fn toggle(
             } else {
                 push_button(label)
                     .toggled(on)
+                    .icon_optional(icon)
                     .control_size_optional(control_size)
                     .on_click(move || {
                         if let Some(callback) = on_value_change {

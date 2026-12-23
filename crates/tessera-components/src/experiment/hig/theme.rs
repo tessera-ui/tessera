@@ -372,6 +372,14 @@ impl HigTheme {
         }
     }
 
+    /// System cyan semantic color.
+    pub fn system_cyan(self) -> Color {
+        match self.appearance {
+            Appearance::Light => srgb(0x32, 0xAD, 0xE6),
+            Appearance::Dark => srgb(0x64, 0xD2, 0xFF),
+        }
+    }
+
     /// System green semantic color.
     pub fn system_green(self) -> Color {
         match self.appearance {
@@ -385,6 +393,14 @@ impl HigTheme {
         match self.appearance {
             Appearance::Light => srgb(0x61, 0x55, 0xF5),
             Appearance::Dark => srgb(0x6D, 0x7C, 0xFF),
+        }
+    }
+
+    /// System mint semantic color.
+    pub fn system_mint(self) -> Color {
+        match self.appearance {
+            Appearance::Light => srgb(0x00, 0xC7, 0xBE),
+            Appearance::Dark => srgb(0x63, 0xE6, 0xE2),
         }
     }
 
