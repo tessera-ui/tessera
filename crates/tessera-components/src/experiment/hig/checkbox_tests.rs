@@ -19,7 +19,9 @@ use crate::{column::column, modifier::ModifierExt as _};
 use super::{
     super::{
         button::{button, button_scope},
+        choice::active_choice_fill,
         text::text,
+        theme::ControlSize,
     },
     checkbox,
 };
@@ -334,4 +336,40 @@ fn keyboard_release_cancellation_default_routing_and_accessibility_use_the_contr
         "experiment::hig::checkbox::tests::keyboard_release_cancellation_default_routing_and_accessibility_use_the_control",
         check_keyboard_and_semantics,
     );
+}
+
+#[test]
+fn control_sizes_scale_glyph_bounds_and_dark_press_brightens_active_fill() {
+    for (size, expected_px) in [
+        (ControlSize::Mini, 12),
+        (ControlSize::Small, 14),
+        (ControlSize::Regular, 16),
+        (ControlSize::Large, 18),
+    ] {
+        let frame = UiTest::new()
+            .viewport(200, 60)
+            .scale_factor(1.0)
+            .content(move || {
+                checkbox(true).label("Option").control_size(size);
+            })
+            .frame();
+        let glyph = frame.node("choice_glyph").bounds();
+        assert_eq!((glyph.width.0, glyph.height.0), (expected_px, expected_px));
+    }
+
+    let dark_rest = active_choice_fill(true, false, None);
+    let dark_pressed = active_choice_fill(true, true, None);
+    assert!(
+        dark_pressed.g > dark_rest.g,
+        "dark pressed active fill must brighten rather than darken: {dark_pressed:?} vs {dark_rest:?}"
+    );
+    let light_rest = active_choice_fill(false, false, None);
+    let light_pressed = active_choice_fill(false, true, None);
+    assert!(
+        light_pressed.b < light_rest.b,
+        "light pressed active fill darkens: {light_pressed:?} vs {light_rest:?}"
+    );
+    let custom = Color::from_rgb(0.2, 0.7, 0.3);
+    assert_eq!(active_choice_fill(false, false, Some(custom)), custom);
+    assert!(active_choice_fill(true, true, Some(custom)).r > custom.r);
 }

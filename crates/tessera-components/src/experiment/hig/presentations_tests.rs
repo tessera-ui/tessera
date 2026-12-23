@@ -3,21 +3,22 @@ use std::time::Duration;
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Callback, Dp, Modifier, PxPosition, State,
-    accesskit::{Action, Role},
+    accesskit::{Action, Role, Toggled},
     remember, tessera,
     testing::{TestProbe, UiTest},
     winit::keyboard::NamedKey,
 };
 
-use crate::{column::column, spacer::spacer};
+use crate::{alignment::Alignment, boxed::boxed, column::column, spacer::spacer};
 
 use super::{
     super::{
         button::{ButtonRole, button},
-        presentation::presentation_host,
         text::text,
+        theme::{HigIdiom, hig_theme},
     },
-    AlertAction, DialogSeverity, alert, confirmation_dialog, help, inspector, popover, sheet,
+    AlertAction, DialogSeverity, SheetDetent, alert, confirmation_dialog, help, inspector, popover,
+    sheet,
 };
 
 fn shows(ui: &UiTest, label: &str) -> bool {
@@ -29,13 +30,11 @@ fn shows(ui: &UiTest, label: &str) -> bool {
 }
 
 #[test]
-fn tooltips_appear_after_the_pointer_rests_and_hide_when_it_leaves() {
+fn tooltips_appear_standalone_after_the_pointer_rests_and_hide_when_it_leaves() {
     let mut ui = UiTest::new().viewport(300, 200).content(|| {
-        presentation_host().child(|| {
-            column().children(|| {
-                help("Share this document").child(|| {
-                    button("Share");
-                });
+        column().children(|| {
+            help("Share this document").child(|| {
+                button("Share");
             });
         });
     });
@@ -66,45 +65,105 @@ struct Controls {
 }
 
 #[tessera]
-fn popover_fixture(probe: TestProbe<Option<Controls>>) {
+fn popover_fixture(bottom_anchor: bool, probe: TestProbe<Option<Controls>>) {
     let shown = remember(|| true);
     let log = remember(Vec::new);
     probe.set(Some(Controls { shown, log }));
-    presentation_host().child(move || {
-        column().children(move || {
+    boxed()
+        .alignment(if bottom_anchor {
+            Alignment::BottomCenter
+        } else {
+            Alignment::TopCenter
+        })
+        .modifier(Modifier::new().fill_max_size().padding_all(Dp(12.0)))
+        .children(move || {
             popover(shown.get())
                 .on_dismiss(move || {
-                    log.with_mut(|log| log.push("dismiss"));
+                    log.with_mut(|entries| entries.push("dismiss"));
                     shown.set(false);
                 })
                 .content(|| {
-                    text("Details");
+                    text("Details Panel");
                 })
                 .child(|| {
                     button("Info");
                 });
         });
-    });
 }
 
 #[test]
-fn popovers_close_on_outside_clicks_and_escape() {
+fn popovers_center_on_anchor_flip_above_bottom_edge_with_beak_and_close_standalone() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
-        .viewport(300, 300)
-        .content(|| popover_fixture(probe.clone()));
+        .viewport(320, 300)
+        .content(|| popover_fixture(false, probe.clone()));
     ui.frames(3);
     let controls = probe.get().expect("fixture state");
-    assert!(shows(&ui, "Details"));
-    ui.click_at(PxPosition::from_f32_xy(280.0, 280.0));
+    assert!(shows(&ui, "Details Panel"));
+
+    let anchor = ui
+        .accessibility_node("Info")
+        .1
+        .bounds()
+        .expect("anchor bounds");
+    let detail = ui
+        .accessibility_node("Details Panel")
+        .1
+        .bounds()
+        .expect("popover text bounds");
+    let anchor_center_x = (anchor.x0 + anchor.x1) * 0.5;
+    let detail_center_x = (detail.x0 + detail.x1) * 0.5;
+    assert!(
+        (anchor_center_x - detail_center_x).abs() <= 2.0,
+        "popover centers horizontally on anchor: anchor={anchor_center_x}, detail={detail_center_x}"
+    );
+    assert!(detail.y0 > anchor.y1, "top anchor places popover below");
+
+    let beak = ui
+        .inspect_components()
+        .nodes()
+        .iter()
+        .find_map(|node| {
+            node.name()
+                .ends_with("popover_beak")
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("placed popover beak");
+    assert_eq!((beak.width, beak.height), (12.0, 7.0));
+    assert!((f64::from(beak.x + beak.width * 0.5) - anchor_center_x).abs() <= 1.0);
+
+    ui.click_at(PxPosition::from_f32_xy(290.0, 280.0));
     ui.frames(2);
     assert_eq!(controls.log.get(), ["dismiss"]);
-    assert!(!shows(&ui, "Details"));
+    assert!(!shows(&ui, "Details Panel"));
     controls.shown.set(true);
     ui.frames(3);
     ui.press_key(NamedKey::Escape);
     ui.frames(2);
     assert_eq!(controls.log.get(), ["dismiss", "dismiss"]);
+
+    let bottom_probe = TestProbe::default();
+    let mut bottom_ui = UiTest::new()
+        .viewport(320, 220)
+        .content(|| popover_fixture(true, bottom_probe.clone()));
+    bottom_ui.frames(3);
+    let bottom_anchor = bottom_ui
+        .accessibility_node("Info")
+        .1
+        .bounds()
+        .expect("bottom anchor bounds");
+    let flipped_detail = bottom_ui
+        .accessibility_node("Details Panel")
+        .1
+        .bounds()
+        .expect("flipped popover bounds");
+    assert!(
+        flipped_detail.y1 < bottom_anchor.y0,
+        "bottom-edge anchor flips popover above: detail.y1={} < anchor.y0={}",
+        flipped_detail.y1,
+        bottom_anchor.y0
+    );
 }
 
 #[tessera]
@@ -112,43 +171,41 @@ fn alert_fixture(confirm: bool, probe: TestProbe<Option<Controls>>) {
     let shown = remember(|| true);
     let log = remember(Vec::new);
     probe.set(Some(Controls { shown, log }));
-    presentation_host().child(move || {
-        let actions = vec![
-            AlertAction::new(
-                "Delete",
-                Callback::new(move || log.with_mut(|log| log.push("delete"))),
-            )
-            .role(ButtonRole::Destructive),
-        ];
-        let dismiss = move || {
-            log.with_mut(|log| log.push("dismiss"));
-            shown.set(false);
-        };
-        if confirm {
-            confirmation_dialog("Delete file?", shown.get())
-                .actions(actions)
-                .on_dismiss(dismiss);
-        } else {
-            alert("Delete file?", shown.get())
-                .message("You can’t undo this action.")
-                .actions(vec![
-                    AlertAction::new(
-                        "Keep",
-                        Callback::new(move || log.with_mut(|log| log.push("cancel"))),
-                    )
-                    .role(ButtonRole::Cancel),
-                    actions[0].clone(),
-                ])
-                .on_dismiss(dismiss);
-        }
-    });
+    let actions = vec![
+        AlertAction::new(
+            "Delete",
+            Callback::new(move || log.with_mut(|entries| entries.push("delete"))),
+        )
+        .role(ButtonRole::Destructive),
+    ];
+    let dismiss = move || {
+        log.with_mut(|entries| entries.push("dismiss"));
+        shown.set(false);
+    };
+    if confirm {
+        confirmation_dialog("Delete file?", shown.get())
+            .actions(actions)
+            .on_dismiss(dismiss);
+    } else {
+        alert("Delete file?", shown.get())
+            .message("You can’t undo this action.")
+            .actions(vec![
+                AlertAction::new(
+                    "Keep",
+                    Callback::new(move || log.with_mut(|entries| entries.push("cancel"))),
+                )
+                .role(ButtonRole::Cancel),
+                actions[0].clone(),
+            ])
+            .on_dismiss(dismiss);
+    }
 }
 
 #[test]
-fn alerts_ignore_outside_clicks_and_run_the_chosen_action() {
+fn alerts_lay_out_two_actions_horizontally_ignore_outside_clicks_and_run_chosen_action() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
-        .viewport(400, 400)
+        .viewport(420, 400)
         .content(|| alert_fixture(false, probe.clone()));
     ui.frames(3);
     let controls = probe.get().expect("fixture state");
@@ -157,6 +214,30 @@ fn alerts_ignore_outside_clicks_and_run_the_chosen_action() {
         .find("Delete file?", Role::AlertDialog)
         .expect("alert");
     assert_eq!(dialog.description(), Some("You can’t undo this action."));
+
+    let keep_bounds = ui
+        .accessibility_node("Keep")
+        .1
+        .bounds()
+        .expect("keep bounds");
+    let delete_bounds = ui
+        .accessibility_node("Delete")
+        .1
+        .bounds()
+        .expect("delete bounds");
+    assert_eq!(
+        keep_bounds.y0, delete_bounds.y0,
+        "two-button alerts place actions side by side"
+    );
+    assert!(
+        keep_bounds.x1 < delete_bounds.x0,
+        "Cancel sits leading and destructive action sits trailing"
+    );
+    assert!(
+        ((keep_bounds.x1 - keep_bounds.x0) - (delete_bounds.x1 - delete_bounds.x0)).abs() <= 1.0,
+        "two-button alert actions have equal width"
+    );
+
     ui.click_at(PxPosition::from_f32_xy(5.0, 5.0));
     ui.frames(2);
     assert!(
@@ -175,11 +256,32 @@ fn alerts_ignore_outside_clicks_and_run_the_chosen_action() {
     assert_eq!(controls.log.get(), ["delete", "dismiss"]);
 }
 
+#[tessera]
+fn touch_confirm_fixture(probe: TestProbe<Option<Controls>>) {
+    let shown = remember(|| true);
+    let log = remember(Vec::new);
+    probe.set(Some(Controls { shown, log }));
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        confirmation_dialog("Delete file?", shown.get())
+            .actions(vec![
+                AlertAction::new(
+                    "Delete",
+                    Callback::new(move || log.with_mut(|entries| entries.push("delete"))),
+                )
+                .role(ButtonRole::Destructive),
+            ])
+            .on_dismiss(move || {
+                log.with_mut(|entries| entries.push("dismiss"));
+                shown.set(false);
+            });
+    });
+}
+
 #[test]
-fn confirmation_dialogs_add_a_cancel_button() {
+fn confirmation_dialogs_add_a_cancel_button_and_present_bottom_action_sheet_on_touch() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
-        .viewport(400, 400)
+        .viewport(420, 400)
         .content(|| alert_fixture(true, probe.clone()));
     ui.frames(3);
     let controls = probe.get().expect("fixture state");
@@ -187,6 +289,37 @@ fn confirmation_dialogs_add_a_cancel_button() {
     assert!(ui.accessibility_action(cancel, Action::Click));
     ui.frames(2);
     assert_eq!(controls.log.get(), ["dismiss"]);
+
+    let touch_probe = TestProbe::default();
+    let fixture_probe = touch_probe.clone();
+    let mut touch_ui = UiTest::new()
+        .viewport(402, 874)
+        .content(move || touch_confirm_fixture(fixture_probe.clone()));
+    touch_ui.frames(3);
+    let touch_controls = touch_probe.get().expect("touch controls");
+    let delete_rect = touch_ui
+        .accessibility_node("Delete")
+        .1
+        .bounds()
+        .expect("touch delete bounds");
+    let cancel_rect = touch_ui
+        .accessibility_node("Cancel")
+        .1
+        .bounds()
+        .expect("touch cancel bounds");
+    assert!(
+        cancel_rect.y0 >= delete_rect.y1 + 11.0,
+        "touch action sheet separates the Cancel capsule below the action group"
+    );
+    assert!(
+        cancel_rect.y1 > 800.0,
+        "touch action sheet anchors at BottomCenter: {}",
+        cancel_rect.y1
+    );
+    let (touch_delete, _) = touch_ui.accessibility_node("Delete");
+    assert!(touch_ui.accessibility_action(touch_delete, Action::Click));
+    touch_ui.frames(2);
+    assert_eq!(touch_controls.log.get(), ["delete", "dismiss"]);
 }
 
 #[tessera]
@@ -194,20 +327,30 @@ fn sheet_fixture(probe: TestProbe<Option<Controls>>) {
     let shown = remember(|| true);
     let log = remember(Vec::new);
     probe.set(Some(Controls { shown, log }));
-    presentation_host().child(move || {
-        sheet(shown.get())
-            .on_dismiss(move || {
-                log.with_mut(|log| log.push("dismiss"));
-                shown.set(false);
-            })
+    sheet(shown.get())
+        .on_dismiss(move || {
+            log.with_mut(|entries| entries.push("dismiss"));
+            shown.set(false);
+        })
+        .content(|| {
+            text("Export");
+        });
+}
+
+#[tessera]
+fn touch_detent_sheet_fixture(detent: SheetDetent) {
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        sheet(true)
+            .title("New Capture Profile")
+            .detent(detent)
             .content(|| {
-                text("Export");
+                text("Sheet Details");
             });
     });
 }
 
 #[test]
-fn sheets_stay_open_on_outside_clicks_and_close_on_escape() {
+fn sheets_stay_open_on_outside_clicks_close_on_escape_and_support_touch_detents_and_grabber() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(600, 400)
@@ -222,7 +365,7 @@ fn sheets_stay_open_on_outside_clicks_and_close_on_escape() {
         .expect("sheet content");
     assert!(
         export.bounds().expect("bounds").y0 < 40.0,
-        "the sheet sits at the top"
+        "the sheet sits at the top on desktop"
     );
     ui.click_at(PxPosition::from_f32_xy(10.0, 390.0));
     ui.frames(2);
@@ -230,6 +373,36 @@ fn sheets_stay_open_on_outside_clicks_and_close_on_escape() {
     ui.press_key(NamedKey::Escape);
     ui.frames(2);
     assert_eq!(controls.log.get(), ["dismiss"]);
+
+    let sheet_height = |detent: SheetDetent| -> f64 {
+        let mut touch_ui = UiTest::new()
+            .viewport(402, 800)
+            .content(move || touch_detent_sheet_fixture(detent));
+        touch_ui.frames(3);
+        let has_grabber = touch_ui
+            .inspect_components()
+            .nodes()
+            .iter()
+            .any(|node| node.name().ends_with("sheet_grabber"));
+        assert!(has_grabber, "touch sheet renders grabber handle by default");
+        let snapshot = touch_ui.inspect_accessibility().expect("semantics");
+        let (_, dialog) = snapshot
+            .find("New Capture Profile", Role::Dialog)
+            .expect("sheet dialog");
+        let bounds = dialog.bounds().expect("dialog bounds");
+        assert!(
+            bounds.y1 >= 760.0,
+            "touch sheet anchors at BottomCenter: {bounds:?}"
+        );
+        bounds.y1 - bounds.y0
+    };
+
+    let medium_h = sheet_height(SheetDetent::Medium);
+    let large_h = sheet_height(SheetDetent::Large);
+    assert!(
+        large_h > medium_h + 200.0,
+        "Large detent ({large_h}) must exceed Medium detent ({medium_h})"
+    );
 }
 
 #[tessera]
@@ -241,16 +414,25 @@ fn fill(tag: String) {
 }
 
 #[tessera]
-fn inspector_fixture(probe: TestProbe<Option<State<bool>>>) {
+fn inspector_fixture(custom_width: Option<Dp>, probe: TestProbe<Option<State<bool>>>) {
     let shown = remember(|| false);
     probe.set(Some(shown));
     inspector(shown.get())
+        .inspector_width_optional(custom_width)
+        .content(|| fill("panel".into()))
+        .child(|| fill("main".into()));
+}
+
+#[tessera]
+fn open_inspector_fixture(requested: Dp) {
+    inspector(true)
+        .inspector_width(requested)
         .content(|| fill("panel".into()))
         .child(|| fill("main".into()));
 }
 
 #[test]
-fn inspectors_slide_in_and_narrow_the_content() {
+fn inspectors_slide_in_narrow_the_content_and_clamp_custom_widths() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(600, 300)
@@ -267,33 +449,43 @@ fn inspectors_slide_in_and_narrow_the_content() {
     ui.advance(Duration::from_millis(400));
     ui.frames(4);
     assert_eq!(ui.frame().node("main").bounds().width.0, 340);
+
+    for (requested, expected_main_w) in [(Dp(180.0), 360), (Dp(300.0), 300), (Dp(420.0), 280)] {
+        let mut clamped_ui = UiTest::new()
+            .viewport(600, 300)
+            .content(move || open_inspector_fixture(requested));
+        assert_eq!(
+            clamped_ui.frame().node("main").bounds().width.0,
+            expected_main_w
+        );
+    }
 }
 
 #[tessera]
 fn extras_fixture(probe: TestProbe<Option<State<Vec<bool>>>>) {
     let changes = remember(Vec::new);
     probe.set(Some(changes));
-    presentation_host().child(move || {
-        alert("Erase the disk?", true)
-            .severity(DialogSeverity::Critical)
-            .icon(|| {
-                spacer().modifier(Modifier::new().size(Dp(48.0), Dp(48.0)).semantics(
-                    SemanticsArgs {
+    alert("Erase the disk?", true)
+        .severity(DialogSeverity::Critical)
+        .icon(|| {
+            spacer().modifier(
+                Modifier::new()
+                    .size(Dp(48.0), Dp(48.0))
+                    .semantics(SemanticsArgs {
                         test_tag: Some("icon".into()),
                         ..Default::default()
-                    },
-                ));
-            })
-            .suppressed(false)
-            .on_suppressed_change(move |suppressed| changes.with_mut(|c| c.push(suppressed)));
-    });
+                    }),
+            );
+        })
+        .suppressed(false)
+        .on_suppressed_change(move |suppressed| changes.with_mut(|c| c.push(suppressed)));
 }
 
 #[test]
 fn alerts_show_their_icon_above_the_title_and_a_suppression_checkbox() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
-        .viewport(400, 400)
+        .viewport(420, 400)
         .content(|| extras_fixture(probe.clone()));
     ui.frames(3);
     let changes = probe.get().expect("fixture state");
@@ -313,7 +505,7 @@ fn alerts_show_their_icon_above_the_title_and_a_suppression_checkbox() {
     let (checkbox, node) = snapshot
         .find("Don’t ask again", Role::CheckBox)
         .expect("suppression checkbox");
-    assert_eq!(node.toggled(), Some(tessera_ui::accesskit::Toggled::False));
+    assert_eq!(node.toggled(), Some(Toggled::False));
     assert!(ui.accessibility_action(checkbox, Action::Click));
     ui.frames(2);
     assert_eq!(changes.get(), [true]);
@@ -323,7 +515,7 @@ fn alerts_show_their_icon_above_the_title_and_a_suppression_checkbox() {
 fn alerts_without_suppression_have_no_checkbox() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
-        .viewport(400, 400)
+        .viewport(420, 400)
         .content(|| alert_fixture(false, probe.clone()));
     ui.frames(3);
     assert!(

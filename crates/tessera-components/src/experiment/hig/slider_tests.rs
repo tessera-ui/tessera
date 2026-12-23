@@ -12,7 +12,13 @@ use tessera_ui::{
 
 use crate::column::column;
 
-use super::slider;
+use super::{
+    super::{
+        text::text,
+        theme::{HigIdiom, hig_theme},
+    },
+    slider,
+};
 
 #[derive(Clone, Copy)]
 struct Controls {
@@ -279,16 +285,28 @@ fn check_keyboard() {
     assert_eq!(*controls.requests.get().last().unwrap(), 0.5);
     ui.press_key(NamedKey::PageDown);
     ui.frames(1);
-    assert_eq!(controls.value.get(), 0.0);
+    assert!((controls.value.get() - 0.8).abs() < 1e-12);
     ui.inject_key_event(KeyboardEvent::named(
         NamedKey::PageDown,
         ElementState::Released,
     ));
     ui.frames(1);
     assert_eq!(controls.requests.get().len(), 4);
+    ui.press_key(NamedKey::Home);
+    ui.frames(1);
+    assert_eq!(controls.value.get(), 0.0);
+    ui.inject_key_event(KeyboardEvent::named(NamedKey::Home, ElementState::Released));
     ui.press_key(NamedKey::PageUp);
     ui.frames(1);
+    assert!((controls.value.get() - 0.2).abs() < 1e-12);
+    ui.inject_key_event(KeyboardEvent::named(
+        NamedKey::PageUp,
+        ElementState::Released,
+    ));
+    ui.press_key(NamedKey::End);
+    ui.frames(1);
     assert_eq!(controls.value.get(), 1.0);
+    ui.inject_key_event(KeyboardEvent::named(NamedKey::End, ElementState::Released));
     controls.enabled.set(false);
     ui.frames(1);
     assert!(!ui.run(|| controls.focus.is_focused()));
@@ -345,4 +363,72 @@ fn steps_snap_requested_values_and_add_tick_marks() {
         "tick marks add room below the track"
     );
     assert_eq!(height("Volume"), 16.0);
+}
+
+#[tessera]
+fn touch_accessory_slider_fixture(
+    value: TestProbe<Option<State<f64>>>,
+    editing: TestProbe<Option<State<Vec<bool>>>>,
+) {
+    let current = remember(|| 0.5);
+    let edits = remember(Vec::<bool>::new);
+    value.set(Some(current));
+    editing.set(Some(edits));
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        column().children(move || {
+            slider(current.get())
+                .step(0.25)
+                .minimum_value_label(|| {
+                    text("Min");
+                })
+                .maximum_value_label(|| {
+                    text("Max");
+                })
+                .accessibility_label("Brightness")
+                .modifier(Modifier::new().width(Dp(300.0)))
+                .on_value_change(move |next| current.set(next))
+                .on_editing_changed(move |active| {
+                    edits.with_mut(|edits| edits.push(active));
+                });
+        });
+    });
+}
+
+#[test]
+fn touch_stadium_thumb_editing_callbacks_and_accessory_labels_layout_cleanly() {
+    let editing = TestProbe::default();
+    let value = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(360, 100)
+        .scale_factor(1.0)
+        .content(|| touch_accessory_slider_fixture(value.clone(), editing.clone()));
+    ui.frame();
+    let edits = editing.get().expect("editing log");
+    let current = value.get().expect("slider value");
+
+    let (_, node) = ui.accessibility_node("Brightness");
+    assert!(node.supports_action(Action::SetValue));
+    let track_bounds = node.bounds().expect("track bounds");
+    // Touch stepped slider stays 28dp tall without external tick dots below the track.
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+    assert!(
+        track_bounds.x0 > 0.0,
+        "leading minimum label precedes track"
+    );
+    assert!(
+        track_bounds.x1 < 300.0,
+        "trailing maximum label follows track"
+    );
+
+    let thumb = ui.frame().node("slider_thumb").bounds();
+    assert_eq!((thumb.width.0, thumb.height.0), (37, 24));
+
+    let press_pos = PxPosition::from_f32_xy(track_bounds.x1 as f32 - 4.0, 14.0);
+    ui.pointer_press(MOUSE_POINTER_ID, press_pos, PressKeyEventType::Left);
+    ui.frames(1);
+    assert_eq!(edits.get(), [true]);
+    ui.pointer_release(MOUSE_POINTER_ID, press_pos, PressKeyEventType::Left);
+    ui.frames(1);
+    assert_eq!(edits.get(), [true, false]);
+    assert_eq!(current.get(), 1.0);
 }

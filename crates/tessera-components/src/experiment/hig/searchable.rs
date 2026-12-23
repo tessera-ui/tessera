@@ -1,4 +1,4 @@
-//! Search fields with tokens, suggestions, and scopes.
+//! Search fields with capsule tokens, completion suggestions, and scopes.
 //!
 //! ## Usage
 //!
@@ -6,8 +6,11 @@
 
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, FloatRect, Modifier, RenderSlot, accesskit::Role,
-    modifier::FocusModifierExt as _, provide_context, remember, tessera, use_context,
+    AxisConstraint, Callback, CallbackWith, ComputedData, Constraint, Dp, FloatRect, LayoutPolicy,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
+    accesskit::Role,
+    layout::{MeasureScope, layout},
+    provide_context, remember, tessera, use_context,
 };
 
 use crate::{
@@ -26,16 +29,65 @@ use super::{
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
     text_field::{TextFieldController, search_field},
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{AccentColor, HigTheme, TextStyle},
 };
 
 #[cfg(test)]
 #[path = "searchable_tests.rs"]
 mod tests;
 
+const MIN_SUGGESTION_WIDTH: Dp = Dp(220.0);
+const TOKEN_HEIGHT: Dp = Dp(26.0);
+const TOKEN_HORIZONTAL_PADDING: Dp = Dp(10.0);
+const TOKEN_VERTICAL_PADDING: Dp = Dp(5.0);
+const TOKEN_GAP: Dp = Dp(8.0);
+
+#[derive(Clone, Copy, PartialEq)]
+struct SuggestionColumn;
+
+impl LayoutPolicy for SuggestionColumn {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let mut width = Px::from(MIN_SUGGESTION_WIDTH);
+        for child in &children {
+            width = width.max(child.probe_intrinsic(scope, &Constraint::NONE)?.width);
+        }
+        width = parent.width.clamp(width);
+        let mut y = Px::ZERO;
+        let mut placed = Vec::with_capacity(children.len());
+        for child in &children {
+            let size = child
+                .measure(
+                    scope,
+                    &Constraint::new(
+                        AxisConstraint::exact(width),
+                        AxisConstraint::new(Px::ZERO, None),
+                    ),
+                )?
+                .size();
+            placed.push((*child, y));
+            y += size.height;
+        }
+        let mut result = LayoutResult::new(ComputedData {
+            width,
+            height: parent.height.clamp(y),
+        });
+        for (child, top) in placed {
+            result.place_child(child, PxPosition::new(Px::ZERO, top));
+        }
+        Ok(result)
+    }
+}
+
+#[tessera]
+fn suggestion_column(children: RenderSlot) {
+    layout(SuggestionColumn).child(children);
+}
+
 /// # searchable
 ///
-/// Shows a search field with optional tokens, completion suggestions, and search scopes.
+/// Shows a search field with optional capsule tokens, completion suggestions, and search scopes.
 ///
 /// ## Usage
 ///
@@ -44,34 +96,30 @@ mod tests;
 /// ## Parameters
 ///
 /// - `text`, `on_change` — the query and requested changes.
-/// - `prompt` — hint shown while the field is empty; defaults to "Search".
+/// - `prompt` — hint shown while the field is empty; defaults to `"Search"`.
 /// - `tokens`, `on_tokens_change` — search tokens shown before the query; clicking a token
 ///   requests its removal.
-/// - `suggestions`, `on_suggestion` — completions shown below the field while typing; choosing
-///   one requests it as the query unless `on_suggestion` handles it.
+/// - `suggestions`, `on_suggestion` — completions shown in an anchored popup below the search bar
+///   while typing; choosing one requests it as the query unless `on_suggestion` handles it.
 /// - `scopes`, `scope`, `on_scope_change` — scope titles shown below the field while searching,
 ///   the selected scope, and requested changes.
 /// - `on_submit` — called when the user submits with Enter.
 /// - `modifier` — size and placement.
-///
-/// Suggestions appear in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::searchable::searchable;
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let query = remember(String::new);
-/// searchable(query.get())
-///     .suggestions(vec!["Invoices".into(), "Receipts".into()])
-///     .scopes(vec!["All".into(), "Unread".into()])
-///     .on_change(move |text| query.set(text));
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn document_search() {
+///     let query = remember(String::new);
+///     searchable(query.get())
+///         .suggestions(vec!["Invoices".into(), "Receipts".into()])
+///         .scopes(vec!["All".into(), "Unread".into()])
+///         .on_change(move |text| query.set(text));
+/// }
 /// ```
 #[tessera]
 pub fn searchable(
@@ -93,7 +141,6 @@ pub fn searchable(
         controller.with_mut(|editor| editor.set_text(&text));
     }
     let focused = controller.with(|editor| editor.focus_handler().is_focused());
-    let anchor = remember(|| FloatRect::ZERO);
     // Dismissing hides the suggestions until the query changes.
     let dismissed = remember(|| None::<String>);
     let tokens = tokens.unwrap_or_default();
@@ -118,26 +165,14 @@ pub fn searchable(
             Some(on_suggestion) => on_suggestion.call(index),
             None => {
                 if let Some(suggestion) = suggestions.get(index) {
+                    dismissed.set(Some(suggestion.clone()));
                     change.call(suggestion.clone());
                 }
             }
         })
     };
-    let width = Dp::from_pixels_f32(anchor.get().width);
     let shown = suggestions.clone();
-    present_surface(
-        showing_suggestions,
-        anchor.get(),
-        SurfaceStyle {
-            placement: PopupPlacement::Below,
-            modal: false,
-            radius: Dp(10.0),
-            padding: Dp(5.0),
-            focus: false,
-        },
-        RenderSlot::new(move || suggestion_list(shown.clone(), choose, dismiss, width)),
-        dismiss,
-    );
+    let suggestions_slot = RenderSlot::new(move || suggestion_list(shown.clone(), choose, dismiss));
     let searching = focused || !text.is_empty();
     column()
         .modifier(modifier.unwrap_or_default().semantics(SemanticsArgs {
@@ -147,38 +182,53 @@ pub fn searchable(
         .children(move || {
             let tokens = tokens.clone();
             let prompt = prompt.clone();
-            row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
+            boxed()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    for (index, token) in tokens.iter().cloned().enumerate() {
-                        let remaining: Vec<String> = tokens
-                            .iter()
-                            .enumerate()
-                            .filter(|(other, _)| *other != index)
-                            .map(|(_, token)| token.clone())
-                            .collect();
-                        let chip = search_token(token);
-                        if let Some(on_tokens_change) = on_tokens_change {
-                            chip.on_remove(move || on_tokens_change.call(remaining.clone()));
-                        }
-                        spacer().modifier(Modifier::new().width(Dp(4.0)));
-                    }
-                    search_field()
-                        .controller(controller)
-                        .placeholder_optional(prompt.clone())
-                        .on_submit_optional(on_submit)
-                        .on_change(move |value: String| {
-                            change.call(value.clone());
-                            value
-                        })
-                        .modifier(Modifier::new().weight(1.0).on_globally_positioned_precise(
-                            move |rect| {
-                                if anchor.get() != rect {
-                                    anchor.set(rect);
+                    let tokens = tokens.clone();
+                    let prompt = prompt.clone();
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .modifier(Modifier::new().fill_max_width())
+                        .children(move || {
+                            for (index, token) in tokens.iter().cloned().enumerate() {
+                                let remaining: Vec<String> = tokens
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(other, _)| *other != index)
+                                    .map(|(_, item)| item.clone())
+                                    .collect();
+                                let chip = search_token(token);
+                                if let Some(on_tokens_change) = on_tokens_change {
+                                    chip.on_remove(move || {
+                                        on_tokens_change.call(remaining.clone())
+                                    });
                                 }
-                            },
-                        ));
+                                spacer().modifier(Modifier::new().width(TOKEN_GAP));
+                            }
+                            search_field()
+                                .controller(controller)
+                                .placeholder_optional(prompt.clone())
+                                .on_submit_optional(on_submit)
+                                .on_change(move |value: String| {
+                                    change.call(value.clone());
+                                    value
+                                })
+                                .modifier(Modifier::new().weight(1.0));
+                        });
+                    present_surface(
+                        showing_suggestions,
+                        FloatRect::ZERO,
+                        SurfaceStyle {
+                            placement: PopupPlacement::Below,
+                            modal: false,
+                            radius: Dp(12.0),
+                            padding: Dp(5.0),
+                            focus: false,
+                        },
+                        suggestions_slot,
+                        dismiss,
+                    );
                 });
             if searching && !scopes.is_empty() {
                 spacer().modifier(Modifier::new().height(Dp(8.0)));
@@ -193,42 +243,43 @@ pub fn searchable(
 }
 
 #[tessera]
-fn suggestion_list(
-    suggestions: Vec<String>,
-    choose: CallbackWith<usize>,
-    dismiss: Callback,
-    width: Dp,
-) {
+fn suggestion_list(suggestions: Vec<String>, choose: CallbackWith<usize>, dismiss: Callback) {
+    let items = RenderSlot::new(move || {
+        for (index, suggestion) in suggestions.iter().cloned().enumerate() {
+            menu_item(suggestion).on_click(move || choose.call(index));
+        }
+    });
     provide_context(MenuContext { dismiss }, move || {
-        let suggestions = suggestions.clone();
-        column()
-            .modifier(Modifier::new().width(Dp((width.0 - 10.0).max(0.0))))
-            .children(move || {
-                for (index, suggestion) in suggestions.iter().cloned().enumerate() {
-                    menu_item(suggestion).on_click(move || choose.call(index));
-                }
-            });
+        suggestion_column(items);
     });
 }
 
-/// A token in a search field; clicking it requests its removal.
+/// A capsule token in a search bar; clicking it requests its removal.
 #[tessera]
 fn search_token(title: String, on_remove: Option<Callback>) {
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let accent = Color::from_rgb(0.0, 0.19461783, 1.0);
-    let shape = Shape::rounded_rectangle(Dp(4.0));
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let tint = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let enabled = on_remove.is_some();
+    let click = match on_remove {
+        Some(callback) => callback,
+        None => Callback::noop(),
+    };
     boxed()
         .alignment(Alignment::Center)
         .modifier(
             Modifier::new()
-                .height(Dp(18.0))
-                .background_with_shape(accent.with_alpha(if dark { 0.35 } else { 0.18 }), shape)
-                .padding_symmetric(Dp(5.0), Dp::ZERO)
+                .height(TOKEN_HEIGHT)
+                .background_with_shape(tint.with_alpha(0.14), Shape::CAPSULE)
+                .padding_symmetric(TOKEN_HORIZONTAL_PADDING, TOKEN_VERTICAL_PADDING)
                 .clickable(ClickableArgs {
-                    on_click: on_remove.unwrap_or_else(Callback::noop),
-                    enabled: on_remove.is_some(),
+                    on_click: click,
+                    enabled,
                     role: Some(Role::Button),
                     label: Some(title.clone()),
                     description: Some("Remove token".into()),
@@ -237,12 +288,8 @@ fn search_token(title: String, on_remove: Option<Callback>) {
         )
         .children(move || {
             text(title.clone())
-                .style(TextStyle {
-                    font_size: Dp(11.0),
-                    line_height: Dp(14.0),
-                    ..Default::default()
-                })
-                .color(if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.85))
+                .style(TextStyle::caption1().with_weight(500))
+                .color(tint)
                 .single_line(true)
                 .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
                     hidden: true,

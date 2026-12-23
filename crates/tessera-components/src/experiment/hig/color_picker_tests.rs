@@ -7,18 +7,19 @@ use tessera_ui::{
 
 use crate::column::column;
 
-use super::{super::presentation::presentation_host, color_picker, palette};
+use super::{
+    super::theme::{HigIdiom, hig_theme},
+    color_picker, palette,
+};
 
 #[tessera]
 fn fixture(probe: TestProbe<Option<State<Color>>>) {
     let color = remember(|| Color::WHITE);
     probe.set(Some(color));
-    presentation_host().child(move || {
-        column().children(move || {
-            color_picker(color.get())
-                .label("Highlight")
-                .on_change(move |next| color.set(next));
-        });
+    column().children(move || {
+        color_picker(color.get())
+            .label("Highlight")
+            .on_change(move |next| color.set(next));
     });
 }
 
@@ -32,6 +33,10 @@ fn choosing_a_palette_color_changes_the_selection_and_closes_the_palette() {
     let color = probe.get().expect("fixture state");
     let (well, node) = ui.accessibility_node("Highlight");
     assert_eq!(node.role(), Role::ColorWell);
+    let bounds = node.bounds().expect("well bounds");
+    assert!((bounds.x1 - bounds.x0 - 28.0).abs() < 1.0);
+    assert!((bounds.y1 - bounds.y0 - 28.0).abs() < 1.0);
+
     assert!(ui.accessibility_action(well, Action::Click));
     ui.frames(3);
     let (blue, _) = ui.accessibility_node("Blue");
@@ -49,4 +54,22 @@ fn choosing_a_palette_color_changes_the_selection_and_closes_the_palette() {
             .is_none(),
         "the palette closes"
     );
+}
+
+#[tessera]
+fn touch_fixture() {
+    hig_theme().idiom(HigIdiom::Touch).child(|| {
+        color_picker(Color::WHITE).label("Glass Tint");
+    });
+}
+
+#[test]
+fn touch_idiom_uses_32dp_circular_spectrum_well() {
+    let mut ui = UiTest::new().viewport(320, 120).content(touch_fixture);
+    ui.frame();
+    let (_, node) = ui.accessibility_node("Glass Tint");
+    assert_eq!(node.role(), Role::ColorWell);
+    let bounds = node.bounds().expect("touch well bounds");
+    assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1.0);
+    assert!((bounds.y1 - bounds.y0 - 32.0).abs() < 1.0);
 }

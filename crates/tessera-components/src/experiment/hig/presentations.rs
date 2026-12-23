@@ -4,18 +4,20 @@
 //!
 //! Show help, focused tasks, and important decisions above or beside window content.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
-use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
-    ComputedData, Constraint, Dp, FloatRect, LayoutPolicy, LayoutResult, MeasurementError,
+    ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
+    FloatRect, FocusRequester, FocusScopeNode, LayoutPolicy, LayoutResult, MeasurementError,
     Modifier, PointerEventPass, PointerInput, PointerInputModifierNode, Px, PxPosition, RenderSlot,
     SemanticsModifierNode, State,
     accesskit::Role,
-    launch,
+    focus, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
+    popup::{PopupPositionInput, PopupPositionPolicy, popup},
     remember, tessera, use_context,
 };
 
@@ -24,17 +26,25 @@ use crate::{
     animation::{Delay, animate_to, run_frames},
     boxed::boxed,
     column::column,
+    image_vector::decode_vector,
     modifier::ModifierExt as _,
-    shape_def::Shape,
+    pipelines::{
+        image_vector::command::{ImageVectorCommand, ImageVectorData, VectorTintMode},
+        perceptual_fill::{PerceptualFillCommand, PerceptualLine},
+        shape::command::ShapeCommand,
+    },
+    row::row,
+    shape_def::{ResolvedShape, Shape},
     spacer::spacer,
 };
 
 use super::{
     button::{ButtonRole, ButtonScope, ButtonStyle, button, button_scope},
+    divider::divider,
     motion::Eased,
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{AccentColor, Appearance, ControlSize, HigIdiom, HigTheme, TextStyle, srgb, srgba},
     toggle::{ToggleStyle, toggle},
 };
 
@@ -42,12 +52,109 @@ use super::{
 #[path = "presentations_tests.rs"]
 mod tests;
 
-/// Pause before a tooltip appears.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(1000);
-/// Duration of an inspector opening or closing.
+const POPUP_FADE: Duration = Duration::from_millis(180);
+const SHEET_SLIDE: f64 = 12.0;
 const INSPECTOR_MOTION: Duration = Duration::from_millis(250);
-/// Width of an inspector.
-const INSPECTOR_WIDTH: f64 = 260.0;
+const INSPECTOR_DEFAULT_WIDTH: f64 = 260.0;
+const INSPECTOR_MIN_WIDTH: f64 = 240.0;
+const INSPECTOR_MAX_WIDTH: f64 = 320.0;
+const POPOVER_GAP: Dp = Dp(2.0);
+const POPOVER_RADIUS: Dp = Dp(12.0);
+const POPOVER_BEAK_WIDTH: Dp = Dp(12.0);
+const POPOVER_BEAK_HEIGHT: Dp = Dp(7.0);
+const ALERT_INNER_WIDTH: Dp = Dp(272.0);
+const ALERT_PADDING: Dp = Dp(20.0);
+const ALERT_RADIUS: Dp = Dp(22.0);
+const ACTION_SHEET_WIDTH: Dp = Dp(360.0);
+const ACTION_SHEET_RADIUS: Dp = Dp(20.0);
+const ACTION_SHEET_ROW_HEIGHT: Dp = Dp(52.0);
+
+fn caution_triangle_vector() -> Option<ImageVectorData> {
+    static VECTOR: OnceLock<Option<ImageVectorData>> = OnceLock::new();
+    VECTOR
+        .get_or_init(|| {
+            decode_vector(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 32">
+                    <path fill="#ffffff" d="M15.4 2.4 C16.6 0.3 19.4 0.3 20.6 2.4 L34.2 26.0 C35.4 28.1 33.9 30.8 31.5 30.8 L4.5 30.8 C2.1 30.8 0.6 28.1 1.8 26.0 Z"/>
+                </svg>"##,
+            )
+            .ok()
+        })
+        .clone()
+}
+
+fn popover_beak_vector() -> Option<ImageVectorData> {
+    static VECTOR: OnceLock<Option<ImageVectorData>> = OnceLock::new();
+    VECTOR
+        .get_or_init(|| {
+            decode_vector(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 7">
+                    <path fill="#ffffff" d="M0.0 7.0 L4.9 1.1 C5.5 0.4 6.5 0.4 7.1 1.1 L12.0 7.0 Z"/>
+                </svg>"##,
+            )
+            .ok()
+        })
+        .clone()
+}
+
+fn surface_colors(dark: bool) -> (Color, Color) {
+    let color = if dark {
+        srgb(36, 36, 38)
+    } else {
+        srgba(246, 246, 248, 0.96)
+    };
+    let border = if dark {
+        Color::WHITE.with_alpha(0.14)
+    } else {
+        Color::BLACK.with_alpha(0.10)
+    };
+    (color, border)
+}
+
+#[derive(Clone, PartialEq)]
+struct CardSurfaceDraw {
+    color: Color,
+    border: Color,
+    radius: Dp,
+    dark: bool,
+}
+
+impl DrawModifierNode for CardSurfaceDraw {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        let fill = |color, outline| PerceptualFillCommand {
+            outline_width: outline,
+            snap_to_pixels: false,
+            path: None,
+            color,
+            radii: [self.radius; 2],
+            insets: [Dp::ZERO; 4],
+            clip_radius: None,
+            line: None,
+            edge_smoothness: 1.0,
+            stroke: None,
+        };
+        {
+            let mut metadata = context.render_input.metadata_mut();
+            let fragment = metadata.fragment_mut();
+            fragment.push_draw_command(ShapeCommand::Shadow {
+                color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
+                shape: ResolvedShape::Rounded {
+                    corner_radii: [self.radius.to_pixels_f32(); 4],
+                    corner_g2: [2.0; 4],
+                },
+                smoothness: Dp(30.0).to_pixels_f32(),
+            });
+            fragment.push_draw_command(fill(self.color, Dp::ZERO));
+            fragment.push_draw_command(fill(self.border, Dp(0.5)));
+        }
+        content.draw(context.render_input);
+    }
+}
 
 struct Hover(State<bool>);
 
@@ -86,25 +193,21 @@ impl SemanticsModifierNode for Tooltip {
 ///
 /// ## Parameters
 ///
-/// - `text` — the tooltip, also published as the content's accessibility hint.
+/// - `text` — the tooltip text, also published as the content's accessibility tooltip.
 /// - `child` — the described content.
-///
-/// The tooltip appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{button::button, presentations::help};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::tessera;
 ///
-/// help("Share this document").child(|| {
-///     button("Share");
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn share_action() {
+///     help("Share this document").child(|| {
+///         button("Share").on_click(|| {});
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn help(#[prop(into)] text: String, child: Option<RenderSlot>) {
@@ -159,50 +262,194 @@ pub fn help(#[prop(into)] text: String, child: Option<RenderSlot>) {
         });
 }
 
+fn popover_flips_above(anchor: FloatRect, window_height: f32, total_height: f32) -> bool {
+    if anchor == FloatRect::ZERO || window_height <= 0.0 {
+        return false;
+    }
+    let gap = POPOVER_GAP.to_pixels_f32();
+    let below_y = anchor.y + anchor.height + gap;
+    let fits_below = below_y + total_height <= window_height;
+    let space_above = anchor.y;
+    let space_below = window_height - (anchor.y + anchor.height);
+    !fits_below && space_above > space_below
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PopoverPositionPolicy {
+    anchor: FloatRect,
+}
+
+impl PopupPositionPolicy for PopoverPositionPolicy {
+    fn position(&self, input: &PopupPositionInput) -> PxPosition {
+        let anchor = if self.anchor != FloatRect::ZERO {
+            self.anchor
+        } else {
+            input.anchor.window_bounds()
+        };
+        let bounds = input.bounds;
+        let popup_w = input.popup_size.width.to_f32();
+        let popup_h = input.popup_size.height.to_f32();
+        let gap = POPOVER_GAP.to_pixels_f32();
+
+        let ideal_x = anchor.x + (anchor.width - popup_w) * 0.5;
+        let flip_above = popover_flips_above(anchor, bounds.y + bounds.height, popup_h);
+        let ideal_y = if flip_above {
+            anchor.y - gap - popup_h
+        } else {
+            anchor.y + anchor.height + gap
+        };
+
+        let clamp = |value: f32, start: f32, available: f32, extent: f32| {
+            let max = (start + available - extent).max(start);
+            value.clamp(start, max).round()
+        };
+        PxPosition::from_f32_xy(
+            clamp(ideal_x, bounds.x, bounds.width, popup_w),
+            clamp(ideal_y, bounds.y, bounds.height, popup_h),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PopoverLayout {
+    anchor: FloatRect,
+}
+
+impl LayoutPolicy for PopoverLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let Some(&panel) = children.first() else {
+            return Ok(LayoutResult::new(ComputedData::ZERO));
+        };
+        let beak_w = Px::from(POPOVER_BEAK_WIDTH);
+        let beak_h = Px::from(POPOVER_BEAK_HEIGHT);
+        let max_panel_h = parent
+            .height
+            .resolve_max()
+            .map(|h| (h - beak_h).max(Px::ZERO));
+        let panel_size = panel
+            .measure(
+                scope,
+                &Constraint::new(
+                    AxisConstraint::new(Px::ZERO, parent.width.resolve_max()),
+                    AxisConstraint::new(Px::ZERO, max_panel_h),
+                ),
+            )?
+            .size();
+        let width = panel_size.width.max(beak_w + Px::from(POPOVER_RADIUS) * 2);
+        let height = panel_size.height + beak_h;
+
+        let win_w = parent.width.resolve_max().map(Px::to_f32).unwrap_or(0.0);
+        let win_h = parent.height.resolve_max().map(Px::to_f32).unwrap_or(0.0);
+        let flip_above = popover_flips_above(self.anchor, win_h, height.to_f32());
+
+        let popup_x = if self.anchor != FloatRect::ZERO && win_w > 0.0 {
+            let ideal_x = self.anchor.x + (self.anchor.width - width.to_f32()) * 0.5;
+            ideal_x
+                .clamp(0.0, (win_w - width.to_f32()).max(0.0))
+                .round()
+        } else {
+            0.0
+        };
+        let min_beak_x = Px::from(POPOVER_RADIUS);
+        let max_beak_x = (width - min_beak_x - beak_w).max(min_beak_x);
+        let beak_x = if self.anchor != FloatRect::ZERO {
+            let anchor_center_x = self.anchor.x + self.anchor.width * 0.5;
+            let raw = (anchor_center_x - popup_x - beak_w.to_f32() * 0.5).round() as i32;
+            Px(raw).clamp(min_beak_x, max_beak_x)
+        } else {
+            ((width - beak_w) / 2).clamp(min_beak_x, max_beak_x)
+        };
+
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        let panel_x = (width - panel_size.width) / 2;
+        let panel_y = if flip_above { Px::ZERO } else { beak_h };
+        result.place_child(panel, PxPosition::new(panel_x, panel_y));
+
+        let beak_index = if flip_above { 2 } else { 1 };
+        if let Some(&beak) = children.get(beak_index) {
+            beak.measure(
+                scope,
+                &Constraint::new(AxisConstraint::exact(beak_w), AxisConstraint::exact(beak_h)),
+            )?;
+            let beak_y = if flip_above {
+                panel_size.height
+            } else {
+                Px::ZERO
+            };
+            result.place_child(beak, PxPosition::new(beak_x, beak_y));
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PopoverBeakDraw {
+    color: Color,
+    flipped_above: bool,
+}
+
+impl DrawModifierNode for PopoverBeakDraw {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        if let Some(data) = popover_beak_vector() {
+            context
+                .render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(ImageVectorCommand {
+                    data,
+                    tint: self.color,
+                    tint_mode: VectorTintMode::Solid,
+                    rotation: if self.flipped_above { 180.0 } else { 0.0 },
+                });
+        }
+        content.draw(context.render_input);
+    }
+}
+
 /// # popover
 ///
-/// Shows content in a popover below its anchor while presented.
+/// Shows content in a callout popover centered on its anchor while presented, flipping above the
+/// anchor when space below is insufficient.
 ///
 /// ## Usage
 ///
-/// Offer a focused task or details, such as editing a field's options, without leaving the view.
+/// Offer a focused task or inspector details without leaving the current view.
 ///
 /// ## Parameters
 ///
 /// - `is_presented`, `on_dismiss` — whether the popover shows, and the request to close it after
 ///   an outside click or Escape.
 /// - `content` — the popover's content.
-/// - `child` — the anchor the popover points to.
-///
-/// The popover appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
+/// - `child` — the anchor control the popover points to.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{
 ///     button::button,
-///     presentation::presentation_host,
 ///     presentations::popover,
 ///     text::text,
 /// };
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let shown = remember(|| false);
-/// presentation_host().child(move || {
+/// #[tessera]
+/// fn info_popover() {
+///     let shown = remember(|| false);
 ///     popover(shown.get())
 ///         .on_dismiss(move || shown.set(false))
 ///         .content(|| {
-///             text("Details");
+///             text("Document Details");
 ///         })
 ///         .child(move || {
 ///             button("Info").on_click(move || shown.set(true));
 ///         });
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// }
 /// ```
 #[tessera]
 pub fn popover(
@@ -212,19 +459,18 @@ pub fn popover(
     child: Option<RenderSlot>,
 ) {
     let anchor = remember(|| FloatRect::ZERO);
-    present_surface(
-        is_presented,
-        anchor.get(),
-        SurfaceStyle {
-            placement: PopupPlacement::Below,
-            modal: false,
-            radius: Dp(10.0),
-            padding: Dp(12.0),
-            focus: true,
-        },
-        content.unwrap_or_else(RenderSlot::empty),
-        on_dismiss.unwrap_or_else(Callback::noop),
-    );
+    let mounted = remember(|| is_presented);
+    if is_presented && !mounted.get() {
+        mounted.set(true);
+    }
+    let content_slot = match content {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
+    let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
+    if is_presented || mounted.get() {
+        presented_popover(is_presented, mounted, anchor.get(), content_slot, dismiss);
+    }
     layout(Stack)
         .modifier(Modifier::new().on_globally_positioned_precise(move |rect| {
             if anchor.get() != rect {
@@ -236,6 +482,111 @@ pub fn popover(
                 child.render();
             }
         });
+}
+
+#[tessera]
+fn presented_popover(
+    open: bool,
+    mounted: State<bool>,
+    anchor: FloatRect,
+    content: RenderSlot,
+    dismiss: Callback,
+) {
+    let closing = !open;
+    let target = if closing { 0.0 } else { 1.0 };
+    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    launch(closing, async move {
+        animate_to(shown, target).await;
+        if closing && mounted.is_alive() {
+            mounted.set(false);
+        }
+    });
+    let visibility = shown.with(Eased::value);
+    let scope = remember(FocusScopeNode::new).get();
+    let entered = remember(|| false);
+    if !open {
+        if entered.get() {
+            entered.set(false);
+        }
+    } else if !entered.get() {
+        entered.set(true);
+        focus::defer_keyboard_until_layout();
+        scope.request_focus();
+    }
+
+    let dark = match use_context::<HigTheme>() {
+        Some(theme) => theme.get().appearance == Appearance::Dark,
+        None => false,
+    };
+    let (color, border) = surface_colors(dark);
+    let mut modifier = Modifier::new().alpha(visibility);
+    if closing {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    popup(PopoverPositionPolicy { anchor })
+        .modal(false)
+        .dismiss_on_outside_press(open)
+        .dismiss_on_escape(open)
+        .dismiss_on_back(open)
+        .on_dismiss_request(dismiss)
+        .modifier(modifier)
+        .child(move || {
+            popover_surface(anchor, content, scope, color, border, dark);
+        });
+}
+
+#[tessera]
+fn popover_surface(
+    anchor: FloatRect,
+    content: RenderSlot,
+    scope: FocusScopeNode,
+    color: Color,
+    border: Color,
+    dark: bool,
+) {
+    layout(PopoverLayout { anchor }).child(move || {
+        popover_panel(content, scope, color, border, dark);
+        popover_beak(color, false);
+        popover_beak(color, true);
+    });
+}
+
+#[tessera]
+fn popover_panel(
+    content: RenderSlot,
+    scope: FocusScopeNode,
+    color: Color,
+    border: Color,
+    dark: bool,
+) {
+    column()
+        .modifier(
+            Modifier::new()
+                .focus_scope(Some(scope))
+                .push_draw(CardSurfaceDraw {
+                    color,
+                    border,
+                    radius: POPOVER_RADIUS,
+                    dark,
+                })
+                .padding_all(Dp(12.0)),
+        )
+        .children_shared(content);
+}
+
+#[tessera]
+fn popover_beak(color: Color, flipped_above: bool) {
+    layout(Stack).modifier(
+        Modifier::new()
+            .size(POPOVER_BEAK_WIDTH, POPOVER_BEAK_HEIGHT)
+            .push_draw(PopoverBeakDraw {
+                color,
+                flipped_above,
+            }),
+    );
 }
 
 /// One button of an [`alert`] or [`confirmation_dialog`].
@@ -278,7 +629,6 @@ pub enum DialogSeverity {
     Critical,
 }
 
-/// The suppression checkbox of an alert.
 #[derive(Clone, PartialEq)]
 struct Suppression {
     title: String,
@@ -286,7 +636,6 @@ struct Suppression {
     on_change: Option<CallbackWith<bool>>,
 }
 
-/// The parts of an alert other than its text and buttons.
 #[derive(Clone, PartialEq)]
 struct AlertExtras {
     icon: Option<RenderSlot>,
@@ -296,7 +645,7 @@ struct AlertExtras {
 
 /// # alert
 ///
-/// Shows an important message with buttons in a modal panel.
+/// Shows an important message with action buttons in a centered modal dialog.
 ///
 /// ## Usage
 ///
@@ -306,41 +655,37 @@ struct AlertExtras {
 ///
 /// - `title`, `is_presented` — the alert's title and whether it shows.
 /// - `message` — optional explanation below the title.
-/// - `actions` — the buttons; defaults to a single OK button. The last non-cancel action is
-///   the default action for Return.
+/// - `actions` — the buttons; defaults to a single OK button. When two actions are provided, they
+///   appear side-by-side with equal width (`Cancel` leading). The last non-cancel action is the
+///   default action for Return.
 /// - `on_dismiss` — called after any action closes the alert, and on Escape.
 /// - `icon` — optional symbol above the title.
-/// - `severity` — critical alerts show a caution badge; defaults to [`DialogSeverity::Automatic`].
-/// - `suppressed`, `on_suppressed_change` — shows a checkbox that lets people stop seeing the
-///   alert, and its requested changes.
-/// - `suppression_title` — the checkbox title; defaults to “Don’t ask again”.
-///
-/// The alert appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
+/// - `severity` — critical alerts show a yellow rounded-triangle caution badge; defaults to
+///   [`DialogSeverity::Automatic`].
+/// - `suppressed`, `on_suppressed_change` — shows a suppression checkbox and reports changes.
+/// - `suppression_title` — checkbox title; defaults to `"Don’t ask again"`.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{
 ///     button::ButtonRole,
-///     presentation::presentation_host,
-///     presentations::{AlertAction, alert},
+///     presentations::{AlertAction, DialogSeverity, alert},
 /// };
 /// use tessera_ui::{Callback, remember, tessera};
 ///
 /// #[tessera]
 /// fn delete_prompt() {
 ///     let shown = remember(|| true);
-///     presentation_host().child(move || {
-///         alert("Delete “Report.pdf”?", shown.get())
-///             .message("You can’t undo this action.")
-///             .actions(vec![
-///                 AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel),
-///                 AlertAction::new("Delete", Callback::new(move || shown.set(false)))
-///                     .role(ButtonRole::Destructive),
-///             ])
-///             .on_dismiss(move || shown.set(false));
-///     });
+///     alert("Delete “Report.pdf”?", shown.get())
+///         .severity(DialogSeverity::Critical)
+///         .message("You can’t undo this action.")
+///         .actions(vec![
+///             AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel),
+///             AlertAction::new("Delete", Callback::new(move || shown.set(false)))
+///                 .role(ButtonRole::Destructive),
+///         ])
+///         .on_dismiss(move || shown.set(false));
 /// }
 /// ```
 #[tessera]
@@ -356,17 +701,21 @@ pub fn alert(
     on_suppressed_change: Option<CallbackWith<bool>>,
     #[prop(into)] suppression_title: Option<String>,
 ) {
+    let suppression_label = suppression_title.unwrap_or_else(|| "Don’t ask again".to_owned());
     let extras = AlertExtras {
         icon,
         critical: severity == Some(DialogSeverity::Critical),
-        suppression: suppressed.map(|suppressed| Suppression {
-            title: suppression_title.unwrap_or_else(|| "Don’t ask again".to_owned()),
-            suppressed,
+        suppression: suppressed.map(|is_suppressed| Suppression {
+            title: suppression_label,
+            suppressed: is_suppressed,
             on_change: on_suppressed_change,
         }),
     };
     let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
-    let actions = actions.unwrap_or_else(|| vec![AlertAction::new("OK", Callback::noop())]);
+    let actions = match actions {
+        Some(list) => list,
+        None => vec![AlertAction::new("OK", Callback::noop())],
+    };
     let cancel = actions
         .iter()
         .find(|action| action.role == Some(ButtonRole::Cancel))
@@ -383,8 +732,8 @@ pub fn alert(
         SurfaceStyle {
             placement: PopupPlacement::Center,
             modal: true,
-            radius: Dp(16.0),
-            padding: Dp(16.0),
+            radius: ALERT_RADIUS,
+            padding: ALERT_PADDING,
             focus: true,
         },
         RenderSlot::new(move || {
@@ -403,39 +752,48 @@ fn alert_body(
     extras: AlertExtras,
     message: Option<String>,
 ) {
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let title_color = theme.primary_label_color(idiom);
+    let message_color = theme.secondary_label_color();
     let default = actions
         .iter()
         .rposition(|action| action.role != Some(ButtonRole::Cancel));
     column()
         .cross_axis_alignment(CrossAxisAlignment::Center)
-        .modifier(Modifier::new().width(Dp(228.0)).semantics(SemanticsArgs {
-            role: Some(Role::AlertDialog),
-            label: Some(title.clone()),
-            description: message.clone(),
-            modal: true,
-            ..Default::default()
-        }))
+        .modifier(
+            Modifier::new()
+                .width(ALERT_INNER_WIDTH)
+                .semantics(SemanticsArgs {
+                    role: Some(Role::AlertDialog),
+                    label: Some(title.clone()),
+                    description: message.clone(),
+                    modal: true,
+                    ..Default::default()
+                }),
+        )
         .children(move || {
             if extras.icon.is_some() || extras.critical {
-                alert_icon(extras.critical).icon_optional(extras.icon);
-                spacer().modifier(Modifier::new().height(Dp(10.0)));
+                alert_icon(extras.critical, theme).icon_optional(extras.icon);
+                spacer().modifier(Modifier::new().height(Dp(12.0)));
             }
             text(title.clone())
-                .style(TextStyle {
-                    font_weight: 700,
-                    ..Default::default()
-                })
-                .color(tint.with_alpha(0.85));
+                .style(TextStyle::headline())
+                .color(title_color);
             if let Some(message) = message.clone() {
                 spacer().modifier(Modifier::new().height(Dp(6.0)));
-                text(message).color(tint.with_alpha(0.85));
+                text(message)
+                    .style(TextStyle::footnote())
+                    .color(message_color);
             }
             if let Some(suppression) = extras.suppression.clone() {
-                spacer().modifier(Modifier::new().height(Dp(12.0)));
+                spacer().modifier(Modifier::new().height(Dp(14.0)));
                 let checkbox = toggle(suppression.suppressed)
                     .style(ToggleStyle::Checkbox)
                     .label(suppression.title);
@@ -443,7 +801,7 @@ fn alert_body(
                     checkbox.on_value_change_shared(on_change);
                 }
             }
-            spacer().modifier(Modifier::new().height(Dp(16.0)));
+            spacer().modifier(Modifier::new().height(Dp(18.0)));
             let actions = actions.clone();
             button_scope().child(move |scope| {
                 alert_buttons(actions.clone(), dismiss, scope).default_optional(default);
@@ -451,49 +809,148 @@ fn alert_body(
         });
 }
 
-/// The alert's symbol; a critical alert adds a caution badge at its bottom-trailing corner, or
-/// shows the badge alone.
 #[tessera]
-fn alert_icon(critical: bool, icon: Option<RenderSlot>) {
-    let badge = if icon.is_some() { 20.0 } else { 36.0 };
+fn alert_icon(critical: bool, theme: HigTheme, icon: Option<RenderSlot>) {
+    let has_icon = icon.is_some();
     boxed().alignment(Alignment::BottomEnd).children(move || {
         if let Some(icon) = icon {
             icon.render();
         }
         if critical {
-            caution_badge(badge);
+            caution_badge(has_icon, theme.system_yellow());
         }
     });
 }
 
-#[tessera]
-fn caution_badge(size: f64) {
-    boxed()
-        .alignment(Alignment::Center)
-        .modifier(
-            Modifier::new()
-                .size(Dp(size), Dp(size))
-                .background_with_shape(caution_yellow(), Shape::Ellipse)
-                .clear_and_set_semantics(SemanticsArgs {
-                    hidden: true,
-                    ..Default::default()
-                }),
-        )
-        .children(move || {
-            text("!")
-                .style(TextStyle {
-                    font_size: Dp(size * 0.6),
-                    line_height: Dp(size * 0.75),
-                    font_weight: 800,
-                    ..Default::default()
-                })
-                .color(Color::BLACK.with_alpha(0.85));
-        });
+#[derive(Clone, Copy, PartialEq)]
+struct CautionTriangleDraw {
+    yellow: Color,
+    compact: bool,
 }
 
-fn caution_yellow() -> Color {
-    // sRGB 255, 204, 0.
-    Color::from_rgb(1.0, 0.6038, 0.0)
+impl DrawModifierNode for CautionTriangleDraw {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        {
+            let mut metadata = context.render_input.metadata_mut();
+            let fragment = metadata.fragment_mut();
+            if let Some(data) = caution_triangle_vector() {
+                fragment.push_draw_command(ImageVectorCommand {
+                    data,
+                    tint: self.yellow,
+                    tint_mode: VectorTintMode::Solid,
+                    rotation: 0.0,
+                });
+            }
+            let dark_ink = Color::BLACK.with_alpha(0.88);
+            let (stem_insets, stem_radius, dot_insets, dot_radius) = if self.compact {
+                (
+                    [Dp(3.9), Dp(6.8), Dp(5.2), Dp(6.8)],
+                    Dp(0.7),
+                    [Dp(9.8), Dp(6.7), Dp(2.1), Dp(6.7)],
+                    Dp(0.8),
+                )
+            } else {
+                (
+                    [Dp(9.5), Dp(17.4), Dp(13.0), Dp(17.4)],
+                    Dp(1.6),
+                    [Dp(24.0), Dp(17.2), Dp(6.4), Dp(17.2)],
+                    Dp(1.8),
+                )
+            };
+            fragment.push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: dark_ink,
+                radii: [stem_radius; 2],
+                insets: stem_insets,
+                clip_radius: None,
+                line: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+            });
+            fragment.push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: dark_ink,
+                radii: [dot_radius; 2],
+                insets: dot_insets,
+                clip_radius: None,
+                line: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+            });
+        }
+        content.draw(context.render_input);
+    }
+}
+
+#[tessera]
+fn caution_badge(compact: bool, yellow: Color) {
+    if compact {
+        boxed()
+            .alignment(Alignment::Center)
+            .modifier(
+                Modifier::new()
+                    .size(Dp(22.0), Dp(22.0))
+                    .background_with_shape(srgb(0x24, 0x24, 0x26), Shape::Ellipse)
+                    .clear_and_set_semantics(SemanticsArgs {
+                        hidden: true,
+                        ..Default::default()
+                    }),
+            )
+            .children(move || {
+                layout(Stack).modifier(Modifier::new().size(Dp(15.0), Dp(13.6)).push_draw(
+                    CautionTriangleDraw {
+                        yellow,
+                        compact: true,
+                    },
+                ));
+            });
+        return;
+    }
+    layout(Stack).modifier(
+        Modifier::new()
+            .size(Dp(38.0), Dp(34.0))
+            .push_draw(CautionTriangleDraw {
+                yellow,
+                compact: false,
+            })
+            .clear_and_set_semantics(SemanticsArgs {
+                hidden: true,
+                ..Default::default()
+            }),
+    );
+}
+
+#[tessera]
+fn alert_action_button(
+    action: AlertAction,
+    is_default: bool,
+    dismiss: Callback,
+    scope: ButtonScope,
+) {
+    let callback = action.action;
+    button(action.title)
+        .role_optional(action.role)
+        .style(if is_default {
+            ButtonStyle::BorderedProminent
+        } else {
+            ButtonStyle::Bordered
+        })
+        .control_size(ControlSize::Large)
+        .default_action(is_default)
+        .scope(scope)
+        .modifier(Modifier::new().fill_max_width())
+        .on_click(move || {
+            callback.call();
+            dismiss.call();
+        });
 }
 
 #[tessera]
@@ -503,6 +960,49 @@ fn alert_buttons(
     scope: ButtonScope,
     default: Option<usize>,
 ) {
+    if actions.len() == 2 {
+        let indices = if actions[1].role == Some(ButtonRole::Cancel)
+            && actions[0].role != Some(ButtonRole::Cancel)
+        {
+            [1usize, 0usize]
+        } else {
+            [0usize, 1usize]
+        };
+        let leading_index = indices[0];
+        let trailing_index = indices[1];
+        let leading_action = actions[leading_index].clone();
+        let trailing_action = actions[trailing_index].clone();
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(Modifier::new().fill_max_width())
+            .children(move || {
+                let leading_action = leading_action.clone();
+                let trailing_action = trailing_action.clone();
+                boxed()
+                    .modifier(Modifier::new().weight(1.0))
+                    .children(move || {
+                        alert_action_button(
+                            leading_action.clone(),
+                            Some(leading_index) == default,
+                            dismiss,
+                            scope,
+                        );
+                    });
+                spacer().modifier(Modifier::new().width(Dp(8.0)));
+                boxed()
+                    .modifier(Modifier::new().weight(1.0))
+                    .children(move || {
+                        alert_action_button(
+                            trailing_action.clone(),
+                            Some(trailing_index) == default,
+                            dismiss,
+                            scope,
+                        );
+                    });
+            });
+        return;
+    }
+
     column()
         .modifier(Modifier::new().fill_max_width())
         .children(move || {
@@ -510,29 +1010,36 @@ fn alert_buttons(
                 if index > 0 {
                     spacer().modifier(Modifier::new().height(Dp(8.0)));
                 }
-                let callback = action.action;
-                button(action.title.clone())
-                    .role_optional(action.role)
-                    .style(if Some(index) == default {
-                        ButtonStyle::BorderedProminent
-                    } else {
-                        ButtonStyle::Bordered
-                    })
-                    .control_size(super::theme::ControlSize::Large)
-                    .default_action(Some(index) == default)
-                    .scope(scope)
-                    .modifier(Modifier::new().fill_max_width())
-                    .on_click(move || {
-                        callback.call();
-                        dismiss.call();
-                    });
+                alert_action_button(action, Some(index) == default, dismiss, scope);
             }
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BottomSheetOffsetPolicy {
+    bottom_margin: Dp,
+}
+
+impl PopupPositionPolicy for BottomSheetOffsetPolicy {
+    fn position(&self, input: &PopupPositionInput) -> PxPosition {
+        let bounds = input.bounds;
+        let popup_w = input.popup_size.width.to_f32();
+        let popup_h = input.popup_size.height.to_f32();
+        let margin = self.bottom_margin.to_pixels_f32();
+        let x = (bounds.x + (bounds.width - popup_w) * 0.5)
+            .clamp(bounds.x, (bounds.x + bounds.width - popup_w).max(bounds.x))
+            .round();
+        let y = (bounds.y + bounds.height - popup_h - margin)
+            .clamp(bounds.y, (bounds.y + bounds.height - popup_h).max(bounds.y))
+            .round();
+        PxPosition::from_f32_xy(x, y)
+    }
+}
+
 /// # confirmation_dialog
 ///
-/// Asks people to confirm an action, with a Cancel button added after the given actions.
+/// Asks people to confirm an action, presenting a bottom action sheet with a separate Cancel
+/// capsule on touch idioms and a centered confirmation dialog on desktop.
 ///
 /// ## Usage
 ///
@@ -542,7 +1049,7 @@ fn alert_buttons(
 ///
 /// - `title`, `is_presented` — the dialog's title and whether it shows.
 /// - `message` — optional explanation below the title.
-/// - `actions` — the confirming buttons.
+/// - `actions` — the confirming buttons; a `Cancel` button is added automatically if omitted.
 /// - `on_dismiss` — called after any action closes the dialog, including Cancel and Escape.
 /// - `icon`, `severity`, `suppressed`, `on_suppressed_change`, `suppression_title` — as for
 ///   [`alert`].
@@ -552,7 +1059,6 @@ fn alert_buttons(
 /// ```
 /// use tessera_components::experiment::hig::{
 ///     button::ButtonRole,
-///     presentation::presentation_host,
 ///     presentations::{AlertAction, confirmation_dialog},
 /// };
 /// use tessera_ui::{Callback, remember, tessera};
@@ -560,14 +1066,12 @@ fn alert_buttons(
 /// #[tessera]
 /// fn discard_prompt() {
 ///     let shown = remember(|| true);
-///     presentation_host().child(move || {
-///         confirmation_dialog("Discard changes?", shown.get())
-///             .actions(vec![
-///                 AlertAction::new("Discard", Callback::new(move || shown.set(false)))
-///                     .role(ButtonRole::Destructive),
-///             ])
-///             .on_dismiss(move || shown.set(false));
-///     });
+///     confirmation_dialog("Discard changes?", shown.get())
+///         .actions(vec![
+///             AlertAction::new("Discard", Callback::new(move || shown.set(false)))
+///                 .role(ButtonRole::Destructive),
+///         ])
+///         .on_dismiss(move || shown.set(false));
 /// }
 /// ```
 #[tessera]
@@ -583,6 +1087,10 @@ pub fn confirmation_dialog(
     on_suppressed_change: Option<CallbackWith<bool>>,
     #[prop(into)] suppression_title: Option<String>,
 ) {
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
     let mut actions = actions.unwrap_or_default();
     if !actions
         .iter()
@@ -590,103 +1098,575 @@ pub fn confirmation_dialog(
     {
         actions.push(AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel));
     }
-    let alert = alert(title, is_presented)
-        .message_optional(message)
-        .actions(actions)
-        .on_dismiss_optional(on_dismiss)
-        .severity_optional(severity)
-        .suppressed_optional(suppressed)
-        .suppression_title_optional(suppression_title);
-    if let Some(icon) = icon {
-        alert.icon_shared(icon);
+
+    if !idiom.is_touch() {
+        let dialog = alert(title, is_presented)
+            .message_optional(message)
+            .actions(actions)
+            .on_dismiss_optional(on_dismiss)
+            .severity_optional(severity)
+            .suppressed_optional(suppressed)
+            .suppression_title_optional(suppression_title);
+        if let Some(icon) = icon {
+            dialog.icon_shared(icon);
+        }
+        if let Some(on_change) = on_suppressed_change {
+            dialog.on_suppressed_change_shared(on_change);
+        }
+        return;
     }
-    if let Some(on_change) = on_suppressed_change {
-        alert.on_suppressed_change_shared(on_change);
+
+    let suppression_label = suppression_title.unwrap_or_else(|| "Don’t ask again".to_owned());
+    let extras = AlertExtras {
+        icon,
+        critical: severity == Some(DialogSeverity::Critical),
+        suppression: suppressed.map(|is_suppressed| Suppression {
+            title: suppression_label,
+            suppressed: is_suppressed,
+            on_change: on_suppressed_change,
+        }),
+    };
+    let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
+    let mounted = remember(|| is_presented);
+    if is_presented && !mounted.get() {
+        mounted.set(true);
+    }
+    if is_presented || mounted.get() {
+        presented_touch_action_sheet(is_presented, mounted, title, actions, extras, dismiss)
+            .message_optional(message);
+    }
+}
+
+#[tessera]
+fn presented_touch_action_sheet(
+    open: bool,
+    mounted: State<bool>,
+    title: String,
+    message: Option<String>,
+    actions: Vec<AlertAction>,
+    extras: AlertExtras,
+    dismiss: Callback,
+) {
+    let closing = !open;
+    let target = if closing { 0.0 } else { 1.0 };
+    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    launch(closing, async move {
+        animate_to(shown, target).await;
+        if closing && mounted.is_alive() {
+            mounted.set(false);
+        }
+    });
+    let visibility = shown.with(Eased::value);
+    let slide = Dp(SHEET_SLIDE * f64::from(1.0 - visibility));
+    let scope = remember(FocusScopeNode::new).get();
+    let entered = remember(|| false);
+    if !open {
+        if entered.get() {
+            entered.set(false);
+        }
+    } else if !entered.get() {
+        entered.set(true);
+        focus::defer_keyboard_until_layout();
+        scope.request_focus();
+    }
+
+    let cancel_action = actions
+        .iter()
+        .find(|action| action.role == Some(ButtonRole::Cancel))
+        .cloned()
+        .unwrap_or_else(|| AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel));
+    let cancel_callback = cancel_action.action;
+    let escape = Callback::new(move || {
+        cancel_callback.call();
+        dismiss.call();
+    });
+
+    let mut primary_actions = Vec::with_capacity(actions.len());
+    for action in &actions {
+        if action.role != Some(ButtonRole::Cancel) {
+            primary_actions.push(action.clone());
+        }
+    }
+
+    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(visibility);
+    if closing {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+
+    popup(BottomSheetOffsetPolicy {
+        bottom_margin: Dp(12.0),
+    })
+    .modal(false)
+    .dismiss_on_outside_press(open)
+    .dismiss_on_escape(open)
+    .dismiss_on_back(open)
+    .on_dismiss_request(escape)
+    .modifier(modifier)
+    .child(move || {
+        touch_action_sheet_body(
+            title.clone(),
+            primary_actions.clone(),
+            cancel_action.clone(),
+            extras.clone(),
+            dismiss,
+            scope,
+        )
+        .message_optional(message.clone());
+    });
+}
+
+#[tessera]
+fn touch_action_sheet_body(
+    title: String,
+    message: Option<String>,
+    primary_actions: Vec<AlertAction>,
+    cancel_action: AlertAction,
+    extras: AlertExtras,
+    dismiss: Callback,
+    scope: FocusScopeNode,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let tint_color = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let dark = theme.appearance == Appearance::Dark;
+    let (color, border) = surface_colors(dark);
+    let secondary_color = theme.secondary_label_color();
+    let destructive_color = theme.system_red();
+
+    column()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .modifier(
+            Modifier::new()
+                .width(ACTION_SHEET_WIDTH)
+                .focus_scope(Some(scope)),
+        )
+        .children(move || {
+            let title = title.clone();
+            let message = message.clone();
+            let primary_actions = primary_actions.clone();
+            let extras = extras.clone();
+            column()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .fill_max_width()
+                        .push_draw(CardSurfaceDraw {
+                            color,
+                            border,
+                            radius: ACTION_SHEET_RADIUS,
+                            dark,
+                        })
+                        .semantics(SemanticsArgs {
+                            role: Some(Role::AlertDialog),
+                            label: Some(title.clone()),
+                            description: message.clone(),
+                            modal: true,
+                            ..Default::default()
+                        }),
+                )
+                .children(move || {
+                    let title = title.clone();
+                    let message = message.clone();
+                    let extras = extras.clone();
+                    column()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .modifier(
+                            Modifier::new()
+                                .fill_max_width()
+                                .padding_symmetric(Dp(16.0), Dp(14.0)),
+                        )
+                        .children(move || {
+                            if extras.icon.is_some() || extras.critical {
+                                alert_icon(extras.critical, theme).icon_optional(extras.icon);
+                                spacer().modifier(Modifier::new().height(Dp(8.0)));
+                            }
+                            text(title.clone())
+                                .style(TextStyle::footnote().with_weight(600))
+                                .color(secondary_color);
+                            if let Some(msg) = message.clone() {
+                                spacer().modifier(Modifier::new().height(Dp(4.0)));
+                                text(msg)
+                                    .style(TextStyle::footnote())
+                                    .color(secondary_color);
+                            }
+                            if let Some(suppression) = extras.suppression.clone() {
+                                spacer().modifier(Modifier::new().height(Dp(10.0)));
+                                let checkbox = toggle(suppression.suppressed)
+                                    .style(ToggleStyle::Checkbox)
+                                    .label(suppression.title);
+                                if let Some(on_change) = suppression.on_change {
+                                    checkbox.on_value_change_shared(on_change);
+                                }
+                            }
+                        });
+                    for action in primary_actions.iter().cloned() {
+                        divider();
+                        let row_ink = if action.role == Some(ButtonRole::Destructive) {
+                            destructive_color
+                        } else {
+                            tint_color
+                        };
+                        action_sheet_row(action.title, row_ink, false, action.action, dismiss);
+                    }
+                });
+
+            spacer().modifier(Modifier::new().height(Dp(12.0)));
+            action_sheet_row(
+                cancel_action.title.clone(),
+                tint_color,
+                true,
+                cancel_action.action,
+                dismiss,
+            )
+            .surface(CardSurfaceDraw {
+                color,
+                border,
+                radius: Dp(26.0),
+                dark,
+            });
+        });
+}
+
+#[tessera]
+fn action_sheet_row(
+    label: String,
+    ink: Color,
+    emphasized: bool,
+    action: Callback,
+    dismiss: Callback,
+    surface: Option<CardSurfaceDraw>,
+) {
+    let focus_requester = remember(FocusRequester::new).get();
+    let click = Callback::new(move || {
+        action.call();
+        dismiss.call();
+    });
+    let mut modifier = Modifier::new()
+        .fill_max_width()
+        .height(ACTION_SHEET_ROW_HEIGHT);
+    if let Some(surface) = surface {
+        modifier = modifier.push_draw(surface);
+    }
+    modifier = modifier.clickable(ClickableArgs {
+        on_click: click,
+        role: Some(Role::Button),
+        label: Some(label.clone()),
+        focus_requester: Some(focus_requester),
+        ..Default::default()
+    });
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(modifier)
+        .children(move || {
+            text(label.clone())
+                .single_line(true)
+                .style(if emphasized {
+                    TextStyle::headline()
+                } else {
+                    TextStyle::body()
+                })
+                .color(ink)
+                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }));
+        });
+}
+
+/// Preferred height detent for a presented [`sheet`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SheetDetent {
+    /// Sizes the sheet naturally to fit its content.
+    #[default]
+    Automatic,
+    /// Medium half-height presentation detent.
+    Medium,
+    /// Large tall presentation detent.
+    Large,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SheetDetentLayout {
+    detent: SheetDetent,
+    touch: bool,
+    padding: Dp,
+}
+
+impl LayoutPolicy for SheetDetentLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let pad_px = Px::from(self.padding) * 2;
+        let width = if self.touch {
+            parent
+                .width
+                .resolve_max()
+                .map(|max_w| max_w.min(Px::from(Dp(420.0)) - pad_px).max(Px::ZERO))
+                .unwrap_or(Px::from(Dp(360.0)))
+        } else {
+            parent
+                .width
+                .resolve_max()
+                .map(|max_w| Px::from(Dp(400.0)).min(max_w))
+                .unwrap_or(Px::from(Dp(400.0)))
+        };
+
+        let target_min_h = match self.detent {
+            SheetDetent::Automatic => Px::ZERO,
+            SheetDetent::Medium => match parent.height.resolve_max() {
+                Some(avail) => {
+                    let full = avail + pad_px;
+                    (Px((full.to_f32() * 0.50).round() as i32) - pad_px).clamp(Px::ZERO, avail)
+                }
+                None => Px::from(Dp(220.0)),
+            },
+            SheetDetent::Large => match parent.height.resolve_max() {
+                Some(avail) => {
+                    let full = avail + pad_px;
+                    (Px((full.to_f32() * 0.88).round() as i32) - pad_px).clamp(Px::ZERO, avail)
+                }
+                None => Px::from(Dp(420.0)),
+            },
+        };
+
+        let child_constraint = Constraint::new(
+            AxisConstraint::exact(width),
+            AxisConstraint::new(target_min_h, parent.height.resolve_max()),
+        );
+        let mut content_h = target_min_h;
+        let children = scope.children();
+        if let Some(&child) = children.first() {
+            content_h = child
+                .measure(scope, &child_constraint)?
+                .size()
+                .height
+                .max(target_min_h);
+        }
+        let mut result = LayoutResult::new(ComputedData {
+            width,
+            height: content_h,
+        });
+        if let Some(&child) = children.first() {
+            result.place_child(child, PxPosition::ZERO);
+        }
+        Ok(result)
     }
 }
 
 /// # sheet
 ///
-/// Shows a modal task in a panel at the top of the window.
+/// Shows a modal task in a top sheet on desktop or a bottom detent sheet with a grabber handle on
+/// touch idioms.
 ///
 /// ## Usage
 ///
-/// Collect information for a focused task, such as saving or exporting, before returning.
+/// Collect information for a focused task, such as saving, creating, or exporting, before
+/// returning to the underlying view.
 ///
 /// ## Parameters
 ///
 /// - `is_presented`, `on_dismiss` — whether the sheet shows, and the request to close it on
-///   Escape; outside clicks leave the sheet open.
-/// - `content` — the sheet's content, usually ending with its buttons.
-///
-/// The sheet appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
+///   Escape; outside clicks leave modal sheets open.
+/// - `detent` — preferred sheet height detent; defaults to [`SheetDetent::Automatic`].
+/// - `show_grabber` — whether to show the `36 × 5` dp top capsule grabber; defaults to `true` on
+///   touch idioms and `false` on desktop.
+/// - `title` — optional sheet header title separated from content by a divider.
+/// - `header` — optional custom header bar slot rendered above the sheet divider.
+/// - `content` — the sheet's main content.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{
 ///     button::button,
-///     presentation::presentation_host,
-///     presentations::sheet,
+///     presentations::{SheetDetent, sheet},
 ///     text::text,
 /// };
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let shown = remember(|| true);
-/// presentation_host().child(move || {
+/// #[tessera]
+/// fn export_sheet() {
+///     let shown = remember(|| true);
 ///     sheet(shown.get())
+///         .title("Export Profile")
+///         .detent(SheetDetent::Medium)
+///         .show_grabber(true)
 ///         .on_dismiss(move || shown.set(false))
 ///         .content(move || {
 ///             text("Export as PDF");
 ///             button("Done").on_click(move || shown.set(false));
 ///         });
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// }
 /// ```
 #[tessera]
-pub fn sheet(is_presented: bool, on_dismiss: Option<Callback>, content: Option<RenderSlot>) {
-    let content = content.unwrap_or_else(RenderSlot::empty);
+pub fn sheet(
+    is_presented: bool,
+    on_dismiss: Option<Callback>,
+    detent: Option<SheetDetent>,
+    show_grabber: Option<bool>,
+    #[prop(into)] title: Option<String>,
+    header: Option<RenderSlot>,
+    content: Option<RenderSlot>,
+) {
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let touch = idiom.is_touch();
+    let grabber = show_grabber.unwrap_or(touch);
+    let resolved_detent = detent.unwrap_or_default();
+    let padding = if grabber { Dp(16.0) } else { Dp(20.0) };
+    let content_slot = match content {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
     present_surface(
         is_presented,
         FloatRect::ZERO,
         SurfaceStyle {
-            placement: PopupPlacement::TopCenter,
+            placement: if touch {
+                PopupPlacement::BottomCenter
+            } else {
+                PopupPlacement::TopCenter
+            },
             modal: true,
-            radius: Dp(16.0),
-            padding: Dp(20.0),
+            radius: if touch { Dp(24.0) } else { Dp(16.0) },
+            padding,
             focus: true,
         },
-        RenderSlot::new(move || sheet_body(content)),
+        RenderSlot::new(move || {
+            let body = sheet_body(content_slot, resolved_detent, touch, padding, grabber)
+                .title_optional(title.clone());
+            if let Some(header) = header {
+                body.header_shared(header);
+            }
+        }),
         on_dismiss.unwrap_or_else(Callback::noop),
     );
 }
 
 #[tessera]
-fn sheet_body(content: RenderSlot) {
-    column()
-        .modifier(Modifier::new().width(Dp(400.0)).semantics(SemanticsArgs {
-            role: Some(Role::Dialog),
-            modal: true,
-            ..Default::default()
-        }))
-        .children_shared(content);
+fn sheet_body(
+    content: RenderSlot,
+    detent: SheetDetent,
+    touch: bool,
+    padding: Dp,
+    grabber: bool,
+    title: Option<String>,
+    header: Option<RenderSlot>,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let grabber_color = theme.tertiary_label_color();
+    let title_color = theme.primary_label_color(idiom);
+    layout(SheetDetentLayout {
+        detent,
+        touch,
+        padding,
+    })
+    .modifier(Modifier::new().semantics(SemanticsArgs {
+        role: Some(Role::Dialog),
+        label: title.clone(),
+        modal: true,
+        ..Default::default()
+    }))
+    .child(move || {
+        let title = title.clone();
+        column()
+            .modifier(Modifier::new().fill_max_width())
+            .children(move || {
+                if grabber {
+                    sheet_grabber(grabber_color);
+                    spacer().modifier(Modifier::new().height(Dp(10.0)));
+                }
+                if let Some(header_slot) = header {
+                    header_slot.render();
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    divider();
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                } else if let Some(title_text) = title.clone() {
+                    boxed()
+                        .alignment(Alignment::Center)
+                        .modifier(Modifier::new().fill_max_width())
+                        .children(move || {
+                            text(title_text.clone())
+                                .single_line(true)
+                                .style(TextStyle::headline())
+                                .color(title_color)
+                                .modifier(Modifier::new().semantics(SemanticsArgs {
+                                    role: Some(Role::Heading),
+                                    ..Default::default()
+                                }));
+                        });
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    divider();
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                }
+                content.render();
+            });
+    });
 }
 
-/// Places the content and, when visible, the inspector at `fraction` of its width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SheetGrabberLayout;
+
+impl LayoutPolicy for SheetGrabberLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let pill_w = Px::from(Dp(36.0));
+        let pill_h = Px::from(Dp(5.0));
+        let width = parent
+            .width
+            .resolve_max()
+            .unwrap_or_else(|| parent.width.clamp(pill_w));
+        let height = parent.height.clamp(pill_h);
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        if let Some(&pill) = scope.children().first() {
+            let w = pill_w.min(width);
+            let h = pill_h.min(height);
+            pill.measure(
+                scope,
+                &Constraint::new(AxisConstraint::exact(w), AxisConstraint::exact(h)),
+            )?;
+            result.place_child(pill, PxPosition::new((width - w) / 2, (height - h) / 2));
+        }
+        Ok(result)
+    }
+}
+
+#[tessera]
+fn sheet_grabber(color: Color) {
+    layout(SheetGrabberLayout).child(move || {
+        spacer().modifier(Modifier::new().background_with_shape(color, Shape::CAPSULE));
+    });
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct InspectorLayout(f32);
+struct InspectorLayout {
+    fraction: f32,
+    width: Dp,
+}
 
 impl LayoutPolicy for InspectorLayout {
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let width = parent.width.resolve_max().unwrap_or(Px::from(Dp(600.0)));
         let height = parent.height.resolve_max().unwrap_or(Px::from(Dp(400.0)));
-        let full = Px::from(Dp(INSPECTOR_WIDTH));
-        let shown = Px((full.to_f32() * self.0).round() as i32).min(width);
+        let full = Px::from(self.width);
+        let shown = Px((full.to_f32() * self.fraction).round() as i32).min(width);
         let children = scope.children();
         let mut result = LayoutResult::new(ComputedData { width, height });
         if let Some(content) = children.first() {
@@ -710,6 +1690,45 @@ impl LayoutPolicy for InspectorLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct InspectorLeadingBorder(Color);
+
+impl DrawModifierNode for InspectorLeadingBorder {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        content.draw(context.render_input);
+        let mut metadata = context.render_input.metadata_mut();
+        let Some(size) = metadata.computed_data() else {
+            return;
+        };
+        let width_dp = f64::from(Dp::from_pixels_f32(size.width.to_f32()).0);
+        if width_dp <= 1.0 {
+            return;
+        }
+        metadata
+            .fragment_mut()
+            .push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: true,
+                path: None,
+                color: self.0,
+                radii: [Dp::ZERO; 2],
+                insets: [Dp::ZERO, Dp(width_dp - 1.0), Dp::ZERO, Dp::ZERO],
+                clip_radius: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+                line: Some(PerceptualLine {
+                    vertical: true,
+                    width: Dp(1.0),
+                    offset: Dp::ZERO,
+                }),
+            });
+    }
+}
+
 /// # inspector
 ///
 /// Shows an inspector column at the trailing edge of its content while presented.
@@ -721,6 +1740,8 @@ impl LayoutPolicy for InspectorLayout {
 /// ## Parameters
 ///
 /// - `is_presented` — whether the inspector shows; it slides in and out.
+/// - `inspector_width` — optional inspector column width, clamped to `240.0..=320.0` dp; defaults
+///   to `260.0` dp.
 /// - `content` — the inspector's content.
 /// - `child` — the main content, which narrows to make room.
 ///
@@ -728,37 +1749,58 @@ impl LayoutPolicy for InspectorLayout {
 ///
 /// ```
 /// use tessera_components::experiment::hig::{presentations::inspector, text::text};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{Dp, tessera};
 ///
-/// inspector(true)
-///     .content(|| {
-///         text("Font: SF Pro");
-///     })
-///     .child(|| {
-///         text("Document");
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn document_inspector() {
+///     inspector(true)
+///         .inspector_width(Dp(280.0))
+///         .content(|| {
+///             text("Font: SF Pro");
+///         })
+///         .child(|| {
+///             text("Document");
+///         });
+/// }
 /// ```
 #[tessera]
-pub fn inspector(is_presented: bool, content: Option<RenderSlot>, child: Option<RenderSlot>) {
+pub fn inspector(
+    is_presented: bool,
+    inspector_width: Option<Dp>,
+    content: Option<RenderSlot>,
+    child: Option<RenderSlot>,
+) {
     let target = if is_presented { 1.0 } else { 0.0 };
     let shown = remember(|| Eased::new(target, INSPECTOR_MOTION));
     launch(is_presented, animate_to(shown, target));
     let fraction = shown.with(Eased::value);
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    layout(InspectorLayout(fraction))
-        .modifier(Modifier::new().clip_to_bounds())
-        .child(move || {
-            inspector_pane(child.unwrap_or_else(RenderSlot::empty));
-            if fraction > 0.0 {
-                inspector_panel(content.unwrap_or_else(RenderSlot::empty), dark);
-            }
-        });
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let resolved_width = Dp(inspector_width
+        .unwrap_or(Dp(INSPECTOR_DEFAULT_WIDTH))
+        .0
+        .clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH));
+    let child_slot = match child {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
+    let content_slot = match content {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
+    layout(InspectorLayout {
+        fraction,
+        width: resolved_width,
+    })
+    .modifier(Modifier::new().clip_to_bounds())
+    .child(move || {
+        inspector_pane(child_slot);
+        if fraction > 0.0 {
+            inspector_panel(content_slot, theme);
+        }
+    });
 }
 
 #[tessera]
@@ -767,17 +1809,18 @@ fn inspector_pane(content: RenderSlot) {
 }
 
 #[tessera]
-fn inspector_panel(content: RenderSlot, dark: bool) {
+fn inspector_panel(content: RenderSlot, theme: HigTheme) {
+    let fill = match theme.appearance {
+        Appearance::Light => srgb(0xF2, 0xF2, 0xF7),
+        Appearance::Dark => srgb(0x14, 0x15, 0x18),
+    };
     column()
         .main_axis_alignment(MainAxisAlignment::Start)
         .modifier(
             Modifier::new()
                 .fill_max_size()
-                .background(if dark {
-                    Color::from_rgb(0.02, 0.02, 0.02)
-                } else {
-                    Color::from_rgb(0.93, 0.93, 0.93)
-                })
+                .background(fill)
+                .push_draw(InspectorLeadingBorder(theme.separator_color()))
                 .padding_all(Dp(12.0))
                 .semantics(SemanticsArgs {
                     role: Some(Role::Complementary),

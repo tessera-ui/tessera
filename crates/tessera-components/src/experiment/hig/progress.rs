@@ -8,19 +8,30 @@ use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Color, ComputedData, Constraint,
     Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, LayoutPolicy, LayoutResult,
-    MeasurementError, Modifier, Px, PxPosition, SemanticsModifierNode,
+    MeasurementError, Modifier, Px, PxPosition, RenderSlot, SemanticsModifierNode,
     accesskit::Role,
     layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    tessera, use_context,
+    provide_context, tessera, use_context,
 };
 
-use crate::pipelines::{
-    perceptual_fill::PerceptualFillCommand,
-    progress_arc::command::{ProgressArcCap, ProgressArcCommand},
+use crate::{
+    alignment::CrossAxisAlignment,
+    column::column,
+    pipelines::{
+        perceptual_fill::PerceptualFillCommand,
+        progress_arc::command::{ProgressArcCap, ProgressArcCommand},
+    },
+    spacer::spacer,
 };
 
-use super::theme::{Appearance, ControlSize, HigTheme};
+use super::{
+    progress_indeterminate_bar::{IndeterminateBarSize, indeterminate_progress_bar},
+    progress_spinner::{SpinnerSize, progress_spinner},
+    theme::{
+        AccentColor, Appearance, ContentColor, ControlSize, HigIdiom, HigTheme, TextStyle, srgb,
+    },
+};
 
 #[cfg(test)]
 #[path = "progress_tests.rs"]
@@ -28,9 +39,7 @@ mod tests;
 
 #[derive(Clone, PartialEq)]
 struct ProgressSemantics {
-    value: f64,
-    min: f64,
-    max: f64,
+    range: Option<(f64, f64, f64)>,
     label: Option<String>,
     description: Option<String>,
 }
@@ -38,9 +47,11 @@ struct ProgressSemantics {
 impl SemanticsModifierNode for ProgressSemantics {
     fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
         node.role = Some(Role::ProgressIndicator);
-        node.numeric_value = Some(self.value);
-        node.min_numeric_value = Some(self.min);
-        node.max_numeric_value = Some(self.max);
+        if let Some((value, min, max)) = self.range {
+            node.numeric_value = Some(value);
+            node.min_numeric_value = Some(min);
+            node.max_numeric_value = Some(max);
+        }
         if self.label.is_some() {
             node.label = self.label.clone();
         }
@@ -119,9 +130,62 @@ impl DrawModifierNode for ProgressFill {
     }
 }
 
-/// Lays out a linear bar of the given thickness, centred in a 20pt tall row.
+#[derive(Clone, PartialEq)]
+struct TouchProgressFill {
+    color: Color,
+    fraction: Option<f64>,
+}
+
+impl DrawModifierNode for TouchProgressFill {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        let width = context
+            .render_input
+            .metadata_mut()
+            .computed_data()
+            .unwrap_or(ComputedData::ZERO)
+            .width
+            .to_f32();
+        let draw_width = match self.fraction {
+            None => Some(width),
+            Some(fraction) if fraction > 0.0 && width > 0.0 => Some(
+                (width * fraction as f32)
+                    .max(Dp(4.0).to_pixels_f32().min(width))
+                    .min(width),
+            ),
+            _ => None,
+        };
+        if let Some(fill_width) = draw_width.filter(|w| *w > 0.0) {
+            let end_inset = Dp::from_pixels_f32(width - fill_width);
+            context
+                .render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(PerceptualFillCommand {
+                    outline_width: Dp::ZERO,
+                    snap_to_pixels: false,
+                    path: None,
+                    color: self.color,
+                    radii: [Dp(2.0); 2],
+                    insets: [Dp::ZERO, end_inset, Dp::ZERO, Dp::ZERO],
+                    clip_radius: self.fraction.map(|_| Dp(2.0)),
+                    line: None,
+                    edge_smoothness: 1.0,
+                    stroke: None,
+                });
+        }
+        content.draw(context.render_input);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct ProgressLayout(Dp);
+struct ProgressLayout {
+    thickness: Dp,
+    container_height: Dp,
+}
 
 impl LayoutPolicy for ProgressLayout {
     fn measure_eq(&self, other: &Self) -> bool {
@@ -131,8 +195,8 @@ impl LayoutPolicy for ProgressLayout {
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let width = parent.width.clamp(Dp(160.0).into());
-        let height = parent.height.clamp(Dp(20.0).into());
-        let bar = Px::from(self.0).min(height);
+        let height = parent.height.clamp(self.container_height.into());
+        let bar = Px::from(self.thickness).min(height);
         let inset = Px::from(Dp(0.5)).min(Px(bar.0 / 2)).min(Px(width.0 / 2));
         let mut result = LayoutResult::new(ComputedData { width, height });
         for (index, child) in scope.children().iter().enumerate() {
@@ -158,6 +222,32 @@ impl LayoutPolicy for ProgressLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct TouchProgressLayout;
+
+impl LayoutPolicy for TouchProgressLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let width = parent.width.clamp(Dp(160.0).into());
+        let height = parent.height.clamp(Dp(4.0).into());
+        let bar = Px::from(Dp(4.0)).min(height);
+        let y = (height - bar).to_f32() * 0.5;
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        for child in scope.children() {
+            child.measure(
+                scope,
+                &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(bar)),
+            )?;
+            result.place_child(child, PxPosition::from_f32_xy(0.0, y));
+        }
+        Ok(result)
+    }
+}
+
 #[tessera]
 fn progress_fill(color: Color) {
     layout(Stack).modifier(Modifier::new().push_draw(ProgressFill {
@@ -172,6 +262,20 @@ fn progress_indicator(fraction: f64, color: Color) {
         color,
         fraction: Some(fraction),
     }));
+}
+
+#[tessera]
+fn touch_progress_fill(color: Color, fraction: Option<f64>) {
+    layout(Stack).modifier(Modifier::new().push_draw(TouchProgressFill { color, fraction }));
+}
+
+#[tessera]
+fn progress_slot(slot: RenderSlot, style: TextStyle, color: Color) {
+    provide_context(style, move || {
+        provide_context(ContentColor(color), move || {
+            slot.render();
+        });
+    });
 }
 
 /// The appearance of a [`progress_view`].
@@ -192,7 +296,7 @@ pub enum ProgressViewStyle {
 ///
 /// ## Usage
 ///
-/// Report downloads, imports, and other long operations without offering input.
+/// Report downloads, imports, shader compilation, and other long operations without offering input.
 ///
 /// ## Parameters
 ///
@@ -200,24 +304,40 @@ pub enum ProgressViewStyle {
 ///   indeterminate.
 /// - `style` — bar, ring, or spinner; defaults to [`ProgressViewStyle::Automatic`].
 /// - `control_size` — size of the bar, ring, or spinner; defaults to regular.
-/// - `tint` — color of the completed part; defaults to the accent color.
+/// - `tint` — color of the completed part or indicator; defaults to the theme accent color.
 /// - `window_active` — active accent appearance; defaults to true.
+/// - `label` — optional primary caption placed above a linear bar or beside/below a circular
+///   indicator.
+/// - `current_value_label` — optional supporting status caption below the indicator.
 /// - `modifier` — layout and additional semantics.
 /// - `accessibility_label`, `accessibility_description` — spoken name and context.
 ///
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::progress::{ProgressViewStyle, progress_view};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_components::experiment::hig::{
+///     progress::{ProgressViewStyle, progress_view},
+///     text::text,
+/// };
+/// use tessera_ui::tessera;
 ///
-/// progress_view().value(0.25).accessibility_label("Download");
-/// progress_view().value(3.0).total(8.0).style(ProgressViewStyle::Circular);
-/// progress_view().accessibility_label("Connecting");
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn download_status() {
+///     progress_view()
+///         .value(0.68)
+///         .label(|| {
+///             text("Precompiling Pipelines");
+///         })
+///         .current_value_label(|| {
+///             text("28 of 42 pipeline states warm");
+///         })
+///         .accessibility_label("Pipeline compilation");
+///     progress_view()
+///         .value(3.0)
+///         .total(8.0)
+///         .style(ProgressViewStyle::Circular);
+///     progress_view().accessibility_label("Indexing Shaders");
+/// }
 /// ```
 #[tessera]
 pub fn progress_view(
@@ -227,6 +347,8 @@ pub fn progress_view(
     control_size: Option<ControlSize>,
     tint: Option<Color>,
     window_active: Option<bool>,
+    label: Option<RenderSlot>,
+    current_value_label: Option<RenderSlot>,
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
@@ -234,46 +356,149 @@ pub fn progress_view(
     let style = style.unwrap_or_default();
     let size = control_size.unwrap_or_default();
     let modifier = modifier.unwrap_or_default();
-    let Some(value) = value else {
-        if style == ProgressViewStyle::Linear {
-            indeterminate_progress_bar(true)
-                .size(IndeterminateBarSize::from(size))
-                .window_active_optional(window_active)
-                .modifier(modifier)
-                .accessibility_label_optional(accessibility_label)
-                .accessibility_description_optional(accessibility_description);
+    let theme = use_context::<HigTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let idiom = use_context::<HigIdiom>()
+        .map(|idiom| idiom.get())
+        .unwrap_or_default();
+    let active = window_active.unwrap_or(true);
+    let accent_tint = match tint {
+        Some(color) => Some(color),
+        None => use_context::<AccentColor>().map(|accent| accent.get().0),
+    };
+    let fraction = value.map(|raw_value| {
+        let total = total.unwrap_or(1.0);
+        assert!(
+            total.is_finite() && total > 0.0,
+            "progress total must be finite and positive"
+        );
+        assert!(raw_value.is_finite(), "progress value must be finite");
+        let clamped = raw_value.clamp(0.0, total);
+        (clamped, total, clamped / total)
+    });
+    let circular = match style {
+        ProgressViewStyle::Circular => true,
+        ProgressViewStyle::Linear => false,
+        ProgressViewStyle::Automatic => fraction.is_none(),
+    };
+
+    if label.is_none() && current_value_label.is_none() {
+        let Some((clamped, total, ratio)) = fraction else {
+            if circular {
+                progress_spinner(true)
+                    .size(SpinnerSize::from(size))
+                    .tint_optional(tint)
+                    .modifier(modifier)
+                    .accessibility_label_optional(accessibility_label)
+                    .accessibility_description_optional(accessibility_description);
+            } else {
+                indeterminate_progress_bar(true)
+                    .size(IndeterminateBarSize::from(size))
+                    .tint_optional(accent_tint)
+                    .window_active_optional(window_active)
+                    .modifier(modifier)
+                    .accessibility_label_optional(accessibility_label)
+                    .accessibility_description_optional(accessibility_description);
+            }
+            return;
+        };
+        let modifier = modifier.push_semantics(ProgressSemantics {
+            range: Some((clamped, 0.0, total)),
+            label: accessibility_label,
+            description: accessibility_description,
+        });
+        if circular {
+            progress_ring(ratio, size, theme, idiom, active, modifier).tint_optional(accent_tint);
         } else {
-            progress_spinner(true)
-                .size(SpinnerSize::from(size))
-                .modifier(modifier)
-                .accessibility_label_optional(accessibility_label)
-                .accessibility_description_optional(accessibility_description);
+            progress_bar(ratio, size, theme, idiom, active, false, modifier)
+                .tint_color_optional(accent_tint);
         }
         return;
-    };
-    let total = total.unwrap_or(1.0);
-    assert!(
-        total.is_finite() && total > 0.0,
-        "progress total must be finite and positive"
-    );
-    assert!(value.is_finite(), "progress value must be finite");
-    let value = value.clamp(0.0, total);
-    let semantics = ProgressSemantics {
-        value,
-        min: 0.0,
-        max: total,
+    }
+
+    let outer_modifier = modifier.push_semantics(ProgressSemantics {
+        range: fraction.map(|(clamped, total, _)| (clamped, 0.0, total)),
         label: accessibility_label,
         description: accessibility_description,
-    };
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let active = window_active.unwrap_or(true);
-    let modifier = modifier.push_semantics(semantics);
-    if style == ProgressViewStyle::Circular {
-        progress_ring(value / total, size, dark, active, modifier).tint_optional(tint);
+    });
+
+    let ratio = fraction.map(|(_, _, ratio)| ratio);
+    if circular {
+        let caption_style = if idiom.is_touch() {
+            TextStyle::footnote()
+        } else {
+            TextStyle::caption1()
+        };
+        column()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(outer_modifier)
+            .children(move || {
+                if let Some(ratio) = ratio {
+                    progress_ring(ratio, size, theme, idiom, active, Modifier::new())
+                        .tint_optional(accent_tint);
+                } else {
+                    progress_spinner(true)
+                        .size(SpinnerSize::from(size))
+                        .tint_optional(tint)
+                        .include_semantics(false);
+                }
+                if let Some(current_value_label) = current_value_label {
+                    spacer().modifier(Modifier::new().height(Dp(4.0)));
+                    progress_slot(
+                        current_value_label,
+                        TextStyle::caption1(),
+                        theme.secondary_label_color(),
+                    );
+                }
+                if let Some(label) = label {
+                    spacer().modifier(Modifier::new().height(Dp(8.0)));
+                    progress_slot(label, caption_style, theme.secondary_label_color());
+                }
+            });
     } else {
-        progress_bar(value / total, size, dark, active, modifier).tint_color_optional(tint);
+        let label_style = if idiom.is_touch() {
+            TextStyle::subheadline()
+        } else {
+            TextStyle::default()
+        };
+        column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .modifier(outer_modifier)
+            .children(move || {
+                if let Some(label) = label {
+                    progress_slot(label, label_style, theme.primary_label_color(idiom));
+                    spacer().modifier(Modifier::new().height(Dp(6.0)));
+                }
+                if let Some(ratio) = ratio {
+                    progress_bar(
+                        ratio,
+                        size,
+                        theme,
+                        idiom,
+                        active,
+                        true,
+                        Modifier::new().fill_max_width(),
+                    )
+                    .tint_color_optional(accent_tint);
+                } else {
+                    indeterminate_progress_bar(true)
+                        .size(IndeterminateBarSize::from(size))
+                        .tint_optional(accent_tint)
+                        .window_active_optional(window_active)
+                        .compact(true)
+                        .include_semantics(false)
+                        .modifier(Modifier::new().fill_max_width());
+                }
+                if let Some(current_value_label) = current_value_label {
+                    spacer().modifier(Modifier::new().height(Dp(6.0)));
+                    progress_slot(
+                        current_value_label,
+                        TextStyle::caption1(),
+                        theme.secondary_label_color(),
+                    );
+                }
+            });
     }
 }
 
@@ -281,33 +506,50 @@ pub fn progress_view(
 fn progress_bar(
     fraction: f64,
     size: ControlSize,
-    dark: bool,
+    theme: HigTheme,
+    idiom: HigIdiom,
     active: bool,
+    compact: bool,
     tint_color: Option<Color>,
     modifier: Modifier,
 ) {
+    let fill = if active {
+        tint_color.unwrap_or_else(|| theme.tint_color())
+    } else {
+        Color::from_rgb(0.40197778, 0.40197778, 0.40197778)
+    };
+    if idiom.is_touch() {
+        let track = theme.system_fill();
+        layout(TouchProgressLayout)
+            .modifier(modifier)
+            .child(move || {
+                touch_progress_fill(track);
+                touch_progress_fill(fill).fraction(fraction);
+            });
+        return;
+    }
+    let dark = theme.appearance == Appearance::Dark;
     let tint = if dark { Color::WHITE } else { Color::BLACK };
     let track = if dark {
         Color::from_rgb(0.02415763, 0.02415763, 0.02415763)
     } else {
         Color::from_rgb(0.76815116, 0.76815116, 0.76815116)
     };
-    let fill = if active {
-        tint_color.unwrap_or(Color::from_rgb(0.0, 0.19461783, 1.0))
-    } else {
-        Color::from_rgb(0.40197778, 0.40197778, 0.40197778)
-    };
     let thickness = match size {
         ControlSize::Mini | ControlSize::Small => Dp(6.0),
         _ => Dp(8.0),
     };
-    layout(ProgressLayout(thickness))
-        .modifier(modifier)
-        .child(move || {
-            progress_fill(tint.with_alpha(if dark { 0.11 } else { 0.13 }));
-            progress_fill(track);
-            progress_indicator(fraction, fill);
-        });
+    let container_height = if compact { thickness } else { Dp(20.0) };
+    layout(ProgressLayout {
+        thickness,
+        container_height,
+    })
+    .modifier(modifier)
+    .child(move || {
+        progress_fill(tint.with_alpha(if dark { 0.11 } else { 0.13 }));
+        progress_fill(track);
+        progress_indicator(fraction, fill);
+    });
 }
 
 #[derive(Clone, PartialEq)]
@@ -346,12 +588,12 @@ impl DrawModifierNode for RingPaint {
     }
 }
 
-/// A determinate ring: 16pt across for mini and small sizes, 32pt otherwise, with a 5pt band.
 #[tessera]
 fn progress_ring(
     fraction: f64,
     size: ControlSize,
-    dark: bool,
+    theme: HigTheme,
+    idiom: HigIdiom,
     active: bool,
     tint: Option<Color>,
     modifier: Modifier,
@@ -360,13 +602,15 @@ fn progress_ring(
         ControlSize::Mini | ControlSize::Small => Dp(16.0),
         _ => Dp(32.0),
     };
-    let (track, fill) = if dark {
-        (srgb(48, 48, 48), srgb(23, 105, 230))
+    let track = if idiom.is_touch() {
+        theme.system_fill()
+    } else if theme.appearance == Appearance::Dark {
+        srgb(48, 48, 48)
     } else {
-        (srgb(229, 229, 229), srgb(10, 129, 253))
+        srgb(229, 229, 229)
     };
     let fill = if active {
-        tint.unwrap_or(fill)
+        tint.unwrap_or_else(|| theme.tint_color())
     } else {
         Color::from_rgb(0.40197778, 0.40197778, 0.40197778)
     };
@@ -376,23 +620,3 @@ fn progress_ring(
         fill,
     }));
 }
-
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    let channel = |value: u8| {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    Color::from_rgb(channel(r), channel(g), channel(b))
-}
-
-use indeterminate_bar::{IndeterminateBarSize, indeterminate_progress_bar};
-use spinner::{SpinnerSize, progress_spinner};
-
-#[path = "progress_indeterminate_bar.rs"]
-mod indeterminate_bar;
-#[path = "progress_spinner.rs"]
-mod spinner;

@@ -146,12 +146,13 @@ pub fn divider(
     modifier: Option<Modifier>,
 ) {
     let orientation = orientation.unwrap_or_default();
-    let color = color.unwrap_or_else(|| {
-        use_context::<HigTheme>()
+    let color = match color {
+        Some(color) => color,
+        None => use_context::<HigTheme>()
             .map(|theme| theme.get())
             .unwrap_or_default()
-            .separator_color()
-    });
+            .separator_color(),
+    };
     let inset = Dp(inset.unwrap_or(Dp::ZERO).0.max(0.0));
     layout(DividerLayout(orientation)).modifier(modifier.unwrap_or_default().push_draw(
         DividerDraw {

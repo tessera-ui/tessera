@@ -1,22 +1,24 @@
-//! Continuous horizontal sliders.
+//! Continuous and stepped horizontal sliders.
 //!
 //! ## Usage
 //!
-//! Adjust volume, intensity, or another bounded numeric setting.
+//! Adjust volume, brightness, or another bounded numeric setting.
 
 use std::ops::RangeInclusive;
 
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, CallbackWith, Color,
     ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
     DrawModifierNode, FocusRequester, KeyboardInput, KeyboardInputModifierNode, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerId, PointerInput,
-    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, SemanticsModifierNode, State,
+    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, RenderSlot, SemanticsModifierNode,
+    State,
     accesskit::{Action, Role},
     launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    provide_context, remember, tessera, use_context,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -31,13 +33,88 @@ use crate::{
 };
 
 use super::{
-    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color, ring_shape},
-    theme::{Appearance, HigTheme},
+    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, ring_shape},
+    theme::{AccentColor, Appearance, ContentColor, ControlSize, HigIdiom, HigTheme},
 };
 
 #[cfg(test)]
 #[path = "slider_tests.rs"]
 mod tests;
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliderMetrics {
+    row_height: f64,
+    thumb_w: f64,
+    thumb_h: f64,
+    track_h: f64,
+    tick_room: f64,
+}
+
+fn slider_metrics(idiom: HigIdiom, control_size: ControlSize) -> SliderMetrics {
+    if idiom.is_touch() {
+        match control_size {
+            ControlSize::Mini => SliderMetrics {
+                row_height: 20.0,
+                thumb_w: 26.0,
+                thumb_h: 16.0,
+                track_h: 4.0,
+                tick_room: 0.0,
+            },
+            ControlSize::Small => SliderMetrics {
+                row_height: 24.0,
+                thumb_w: 31.0,
+                thumb_h: 20.0,
+                track_h: 5.0,
+                tick_room: 0.0,
+            },
+            ControlSize::Regular => SliderMetrics {
+                row_height: 28.0,
+                thumb_w: 37.0,
+                thumb_h: 24.0,
+                track_h: 6.0,
+                tick_room: 0.0,
+            },
+            ControlSize::Large | ControlSize::ExtraLarge => SliderMetrics {
+                row_height: 32.0,
+                thumb_w: 42.0,
+                thumb_h: 28.0,
+                track_h: 6.0,
+                tick_room: 0.0,
+            },
+        }
+    } else {
+        match control_size {
+            ControlSize::Mini => SliderMetrics {
+                row_height: 12.0,
+                thumb_w: 14.0,
+                thumb_h: 12.0,
+                track_h: 4.0,
+                tick_room: 5.0,
+            },
+            ControlSize::Small => SliderMetrics {
+                row_height: 14.0,
+                thumb_w: 17.0,
+                thumb_h: 14.0,
+                track_h: 5.0,
+                tick_room: 5.0,
+            },
+            ControlSize::Regular => SliderMetrics {
+                row_height: 16.0,
+                thumb_w: 20.0,
+                thumb_h: 16.0,
+                track_h: 6.0,
+                tick_room: 6.0,
+            },
+            ControlSize::Large | ControlSize::ExtraLarge => SliderMetrics {
+                row_height: 20.0,
+                thumb_w: 24.0,
+                thumb_h: 20.0,
+                track_h: 6.0,
+                tick_room: 6.0,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Value {
@@ -47,6 +124,7 @@ struct Value {
     step: Option<f64>,
     enabled: bool,
     callback: CallbackWith<f64>,
+    editing_callback: Option<CallbackWith<bool>>,
 }
 
 impl Value {
@@ -54,9 +132,17 @@ impl Value {
         (self.current - self.min) / (self.max - self.min)
     }
 
-    /// Distance moved by one key press or accessibility increment.
+    /// Distance moved by one directional key press or accessibility increment.
     fn increment(self) -> f64 {
         self.step.unwrap_or((self.max - self.min) * 0.05)
+    }
+
+    /// Distance moved by PageUp or PageDown.
+    fn page_increment(self) -> f64 {
+        match self.step {
+            Some(step) => step * 10.0,
+            None => (self.max - self.min) * 0.20,
+        }
     }
 
     fn request(self, value: f64) {
@@ -73,6 +159,12 @@ impl Value {
     fn adjust(self, direction: f64) {
         self.request(self.current + self.increment() * direction);
     }
+
+    fn notify_editing(self, editing: bool) {
+        if let Some(callback) = self.editing_callback {
+            callback.call(editing);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +176,7 @@ struct Drag {
 struct SliderInput {
     value: State<Value>,
     drag: State<Option<Drag>>,
+    thumb_width: Dp,
     focus: FocusRequester,
 }
 
@@ -98,7 +191,7 @@ impl PointerInputModifierNode for SliderInput {
         }
         let width = input.computed_data.width.to_f32();
         let height = input.computed_data.height.to_f32();
-        let thumb = Dp(20.0).to_pixels_f32().min(width);
+        let thumb = self.thumb_width.to_pixels_f32().min(width);
         let travel = (width - thumb).max(0.0);
         for change in input.pointer_changes.iter_mut() {
             let position = change
@@ -130,12 +223,14 @@ impl PointerInputModifierNode for SliderInput {
                     offset,
                 });
                 self.drag.set(drag);
+                value.notify_editing(true);
             }
             let Some(held) = drag.filter(|held| held.pointer == change.pointer_id) else {
                 continue;
             };
             if matches!(change.content, CursorEventContent::Cancelled(_)) || change.is_consumed() {
                 self.drag.set(None);
+                value.notify_editing(false);
                 continue;
             }
             if matches!(
@@ -158,6 +253,7 @@ impl PointerInputModifierNode for SliderInput {
                 CursorEventContent::Released(PressKeyEventType::Left)
             ) {
                 self.drag.set(None);
+                value.notify_editing(false);
             }
         }
     }
@@ -178,11 +274,14 @@ impl KeyboardInputModifierNode for SliderKeyboard {
         input.keyboard_events.retain(|event| {
             let value = self.0.get();
             let step = value.increment();
+            let page = value.page_increment();
             let requested = match event.logical_key {
                 Key::Named(NamedKey::ArrowRight | NamedKey::ArrowUp) => value.current + step,
                 Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowDown) => value.current - step,
-                Key::Named(NamedKey::PageUp) => value.max,
-                Key::Named(NamedKey::PageDown) => value.min,
+                Key::Named(NamedKey::PageUp) => value.current + page,
+                Key::Named(NamedKey::PageDown) => value.current - page,
+                Key::Named(NamedKey::Home) => value.min,
+                Key::Named(NamedKey::End) => value.max,
                 _ => return true,
             };
             if event.state == ElementState::Pressed {
@@ -213,17 +312,19 @@ impl SemanticsModifierNode for SliderSemantics {
         node.min_numeric_value = Some(value.min);
         node.max_numeric_value = Some(value.max);
         node.numeric_value_step = Some(value.increment());
-        node.numeric_value_jump = Some(value.max - value.min);
+        node.numeric_value_jump = Some(value.page_increment());
         node.disabled = !value.enabled;
         node.focusable = value.enabled;
         node.hide_descendants = true;
         node.actions.clear();
         if value.enabled {
-            node.actions.extend([Action::Increment, Action::Decrement]);
+            node.actions
+                .extend([Action::Increment, Action::Decrement, Action::SetValue]);
             let state = self.value;
             *handler = Some(Box::new(move |action| match action {
                 Action::Increment => state.get().adjust(1.0),
                 Action::Decrement => state.get().adjust(-1.0),
+                Action::SetValue => {}
                 _ => {}
             }));
         } else {
@@ -261,8 +362,8 @@ impl DrawModifierNode for Fill {
     }
 }
 
-#[derive(PartialEq)]
-struct Shadow;
+#[derive(Clone, PartialEq)]
+struct Shadow(Dp);
 
 impl DrawModifierNode for Shadow {
     fn draw(
@@ -277,7 +378,7 @@ impl DrawModifierNode for Shadow {
             .push_draw_command(ShapeCommand::Shadow {
                 color: Color::BLACK.with_alpha(0.28),
                 shape: ResolvedShape::Rounded {
-                    corner_radii: [Dp(8.0).to_pixels_f32(); 4],
+                    corner_radii: [self.0.to_pixels_f32(); 4],
                     corner_g2: [2.0; 4],
                 },
                 smoothness: Dp(23.25).to_pixels_f32(),
@@ -286,14 +387,19 @@ impl DrawModifierNode for Shadow {
     }
 }
 
-/// Places the track and thumb in the top 16pt, leaving room below for tick marks.
+/// Places the track and thumb in the row box, leaving optional room below on desktop for tick dots.
 #[derive(Clone, Copy, PartialEq)]
-struct SliderLayout(f64, bool);
+struct SliderLayout {
+    fraction: f64,
+    metrics: SliderMetrics,
+    has_ticks: bool,
+}
 
 impl LayoutPolicy for SliderLayout {
     fn measure_eq(&self, other: &Self) -> bool {
         self == other
     }
+
     fn placement_eq(&self, other: &Self) -> bool {
         self == other
     }
@@ -301,39 +407,40 @@ impl LayoutPolicy for SliderLayout {
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let width = parent.width.clamp(Dp(160.0).into());
-        let height = parent
-            .height
-            .clamp(Dp(if self.1 { 22.0 } else { 16.0 }).into());
-        let height = if self.1 {
-            height.min(Px::from(Dp(16.0)))
+        let natural_full_h = self.metrics.row_height
+            + if self.has_ticks {
+                self.metrics.tick_room
+            } else {
+                0.0
+            };
+        let full_height = parent.height.clamp(Dp(natural_full_h).into());
+        let row_height = if self.has_ticks {
+            full_height.min(Px::from(Dp(self.metrics.row_height)))
         } else {
-            height
+            full_height
         };
-        let full_height = parent
-            .height
-            .clamp(Dp(if self.1 { 22.0 } else { 16.0 }).into());
-        let thumb = Px::from(Dp(20.0)).min(width);
-        let thumb_height = Px::from(Dp(16.0)).min(height);
-        let track = Px::from(Dp(6.0)).min(height);
-        let x = (width - thumb).to_f32() * self.0 as f32;
+        let thumb = Px::from(Dp(self.metrics.thumb_w)).min(width);
+        let thumb_height = Px::from(Dp(self.metrics.thumb_h)).min(row_height);
+        let track = Px::from(Dp(self.metrics.track_h)).min(row_height);
+        let x = (width - thumb).to_f32() * self.fraction as f32;
         let mut result = LayoutResult::new(ComputedData {
             width,
             height: full_height,
         });
         for (index, child) in scope.children().iter().enumerate() {
             let (w, h, left, top) = match index {
-                0 => (width, track, 0.0, (height - track).to_f32() * 0.5),
+                0 => (width, track, 0.0, (row_height - track).to_f32() * 0.5),
                 1 => (
                     Px((x + thumb.to_f32() * 0.5).round() as i32),
                     track,
                     0.0,
-                    (height - track).to_f32() * 0.5,
+                    (row_height - track).to_f32() * 0.5,
                 ),
                 _ => (
                     thumb,
                     thumb_height,
                     x,
-                    (height - thumb_height).to_f32() * 0.5
+                    (row_height - thumb_height).to_f32() * 0.5
                         + if index == 2 {
                             Dp(2.0).to_pixels_f32()
                         } else {
@@ -351,10 +458,106 @@ impl LayoutPolicy for SliderLayout {
     }
 }
 
-/// Tick marks below the track, one per step, aligned with the thumb's centre positions.
+/// Lays out optional minimum/maximum accessory labels on either side of the slider track.
+#[derive(Clone, Copy, PartialEq)]
+struct LabeledSliderRowLayout {
+    gap: Dp,
+    has_min: bool,
+    has_max: bool,
+}
+
+impl LayoutPolicy for LabeledSliderRowLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let gap = Px::from(self.gap);
+        let loose = Constraint::new(parent.width.without_min(), parent.height.without_min());
+        let mut idx = 0;
+        let min_child = if self.has_min {
+            let child = children[idx];
+            idx += 1;
+            Some((child, child.measure(scope, &loose)?.size()))
+        } else {
+            None
+        };
+        let track_child = children[idx];
+        idx += 1;
+        let max_child = if self.has_max {
+            let child = children[idx];
+            Some((child, child.measure(scope, &loose)?.size()))
+        } else {
+            None
+        };
+
+        let accessories_w = min_child.map_or(Px::ZERO, |(_, s)| s.width + gap)
+            + max_child.map_or(Px::ZERO, |(_, s)| s.width + gap);
+        let natural_track_w = Px::from(Dp(160.0));
+        let total_natural_w = accessories_w + natural_track_w;
+        let target_total_w = parent.width.clamp(total_natural_w);
+        let track_w_constraint = if parent.width.min > Px::ZERO
+            || parent
+                .width
+                .resolve_max()
+                .is_some_and(|max| max < total_natural_w)
+        {
+            AxisConstraint::exact((target_total_w - accessories_w).max(Px::ZERO))
+        } else {
+            AxisConstraint::new(
+                Px::ZERO,
+                parent
+                    .width
+                    .resolve_max()
+                    .map(|max| (max - accessories_w).max(Px::ZERO)),
+            )
+        };
+        let track_size = track_child
+            .measure(
+                scope,
+                &Constraint::new(track_w_constraint, parent.height.without_min()),
+            )?
+            .size();
+        let width = parent.width.clamp(accessories_w + track_size.width);
+        let natural_h = track_size
+            .height
+            .max(min_child.map_or(Px::ZERO, |(_, s)| s.height))
+            .max(max_child.map_or(Px::ZERO, |(_, s)| s.height));
+        let height = parent.height.clamp(natural_h);
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        let mut x = Px::ZERO;
+        if let Some((child, size)) = min_child {
+            result.place_child(child, PxPosition::new(x, Px((height - size.height).0 / 2)));
+            x += size.width + gap;
+        }
+        result.place_child(
+            track_child,
+            PxPosition::new(x, Px((height - track_size.height).0 / 2)),
+        );
+        if let Some((child, size)) = max_child {
+            result.place_child(
+                child,
+                PxPosition::new(
+                    (width - size.width).max(x + track_size.width),
+                    Px((height - size.height).0 / 2),
+                ),
+            );
+        }
+        Ok(result)
+    }
+}
+
+/// Circular `2.0 × 2.0 dp` tick dots below the track on desktop, aligned with thumb centres.
 #[derive(Clone, PartialEq)]
 struct Ticks {
     count: usize,
+    thumb_w: f64,
     color: Color,
 }
 
@@ -368,25 +571,31 @@ impl DrawModifierNode for Ticks {
         if let Some(size) = metadata.computed_data()
             && self.count > 1
         {
-            let width = f64::from(Dp::from_pixels_f32(size.width.to_f32()).0);
-            let height = f64::from(Dp::from_pixels_f32(size.height.to_f32()).0);
-            let travel = width - 20.0;
-            let fragment = metadata.fragment_mut();
-            for index in 0..self.count {
-                let x = 10.0 + travel * index as f64 / (self.count - 1) as f64;
-                fragment.push_draw_command(PerceptualFillCommand {
-                    outline_width: Dp::ZERO,
-                    snap_to_pixels: true,
-                    path: None,
-                    color: self.color,
-                    radii: [Dp(0.5); 2],
-                    // Insets are top, right, bottom, left.
-                    insets: [Dp(height - 4.0), Dp(width - x - 0.5), Dp::ZERO, Dp(x - 0.5)],
-                    clip_radius: None,
-                    line: None,
-                    edge_smoothness: 1.0,
-                    stroke: None,
-                });
+            let width = Dp::from_pixels_f32(size.width.to_f32()).0;
+            let height = Dp::from_pixels_f32(size.height.to_f32()).0;
+            let travel = (width - self.thumb_w).max(0.0);
+            if width >= 2.0 && height >= 2.0 {
+                let top = (height - 3.0).max(0.0);
+                let bottom = (height - top - 2.0).max(0.0);
+                let fragment = metadata.fragment_mut();
+                for index in 0..self.count {
+                    let x = self.thumb_w * 0.5 + travel * index as f64 / (self.count - 1) as f64;
+                    let left = (x - 1.0).max(0.0);
+                    let right = (width - left - 2.0).max(0.0);
+                    fragment.push_draw_command(PerceptualFillCommand {
+                        outline_width: Dp::ZERO,
+                        snap_to_pixels: false,
+                        path: None,
+                        color: self.color,
+                        radii: [Dp(1.0); 2],
+                        // Insets are top, right, bottom, left -> 2.0 x 2.0 dp circular dot.
+                        insets: [Dp(top), Dp(right), Dp(bottom), Dp(left)],
+                        clip_radius: None,
+                        line: None,
+                        edge_smoothness: 1.0,
+                        stroke: None,
+                    });
+                }
             }
         }
         content.draw(context.render_input);
@@ -394,66 +603,142 @@ impl DrawModifierNode for Ticks {
 }
 
 #[tessera]
-fn slider_fill(color: Color) {
-    layout(Stack).modifier(Modifier::new().push_draw(Fill(color, Dp(3.0), 1.0)));
+fn slider_fill(color: Color, radius: Dp) {
+    layout(Stack).modifier(Modifier::new().push_draw(Fill(color, radius, 1.0)));
 }
 
 #[tessera]
-fn slider_shadow() {
-    layout(Stack).modifier(Modifier::new().push_draw(Shadow));
+fn slider_shadow(radius: Dp) {
+    layout(Stack).modifier(Modifier::new().push_draw(Shadow(radius)));
 }
 
 #[tessera]
-fn slider_thumb(pressed: bool, ring: f32) {
+fn slider_thumb(pressed: bool, radius: Dp, appearance: Appearance, ring: f32) {
     let mut modifier = Modifier::new().push_draw(Fill(
         if pressed {
             Color::from_rgb(0.90, 0.90, 0.90)
         } else {
             Color::WHITE
         },
-        Dp(8.0),
+        radius,
         1.3,
     ));
     if ring > 0.0 {
-        modifier = modifier.border_with_shape(Dp(2.0), focus_ring_color(ring), ring_shape(Dp(8.0)));
+        modifier = modifier.border_with_shape(
+            Dp(2.0),
+            focus_ring_color_for(appearance, ring),
+            ring_shape(radius),
+        );
     }
     layout(Stack).modifier(modifier);
 }
 
-/// # slider
+#[tessera]
+fn slider_value_accessory(slot: RenderSlot, color: Color) {
+    layout(Stack)
+        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        }))
+        .child(move || {
+            provide_context(ContentColor(color), move || {
+                slot.render();
+            });
+        });
+}
+
+#[tessera]
+fn slider_track_core(
+    state: State<Value>,
+    drag: State<Option<Drag>>,
+    requester: FocusRequester,
+    metrics: SliderMetrics,
+    appearance: Appearance,
+    enabled: bool,
+    active: bool,
+    inactive_track: Color,
+    active_track: Color,
+    tick_dots: Option<(usize, Color)>,
+    modifier: Modifier,
+    accessibility_label: Option<String>,
+    accessibility_description: Option<String>,
+) {
+    let current = state.get();
+    let mut track_modifier = modifier
+        .push_pointer_input(SliderInput {
+            value: state,
+            drag,
+            thumb_width: Dp(metrics.thumb_w),
+            focus: requester,
+        })
+        .push_keyboard_input(SliderKeyboard(state))
+        .push_semantics(SliderSemantics {
+            value: state,
+            label: accessibility_label,
+            description: accessibility_description,
+        })
+        .hover_cursor_icon(CursorIcon::Default);
+    if enabled {
+        track_modifier = track_modifier.focusable().focus_requester(requester);
+    }
+    if let Some((count, color)) = tick_dots {
+        track_modifier = track_modifier.push_draw(Ticks {
+            count,
+            thumb_w: metrics.thumb_w,
+            color,
+        });
+    }
+    let focused = enabled && active && requester.is_focus_visible();
+    let ring = remember(|| Eased::new(0.0, FOCUS_RING));
+    launch(focused, focus_ring(ring, focused));
+    let ring = if focused {
+        ring.with(Eased::value)
+    } else {
+        0.0
+    };
+    let pressed = enabled && active && drag.get().is_some();
+    let track_radius = Dp(metrics.track_h * 0.5);
+    let thumb_radius = Dp(metrics.thumb_h * 0.5);
+    layout(SliderLayout {
+        fraction: current.fraction(),
+        metrics,
+        has_ticks: tick_dots.is_some(),
+    })
+    .modifier(track_modifier)
+    .child(move || {
+        slider_fill(inactive_track, track_radius);
+        slider_fill(active_track, track_radius);
+        slider_shadow(thumb_radius);
+        slider_thumb(pressed, thumb_radius, appearance, ring);
+    });
+}
+
+/// Requests continuous or stepped numeric changes across a finite range.
 ///
-/// Requests continuous numeric changes for bounded settings such as volume or intensity.
+/// Desktop sliders use a `20 × 16 dp` capsule thumb and show `2 × 2 dp` circular tick dots below
+/// stepped tracks; touch sliders use a `37 × 24 dp` stadium thumb inside a `28 dp` row without
+/// external tick dots. Optional `minimum_value_label` and `maximum_value_label` slots place
+/// leading and trailing indicators beside the track.
 ///
-/// ## Usage
-///
-/// Adjust a setting by dragging its thumb or using directional keys.
-///
-/// ## Parameters
-///
-/// - `value`, `on_value_change` — controlled value and requested updates.
-/// - `range` — finite increasing limits, defaulting to `0.0..=1.0`; values are clamped for display.
-/// - `step` — snaps values to multiples of the step from the minimum and shows tick marks.
-/// - `enabled`, `window_active` — input availability and active appearance; default to true.
-/// - `modifier`, `focus_requester` — layout, semantics, and optional external focus handle.
-/// - `accessibility_label`, `accessibility_description` — spoken name and instructions.
-///
-/// ## Examples
+/// # Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::slider::slider;
-/// use tessera_ui::{remember, tessera, testing::UiTest, accesskit::Action};
+/// use tessera_components::experiment::hig::{slider::slider, text::text};
+/// use tessera_ui::{remember, tessera};
+///
 /// #[tessera]
-/// fn app() {
-///     let volume = remember(|| 0.5);
-///     slider(volume.get()).accessibility_label("Volume")
-///         .on_value_change(move |value| volume.set(value));
+/// fn brightness_control() {
+///     let brightness = remember(|| 0.5);
+///     slider(brightness.get())
+///         .minimum_value_label(|| {
+///             text("Min");
+///         })
+///         .maximum_value_label(|| {
+///             text("Max");
+///         })
+///         .accessibility_label("Brightness")
+///         .on_value_change(move |next| brightness.set(next));
 /// }
-/// let mut ui = UiTest::new().content(app);
-/// ui.frame();
-/// let (id, _) = ui.accessibility_node("Volume");
-/// assert!(ui.accessibility_action(id, Action::Increment));
-/// ui.frame();
-/// assert_eq!(ui.accessibility_node("Volume").1.numeric_value(), Some(0.55));
 /// ```
 #[tessera]
 pub fn slider(
@@ -461,6 +746,11 @@ pub fn slider(
     range: Option<RangeInclusive<f64>>,
     step: Option<f64>,
     on_value_change: Option<CallbackWith<f64>>,
+    on_editing_changed: Option<CallbackWith<bool>>,
+    minimum_value_label: Option<RenderSlot>,
+    maximum_value_label: Option<RenderSlot>,
+    control_size: Option<ControlSize>,
+    tint: Option<Color>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -477,13 +767,18 @@ pub fn slider(
     assert!(value.is_finite(), "slider value must be finite");
     let enabled = enabled.unwrap_or(true);
     let active = window_active.unwrap_or(true);
+    let callback = match on_value_change {
+        Some(callback) => callback,
+        None => CallbackWith::default_value(),
+    };
     let next = Value {
         current: value.clamp(min, max),
         min,
         max,
         step: step.filter(|step| step.is_finite() && *step > 0.0),
         enabled,
-        callback: on_value_change.unwrap_or_else(CallbackWith::default_value),
+        callback,
+        editing_callback: on_editing_changed,
     };
     let state = remember(|| next);
     if state.get() != next {
@@ -492,67 +787,102 @@ pub fn slider(
     let drag = remember(|| None::<Drag>);
     if !enabled && drag.get().is_some() {
         drag.set(None);
+        next.notify_editing(false);
     }
     let requester = if let Some(requester) = focus_requester {
         requester
     } else {
         remember(FocusRequester::new).get()
     };
-    let theme = use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
-    let tint = if theme.appearance == Appearance::Dark {
-        Color::WHITE
-    } else {
-        Color::BLACK
+    let theme = match use_context::<HigTheme>() {
+        Some(inherited) => inherited.get(),
+        None => HigTheme::default(),
     };
-    let fill = if active && enabled {
-        Color::from_rgb(0.0, 0.19461783, 1.0)
-    } else {
-        tint.with_alpha(if enabled { 0.14 } else { 0.07 })
+    let idiom = match use_context::<HigIdiom>() {
+        Some(inherited) => inherited.get(),
+        None => HigIdiom::default(),
     };
-    let mut modifier = modifier
-        .unwrap_or_default()
-        .push_pointer_input(SliderInput {
-            value: state,
+    let accent = match tint {
+        Some(color) => color,
+        None => match use_context::<AccentColor>() {
+            Some(inherited) => inherited.get().0,
+            None => theme.tint_color(),
+        },
+    };
+    let metrics = slider_metrics(idiom, control_size.unwrap_or_default());
+    let dark = theme.appearance == Appearance::Dark;
+    let neutral_tint = if dark { Color::WHITE } else { Color::BLACK };
+    let inactive_track = neutral_tint.with_alpha(if dark { 0.16 } else { 0.10 });
+    let active_track = if active && enabled {
+        accent
+    } else {
+        neutral_tint.with_alpha(if enabled { 0.14 } else { 0.07 })
+    };
+    let tick_dots = if idiom.is_touch() {
+        None
+    } else {
+        next.step
+            .map(|step| ((max - min) / step).round() as usize + 1)
+            .filter(|count| (2..=64).contains(count))
+            .map(|count| {
+                (
+                    count,
+                    neutral_tint.with_alpha(if enabled { 0.25 } else { 0.12 }),
+                )
+            })
+    };
+
+    if minimum_value_label.is_none() && maximum_value_label.is_none() {
+        slider_track_core(
+            state,
             drag,
-            focus: requester,
-        })
-        .push_keyboard_input(SliderKeyboard(state))
-        .push_semantics(SliderSemantics {
-            value: state,
-            label: accessibility_label,
-            description: accessibility_description,
-        })
-        .hover_cursor_icon(CursorIcon::Default);
-    if enabled {
-        modifier = modifier.focusable().focus_requester(requester);
-    }
-    let ticks = next
-        .step
-        .map(|step| ((max - min) / step).round() as usize + 1)
-        .filter(|count| (2..=64).contains(count));
-    if let Some(count) = ticks {
-        modifier = modifier.push_draw(Ticks {
-            count,
-            color: tint.with_alpha(if enabled { 0.35 } else { 0.15 }),
-        });
-    }
-    let focused = enabled && active && requester.is_focus_visible();
-    let ring = remember(|| Eased::new(0.0, FOCUS_RING));
-    launch(focused, focus_ring(ring, focused));
-    let ring = if focused {
-        ring.with(Eased::value)
+            requester,
+            metrics,
+            theme.appearance,
+            enabled,
+            active,
+            inactive_track,
+            active_track,
+            modifier.unwrap_or_default(),
+        )
+        .tick_dots_optional(tick_dots)
+        .accessibility_label_optional(accessibility_label)
+        .accessibility_description_optional(accessibility_description);
     } else {
-        0.0
-    };
-    let pressed = enabled && active && drag.get().is_some();
-    layout(SliderLayout(next.fraction(), ticks.is_some()))
-        .modifier(modifier)
+        let accessory_color = if enabled {
+            theme.secondary_label_color()
+        } else {
+            theme.tertiary_label_color()
+        };
+        let gap = if idiom.is_touch() { Dp(12.0) } else { Dp(8.0) };
+        layout(LabeledSliderRowLayout {
+            gap,
+            has_min: minimum_value_label.is_some(),
+            has_max: maximum_value_label.is_some(),
+        })
+        .modifier(modifier.unwrap_or_default())
         .child(move || {
-            slider_fill(tint.with_alpha(0.10));
-            slider_fill(fill);
-            slider_shadow();
-            slider_thumb(pressed, ring);
+            if let Some(min_slot) = minimum_value_label {
+                slider_value_accessory(min_slot, accessory_color);
+            }
+            slider_track_core(
+                state,
+                drag,
+                requester,
+                metrics,
+                theme.appearance,
+                enabled,
+                active,
+                inactive_track,
+                active_track,
+                Modifier::new(),
+            )
+            .tick_dots_optional(tick_dots)
+            .accessibility_label_optional(accessibility_label.clone())
+            .accessibility_description_optional(accessibility_description.clone());
+            if let Some(max_slot) = maximum_value_label {
+                slider_value_accessory(max_slot, accessory_color);
+            }
         });
+    }
 }

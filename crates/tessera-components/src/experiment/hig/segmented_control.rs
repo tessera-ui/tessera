@@ -7,7 +7,8 @@ use tessera_ui::{
     ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
     DrawModifierNode, FloatRect, FocusRequester, FocusTraversalPolicy, GestureState, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerId, PointerInput,
-    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, SemanticsModifierNode, State,
+    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, PxSize, SemanticsModifierNode,
+    State,
     accesskit::{Action as AxAction, Role, Toggled},
     key, launch,
     layout::{MeasureScope, layout},
@@ -18,14 +19,18 @@ use tessera_ui::{
 
 use crate::{
     animation::animate_to,
-    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    pipelines::{
+        perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+        shape::command::ShapeCommand,
+    },
+    shape_def::ResolvedShape,
 };
 
 use super::{
     choice::ChoiceKeyboard,
     motion::{Eased, FOCUS_RING, SELECTION, focus_ring, mix},
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{Appearance, ControlSize, HigIdiom, HigTheme, TextStyle, srgb},
 };
 
 #[cfg(test)]
@@ -64,15 +69,113 @@ pub(super) enum SegmentTracking {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct SegmentsLayout;
+struct SegmentedMetrics {
+    capsule: bool,
+    height: f64,
+    track_radius: f64,
+    accent_radius: f64,
+    pill_inset: f64,
+    padding_x: f64,
+    font_size: f64,
+    line_height: f64,
+}
+
+fn segmented_metrics(idiom: HigIdiom, control_size: ControlSize) -> SegmentedMetrics {
+    let capsule =
+        idiom.is_touch() || matches!(control_size, ControlSize::Large | ControlSize::ExtraLarge);
+    if capsule {
+        match control_size {
+            ControlSize::Mini => SegmentedMetrics {
+                capsule: true,
+                height: 24.0,
+                track_radius: 12.0,
+                accent_radius: 10.0,
+                pill_inset: 2.0,
+                padding_x: 10.0,
+                font_size: 11.0,
+                line_height: 14.0,
+            },
+            ControlSize::Small => SegmentedMetrics {
+                capsule: true,
+                height: 28.0,
+                track_radius: 14.0,
+                accent_radius: 12.0,
+                pill_inset: 2.0,
+                padding_x: 11.0,
+                font_size: 12.0,
+                line_height: 16.0,
+            },
+            ControlSize::Regular | ControlSize::Large => SegmentedMetrics {
+                capsule: true,
+                height: 32.0,
+                track_radius: 16.0,
+                accent_radius: 14.0,
+                pill_inset: 2.0,
+                padding_x: 12.0,
+                font_size: 13.0,
+                line_height: 18.0,
+            },
+            ControlSize::ExtraLarge => SegmentedMetrics {
+                capsule: true,
+                height: 36.0,
+                track_radius: 18.0,
+                accent_radius: 16.0,
+                pill_inset: 2.0,
+                padding_x: 14.0,
+                font_size: 15.0,
+                line_height: 20.0,
+            },
+        }
+    } else {
+        match control_size {
+            ControlSize::Mini => SegmentedMetrics {
+                capsule: false,
+                height: 16.0,
+                track_radius: 4.0,
+                accent_radius: 3.75,
+                pill_inset: 0.0,
+                padding_x: 8.0,
+                font_size: 10.0,
+                line_height: 13.0,
+            },
+            ControlSize::Small => SegmentedMetrics {
+                capsule: false,
+                height: 20.0,
+                track_radius: 5.0,
+                accent_radius: 4.7,
+                pill_inset: 0.0,
+                padding_x: 10.0,
+                font_size: 11.0,
+                line_height: 14.0,
+            },
+            ControlSize::Regular | ControlSize::Large | ControlSize::ExtraLarge => {
+                SegmentedMetrics {
+                    capsule: false,
+                    height: 24.0,
+                    track_radius: 6.0,
+                    accent_radius: 5.65,
+                    pill_inset: 0.0,
+                    padding_x: 12.0,
+                    font_size: 13.0,
+                    line_height: 16.0,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SegmentsLayout {
+    height: Dp,
+}
 
 impl LayoutPolicy for SegmentsLayout {
-    fn measure_eq(&self, _: &Self) -> bool {
-        true
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
     }
 
-    fn placement_eq(&self, _: &Self) -> bool {
-        true
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
     }
 
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
@@ -86,7 +189,7 @@ impl LayoutPolicy for SegmentsLayout {
         let natural = Px(widest.0 * children.len() as i32);
         let parent = *scope.parent_constraint().as_ref();
         let width = parent.width.clamp(natural);
-        let height = parent.height.clamp(Dp(24.0).into());
+        let height = parent.height.clamp(self.height.into());
         let mut result = LayoutResult::new(ComputedData { width, height });
         let mut prefix = 0.0;
         let mut left = Px::ZERO;
@@ -124,6 +227,10 @@ struct SegmentFill {
     joined: [bool; 2],
     accent: bool,
     trailing_divider: bool,
+    radius: Dp,
+    accent_radius: Dp,
+    pill_inset: Dp,
+    shadow_alpha: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +243,7 @@ struct SelectionPointer {
     press: State<Option<TrackingPress>>,
     bounds: State<Vec<Option<FloatRect>>>,
     enabled: Vec<bool>,
+    choosing: bool,
     activate: CallbackWith<usize>,
 }
 
@@ -178,19 +286,33 @@ impl PointerInputModifierNode for SelectionPointer {
                     }
                 }
                 CursorEventContent::Moved(_) if press.is_some() => {
-                    press.as_mut().unwrap().target =
+                    if self.choosing {
+                        press.as_mut().unwrap().target = target();
                         if change.gesture_state == GestureState::Dragged {
-                            None
-                        } else {
-                            target()
-                        };
+                            change.consume();
+                        }
+                    } else {
+                        press.as_mut().unwrap().target =
+                            if change.gesture_state == GestureState::Dragged {
+                                None
+                            } else {
+                                target()
+                            };
+                    }
                 }
                 CursorEventContent::Released(PressKeyEventType::Left) if press.take().is_some() => {
-                    if change.gesture_state == GestureState::TapCandidate
+                    if (self.choosing || change.gesture_state == GestureState::TapCandidate)
                         && let Some(target) = target()
                     {
                         change.consume();
                         self.activate.call(target);
+                    }
+                }
+                CursorEventContent::Scroll(ref scroll) if press.is_some() => {
+                    if self.choosing && scroll.delta_x.abs() >= scroll.delta_y.abs() {
+                        change.consume();
+                    } else {
+                        press = None;
                     }
                 }
                 CursorEventContent::Cancelled(PressKeyEventType::Left)
@@ -248,7 +370,7 @@ impl DrawModifierNode for SegmentFocusRing {
         // Expand only this paint operation, not the segment's input or layout bounds.
         let op = &mut fragment.ops_mut()[index as usize];
         op.position_override = Some(PxPosition::new(-outset, -outset));
-        op.size_override = Some(tessera_ui::PxSize::new(
+        op.size_override = Some(PxSize::new(
             size.width + outset * 2,
             size.height + outset * 2,
         ));
@@ -269,13 +391,14 @@ impl DrawModifierNode for SegmentFill {
         } else {
             size.width
         };
+        let join_extend = self.radius.0;
         // Extend only the fill math past joined edges; the raster bounds stay local.
-        let [left, right] = self
+        let [left_join, right_join] = self
             .joined
-            .map(|joined| if joined { Dp(6.0) } else { Dp::ZERO });
+            .map(|joined| if joined { Dp(join_extend) } else { Dp::ZERO });
         let stroke = self.divider.map(|color| {
-            let x = Dp(0.5 + left.0).to_pixels_f32()
-                / (width.to_f32() + Dp(left.0 + right.0).to_pixels_f32()).max(1.0);
+            let x = Dp(0.5 + left_join.0).to_pixels_f32()
+                / (width.to_f32() + Dp(left_join.0 + right_join.0).to_pixels_f32()).max(1.0);
             let y = if self.joined[0] {
                 0.0
             } else {
@@ -289,22 +412,64 @@ impl DrawModifierNode for SegmentFill {
             }
         });
         let fragment = metadata.fragment_mut();
+        if self.shadow_alpha > 0.0 && !paint_trailing {
+            let inset_px = self.pill_inset.to_px();
+            let pill_w = (size.width - inset_px * 2).max(Px::ZERO);
+            let pill_h = (size.height - inset_px * 2).max(Px::ZERO);
+            if pill_w > Px::ZERO && pill_h > Px::ZERO {
+                let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
+                    color: Color::BLACK.with_alpha(0.12 * self.shadow_alpha),
+                    shape: ResolvedShape::Rounded {
+                        corner_radii: [self.accent_radius.to_pixels_f32(); 4],
+                        corner_g2: [2.0; 4],
+                    },
+                    smoothness: Dp(6.0).to_pixels_f32(),
+                });
+                let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
+                shadow_op.position_override =
+                    Some(PxPosition::new(inset_px, inset_px + Dp(1.0).to_px()));
+                shadow_op.size_override = Some(PxSize::new(pill_w, pill_h));
+            }
+        }
+        let inset = self.pill_inset.0;
+        let insets = if paint_trailing {
+            [Dp::ZERO; 4]
+        } else {
+            [
+                Dp(inset),
+                if self.joined[1] {
+                    Dp(-right_join.0)
+                } else {
+                    Dp(inset)
+                },
+                Dp(inset),
+                if self.joined[0] {
+                    Dp(-left_join.0)
+                } else {
+                    Dp(inset)
+                },
+            ]
+        };
         let index = fragment.push_draw_command(PerceptualFillCommand {
             outline_width: Dp::ZERO,
             snap_to_pixels: false,
             path: None,
             color: self.color,
-            radii: [Dp(if paint_trailing {
-                0.0
-            } else if self.accent {
-                5.65
+            radii: [if paint_trailing {
+                Dp::ZERO
+            } else if self.accent || inset > 0.0 {
+                self.accent_radius
             } else {
-                6.0
-            }); 2],
-            insets: [Dp::ZERO, Dp(-right.0), Dp::ZERO, Dp(-left.0)],
+                self.radius
+            }; 2],
+            insets,
             clip_radius: None,
             line: None,
-            edge_smoothness: if self.accent { 1.10 } else { 1.0 },
+            edge_smoothness: if self.accent && inset == 0.0 {
+                1.10
+            } else {
+                1.0
+            },
             stroke,
         });
         if paint_trailing {
@@ -312,7 +477,7 @@ impl DrawModifierNode for SegmentFill {
             // changing the bounds of the child that owns it.
             let op = &mut fragment.ops_mut()[index as usize];
             op.position_override = Some(PxPosition::new(size.width, Px::ZERO));
-            op.size_override = Some(tessera_ui::PxSize::new(width, size.height));
+            op.size_override = Some(PxSize::new(width, size.height));
         }
         content.draw(context.render_input);
     }
@@ -320,20 +485,23 @@ impl DrawModifierNode for SegmentFill {
 
 struct SegmentSemantics {
     selected: Option<bool>,
+    tab_semantics: bool,
     activate: Option<Callback>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct SegmentLayout;
+struct SegmentLayout {
+    padding_x: Dp,
+}
 
 impl LayoutPolicy for SegmentLayout {
-    fn measure_eq(&self, _: &Self) -> bool {
-        true
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
     }
 
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
-        let padding: Px = Dp(12.0).into();
+        let padding: Px = self.padding_x.into();
         let child = scope.children()[0];
         let size = child.measure(
             scope,
@@ -370,13 +538,19 @@ impl SemanticsModifierNode for SegmentSemantics {
         handler: &mut Option<AccessibilityActionHandler>,
     ) {
         node.hide_descendants = true;
-        node.toggled = self.selected.map(|selected| {
-            if selected {
-                Toggled::True
-            } else {
-                Toggled::False
-            }
-        });
+        if self.tab_semantics {
+            node.selected = self.selected;
+            node.toggled = None;
+        } else {
+            node.selected = None;
+            node.toggled = self.selected.map(|selected| {
+                if selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                }
+            });
+        }
         if let Some(activate) = self.activate {
             node.actions.push(AxAction::Click);
             *handler = Some(Box::new(move |action| {
@@ -415,6 +589,8 @@ fn segment_item(
     index: usize,
     item: Segment,
     tracking: SegmentTracking,
+    metrics: SegmentedMetrics,
+    tab_semantics: bool,
     selected: bool,
     divider: bool,
     joined: [bool; 2],
@@ -454,14 +630,16 @@ fn segment_item(
     } else if held.get() && !requester.is_focused() {
         held.set(false);
     }
-    let theme = use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
-    let tint = if theme.appearance == Appearance::Dark {
-        Color::WHITE
-    } else {
-        Color::BLACK
+    let theme = match use_context::<HigTheme>() {
+        Some(inherited) => inherited.get(),
+        None => HigTheme::default(),
     };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(inherited) => inherited.get(),
+        None => HigIdiom::default(),
+    };
+    let dark = theme.appearance == Appearance::Dark;
+    let tint = if dark { Color::WHITE } else { Color::BLACK };
     let pointed = selection_pointer
         .and_then(|(press, _)| press.with(|press| press.and_then(|press| press.target)));
     let pointer_pressed = if selection {
@@ -475,7 +653,32 @@ fn segment_item(
     launch(selected, animate_to(shown, target));
     let progress = shown.with(Eased::value);
     let color_for = |selected: bool| {
-        if selected && active {
+        if metrics.capsule {
+            if selected {
+                let pill_base = if dark {
+                    if pressed {
+                        srgb(118, 118, 125)
+                    } else {
+                        srgb(105, 105, 111)
+                    }
+                } else if pressed {
+                    srgb(0xF2, 0xF2, 0xF7)
+                } else {
+                    Color::WHITE
+                };
+                if !item.enabled {
+                    pill_base.with_alpha(0.55)
+                } else if !active {
+                    pill_base.with_alpha(0.75)
+                } else {
+                    pill_base
+                }
+            } else if pressed {
+                tint.with_alpha(if dark { 0.12 } else { 0.08 })
+            } else {
+                Color::TRANSPARENT
+            }
+        } else if selected && active {
             match (theme.appearance, item.enabled, pressed) {
                 (Appearance::Light, false, _) => Color::from_rgb(0.05448, 0.29614, 0.85499),
                 (Appearance::Dark, false, _) => Color::from_rgb(0.006995, 0.13563, 0.52712),
@@ -493,27 +696,27 @@ fn segment_item(
                 0.125
             })
         } else if pressed {
-            tint.with_alpha(if theme.appearance == Appearance::Dark {
-                0.165
-            } else {
-                0.16
-            })
+            tint.with_alpha(if dark { 0.165 } else { 0.16 })
         } else {
             Color::TRANSPARENT
         }
     };
     let ink_for = |selected: bool| {
-        if selected && active {
+        if metrics.capsule {
+            if !item.enabled {
+                theme.tertiary_label_color()
+            } else if selected {
+                if dark { Color::WHITE } else { Color::BLACK }
+            } else {
+                theme.primary_label_color(idiom)
+            }
+        } else if selected && active {
             // Dimming the white ink keeps the same raster mask as the enabled label.
             Color::WHITE.with_alpha(if item.enabled { 1.0 } else { 0.5 })
         } else if item.enabled {
             theme.label_color()
         } else {
-            tint.with_alpha(if theme.appearance == Appearance::Dark {
-                0.25
-            } else {
-                0.26
-            })
+            tint.with_alpha(if dark { 0.25 } else { 0.26 })
         }
     };
     let (color, ink) = if selection {
@@ -523,6 +726,13 @@ fn segment_item(
         )
     } else {
         (color_for(false), ink_for(false))
+    };
+    let item_role = if tab_semantics {
+        Role::Tab
+    } else if choosing {
+        Role::RadioButton
+    } else {
+        Role::Button
     };
     let mut modifier = if let Some((_, bounds)) = selection_pointer {
         let mut modifier = Modifier::new()
@@ -535,11 +745,7 @@ fn segment_item(
                 });
             })
             .clear_and_set_semantics(SemanticsArgs {
-                role: Some(if choosing {
-                    Role::RadioButton
-                } else {
-                    Role::Button
-                }),
+                role: Some(item_role),
                 label: Some(item.label.clone()),
                 disabled: !item.enabled,
                 focusable: item.enabled,
@@ -572,7 +778,9 @@ fn segment_item(
     let pressing_neighbor = active
         && momentary_press
             .is_some_and(|(_, previous)| previous.is_some_and(MomentaryPress::is_visible));
-    let divider = if joined[0] {
+    let divider_color = if metrics.capsule {
+        None
+    } else if joined[0] {
         Some(if active {
             match theme.appearance {
                 Appearance::Light => Color::from_rgb(0.0, 0.10224, 0.73791),
@@ -598,6 +806,18 @@ fn segment_item(
     } else {
         None
     };
+    let semantics_activate = if selection && item.enabled {
+        if choosing {
+            Some(Callback::new(move || {
+                requester.request_focus();
+                activate.call();
+            }))
+        } else {
+            Some(activate)
+        }
+    } else {
+        None
+    };
     modifier = modifier
         .push_keyboard_input(ChoiceKeyboard {
             enabled: item.enabled,
@@ -606,23 +826,25 @@ fn segment_item(
         })
         .push_semantics(SegmentSemantics {
             selected: (tracking != SegmentTracking::Momentary).then_some(selected),
-            activate: (selection && item.enabled).then_some(if choosing {
-                Callback::new(move || {
-                    requester.request_focus();
-                    activate.call();
-                })
-            } else {
-                activate
-            }),
+            tab_semantics: tab_semantics && tracking != SegmentTracking::Momentary,
+            activate: semantics_activate,
         })
         .hover_cursor_icon(CursorIcon::Default)
-        .height(Dp(24.0))
+        .height(Dp(metrics.height))
         .push_draw(SegmentFill {
             color,
-            divider,
+            divider: divider_color,
             joined,
             accent: selection && selected,
             trailing_divider: choosing,
+            radius: Dp(metrics.track_radius),
+            accent_radius: Dp(metrics.accent_radius),
+            pill_inset: Dp(metrics.pill_inset),
+            shadow_alpha: if metrics.capsule && selection {
+                progress
+            } else {
+                0.0
+            },
         });
     let focused = item.enabled && active && requester.is_focus_visible();
     let ring = remember(|| Eased::new(0.0, FOCUS_RING));
@@ -633,15 +855,36 @@ fn segment_item(
         0.0
     };
     if ring > 0.0 {
+        let focus_radius = if metrics.capsule {
+            Dp(metrics.track_radius + 3.0)
+        } else {
+            Dp(metrics.track_radius + if selection { 3.75 } else { 3.0 })
+        };
         modifier = modifier.push_draw(SegmentFocusRing {
             appearance: theme.appearance,
-            radius: Dp(if selection { 9.75 } else { 9.0 }),
+            radius: focus_radius,
             fade: ring,
         });
     }
-    layout(SegmentLayout).modifier(modifier).child(move || {
+    let font_weight = if metrics.capsule && selection && selected {
+        600
+    } else if metrics.capsule {
+        500
+    } else {
+        400
+    };
+    layout(SegmentLayout {
+        padding_x: Dp(metrics.padding_x),
+    })
+    .modifier(modifier)
+    .child(move || {
         text(item.label.clone())
-            .style(TextStyle::default())
+            .style(TextStyle {
+                font_size: Dp(metrics.font_size),
+                line_height: Dp(metrics.line_height),
+                font_weight,
+                ..Default::default()
+            })
             .color(ink)
             .single_line(true)
             .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
@@ -659,6 +902,8 @@ pub(super) fn segmented_control(
     selected: Option<usize>,
     selected_indices: Option<Vec<usize>>,
     on_select: Option<CallbackWith<usize>>,
+    control_size: Option<ControlSize>,
+    tab_semantics: Option<bool>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -668,21 +913,43 @@ pub(super) fn segmented_control(
     let tracking = tracking.unwrap_or_default();
     let choosing = tracking == SegmentTracking::SelectOne;
     let multiple = tracking == SegmentTracking::SelectAny;
+    let tabs = tab_semantics.unwrap_or(false) && tracking != SegmentTracking::Momentary;
     let selected_indices = selected_indices.unwrap_or_default();
     let enabled = enabled.unwrap_or(true);
     let active = window_active.unwrap_or(true);
-    let callback = on_select.unwrap_or_else(CallbackWith::default_value);
-    let theme = use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
+    let callback = match on_select {
+        Some(callback) => callback,
+        None => CallbackWith::default_value(),
+    };
+    let theme = match use_context::<HigTheme>() {
+        Some(inherited) => inherited.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(inherited) => inherited.get(),
+        None => HigIdiom::default(),
+    };
+    let metrics = segmented_metrics(idiom, control_size.unwrap_or_default());
     let tint = if theme.appearance == Appearance::Dark {
         Color::WHITE
     } else {
         Color::BLACK
     };
+    let track_color = if metrics.capsule {
+        theme.tertiary_system_fill()
+    } else {
+        tint.with_alpha(0.075)
+    };
+    let container_role = if tabs {
+        Role::TabList
+    } else if choosing {
+        Role::RadioGroup
+    } else {
+        Role::Group
+    };
     let mut modifier = modifier
         .unwrap_or_default()
-        .height(Dp(24.0))
+        .height(Dp(metrics.height))
         .focus_group(None)
         .focus_traversal_policy(
             FocusTraversalPolicy::horizontal()
@@ -690,22 +957,22 @@ pub(super) fn segmented_control(
                 .wrap(choosing),
         )
         .semantics(SemanticsArgs {
-            role: Some(if choosing {
-                Role::RadioGroup
-            } else {
-                Role::Group
-            }),
+            role: Some(container_role),
             label: accessibility_label,
             description: accessibility_description,
             disabled: !enabled,
             ..Default::default()
         })
         .push_draw(SegmentFill {
-            color: tint.with_alpha(0.075),
+            color: track_color,
             divider: None,
             joined: [false; 2],
             accent: false,
             trailing_divider: false,
+            radius: Dp(metrics.track_radius),
+            accent_radius: Dp(metrics.accent_radius),
+            pill_inset: Dp::ZERO,
+            shadow_alpha: 0.0,
         });
     let selection_pointer = if choosing || multiple {
         let press = remember_with_key((segments.clone(), enabled), || None);
@@ -717,6 +984,7 @@ pub(super) fn segmented_control(
                 .iter()
                 .map(|item| enabled && item.enabled)
                 .collect(),
+            choosing,
             activate: callback,
         });
         Some((press, bounds))
@@ -733,7 +1001,11 @@ pub(super) fn segmented_control(
             }));
         }
     }
-    layout(SegmentsLayout).modifier(modifier).child(move || {
+    layout(SegmentsLayout {
+        height: Dp(metrics.height),
+    })
+    .modifier(modifier)
+    .child(move || {
         let is_selected = |index| match tracking {
             SegmentTracking::SelectOne => selected == Some(index),
             SegmentTracking::SelectAny => selected_indices.contains(&index),
@@ -742,7 +1014,9 @@ pub(super) fn segmented_control(
         for (index, mut item) in segments.clone().into_iter().enumerate() {
             item.enabled &= enabled;
             let selected = is_selected(index);
-            let divider = if choosing {
+            let divider = if metrics.capsule {
+                false
+            } else if choosing {
                 index + 1 < segment_count && !is_selected(index + 1) && !selected
             } else {
                 index > 0 && !is_selected(index - 1) && !selected
@@ -763,7 +1037,8 @@ pub(super) fn segmented_control(
             });
             key((index, tracking), move || {
                 segment_item(
-                    index, item, tracking, selected, divider, joined, active, callback,
+                    index, item, tracking, metrics, tabs, selected, divider, joined, active,
+                    callback,
                 )
                 .selection_pointer_optional(selection_pointer)
                 .momentary_press_optional(momentary_press);

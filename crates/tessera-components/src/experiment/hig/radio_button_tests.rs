@@ -21,6 +21,7 @@ use super::{
     super::{
         button::{button, button_scope},
         text::text,
+        theme::ControlSize,
     },
     radio_button, radio_group,
 };
@@ -290,4 +291,24 @@ fn group_navigation_focus_actions_and_removal_preserve_single_choice_input() {
         "experiment::hig::radio_button::tests::group_navigation_focus_actions_and_removal_preserve_single_choice_input",
         check_keyboard_and_accessibility,
     );
+}
+
+#[test]
+fn control_sizes_scale_radio_glyph_bounds() {
+    for (size, expected_px) in [
+        (ControlSize::Mini, 12),
+        (ControlSize::Small, 14),
+        (ControlSize::Regular, 16),
+        (ControlSize::Large, 18),
+    ] {
+        let frame = UiTest::new()
+            .viewport(200, 60)
+            .scale_factor(1.0)
+            .content(move || {
+                radio_button(true).label("Choice").control_size(size);
+            })
+            .frame();
+        let glyph = frame.node("choice_glyph").bounds();
+        assert_eq!((glyph.width.0, glyph.height.0), (expected_px, expected_px));
+    }
 }

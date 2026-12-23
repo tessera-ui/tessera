@@ -1,16 +1,22 @@
-//! Window toolbars with a title, navigation, and glass toolbar buttons.
+//! Window toolbars with titles, navigation, fused glass groups, and toolbar buttons.
 //!
 //! ## Usage
 //!
-//! Title a window and offer navigation and window-wide actions above its content.
+//! Title a window or page and offer navigation and actions in unified or floating Liquid Glass
+//! toolbars.
 
+use std::sync::Arc;
+
+use glam::Vec2;
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
 use tessera_ui::{
-    Callback, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, Modifier,
-    RenderSlot,
-    accesskit::Role,
+    AccessibilityActionHandler, AccessibilityNode, Callback, Color, Dp, DrawModifierContent,
+    DrawModifierContext, DrawModifierNode, FocusRequester, Modifier, RenderSlot,
+    SemanticsModifierNode,
+    accesskit::{Role, Toggled},
     layout::{Stack, layout},
     modifier::ModifierCapabilityExt as _,
+    provide_context, remember,
     renderer::AppTitleBar,
     tessera, use_context,
 };
@@ -21,7 +27,10 @@ use crate::{
     column::column,
     flow_row::flow_row,
     modifier::ModifierExt as _,
-    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    pipelines::{
+        path_stroke::command::PathStrokeCommand,
+        perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    },
     res::I18N,
     row::row,
     shape_def::Shape,
@@ -31,8 +40,9 @@ use crate::{
 use super::{
     divider::divider,
     glass::{GlassAppearance, GlassMaterial, glass},
+    glass_group::glass_group,
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{AccentColor, Appearance, ContentColor, HigIdiom, HigTheme, TextStyle, srgb},
 };
 
 #[cfg(test)]
@@ -40,80 +50,106 @@ use super::{
 mod tests;
 
 const HEIGHT: Dp = Dp(52.0);
-/// Width reserved for the window controls at the leading edge.
 const CONTROLS_WIDTH: f64 = 92.0;
 const ITEM_SIZE: Dp = Dp(36.0);
+const TOUCH_ITEM_SIZE: Dp = Dp(40.0);
 const ITEM_SPACING: Dp = Dp(8.0);
 
-/// A symbol drawn inside a [`toolbar_button`].
+/// Chrome treatment for a [`toolbar`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolbarStyle {
+    /// Uses [`Self::Floating`] on touch idioms and [`Self::Unified`] on desktop.
+    #[default]
+    Automatic,
+    /// Solid window header bar separated from content by a bottom hairline divider.
+    Unified,
+    /// Transparent overlay bar without a bottom divider so glass items float over content.
+    Floating,
+}
+
+/// Context marker provided to [`toolbar_button`]s inside a [`toolbar_group`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolbarGroupContext;
+
+/// A symbol drawn inside a [`toolbar_button`] or tab item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarSymbol {
     /// A leading chevron for returning to the previous page.
     Back,
-    /// A window with a leading sidebar, for showing or hiding the sidebar.
+    /// A window frame with a leading sidebar column.
     Sidebar,
+    /// A magnifying glass for search actions.
+    Search,
+    /// An open box with an upward arrow for sharing or exporting.
+    Share,
+    /// Three centered horizontal lines of decreasing width for filtering.
+    Filter,
+    /// A half-filled contrast circle for toggling appearance.
+    Appearance,
+    /// A window frame with a trailing inspector column.
+    Inspector,
+    /// A centered plus sign for creating items.
+    Add,
+    /// Three horizontal ellipsis dots for secondary overflow menus.
+    More,
 }
 
 pub(super) fn window_background(appearance: Appearance) -> Color {
-    match appearance {
-        Appearance::Light => Color::WHITE,
-        Appearance::Dark => srgb(30, 30, 30),
-    }
-}
-
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    let channel = |value: u8| {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    Color::from_rgb(channel(r), channel(g), channel(b))
+    HigTheme { appearance }.window_background()
 }
 
 /// # toolbar
 ///
-/// Shows a window's title bar with its window controls, navigation, title, and actions.
+/// Shows a top bar with optional window controls, leading navigation, title, and trailing actions.
 ///
 /// ## Usage
 ///
-/// Place at the top of a window to title it and offer back or sidebar navigation and actions.
+/// Place at the top of a window or page to title content and offer navigation or action buttons.
 ///
 /// ## Parameters
 ///
-/// - `title` — window title shown after the navigation items.
+/// - `title` — inline title shown after leading navigation items.
 /// - `navigation` — leading navigational items, usually [`toolbar_button`]s.
-/// - `actions` — trailing items, usually [`toolbar_button`]s and [`toolbar_spacer`]s.
-/// - `search` — a trailing search field, usually a
-///   [`search_field`](super::text_field::search_field).
-/// - `window_chrome` — reserves room for the system window controls, or draws them when the
-///   window has no system title bar; defaults to false.
-/// - `modifier` — layout and semantics of the toolbar.
+/// - `actions` — trailing items, usually [`toolbar_button`]s, [`toolbar_group`]s, and
+///   [`toolbar_spacer`]s.
+/// - `search` — optional trailing search field.
+/// - `style` — unified header bar or floating overlay; defaults to [`ToolbarStyle::Automatic`].
+/// - `window_chrome` — reserves room for system window controls, or draws custom window controls
+///   when no system title bar is active; defaults to `false`.
+/// - `modifier` — layout and semantics overrides.
 ///
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::toolbar::{ToolbarSymbol, toolbar, toolbar_button};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_components::experiment::hig::toolbar::{
+///     ToolbarStyle, ToolbarSymbol, toolbar, toolbar_button, toolbar_group,
+/// };
+/// use tessera_ui::tessera;
 ///
-/// toolbar()
-///     .window_chrome(true)
-///     .title("Documents")
-///     .navigation(|| {
-///         toolbar_button()
-///             .symbol(ToolbarSymbol::Back)
-///             .accessibility_label("Back")
-///             .on_click(|| { /* return to the previous page */ });
-///     })
-///     .actions(|| {
-///         toolbar_button().label("Share").on_click(|| { /* share the document */ });
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn document_toolbar() {
+///     toolbar()
+///         .style(ToolbarStyle::Floating)
+///         .title("Documents")
+///         .navigation(|| {
+///             toolbar_button()
+///                 .symbol(ToolbarSymbol::Back)
+///                 .accessibility_label("Back")
+///                 .on_click(|| {});
+///         })
+///         .actions(|| {
+///             toolbar_group().content(|| {
+///                 toolbar_button()
+///                     .symbol(ToolbarSymbol::Filter)
+///                     .accessibility_label("Filter")
+///                     .on_click(|| {});
+///                 toolbar_button()
+///                     .symbol(ToolbarSymbol::Share)
+///                     .accessibility_label("Share")
+///                     .on_click(|| {});
+///             });
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn toolbar(
@@ -121,12 +157,23 @@ pub fn toolbar(
     navigation: Option<RenderSlot>,
     actions: Option<RenderSlot>,
     search: Option<RenderSlot>,
+    style: Option<ToolbarStyle>,
     window_chrome: Option<bool>,
     modifier: Option<Modifier>,
 ) {
-    let theme = use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let floating = match style.unwrap_or_default() {
+        ToolbarStyle::Automatic => idiom.is_touch(),
+        ToolbarStyle::Unified => false,
+        ToolbarStyle::Floating => true,
+    };
     let title_bar = if window_chrome.unwrap_or(false) {
         AppTitleBar::current()
     } else {
@@ -134,9 +181,44 @@ pub fn toolbar(
     };
     let has_navigation = navigation.is_some();
     let leading = match title_bar {
-        AppTitleBar::None => Dp(4.0),
+        AppTitleBar::None => {
+            if floating && idiom.is_touch() {
+                Dp(12.0)
+            } else {
+                Dp(4.0)
+            }
+        }
         _ => Dp(CONTROLS_WIDTH),
     };
+    let trailing_edge = if floating && idiom.is_touch() {
+        Dp(16.0)
+    } else {
+        ITEM_SPACING
+    };
+    let label_color = theme.primary_label_color(idiom);
+
+    if floating {
+        let row = toolbar_row(
+            title_bar,
+            has_navigation,
+            leading,
+            trailing_edge,
+            label_color,
+            modifier.unwrap_or_default().fill_max_width().height(HEIGHT),
+        )
+        .title_optional(title);
+        if let Some(navigation) = navigation {
+            row.navigation_shared(navigation);
+        }
+        if let Some(actions) = actions {
+            row.actions_shared(actions);
+        }
+        if let Some(search) = search {
+            row.search_shared(search);
+        }
+        return;
+    }
+
     column()
         .modifier(
             modifier
@@ -145,63 +227,93 @@ pub fn toolbar(
                 .background(window_background(theme.appearance)),
         )
         .children(move || {
-            let title = title.clone();
-            row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .modifier(Modifier::new().fill_max_width().height(HEIGHT))
-                .children(move || {
-                    let title = title.clone();
-                    boxed()
-                        .alignment(Alignment::CenterStart)
-                        .modifier(Modifier::new().width(leading).fill_max_height())
-                        .children(move || {
-                            if title_bar == AppTitleBar::Custom {
-                                window_controls();
-                            }
-                        });
-                    if let Some(navigation) = navigation {
-                        spacer().modifier(Modifier::new().width(Dp(4.0)));
-                        flow_row()
-                            .item_spacing(ITEM_SPACING)
-                            .children_shared(navigation);
-                    }
-                    boxed()
-                        .alignment(Alignment::CenterStart)
-                        .modifier(
-                            Modifier::new()
-                                .weight(1.0)
-                                .fill_max_height()
-                                .padding_symmetric(
-                                    Dp(if has_navigation { 12.0 } else { 16.0 }),
-                                    Dp::ZERO,
-                                )
-                                .window_drag_region(),
-                        )
-                        .children(move || {
-                            if let Some(title) = title.clone() {
-                                text(title)
-                                    .single_line(true)
-                                    .style(TextStyle {
-                                        font_size: Dp(15.0),
-                                        line_height: Dp(19.0),
-                                        font_weight: 600,
-                                        ..Default::default()
-                                    })
-                                    .color(theme.label_color());
-                            }
-                        });
-                    if let Some(actions) = actions {
-                        flow_row()
-                            .item_spacing(ITEM_SPACING)
-                            .children_shared(actions);
-                    }
-                    if let Some(search) = search {
-                        spacer().modifier(Modifier::new().width(ITEM_SPACING));
-                        toolbar_search(search);
-                    }
-                    spacer().modifier(Modifier::new().width(ITEM_SPACING));
-                });
+            let row = toolbar_row(
+                title_bar,
+                has_navigation,
+                leading,
+                trailing_edge,
+                label_color,
+                Modifier::new().fill_max_width().height(HEIGHT),
+            )
+            .title_optional(title.clone());
+            if let Some(navigation) = navigation {
+                row.navigation_shared(navigation);
+            }
+            if let Some(actions) = actions {
+                row.actions_shared(actions);
+            }
+            if let Some(search) = search {
+                row.search_shared(search);
+            }
             divider();
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
+fn toolbar_row(
+    title: Option<String>,
+    navigation: Option<RenderSlot>,
+    actions: Option<RenderSlot>,
+    search: Option<RenderSlot>,
+    title_bar: AppTitleBar,
+    has_navigation: bool,
+    leading: Dp,
+    trailing_edge: Dp,
+    label_color: Color,
+    modifier: Modifier,
+) {
+    row()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .modifier(modifier)
+        .children(move || {
+            let title = title.clone();
+            boxed()
+                .alignment(Alignment::CenterStart)
+                .modifier(Modifier::new().width(leading).fill_max_height())
+                .children(move || {
+                    if title_bar == AppTitleBar::Custom {
+                        window_controls();
+                    }
+                });
+            if let Some(navigation) = navigation {
+                spacer().modifier(Modifier::new().width(Dp(4.0)));
+                flow_row()
+                    .item_spacing(ITEM_SPACING)
+                    .children_shared(navigation);
+            }
+            boxed()
+                .alignment(Alignment::CenterStart)
+                .modifier(
+                    Modifier::new()
+                        .weight(1.0)
+                        .fill_max_height()
+                        .padding_symmetric(Dp(if has_navigation { 12.0 } else { 16.0 }), Dp::ZERO)
+                        .window_drag_region(),
+                )
+                .children(move || {
+                    if let Some(title) = title.clone() {
+                        text(title)
+                            .single_line(true)
+                            .style(TextStyle {
+                                font_size: Dp(15.0),
+                                line_height: Dp(19.0),
+                                font_weight: 600,
+                                ..Default::default()
+                            })
+                            .color(label_color);
+                    }
+                });
+            if let Some(actions) = actions {
+                flow_row()
+                    .item_spacing(ITEM_SPACING)
+                    .children_shared(actions);
+            }
+            if let Some(search) = search {
+                spacer().modifier(Modifier::new().width(ITEM_SPACING));
+                toolbar_search(search);
+            }
+            spacer().modifier(Modifier::new().width(trailing_edge));
         });
 }
 
@@ -257,95 +369,288 @@ fn window_control(control: WindowControl) {
     );
 }
 
-/// # toolbar_button
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToolbarGroupSemantics;
+
+impl SemanticsModifierNode for ToolbarGroupSemantics {
+    fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
+        node.role = Some(Role::Group);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToggledSemantics(Toggled);
+
+impl SemanticsModifierNode for ToggledSemantics {
+    fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
+        node.toggled = Some(self.0);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StaticButtonSemantics {
+    label: Option<String>,
+    toggled: Option<Toggled>,
+}
+
+impl SemanticsModifierNode for StaticButtonSemantics {
+    fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
+        node.role = Some(Role::Button);
+        node.label = self.label.clone();
+        node.toggled = self.toggled;
+        node.hide_descendants = true;
+    }
+}
+
+/// # toolbar_group
 ///
-/// Shows a glass toolbar button with a symbol or a text label.
+/// Groups related [`toolbar_button`]s inside a single fused Liquid Glass capsule.
 ///
 /// ## Usage
 ///
-/// Offer navigation and window-wide actions inside a [`toolbar`].
+/// Cluster related actions such as filtering and sharing so they fuse into one shared glass pill
+/// rather than floating as detached circles.
 ///
 /// ## Parameters
 ///
-/// - `symbol` — symbol shown in a circular button; takes precedence over `label`.
+/// - `spacing` — fusion smoothness distance; defaults to `24.0` dp.
+/// - `gap` — spacing between adjacent buttons in the group; defaults to `2.0` dp.
+/// - `modifier` — layout and semantics overrides for the group container.
+/// - `content` — the grouped [`toolbar_button`] items.
+///
+/// ## Examples
+///
+/// ```
+/// use tessera_components::experiment::hig::toolbar::{
+///     ToolbarSymbol, toolbar_button, toolbar_group,
+/// };
+/// use tessera_ui::tessera;
+///
+/// #[tessera]
+/// fn trailing_actions() {
+///     toolbar_group().content(|| {
+///         toolbar_button()
+///             .symbol(ToolbarSymbol::Filter)
+///             .accessibility_label("Filter")
+///             .on_click(|| {});
+///         toolbar_button()
+///             .symbol(ToolbarSymbol::Share)
+///             .accessibility_label("Share")
+///             .on_click(|| {});
+///     });
+/// }
+/// ```
+#[tessera]
+pub fn toolbar_group(
+    spacing: Option<Dp>,
+    gap: Option<Dp>,
+    modifier: Option<Modifier>,
+    content: Option<RenderSlot>,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    glass_group()
+        .material(GlassMaterial::Regular)
+        .appearance(GlassAppearance::from(theme.appearance))
+        .spacing(spacing.unwrap_or(Dp(24.0)))
+        .gap(gap.unwrap_or(Dp(2.0)))
+        .modifier(
+            modifier
+                .unwrap_or_default()
+                .push_semantics(ToolbarGroupSemantics),
+        )
+        .child(move || {
+            provide_context(ToolbarGroupContext, move || {
+                if let Some(content) = content {
+                    content.render();
+                }
+            });
+        });
+}
+
+/// # toolbar_button
+///
+/// Shows a Liquid Glass toolbar button with a built-in symbol, custom icon slot, or text label.
+///
+/// ## Usage
+///
+/// Offer navigation, toggling, and actions inside a [`toolbar`] or [`toolbar_group`].
+///
+/// ## Parameters
+///
+/// - `symbol` — built-in [`ToolbarSymbol`] shown in a circular button; takes precedence over
+///   `icon` and `label`.
+/// - `icon` — custom icon slot rendered with inherited foreground tint.
 /// - `label` — text shown in a capsule button and its default accessible name.
+/// - `active` — optional active toggle state; tints the button with [`HigTheme::tint_color`].
 /// - `on_click` — action invoked when the button is activated.
-/// - `modifier` — layout and semantics of the button.
-/// - `accessibility_label` — spoken name, required for symbol buttons.
+/// - `modifier` — layout and semantics overrides.
+/// - `accessibility_label` — spoken name, required for icon-only buttons.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::toolbar::{ToolbarSymbol, toolbar_button};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::tessera;
 ///
-/// toolbar_button()
-///     .symbol(ToolbarSymbol::Sidebar)
-///     .accessibility_label("Show sidebar")
-///     .on_click(|| { /* toggle the sidebar */ });
-/// toolbar_button().label("Share").on_click(|| { /* share the document */ });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn inspector_toggle() {
+///     toolbar_button()
+///         .symbol(ToolbarSymbol::Inspector)
+///         .active(true)
+///         .accessibility_label("Toggle Inspector")
+///         .on_click(|| {});
+/// }
 /// ```
 #[tessera]
 pub fn toolbar_button(
     symbol: Option<ToolbarSymbol>,
+    icon: Option<RenderSlot>,
     #[prop(into)] label: Option<String>,
+    active: Option<bool>,
     on_click: Option<Callback>,
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
 ) {
-    let appearance = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance)
-        .unwrap_or_default();
-    let color = HigTheme { appearance }.label_color();
-    let shown = if symbol.is_some() {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let tint_color = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let grouped = use_context::<ToolbarGroupContext>().is_some();
+    let focus_requester = remember(FocusRequester::new).get();
+
+    let item_size = if idiom.is_touch() {
+        TOUCH_ITEM_SIZE
+    } else {
+        ITEM_SIZE
+    };
+    let is_active = active.unwrap_or(false);
+    let color = if is_active {
+        tint_color
+    } else if idiom.is_touch() {
+        theme.glass_ink_color()
+    } else {
+        theme.label_color()
+    };
+
+    let shown_label = if symbol.is_some() {
         None
     } else {
         label.clone()
     };
-    let mut size = modifier.unwrap_or_default().height(ITEM_SIZE);
-    if symbol.is_some() {
-        size = size.width(ITEM_SIZE);
+    let icon_only = symbol.is_some() || (icon.is_some() && shown_label.is_none());
+    let spoken_label = accessibility_label.or(label);
+    let toggled = active.map(|on| if on { Toggled::True } else { Toggled::False });
+
+    let content_slot = RenderSlot::new(move || {
+        let shown_label = shown_label.clone();
+        boxed()
+            .alignment(Alignment::Center)
+            .modifier(if icon_only {
+                Modifier::new().size(item_size, item_size)
+            } else {
+                Modifier::new()
+                    .height(item_size)
+                    .padding_symmetric(Dp(12.0), Dp::ZERO)
+            })
+            .children(move || {
+                if let Some(symbol) = symbol {
+                    symbol_glyph(symbol, color);
+                } else if let Some(icon) = icon {
+                    let shown_label = shown_label.clone();
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            provide_context(ContentColor(color), move || {
+                                icon.render();
+                            });
+                            if let Some(label_text) = shown_label.clone() {
+                                spacer().modifier(Modifier::new().width(Dp(6.0)));
+                                text(label_text).single_line(true).color(color);
+                            }
+                        });
+                } else if let Some(label_text) = shown_label.clone() {
+                    text(label_text).single_line(true).color(color);
+                }
+            });
+    });
+
+    if grouped {
+        let mut item_modifier = modifier.unwrap_or_default().height(item_size);
+        if icon_only {
+            item_modifier = item_modifier.width(item_size);
+        }
+        if is_active {
+            let highlight = tint_color.with_alpha(if theme.appearance == Appearance::Dark {
+                0.24
+            } else {
+                0.16
+            });
+            item_modifier = item_modifier.background_with_shape(highlight, Shape::CAPSULE);
+        }
+        if let Some(on_click) = on_click {
+            item_modifier = item_modifier.clickable(ClickableArgs {
+                on_click,
+                role: Some(Role::Button),
+                label: spoken_label,
+                focus_requester: Some(focus_requester),
+                ..Default::default()
+            });
+            if let Some(toggled) = toggled {
+                item_modifier = item_modifier.push_semantics(ToggledSemantics(toggled));
+            }
+        } else {
+            item_modifier = item_modifier.push_semantics(StaticButtonSemantics {
+                label: spoken_label,
+                toggled,
+            });
+        }
+        boxed()
+            .alignment(Alignment::Center)
+            .modifier(item_modifier)
+            .children_shared(content_slot);
+        return;
+    }
+
+    let mut size = modifier.unwrap_or_default().height(item_size);
+    if icon_only {
+        size = size.width(item_size);
     }
     let button = glass();
     if let Some(on_click) = on_click {
-        button.on_click_shared(on_click);
+        if let Some(toggled) = toggled {
+            size = size.push_semantics(ToggledSemantics(toggled));
+        }
+        button
+            .on_click_shared(on_click)
+            .accessibility_role(Role::Button)
+            .accessibility_label_optional(spoken_label);
+    } else {
+        size = size.push_semantics(StaticButtonSemantics {
+            label: spoken_label,
+            toggled,
+        });
     }
     button
         .material(GlassMaterial::Regular)
-        .appearance(match appearance {
-            Appearance::Light => GlassAppearance::Light,
-            Appearance::Dark => GlassAppearance::Dark,
-        })
+        .appearance(GlassAppearance::from(theme.appearance))
+        .tint_optional(is_active.then(|| tint_color.with_alpha(0.22)))
         .modifier(size)
-        .accessibility_role(Role::Button)
-        .accessibility_label_optional(accessibility_label.or(label))
-        .child(move || {
-            let shown = shown.clone();
-            boxed()
-                .alignment(Alignment::Center)
-                .modifier(if symbol.is_some() {
-                    Modifier::new().size(ITEM_SIZE, ITEM_SIZE)
-                } else {
-                    Modifier::new()
-                        .height(ITEM_SIZE)
-                        .padding_symmetric(Dp(12.0), Dp::ZERO)
-                })
-                .children(move || {
-                    if let Some(symbol) = symbol {
-                        symbol_glyph(symbol, color);
-                    } else if let Some(label) = shown.clone() {
-                        text(label).single_line(true).color(color);
-                    }
-                });
-        });
+        .child_shared(content_slot);
 }
 
 #[tessera]
-fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
+pub(super) fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
     match symbol {
         ToolbarSymbol::Back => {
             layout(Stack).modifier(
@@ -355,31 +660,59 @@ fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
             );
         }
         ToolbarSymbol::Sidebar => {
-            let frame = Shape::rounded_rectangle(Dp(3.5));
-            boxed()
-                .modifier(Modifier::new().size(Dp(19.0), Dp(15.0)).border_with_shape(
-                    Dp(1.4),
-                    color,
-                    frame,
-                ))
-                .children(move || {
-                    spacer().modifier(
-                        Modifier::new()
-                            .offset(Dp(6.5), Dp::ZERO)
-                            .size(Dp(1.4), Dp(15.0))
-                            .background(color),
-                    );
-                    for line in 0..3 {
-                        spacer().modifier(
-                            Modifier::new()
-                                .offset(Dp(2.6), Dp(3.4 + 2.4 * f64::from(line)))
-                                .size(Dp(2.6), Dp(1.2))
-                                .background(color),
-                        );
-                    }
-                });
+            panel_frame_glyph(color, false);
+        }
+        ToolbarSymbol::Inspector => {
+            panel_frame_glyph(color, true);
+        }
+        ToolbarSymbol::Appearance => {
+            layout(Stack).modifier(
+                Modifier::new()
+                    .size(Dp(16.0), Dp(16.0))
+                    .push_draw(AppearanceGlyph { color }),
+            );
+        }
+        ToolbarSymbol::Search
+        | ToolbarSymbol::Share
+        | ToolbarSymbol::Filter
+        | ToolbarSymbol::Add
+        | ToolbarSymbol::More => {
+            layout(Stack).modifier(
+                Modifier::new()
+                    .size(Dp(18.0), Dp(18.0))
+                    .push_draw(VectorSymbolGlyph { symbol, color }),
+            );
         }
     }
+}
+
+#[tessera]
+fn panel_frame_glyph(color: Color, trailing: bool) {
+    let frame = Shape::rounded_rectangle(Dp(3.5));
+    let rule_x = if trailing { Dp(11.1) } else { Dp(6.5) };
+    let line_x = if trailing { Dp(13.8) } else { Dp(2.6) };
+    boxed()
+        .modifier(
+            Modifier::new()
+                .size(Dp(19.0), Dp(15.0))
+                .border_with_shape(Dp(1.4), color, frame),
+        )
+        .children(move || {
+            spacer().modifier(
+                Modifier::new()
+                    .offset(rule_x, Dp::ZERO)
+                    .size(Dp(1.4), Dp(15.0))
+                    .background(color),
+            );
+            for line in 0..3 {
+                spacer().modifier(
+                    Modifier::new()
+                        .offset(line_x, Dp(3.4 + 2.4 * f64::from(line)))
+                        .size(Dp(2.6), Dp(1.2))
+                        .background(color),
+                );
+            }
+        });
 }
 
 #[derive(Clone, PartialEq)]
@@ -422,6 +755,172 @@ impl DrawModifierNode for BackChevron {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct AppearanceGlyph {
+    color: Color,
+}
+
+impl DrawModifierNode for AppearanceGlyph {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        {
+            let mut metadata = context.render_input.metadata_mut();
+            let fragment = metadata.fragment_mut();
+            fragment.push_draw_command(PerceptualFillCommand {
+                outline_width: Dp(1.5),
+                snap_to_pixels: false,
+                path: None,
+                color: self.color,
+                radii: [Dp(8.0); 2],
+                insets: [Dp::ZERO; 4],
+                clip_radius: None,
+                edge_smoothness: 1.0,
+                line: None,
+                stroke: None,
+            });
+            fragment.push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: self.color,
+                radii: [Dp::ZERO; 2],
+                insets: [Dp(0.75), Dp(8.0), Dp(0.75), Dp(0.75)],
+                clip_radius: Some(Dp(8.0)),
+                edge_smoothness: 1.0,
+                line: None,
+                stroke: None,
+            });
+        }
+        content.draw(context.render_input);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VectorSymbolGlyph {
+    symbol: ToolbarSymbol,
+    color: Color,
+}
+
+fn fill_pill(color: Color, insets: [Dp; 4], radius: Dp) -> PerceptualFillCommand {
+    PerceptualFillCommand {
+        outline_width: Dp::ZERO,
+        snap_to_pixels: false,
+        path: None,
+        color,
+        radii: [radius; 2],
+        insets,
+        clip_radius: None,
+        edge_smoothness: 1.0,
+        line: None,
+        stroke: None,
+    }
+}
+
+fn stroke_points(points_dp: &[[f32; 2]], color: Color, width_dp: f64) -> PathStrokeCommand {
+    let scale = Dp(1.0).to_pixels_f32();
+    let points: Vec<Vec2> = points_dp
+        .iter()
+        .map(|&[x, y]| Vec2::new(x * scale, y * scale))
+        .collect();
+    PathStrokeCommand {
+        points: Arc::from(points),
+        color,
+        stroke: Dp(width_dp).to_pixels_f32(),
+        round: true,
+        closed: false,
+    }
+}
+
+impl DrawModifierNode for VectorSymbolGlyph {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        {
+            let mut metadata = context.render_input.metadata_mut();
+            let fragment = metadata.fragment_mut();
+            match self.symbol {
+                ToolbarSymbol::Search => {
+                    fragment.push_draw_command(PerceptualFillCommand {
+                        outline_width: Dp(1.7),
+                        radii: [Dp(5.5); 2],
+                        ..fill_pill(self.color, [Dp(2.0), Dp(5.0), Dp(5.0), Dp(2.0)], Dp(5.5))
+                    });
+                    fragment.push_draw_command(stroke_points(
+                        &[[11.0, 11.0], [15.6, 15.6]],
+                        self.color,
+                        1.8,
+                    ));
+                }
+                ToolbarSymbol::Share => {
+                    fragment.push_draw_command(stroke_points(
+                        &[[3.6, 8.2], [3.6, 15.0], [14.4, 15.0], [14.4, 8.2]],
+                        self.color,
+                        1.6,
+                    ));
+                    fragment.push_draw_command(stroke_points(
+                        &[[9.0, 11.2], [9.0, 2.6]],
+                        self.color,
+                        1.6,
+                    ));
+                    fragment.push_draw_command(stroke_points(
+                        &[[5.8, 5.8], [9.0, 2.6], [12.2, 5.8]],
+                        self.color,
+                        1.6,
+                    ));
+                }
+                ToolbarSymbol::Filter => {
+                    fragment.push_draw_command(fill_pill(
+                        self.color,
+                        [Dp(4.15), Dp(2.0), Dp(12.15), Dp(2.0)],
+                        Dp(0.85),
+                    ));
+                    fragment.push_draw_command(fill_pill(
+                        self.color,
+                        [Dp(8.15), Dp(4.25), Dp(8.15), Dp(4.25)],
+                        Dp(0.85),
+                    ));
+                    fragment.push_draw_command(fill_pill(
+                        self.color,
+                        [Dp(12.15), Dp(6.5), Dp(4.15), Dp(6.5)],
+                        Dp(0.85),
+                    ));
+                }
+                ToolbarSymbol::Add => {
+                    fragment.push_draw_command(fill_pill(
+                        self.color,
+                        [Dp(8.1), Dp(3.0), Dp(8.1), Dp(3.0)],
+                        Dp(0.9),
+                    ));
+                    fragment.push_draw_command(fill_pill(
+                        self.color,
+                        [Dp(3.0), Dp(8.1), Dp(3.0), Dp(8.1)],
+                        Dp(0.9),
+                    ));
+                }
+                ToolbarSymbol::More => {
+                    for left in [2.6, 7.5, 12.4] {
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(7.5), Dp(18.0 - left - 3.0), Dp(7.5), Dp(left)],
+                            Dp(1.5),
+                        ));
+                    }
+                }
+                ToolbarSymbol::Back
+                | ToolbarSymbol::Sidebar
+                | ToolbarSymbol::Appearance
+                | ToolbarSymbol::Inspector => {}
+            }
+        }
+        content.draw(context.render_input);
+    }
+}
+
 #[tessera]
 fn toolbar_search(search: RenderSlot) {
     boxed()
@@ -442,17 +941,16 @@ fn toolbar_search(search: RenderSlot) {
 ///
 /// ```
 /// use tessera_components::experiment::hig::toolbar::{toolbar, toolbar_button, toolbar_spacer};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::tessera;
 ///
-/// toolbar().actions(|| {
-///     toolbar_button().label("Bold");
-///     toolbar_spacer();
-///     toolbar_button().label("Share");
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn editing_toolbar() {
+///     toolbar().actions(|| {
+///         toolbar_button().label("Bold").on_click(|| {});
+///         toolbar_spacer();
+///         toolbar_button().label("Share").on_click(|| {});
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn toolbar_spacer() {

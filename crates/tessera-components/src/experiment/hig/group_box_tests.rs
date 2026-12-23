@@ -6,11 +6,18 @@ use tessera_ui::{
     testing::{TestProbe, UiTest, WorkPhase},
 };
 
-use crate::{alignment::Alignment, boxed::boxed, modifier::ModifierExt as _};
+use crate::{
+    alignment::{Alignment, CrossAxisAlignment},
+    boxed::boxed,
+    modifier::ModifierExt as _,
+    row::row,
+    spacer::spacer,
+};
 
 use super::{
     super::{
         button::button,
+        text::text,
         theme::{Appearance, HigTheme, hig_theme},
     },
     group_box,
@@ -36,7 +43,7 @@ fn tag(name: &'static str) -> Modifier {
 #[tessera]
 fn fixture(probe: TestProbe<Option<Controls>>) {
     let title = remember(|| Some("General".to_owned()));
-    let size = remember(|| Some((Dp(200.0), Dp(80.0))));
+    let size = remember(|| Some((Dp(200.0), Dp(96.0))));
     let dark = remember(|| false);
     let clipped = remember(|| false);
     let count = remember(|| 0);
@@ -61,9 +68,9 @@ fn fixture(probe: TestProbe<Option<Controls>>) {
             boxed()
                 .alignment(Alignment::TopStart)
                 .modifier(Modifier::new().background(if dark.get() {
-                    Color::from_rgb(0.010022826, 0.010022826, 0.010022826)
+                    Color::BLACK
                 } else {
-                    Color::from_rgb(0.8900054, 0.8900054, 0.8900054)
+                    Color::WHITE
                 }))
                 .children(move || {
                     let mut modifier = tag("group");
@@ -99,7 +106,7 @@ fn title_changes_reposition_content_and_preserve_caller_state_and_action_targets
     let button = frame.node("control").bounds();
     assert_eq!(
         (button.x.0, button.y.0, button.width.0, button.height.0),
-        (5, 17, 100, 24)
+        (16, 46, 100, 24)
     );
     let (id, node) = ui.accessibility_node("Increment count");
     assert_eq!(node.role(), Role::Button);
@@ -107,13 +114,13 @@ fn title_changes_reposition_content_and_preserve_caller_state_and_action_targets
     let (_, group) = tree.find("General", Role::Group).unwrap();
     assert_eq!(group.role(), Role::Group);
     assert!(!group.supports_action(Action::Focus));
-    ui.click_at(PxPosition::from_f32_xy(55.0, 29.0));
+    ui.click_at(PxPosition::from_f32_xy(66.0, 58.0));
     assert_eq!(controls.count.get(), 1);
     controls.title.set(None);
     let frame = ui.frame();
-    assert_eq!(frame.node("control").bounds().y.0, 5);
+    assert_eq!(frame.node("control").bounds().y.0, 16);
     assert_eq!(ui.accessibility_node("Increment count").0, id);
-    ui.click_at(PxPosition::from_f32_xy(55.0, 17.0));
+    ui.click_at(PxPosition::from_f32_xy(66.0, 28.0));
     assert_eq!(controls.count.get(), 2);
     controls.title.set(Some("Advanced".into()));
     ui.frame();
@@ -127,13 +134,13 @@ fn title_changes_reposition_content_and_preserve_caller_state_and_action_targets
     ui.frame();
     assert_eq!(controls.count.get(), 3);
     controls.title.set(Some(String::new()));
-    assert_eq!(ui.frame().node("control").bounds().y.0, 5);
+    assert_eq!(ui.frame().node("control").bounds().y.0, 16);
     controls.size.set(None);
     let natural = ui.frame().node("group").bounds();
-    assert_eq!((natural.width.0, natural.height.0), (110, 34));
+    assert_eq!((natural.width.0, natural.height.0), (132, 56));
     controls.title.set(Some("General".into()));
     let natural = ui.frame().node("group").bounds();
-    assert_eq!((natural.width.0, natural.height.0), (110, 46));
+    assert_eq!((natural.width.0, natural.height.0), (132, 86));
 }
 
 #[test]
@@ -144,7 +151,7 @@ fn constrained_and_collapsed_groups_bound_content_and_restore_input() {
         .content(|| fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().unwrap();
-    for size in [(0.0, 0.0), (3.0, 4.0), (8.0, 20.0), (60.0, 30.0)] {
+    for size in [(0.0, 0.0), (8.0, 12.0), (20.0, 44.0), (60.0, 56.0)] {
         controls.size.set(Some((Dp(size.0), Dp(size.1))));
         let frame = ui.frame();
         let group = frame.node("group").bounds();
@@ -158,15 +165,47 @@ fn constrained_and_collapsed_groups_bound_content_and_restore_input() {
             .unwrap()
             .bounds()
             .unwrap();
-        assert!(child.width <= (size.0 as f32 - 10.0).max(0.0));
-        assert!(child.height <= (size.1 as f32 - 22.0).max(0.0));
-        ui.click_at(PxPosition::from_f32_xy(55.0, 29.0));
+        assert!(child.width <= (size.0 as f32 - 32.0).max(0.0));
+        assert!(child.height <= (size.1 as f32 - 62.0).max(0.0));
+        ui.click_at(PxPosition::from_f32_xy(66.0, 58.0));
         assert_eq!(controls.count.get(), 0);
     }
-    controls.size.set(Some((Dp(200.0), Dp(80.0))));
+    controls.size.set(Some((Dp(200.0), Dp(96.0))));
     ui.frame();
-    ui.click_at(PxPosition::from_f32_xy(55.0, 29.0));
+    ui.click_at(PxPosition::from_f32_xy(66.0, 58.0));
     assert_eq!(controls.count.get(), 1);
+}
+
+#[test]
+fn custom_label_slot_renders_icon_and_title_inside_card_above_content() {
+    let mut ui = UiTest::new().viewport(320, 160).content(|| {
+        group_box()
+            .title("Storage")
+            .label(|| {
+                row()
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .children(|| {
+                        spacer().modifier(tag("header-icon").size(Dp(24.0), Dp(24.0)));
+                        spacer().modifier(Modifier::new().width(Dp(6.0)));
+                        text("Storage");
+                    });
+            })
+            .child(|| {
+                spacer().modifier(tag("body").size(Dp(120.0), Dp(28.0)));
+            });
+    });
+
+    let frame = ui.frame();
+    let icon = frame.node("header-icon").bounds();
+    let body = frame.node("body").bounds();
+    assert_eq!((icon.x.0, icon.y.0), (16, 16));
+    assert_eq!((body.x.0, body.y.0), (16, 50));
+    assert!(
+        ui.inspect_accessibility()
+            .unwrap()
+            .find("Storage", Role::Group)
+            .is_some()
+    );
 }
 
 #[tessera]
@@ -190,9 +229,9 @@ fn check_scaled_geometry() {
             bounds.x1 - bounds.x0,
             bounds.y1 - bounds.y0
         ),
-        (9.375, 31.875, 187.5, 45.0)
+        (30.0, 86.25, 187.5, 45.0)
     );
-    ui.click_at(PxPosition::from_f32_xy(100.0, 50.0));
+    ui.click_at(PxPosition::from_f32_xy(120.0, 108.0));
     assert_eq!(controls.count.get(), 1);
     controls.title.set(None);
     ui.frame();
@@ -202,7 +241,7 @@ fn check_scaled_geometry() {
             .bounds()
             .unwrap()
             .y0,
-        9.375
+        30.0
     );
     controls.dark.set(true);
     ui.frame();
@@ -226,8 +265,12 @@ fn check_pixels() {
         .content(|| fixture(probe.clone()));
     ui.frames(2);
     let controls = probe.get().unwrap();
-    assert!(ui.pixel(300, 140)[0].abs_diff(235) <= 1);
-    assert!(ui.pixel(300, 10)[0].abs_diff(242) <= 1);
+    let light_body = ui.pixel(340, 140);
+    let light_header = ui.pixel(340, 48);
+    assert!(light_body[0].abs_diff(0xF2) <= 1);
+    assert!(light_body[2].abs_diff(0xF7) <= 1);
+    assert!(light_header[0].abs_diff(0xF2) <= 1);
+    assert!(ui.pixel(500, 140)[0].abs_diff(0xFF) <= 1);
     let (id, _) = ui.accessibility_node("Increment count");
     assert!(ui.accessibility_action(id, Action::Focus));
     ui.frames(2);
@@ -235,17 +278,19 @@ fn check_pixels() {
     assert_eq!(controls.count.get(), 0);
     controls.dark.set(true);
     ui.frame();
-    assert!(ui.pixel(300, 140)[0].abs_diff(32) <= 1);
+    let dark_body = ui.pixel(340, 140);
+    assert!(dark_body[0].abs_diff(0x1C) <= 1);
+    assert!(dark_body[2].abs_diff(0x1E) <= 1);
     controls.title.set(None);
     ui.frame();
-    assert!(ui.pixel(300, 10)[0].abs_diff(32) <= 1);
+    assert!(ui.pixel(340, 48)[0].abs_diff(0x1C) <= 1);
     controls.clipped.set(true);
     controls.size.set(Some((Dp::ZERO, Dp::ZERO)));
     ui.frame();
-    assert!(ui.pixel(300, 140)[0].abs_diff(25) <= 1);
-    controls.size.set(Some((Dp(200.0), Dp(80.0))));
+    assert!(ui.pixel(340, 140)[0] <= 1);
+    controls.size.set(Some((Dp(200.0), Dp(96.0))));
     ui.frame();
-    assert!(ui.pixel(300, 140)[0].abs_diff(32) <= 1);
+    assert!(ui.pixel(340, 140)[0].abs_diff(0x1C) <= 1);
     assert!(ui.accessibility_action(id, Action::Click));
     ui.frames(15);
     assert_eq!(controls.count.get(), 1);

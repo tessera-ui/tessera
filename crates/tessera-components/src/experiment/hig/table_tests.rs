@@ -4,11 +4,18 @@ use tessera_ui::{
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
+    use_context,
 };
 
 use crate::column::column;
 
-use super::{super::text::text, TableColumn, TableDisclosure, TableSort, table};
+use super::{
+    super::{
+        text::text,
+        theme::{Appearance, HigTheme},
+    },
+    TableColumn, TableDisclosure, TableSort, table,
+};
 
 #[derive(Clone, Copy)]
 struct Controls {
@@ -66,7 +73,7 @@ fn names(ui: &UiTest) -> Vec<String> {
 }
 
 #[test]
-fn header_clicks_request_sorting_and_rows_select() {
+fn header_clicks_request_sorting_publish_sort_direction_and_rows_select() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(300, 300)
@@ -76,7 +83,13 @@ fn header_clicks_request_sorting_and_rows_select() {
     assert_eq!(names(&ui), ["a.txt", "b.txt", "c.txt"]);
     let snapshot = ui.inspect_accessibility().expect("published semantics");
     assert!(snapshot.find("Files", Role::Table).is_some());
-    let (name, _) = snapshot.find("Name", Role::ColumnHeader).expect("header");
+    let (name, name_header) = snapshot.find("Name", Role::ColumnHeader).expect("header");
+    let (_, size_header) = snapshot.find("Size", Role::ColumnHeader).expect("header");
+    assert_eq!(name_header.state_description(), Some("ascending"));
+    assert_eq!(size_header.state_description(), None);
+    let header_bounds = name_header.bounds().expect("header bounds");
+    assert_eq!(header_bounds.y1 - header_bounds.y0, 36.0);
+
     assert!(ui.accessibility_action(name, Action::Click));
     ui.frames(2);
     assert_eq!(
@@ -87,6 +100,13 @@ fn header_clicks_request_sorting_and_rows_select() {
         },
         "clicking the sorted column reverses it"
     );
+    assert_eq!(
+        ui.inspect_accessibility()
+            .expect("published semantics")
+            .find("Name", Role::ColumnHeader)
+            .and_then(|(_, node)| node.state_description().map(str::to_owned)),
+        Some("descending".to_owned())
+    );
     assert_eq!(names(&ui), ["c.txt", "b.txt", "a.txt"]);
     let rows: Vec<_> = ui
         .inspect_accessibility()
@@ -94,12 +114,43 @@ fn header_clicks_request_sorting_and_rows_select() {
         .nodes()
         .iter()
         .filter(|(_, node)| node.role() == Role::Row && node.supports_action(Action::Click))
-        .map(|(id, _)| *id)
+        .map(|(id, node)| (*id, node.bounds().expect("row bounds")))
         .collect();
     assert_eq!(rows.len(), 3);
-    assert!(ui.accessibility_action(rows[1], Action::Click));
+    assert_eq!(rows[0].1.y1 - rows[0].1.y0, 40.0);
+    assert!(ui.accessibility_action(rows[1].0, Action::Click));
     ui.frames(2);
     assert_eq!(controls.selection.get(), Some(1));
+}
+
+#[tessera]
+fn appearance_reader(probe: TestProbe<Option<Appearance>>) {
+    let appearance = use_context::<HigTheme>()
+        .map(|theme| theme.get().appearance)
+        .unwrap_or_default();
+    probe.set(Some(appearance));
+    text("Optimal");
+}
+
+#[tessera]
+fn selected_row_theme_fixture(probe: TestProbe<Option<Appearance>>) {
+    table(vec![TableColumn::new("Status")], 1)
+        .selection(0)
+        .on_select(|_| {})
+        .modifier(Modifier::new().size(Dp(200.0), Dp(120.0)))
+        .cell(move |(_, _)| {
+            appearance_reader(probe.clone());
+        });
+}
+
+#[test]
+fn selected_rows_preserve_cell_theme_appearance_for_semantic_badges() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(300, 200)
+        .content(|| selected_row_theme_fixture(probe.clone()));
+    ui.frame();
+    assert_eq!(probe.get(), Some(Appearance::Light));
 }
 
 #[test]

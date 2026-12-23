@@ -6,18 +6,19 @@
 
 use std::{ops::RangeInclusive, time::Duration};
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, CallbackWith, Color,
     ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
-    DrawModifierNode, FocusRequester, KeyboardInput, KeyboardInputModifierNode, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerId, PointerInput,
-    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, SemanticsModifierNode, State,
+    DrawModifierNode, FocusRequester, FocusState, KeyboardInput, KeyboardInputModifierNode,
+    LayoutPolicy, LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerId,
+    PointerInput, PointerInputModifierNode, PressKeyEventType, Px, PxPosition, RenderSlot,
+    SemanticsModifierNode, State,
     accesskit::{Action, Role},
     launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera,
+    provide_context, remember, tessera,
     time::Instant,
     use_context,
     winit::{
@@ -31,14 +32,109 @@ use tessera_ui::{
 use crate::{
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
-    shape_def::{RoundedCorner, Shape},
 };
 
-use super::theme::{Appearance, HigTheme};
+use super::{
+    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, ring_shape},
+    theme::{Appearance, ContentColor, ControlSize, HigIdiom, HigTheme},
+};
 
 #[cfg(test)]
 #[path = "stepper_tests.rs"]
 mod tests;
+
+#[derive(Clone, Copy, PartialEq)]
+struct StepperMetrics {
+    horizontal: bool,
+    width: f64,
+    height: f64,
+    radius: f64,
+    divider_h: f64,
+    glyph_span: f64,
+    stroke_w: f64,
+}
+
+fn stepper_metrics(idiom: HigIdiom, control_size: ControlSize) -> StepperMetrics {
+    if idiom.is_touch() {
+        match control_size {
+            ControlSize::Mini => StepperMetrics {
+                horizontal: true,
+                width: 74.0,
+                height: 24.0,
+                radius: 12.0,
+                divider_h: 13.0,
+                glyph_span: 10.0,
+                stroke_w: 1.5,
+            },
+            ControlSize::Small => StepperMetrics {
+                horizontal: true,
+                width: 84.0,
+                height: 28.0,
+                radius: 14.0,
+                divider_h: 15.0,
+                glyph_span: 11.0,
+                stroke_w: 1.65,
+            },
+            ControlSize::Regular => StepperMetrics {
+                horizontal: true,
+                width: 94.0,
+                height: 32.0,
+                radius: 16.0,
+                divider_h: 18.0,
+                glyph_span: 12.0,
+                stroke_w: 1.75,
+            },
+            ControlSize::Large | ControlSize::ExtraLarge => StepperMetrics {
+                horizontal: true,
+                width: 106.0,
+                height: 36.0,
+                radius: 18.0,
+                divider_h: 20.0,
+                glyph_span: 13.5,
+                stroke_w: 1.9,
+            },
+        }
+    } else {
+        match control_size {
+            ControlSize::Mini => StepperMetrics {
+                horizontal: false,
+                width: 15.0,
+                height: 18.0,
+                radius: 4.5,
+                divider_h: 0.0,
+                glyph_span: 0.0,
+                stroke_w: 1.35,
+            },
+            ControlSize::Small => StepperMetrics {
+                horizontal: false,
+                width: 17.0,
+                height: 20.0,
+                radius: 5.0,
+                divider_h: 0.0,
+                glyph_span: 0.0,
+                stroke_w: 1.5,
+            },
+            ControlSize::Regular => StepperMetrics {
+                horizontal: false,
+                width: 20.0,
+                height: 24.0,
+                radius: 6.0,
+                divider_h: 0.0,
+                glyph_span: 0.0,
+                stroke_w: 1.7,
+            },
+            ControlSize::Large | ControlSize::ExtraLarge => StepperMetrics {
+                horizontal: false,
+                width: 23.0,
+                height: 28.0,
+                radius: 7.0,
+                divider_h: 0.0,
+                glyph_span: 0.0,
+                stroke_w: 1.85,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Value {
@@ -72,6 +168,13 @@ impl Value {
             self.callback.call(self.next(up));
         }
     }
+
+    fn request_endpoint(self, to_max: bool) {
+        let target = if to_max { self.max } else { self.min };
+        if self.enabled && target != self.current {
+            self.callback.call(target);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +188,7 @@ struct Held {
 struct StepperPointer {
     value: State<Value>,
     held: State<Option<Held>>,
+    horizontal: bool,
     focus: FocusRequester,
 }
 
@@ -103,7 +207,13 @@ impl PointerInputModifierNode for StepperPointer {
                 .filter(|point| {
                     point.x >= 0.0 && point.x < width && point.y >= 0.0 && point.y < height
                 })
-                .map(|point| point.y < height * 0.5);
+                .map(|point| {
+                    if self.horizontal {
+                        point.x >= width * 0.5
+                    } else {
+                        point.y < height * 0.5
+                    }
+                });
             if matches!(
                 change.content,
                 CursorEventContent::Pressed(PressKeyEventType::Left)
@@ -159,6 +269,11 @@ impl PointerInputModifierNode for StepperPointer {
     }
 }
 
+enum StepperKeyAction {
+    Step(bool),
+    Endpoint(bool),
+}
+
 struct StepperKeyboard(State<Value>);
 
 impl KeyboardInputModifierNode for StepperKeyboard {
@@ -171,13 +286,26 @@ impl KeyboardInputModifierNode for StepperKeyboard {
             return;
         }
         input.keyboard_events.retain(|event| {
-            let up = match event.logical_key {
-                Key::Named(NamedKey::ArrowUp) => true,
-                Key::Named(NamedKey::ArrowDown) => false,
+            let key_action = match &event.logical_key {
+                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowRight) => {
+                    StepperKeyAction::Step(true)
+                }
+                Key::Named(NamedKey::ArrowDown | NamedKey::ArrowLeft) => {
+                    StepperKeyAction::Step(false)
+                }
+                Key::Named(NamedKey::Home) => StepperKeyAction::Endpoint(false),
+                Key::Named(NamedKey::End) => StepperKeyAction::Endpoint(true),
+                Key::Character(text) if text == "+" => StepperKeyAction::Step(true),
+                Key::Character(text) if text == "-" || text == "\u{2212}" => {
+                    StepperKeyAction::Step(false)
+                }
                 _ => return true,
             };
             if event.state == ElementState::Pressed {
-                self.0.get().step(up);
+                match key_action {
+                    StepperKeyAction::Step(up) => self.0.get().step(up),
+                    StepperKeyAction::Endpoint(to_max) => self.0.get().request_endpoint(to_max),
+                }
             }
             false
         });
@@ -229,6 +357,8 @@ impl SemanticsModifierNode for StepperSemantics {
 struct HalfFill {
     fill: Color,
     ink: Color,
+    seam: Color,
+    stroke_w: Dp,
     up: bool,
 }
 
@@ -260,7 +390,7 @@ impl DrawModifierNode for HalfFill {
                 stroke: Some(PerceptualStroke {
                     raster_mask: false,
                     color: self.ink,
-                    width: Dp(1.7),
+                    width: self.stroke_w,
                     points,
                 }),
             });
@@ -281,7 +411,7 @@ impl DrawModifierNode for HalfFill {
                 edge_smoothness: 1.0,
                 stroke: Some(PerceptualStroke {
                     raster_mask: false,
-                    color: self.ink.with_alpha(1.0 / 7.0),
+                    color: self.seam,
                     width: Dp(1.0),
                     points: [[0.175, y], [0.5, y], [0.825, y]],
                 }),
@@ -290,36 +420,245 @@ impl DrawModifierNode for HalfFill {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct TouchCapsuleChrome {
+    fill: Color,
+    divider: Option<Color>,
+    divider_h: Dp,
+    radius: Dp,
+}
+
+impl DrawModifierNode for TouchCapsuleChrome {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        let mut metadata = context.render_input.metadata_mut();
+        let size = metadata.computed_data();
+        metadata
+            .fragment_mut()
+            .push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: self.fill,
+                radii: [self.radius; 2],
+                insets: [Dp::ZERO; 4],
+                clip_radius: None,
+                line: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+            });
+        if let (Some(divider_color), Some(size)) = (self.divider, size) {
+            let width = Dp::from_pixels_f32(size.width.to_f32()).0;
+            let height = Dp::from_pixels_f32(size.height.to_f32()).0;
+            if width >= 2.0 && height >= self.divider_h.0 {
+                let v_inset = ((height - self.divider_h.0) * 0.5).max(0.0);
+                let left = (width * 0.5 - 0.5).max(0.0);
+                let right = (width - left - 1.0).max(0.0);
+                metadata
+                    .fragment_mut()
+                    .push_draw_command(PerceptualFillCommand {
+                        outline_width: Dp::ZERO,
+                        snap_to_pixels: false,
+                        path: None,
+                        color: divider_color,
+                        radii: [Dp(0.5); 2],
+                        insets: [Dp(v_inset), Dp(right), Dp(v_inset), Dp(left)],
+                        clip_radius: None,
+                        line: None,
+                        edge_smoothness: 1.0,
+                        stroke: None,
+                    });
+            }
+        }
+        content.draw(context.render_input);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct TouchHalfGlyph {
+    fill: Color,
+    ink: Color,
+    glyph_span: Dp,
+    stroke_w: Dp,
+    plus: bool,
+}
+
+impl DrawModifierNode for TouchHalfGlyph {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        let mut metadata = context.render_input.metadata_mut();
+        let Some(size) = metadata.computed_data() else {
+            content.draw(context.render_input);
+            return;
+        };
+        let half_arm_px = self.glyph_span.to_pixels_f32() * 0.5;
+        let dx = (half_arm_px / size.width.to_f32().max(1.0)).min(0.42);
+        let dy = (half_arm_px / size.height.to_f32().max(1.0)).min(0.42);
+        let fragment = metadata.fragment_mut();
+        fragment.push_draw_command(PerceptualFillCommand {
+            outline_width: Dp::ZERO,
+            snap_to_pixels: false,
+            path: None,
+            color: self.fill,
+            radii: [Dp::ZERO; 2],
+            insets: [Dp::ZERO; 4],
+            clip_radius: None,
+            line: None,
+            edge_smoothness: 1.0,
+            stroke: Some(PerceptualStroke {
+                raster_mask: false,
+                color: self.ink,
+                width: self.stroke_w,
+                points: [[0.5 - dx, 0.5], [0.5, 0.5], [0.5 + dx, 0.5]],
+            }),
+        });
+        if self.plus {
+            fragment.push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: Color::TRANSPARENT,
+                radii: [Dp::ZERO; 2],
+                insets: [Dp::ZERO; 4],
+                clip_radius: None,
+                line: None,
+                edge_smoothness: 1.0,
+                stroke: Some(PerceptualStroke {
+                    raster_mask: false,
+                    color: self.ink,
+                    width: self.stroke_w,
+                    points: [[0.5, 0.5 - dy], [0.5, 0.5], [0.5, 0.5 + dy]],
+                }),
+            });
+        }
+        content.draw(context.render_input);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-struct StepperLayout;
+struct StepperLayout {
+    horizontal: bool,
+    width: Dp,
+    height: Dp,
+}
 
 impl LayoutPolicy for StepperLayout {
-    fn measure_eq(&self, _: &Self) -> bool {
-        true
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
     }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
-        let width = parent.width.clamp(Dp(20.0).into());
-        let height = parent.height.clamp(Dp(24.0).into());
-        let half = Px(height.0 / 2);
+        let width = parent.width.clamp(self.width.into());
+        let height = parent.height.clamp(self.height.into());
         let mut result = LayoutResult::new(ComputedData { width, height });
-        for (index, child) in scope.children().iter().enumerate() {
-            let h = if index == 0 { half } else { height - half };
-            child.measure(
-                scope,
-                &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(h)),
-            )?;
-            result.place_child(
-                *child,
-                PxPosition::new(Px::ZERO, if index == 0 { Px::ZERO } else { half }),
-            );
+        if self.horizontal {
+            let half = Px(width.0 / 2);
+            for (index, child) in scope.children().iter().enumerate() {
+                let w = if index == 0 { half } else { width - half };
+                child.measure(
+                    scope,
+                    &Constraint::new(AxisConstraint::exact(w), AxisConstraint::exact(height)),
+                )?;
+                result.place_child(
+                    *child,
+                    PxPosition::new(if index == 0 { Px::ZERO } else { half }, Px::ZERO),
+                );
+            }
+        } else {
+            let half = Px(height.0 / 2);
+            for (index, child) in scope.children().iter().enumerate() {
+                let h = if index == 0 { half } else { height - half };
+                child.measure(
+                    scope,
+                    &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(h)),
+                )?;
+                result.place_child(
+                    *child,
+                    PxPosition::new(Px::ZERO, if index == 0 { Px::ZERO } else { half }),
+                );
+            }
         }
         Ok(result)
     }
 }
 
+/// Places a stepper's optional leading label on the start edge and the stepper flush on the
+/// trailing edge when given extra width.
+#[derive(Clone, Copy, PartialEq)]
+struct LabeledStepperRowLayout;
+
+impl LayoutPolicy for LabeledStepperRowLayout {
+    fn measure_eq(&self, _: &Self) -> bool {
+        true
+    }
+
+    fn placement_eq(&self, _: &Self) -> bool {
+        true
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let [leading, control] = children.as_slice() else {
+            return Ok(LayoutResult::new(ComputedData::min_from_constraint(
+                &parent,
+            )));
+        };
+        let gap = Px::from(Dp(8.0));
+        let control_size = control
+            .measure(
+                scope,
+                &Constraint::new(parent.width.without_min(), parent.height.without_min()),
+            )?
+            .size();
+        let leading_max = parent
+            .width
+            .resolve_max()
+            .map(|max| (max - control_size.width - gap).max(Px::ZERO));
+        let leading_size = leading
+            .measure(
+                scope,
+                &Constraint::new(
+                    AxisConstraint::new(Px::ZERO, leading_max),
+                    parent.height.without_min(),
+                ),
+            )?
+            .size();
+        let width = parent
+            .width
+            .clamp(leading_size.width + gap + control_size.width);
+        let height = parent
+            .height
+            .clamp(leading_size.height.max(control_size.height));
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        result.place_child(
+            *leading,
+            PxPosition::new(Px::ZERO, Px((height - leading_size.height).0 / 2)),
+        );
+        result.place_child(
+            *control,
+            PxPosition::new(
+                (width - control_size.width).max(Px::ZERO),
+                Px((height - control_size.height).0 / 2),
+            ),
+        );
+        Ok(result)
+    }
+}
+
 #[tessera]
-fn stepper_half(up: bool, enabled: bool, pressed: bool, dark: bool) {
+fn stepper_half(up: bool, enabled: bool, pressed: bool, stroke_w: Dp, dark: bool) {
     let tint = if dark { Color::WHITE } else { Color::BLACK };
     layout(Stack).modifier(Modifier::new().push_draw(HalfFill {
         fill: tint.with_alpha(if pressed {
@@ -329,51 +668,201 @@ fn stepper_half(up: bool, enabled: bool, pressed: bool, dark: bool) {
         } else {
             0.04
         }),
-        ink: tint.with_alpha(if dark { 0.55 } else { 0.5 }),
+        ink: tint.with_alpha(if !enabled {
+            0.22
+        } else if dark {
+            0.55
+        } else {
+            0.50
+        }),
+        seam: tint.with_alpha(if dark { 0.55 / 7.0 } else { 0.50 / 7.0 }),
+        stroke_w,
         up,
     }));
 }
 
-/// # stepper
-///
+#[tessera]
+fn touch_stepper_half(
+    plus: bool,
+    enabled: bool,
+    pressed: bool,
+    glyph_span: Dp,
+    stroke_w: Dp,
+    theme: HigTheme,
+    idiom: HigIdiom,
+) {
+    let dark = theme.appearance == Appearance::Dark;
+    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let fill = if pressed {
+        tint.with_alpha(if dark { 0.16 } else { 0.10 })
+    } else {
+        Color::TRANSPARENT
+    };
+    let ink = if enabled {
+        theme.primary_label_color(idiom)
+    } else {
+        tint.with_alpha(0.22)
+    };
+    layout(Stack).modifier(Modifier::new().push_draw(TouchHalfGlyph {
+        fill,
+        ink,
+        glyph_span,
+        stroke_w,
+        plus,
+    }));
+}
+
+#[tessera]
+fn stepper_label_slot(label: RenderSlot, color: Color) {
+    layout(Stack)
+        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        }))
+        .child(move || {
+            provide_context(ContentColor(color), move || {
+                label.render();
+            });
+        });
+}
+
+#[tessera]
+fn stepper_control_core(
+    state: State<Value>,
+    held: State<Option<Held>>,
+    requester: FocusRequester,
+    metrics: StepperMetrics,
+    theme: HigTheme,
+    idiom: HigIdiom,
+    enabled: bool,
+    active: bool,
+    modifier: Modifier,
+    accessibility_label: Option<String>,
+    accessibility_description: Option<String>,
+) {
+    let current = state.get();
+    let press = held.get();
+    let dark = theme.appearance == Appearance::Dark;
+    let shape = ring_shape(Dp(metrics.radius));
+    let mut control_modifier = modifier
+        .push_pointer_input(StepperPointer {
+            value: state,
+            held,
+            horizontal: metrics.horizontal,
+            focus: requester,
+        })
+        .push_keyboard_input(StepperKeyboard(state))
+        .push_semantics(StepperSemantics {
+            value: state,
+            label: accessibility_label,
+            description: accessibility_description,
+        })
+        .hover_cursor_icon(CursorIcon::Default);
+    if enabled {
+        control_modifier = control_modifier
+            .focusable()
+            .focus_requester(requester)
+            .on_focus_changed(move |focus: FocusState| {
+                if !focus.is_focused() && held.get().is_some() {
+                    held.set(None);
+                }
+            });
+    }
+    let focused = enabled && active && requester.is_focus_visible();
+    let ring = remember(|| Eased::new(0.0, FOCUS_RING));
+    launch(focused, focus_ring(ring, focused));
+    let ring = if focused {
+        ring.with(Eased::value)
+    } else {
+        0.0
+    };
+    if ring > 0.0 {
+        control_modifier = control_modifier.border_with_shape(
+            Dp(2.0),
+            focus_ring_color_for(theme.appearance, ring),
+            shape,
+        );
+    }
+    let up_pressed = active && press.is_some_and(|press| press.up && press.inside);
+    let down_pressed = active && press.is_some_and(|press| !press.up && press.inside);
+    if metrics.horizontal {
+        let divider = (!up_pressed && !down_pressed).then(|| theme.separator_color());
+        control_modifier = control_modifier.push_draw(TouchCapsuleChrome {
+            fill: theme.tertiary_system_fill(),
+            divider,
+            divider_h: Dp(metrics.divider_h),
+            radius: Dp(metrics.radius),
+        });
+    }
+    layout(StepperLayout {
+        horizontal: metrics.horizontal,
+        width: Dp(metrics.width),
+        height: Dp(metrics.height),
+    })
+    .modifier(control_modifier.clip_shape(shape))
+    .child(move || {
+        if metrics.horizontal {
+            touch_stepper_half(
+                false,
+                current.available(false),
+                down_pressed,
+                Dp(metrics.glyph_span),
+                Dp(metrics.stroke_w),
+                theme,
+                idiom,
+            );
+            touch_stepper_half(
+                true,
+                current.available(true),
+                up_pressed,
+                Dp(metrics.glyph_span),
+                Dp(metrics.stroke_w),
+                theme,
+                idiom,
+            );
+        } else {
+            stepper_half(
+                true,
+                current.available(true),
+                up_pressed,
+                Dp(metrics.stroke_w),
+                dark,
+            );
+            stepper_half(
+                false,
+                current.available(false),
+                down_pressed,
+                Dp(metrics.stroke_w),
+                dark,
+            );
+        }
+    });
+}
+
 /// Requests fixed numeric increments for quantities and bounded settings.
 ///
-/// ## Usage
+/// Desktop steppers render a `20 × 24 dp` vertical `[ ▲ / ▼ ]` button pair; touch steppers render
+/// a `94 × 32 dp` horizontal full-capsule `[ − | + ]` pair. Directional keys, `+`, `-`, `Home`,
+/// and `End` adjust the value from the keyboard.
 ///
-/// Adjust a quantity with up/down buttons or directional keys.
-///
-/// ## Parameters
-///
-/// - `value`, `on_value_change` — controlled value and requested updates.
-/// - `range`, `increment` — finite increasing limits and positive step; default to `0.0..=59.0` and `1.0`.
-/// - `wraps` — requests the opposite endpoint on overflow; defaults to true.
-/// - `autorepeat` — repeats held pointer input after a delay; defaults to true.
-/// - `enabled`, `window_active` — input availability and active appearance; default to true.
-/// - `modifier`, `focus_requester` — layout, semantics, and optional external focus handle.
-/// - `accessibility_label`, `accessibility_description` — spoken name and instructions.
-///
-/// ## Examples
+/// # Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::stepper::stepper;
-/// use tessera_ui::{remember, tessera, testing::UiTest, accesskit::Action};
+/// use tessera_components::experiment::hig::{stepper::stepper, text::text};
+/// use tessera_ui::{remember, tessera};
+///
 /// #[tessera]
-/// fn app() {
-///     let quantity = remember(|| 0.0);
-///     stepper(quantity.get()).accessibility_label("Quantity")
-///         .on_value_change(move |value| quantity.set(value));
+/// fn retry_stepper() {
+///     let retries = remember(|| 3.0);
+///     stepper(retries.get())
+///         .range(0.0..=10.0)
+///         .wraps(false)
+///         .label(move || {
+///             text(format!("Retries: {}", retries.get() as i32));
+///         })
+///         .accessibility_label("Retries")
+///         .on_value_change(move |next| retries.set(next));
 /// }
-/// let mut ui = UiTest::new().content(app);
-/// ui.frame();
-/// let (id, _) = ui.accessibility_node("Quantity");
-/// assert!(ui.accessibility_action(id, Action::Increment));
-/// ui.frame();
-/// assert_eq!(ui.accessibility_node("Quantity").1.numeric_value(), Some(1.0));
-/// assert!(ui.accessibility_action(id, Action::Decrement));
-/// ui.frame();
-/// assert!(ui.accessibility_action(id, Action::Decrement));
-/// ui.frame();
-/// assert_eq!(ui.accessibility_node("Quantity").1.numeric_value(), Some(59.0));
 /// ```
 #[tessera]
 pub fn stepper(
@@ -383,6 +872,8 @@ pub fn stepper(
     wraps: Option<bool>,
     autorepeat: Option<bool>,
     on_value_change: Option<CallbackWith<f64>>,
+    label: Option<RenderSlot>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -404,6 +895,10 @@ pub fn stepper(
     let enabled = enabled.unwrap_or(true);
     let active = window_active.unwrap_or(true);
     let repeat = autorepeat.unwrap_or(true);
+    let callback = match on_value_change {
+        Some(callback) => callback,
+        None => CallbackWith::default_value(),
+    };
     let next = Value {
         current: value.clamp(min, max),
         min,
@@ -411,7 +906,7 @@ pub fn stepper(
         increment,
         wraps: wraps.unwrap_or(true),
         enabled,
-        callback: on_value_change.unwrap_or_else(CallbackWith::default_value),
+        callback,
     };
     let state = remember(|| next);
     if state.get() != next {
@@ -449,61 +944,53 @@ pub fn stepper(
             }
         }
     });
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let corner = RoundedCorner::manual(Dp(6.0), 2.0);
-    let shape = Shape::RoundedRectangle {
-        top_left: corner,
-        top_right: corner,
-        bottom_right: corner,
-        bottom_left: corner,
+    let theme = match use_context::<HigTheme>() {
+        Some(inherited) => inherited.get(),
+        None => HigTheme::default(),
     };
-    let mut modifier = modifier
-        .unwrap_or_default()
-        .push_pointer_input(StepperPointer {
-            value: state,
-            held,
-            focus: requester,
-        })
-        .push_keyboard_input(StepperKeyboard(state))
-        .push_semantics(StepperSemantics {
-            value: state,
-            label: accessibility_label,
-            description: accessibility_description,
-        })
-        .hover_cursor_icon(CursorIcon::Default);
-    if enabled {
-        modifier = modifier
-            .focusable()
-            .focus_requester(requester)
-            .on_focus_changed(move |focus: tessera_ui::FocusState| {
-                if !focus.is_focused() && held.get().is_some() {
-                    held.set(None);
-                }
+    let idiom = match use_context::<HigIdiom>() {
+        Some(inherited) => inherited.get(),
+        None => HigIdiom::default(),
+    };
+    let metrics = stepper_metrics(idiom, control_size.unwrap_or_default());
+
+    if let Some(label_slot) = label {
+        let label_color = if enabled {
+            theme.primary_label_color(idiom)
+        } else {
+            theme.tertiary_label_color()
+        };
+        layout(LabeledStepperRowLayout)
+            .modifier(modifier.unwrap_or_default())
+            .child(move || {
+                stepper_label_slot(label_slot, label_color);
+                stepper_control_core(
+                    state,
+                    held,
+                    requester,
+                    metrics,
+                    theme,
+                    idiom,
+                    enabled,
+                    active,
+                    Modifier::new(),
+                )
+                .accessibility_label_optional(accessibility_label.clone())
+                .accessibility_description_optional(accessibility_description.clone());
             });
+    } else {
+        stepper_control_core(
+            state,
+            held,
+            requester,
+            metrics,
+            theme,
+            idiom,
+            enabled,
+            active,
+            modifier.unwrap_or_default(),
+        )
+        .accessibility_label_optional(accessibility_label)
+        .accessibility_description_optional(accessibility_description);
     }
-    if enabled && active && requester.is_focus_visible() {
-        modifier = modifier.border_with_shape(
-            Dp(2.0),
-            Color::from_rgb(0.0, 0.19461783, 1.0).with_alpha(0.6),
-            shape,
-        );
-    }
-    layout(StepperLayout)
-        .modifier(modifier.clip_shape(shape))
-        .child(move || {
-            stepper_half(
-                true,
-                next.available(true),
-                active && press.is_some_and(|press| press.up && press.inside),
-                dark,
-            );
-            stepper_half(
-                false,
-                next.available(false),
-                active && press.is_some_and(|press| !press.up && press.inside),
-                dark,
-            );
-        });
 }

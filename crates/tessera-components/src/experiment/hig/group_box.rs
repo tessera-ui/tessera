@@ -1,32 +1,34 @@
-//! Titled containers for related controls.
+//! Titled card containers for related controls.
 //!
 //! ## Usage
 //!
-//! Organize settings, inspector sections, and related form controls.
+//! Organize settings, inspector sections, and related form controls inside a rounded surface.
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Color, ComputedData, Constraint,
-    Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, LayoutPolicy, LayoutResult,
-    MeasurementError, Modifier, Px, PxPosition, RenderSlot, SemanticsModifierNode,
+    AccessibilityActionHandler, AccessibilityNode, AxisConstraint, ComputedData, Constraint, Dp,
+    LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
+    SemanticsModifierNode,
     accesskit::Role,
     layout::{MeasureScope, layout},
     modifier::ModifierCapabilityExt as _,
-    tessera, use_context,
+    provide_context, tessera, use_context,
 };
 
-use crate::{
-    alignment::Alignment, boxed::boxed, pipelines::perceptual_fill::PerceptualFillCommand,
-};
+use crate::{alignment::Alignment, boxed::boxed, modifier::ModifierExt as _, shape_def::Shape};
 
 use super::{
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{ContentColor, HigIdiom, HigTheme, TextStyle},
 };
 
 #[cfg(test)]
 #[path = "group_box_tests.rs"]
 mod tests;
+
+const CARD_RADIUS: Dp = Dp(12.0);
+const CARD_PADDING: f64 = 16.0;
+const HEADER_SPACING: f64 = 10.0;
 
 struct GroupSemantics(Option<String>);
 
@@ -41,6 +43,29 @@ impl SemanticsModifierNode for GroupSemantics {
 }
 
 #[tessera]
+fn group_box_header(label: RenderSlot, style: TextStyle) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let ink = theme.primary_label_color(idiom);
+    boxed()
+        .alignment(Alignment::CenterStart)
+        .modifier(Modifier::new().clip_to_bounds())
+        .children(move || {
+            provide_context(style, move || {
+                provide_context(ContentColor(ink), move || {
+                    label.render();
+                });
+            });
+        });
+}
+
+#[tessera]
 fn group_box_content(child: RenderSlot) {
     boxed()
         .alignment(Alignment::TopStart)
@@ -50,116 +75,99 @@ fn group_box_content(child: RenderSlot) {
         });
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct GroupLayout(bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GroupLayout {
+    has_header: bool,
+    custom_label: bool,
+}
 
 impl LayoutPolicy for GroupLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let children = scope.children();
-        let padding_width = Px::from(Dp(10.0));
-        let padding_height = Px::from(Dp(if self.0 { 22.0 } else { 10.0 }));
+        let padding_total = Px::from(Dp(CARD_PADDING * 2.0));
         let mut result = LayoutResult::default();
-        let title = if self.0 {
+
+        let header = if self.has_header {
+            let available_height = parent
+                .height
+                .max
+                .map(|max| (max - padding_total).max(Px::ZERO));
+            let header_height = match (self.custom_label, available_height) {
+                (false, Some(max)) => AxisConstraint::at_most(Px::from(Dp(22.0)).min(max)),
+                (false, None) => AxisConstraint::at_most(Px::from(Dp(22.0))),
+                (true, Some(max)) => AxisConstraint::at_most(max),
+                (true, None) => AxisConstraint::new(Px::ZERO, None),
+            };
             Some(children[0].measure(
                 scope,
-                &Constraint::new(
-                    (parent.width - Px::from(Dp(22.0))).without_min(),
-                    AxisConstraint::at_most(
-                        Px::from(Dp(14.0)).min(parent.height.max.unwrap_or(Px::MAX)),
-                    ),
-                ),
+                &Constraint::new((parent.width - padding_total).without_min(), header_height),
             )?)
         } else {
             None
         };
-        let content = children[usize::from(self.0)];
-        let mut content_width = parent.width - padding_width;
-        if let Some(title) = title {
-            content_width.min =
-                content_width.clamp(title.width + Px::from(Dp(22.0)) - padding_width);
+
+        let header_block = header.map_or(Px::ZERO, |measured| {
+            measured.height + Px::from(Dp(HEADER_SPACING))
+        });
+        let vertical_overhead = padding_total + header_block;
+        let content = children[usize::from(self.has_header)];
+        let mut content_width = parent.width - padding_total;
+        if let Some(header) = header {
+            content_width.min = content_width.clamp(header.width);
         }
         let measured = content.measure(
             scope,
-            &Constraint::new(content_width, parent.height - padding_height),
+            &Constraint::new(content_width, parent.height - vertical_overhead),
         )?;
-        let width = parent.width.clamp(
-            (measured.width + padding_width)
-                .max(title.map_or(Px::ZERO, |title| title.width + Px::from(Dp(22.0)))),
-        );
-        let height = parent.height.clamp(measured.height + padding_height);
-        if self.0 {
+        let inner_width = measured
+            .width
+            .max(header.map_or(Px::ZERO, |header| header.width));
+        let width = parent.width.clamp(inner_width + padding_total);
+        let height = parent.height.clamp(measured.height + vertical_overhead);
+        let pad_px = Dp(CARD_PADDING).to_pixels_f32();
+
+        if self.has_header {
             result.place_child(
                 children[0],
-                PxPosition::from_f32_xy(
-                    Dp(11.0).to_pixels_f32().min(width.to_f32()),
-                    -Dp(0.5).to_pixels_f32(),
-                ),
+                PxPosition::from_f32_xy(pad_px.min(width.to_f32()), pad_px.min(height.to_f32())),
             );
         }
         result.place_child(
             content,
             PxPosition::from_f32_xy(
-                Dp(5.0).to_pixels_f32().min(width.to_f32()),
-                Dp(if self.0 { 17.0 } else { 5.0 })
-                    .to_pixels_f32()
-                    .min(height.to_f32()),
+                pad_px.min(width.to_f32()),
+                (pad_px + header_block.to_f32()).min(height.to_f32()),
             ),
         );
         Ok(result.with_size(ComputedData { width, height }))
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct GroupFill {
-    titled: bool,
-    color: Color,
-}
-
-impl DrawModifierNode for GroupFill {
-    fn draw(
-        &self,
-        context: &mut DrawModifierContext<'_, '_>,
-        content: &mut dyn DrawModifierContent,
-    ) {
-        context
-            .render_input
-            .metadata_mut()
-            .fragment_mut()
-            .push_draw_command(PerceptualFillCommand {
-                outline_width: Dp::ZERO,
-                snap_to_pixels: false,
-                path: None,
-                color: self.color,
-                radii: [Dp(12.0); 2],
-                insets: [
-                    if self.titled { Dp(12.0) } else { Dp::ZERO },
-                    Dp::ZERO,
-                    Dp::ZERO,
-                    Dp::ZERO,
-                ],
-                clip_radius: None,
-                edge_smoothness: 1.0,
-                stroke: None,
-                line: None,
-            });
-        content.draw(context.render_input);
-    }
-}
-
 /// # group_box
 ///
-/// Groups related controls in a rounded container with an optional title.
+/// Groups related controls in a continuous rounded surface card with an optional internal header.
 ///
 /// ## Usage
 ///
-/// Organize settings or inspector controls without making the container focusable.
+/// Organize settings, tables, or inspector controls inside a secondary surface card without
+/// making the container itself focusable.
 ///
 /// ## Parameters
 ///
-/// - `title` — optional visible title and default accessible group name.
+/// - `title` — optional visible semibold header and default accessible group name.
+/// - `label` — optional custom internal header content (such as an icon and title) rendered above
+///   `child`; takes visual precedence over `title` while preserving `title` for accessibility.
 /// - `modifier` — sizing, placement, and authored semantics.
-/// - `child` — grouped content, inset by five points inside the container.
+/// - `child` — grouped content inside the card.
 ///
 /// ## Examples
 ///
@@ -179,38 +187,56 @@ impl DrawModifierNode for GroupFill {
 #[tessera]
 pub fn group_box(
     #[prop(into)] title: Option<String>,
+    label: Option<RenderSlot>,
     modifier: Option<Modifier>,
     child: Option<RenderSlot>,
 ) {
     let title = title.filter(|title| !title.is_empty());
-    let titled = title.is_some();
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    layout(GroupLayout(titled))
-        .modifier(
-            modifier
-                .unwrap_or_default()
-                .push_semantics(GroupSemantics(title.clone()))
-                .push_draw(GroupFill {
-                    titled,
-                    color: if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.03),
-                }),
-        )
-        .child(move || {
-            if let Some(title) = &title {
-                text(title.clone())
-                    .style(TextStyle {
-                        font_size: Dp(11.0),
-                        line_height: Dp(14.0),
-                        ..Default::default()
-                    })
-                    .single_line(true)
-                    .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-                        hidden: true,
-                        ..Default::default()
-                    }));
-            }
-            group_box_content(child.unwrap_or_else(RenderSlot::empty));
-        });
+    let custom_label = label.is_some();
+    let has_header = custom_label || title.is_some();
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let header_style = if idiom.is_touch() {
+        TextStyle::headline()
+    } else {
+        TextStyle::subheadline_emphasized()
+    };
+    let content = match child {
+        Some(child) => child,
+        None => RenderSlot::empty(),
+    };
+
+    layout(GroupLayout {
+        has_header,
+        custom_label,
+    })
+    .modifier(
+        modifier
+            .unwrap_or_default()
+            .push_semantics(GroupSemantics(title.clone()))
+            .background_with_shape(
+                theme.secondary_system_background(),
+                Shape::rounded_rectangle(CARD_RADIUS),
+            ),
+    )
+    .child(move || {
+        if let Some(label) = label {
+            group_box_header(label, header_style);
+        } else if let Some(title) = &title {
+            text(title.clone())
+                .style(header_style)
+                .single_line(true)
+                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }));
+        }
+        group_box_content(content);
+    });
 }

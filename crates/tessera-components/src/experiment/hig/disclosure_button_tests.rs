@@ -19,9 +19,9 @@ use crate::{alignment::Alignment, boxed::boxed, column::column, modifier::Modifi
 use super::{
     super::{
         text::text,
-        theme::{Appearance, HigTheme, hig_theme},
+        theme::{Appearance, ControlSize, HigTheme, hig_theme},
     },
-    disclosure_button,
+    COLLAPSED, EXPANDED, chevron_points, disclosure_button,
 };
 
 #[derive(Clone, Copy)]
@@ -204,6 +204,34 @@ fn leaving_reentering_disabling_and_removal_cancel_pending_pointer_activation() 
     assert_eq!(controls.changes.get(), [true, false]);
 }
 
+#[test]
+fn control_sizes_scale_the_disclosure_glyph() {
+    let mut ui = UiTest::new().viewport(120, 200).content(|| {
+        column().children(|| {
+            for (tag, size) in [
+                ("mini", ControlSize::Mini),
+                ("small", ControlSize::Small),
+                ("regular", ControlSize::Regular),
+                ("large", ControlSize::Large),
+                ("extra", ControlSize::ExtraLarge),
+            ] {
+                disclosure_button(false)
+                    .control_size(size)
+                    .modifier(Modifier::new().semantics(SemanticsArgs {
+                        test_tag: Some(tag.into()),
+                        ..Default::default()
+                    }));
+            }
+        });
+    });
+    let frame = ui.frame();
+    let heights: Vec<i32> = ["mini", "small", "regular", "large", "extra"]
+        .iter()
+        .map(|tag| frame.node(tag).bounds().height.0)
+        .collect();
+    assert_eq!(heights, [10, 11, 13, 15, 17]);
+}
+
 #[tessera]
 fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
     scaled_box(1.25).child(move || fixture(probe.clone()));
@@ -289,6 +317,28 @@ fn check_keyboard_pixels_and_semantics() {
     assert_eq!(expanded.is_expanded(), Some(true));
     assert!(expanded.supports_action(Action::Collapse));
     assert!(!expanded.supports_action(Action::Expand));
+
+    ui.press_key(NamedKey::ArrowRight);
+    ui.frame();
+    assert_eq!(
+        controls.changes.get(),
+        [true],
+        "ArrowRight on an already-expanded disclosure is a no-op"
+    );
+    ui.press_key(NamedKey::ArrowLeft);
+    ui.frame();
+    assert_eq!(controls.changes.get(), [true, false]);
+    ui.press_key(NamedKey::ArrowLeft);
+    ui.frame();
+    assert_eq!(
+        controls.changes.get(),
+        [true, false],
+        "ArrowLeft on an already-collapsed disclosure is a no-op"
+    );
+    ui.press_key(NamedKey::ArrowRight);
+    ui.frame();
+    assert_eq!(controls.changes.get(), [true, false, true]);
+
     ui.press_key(NamedKey::Space);
     ui.frame();
     ui.run(|| controls.other_focus.request_focus());
@@ -298,7 +348,7 @@ fn check_keyboard_pixels_and_semantics() {
         ElementState::Released,
     ));
     ui.frame();
-    assert_eq!(controls.changes.get(), [true]);
+    assert_eq!(controls.changes.get(), [true, false, true]);
     ui.run(|| controls.focus.request_focus());
     ui.frame();
     ui.press_key(NamedKey::Space);
@@ -310,13 +360,13 @@ fn check_keyboard_pixels_and_semantics() {
     ));
     ui.frame();
     ui.set_key_modifiers(ModifiersState::empty());
-    assert_eq!(controls.changes.get(), [true]);
+    assert_eq!(controls.changes.get(), [true, false, true]);
     assert!(ui.accessibility_action(id, Action::Collapse));
     ui.frame();
-    assert_eq!(controls.changes.get(), [true, false]);
+    assert_eq!(controls.changes.get(), [true, false, true, false]);
     assert!(ui.accessibility_action(id, Action::Click));
     ui.frame();
-    assert_eq!(controls.changes.get(), [true, false, true]);
+    assert_eq!(controls.changes.get(), [true, false, true, false, true]);
     ui.press_key(NamedKey::Space);
     ui.frame();
     controls.enabled.set(false);
@@ -332,27 +382,32 @@ fn check_keyboard_pixels_and_semantics() {
     assert!(!disabled.supports_action(Action::Collapse));
     ui.accessibility_action(id, Action::Click);
     ui.frame();
-    assert_eq!(controls.changes.get(), [true, false, true]);
+    assert_eq!(controls.changes.get(), [true, false, true, false, true]);
     controls.enabled.set(true);
     controls.active.set(false);
     ui.frames(15);
     let resting = ui.read_pixels();
-    assert!(ui.pixel(19, 24)[0].abs_diff(191) <= 2);
+    assert!(ui.pixel(19, 24)[0].abs_diff(157) <= 2);
     controls.expanded.set(false);
     ui.frames(15);
     assert_ne!(resting, ui.read_pixels());
-    assert!(ui.pixel(24, 19)[0].abs_diff(191) <= 2);
+    assert!(ui.pixel(24, 19)[0].abs_diff(157) <= 2);
     controls.enabled.set(false);
     ui.frame();
-    assert!(ui.pixel(24, 19)[0].abs_diff(229) <= 2);
-    controls.enabled.set(true);
+    assert!(ui.pixel(24, 19)[0].abs_diff(179) <= 2);
     controls.dark.set(true);
     ui.frame();
-    assert!(ui.pixel(24, 19)[0].abs_diff(128) <= 2);
-    assert!(ui.pixel(17, 12)[0].abs_diff(128) <= 2);
+    assert!(
+        ui.pixel(24, 19)[0].abs_diff(83) <= 2,
+        "disabled dark chevron composites translucent white over dark backdrop"
+    );
+    controls.enabled.set(true);
+    ui.frame();
+    assert!(ui.pixel(24, 19)[0].abs_diff(106) <= 2);
+    assert!(ui.pixel(17, 12)[0].abs_diff(106) <= 2);
     controls.shift.set(Dp(0.25));
     ui.frame();
-    assert!(ui.pixel(17, 12)[0].abs_diff(91) <= 5);
+    assert!(ui.pixel(17, 12)[0].abs_diff(77) <= 5);
     controls.shift.set(Dp::ZERO);
     ui.frame();
     let dark = ui.read_pixels();
@@ -379,7 +434,7 @@ fn check_keyboard_pixels_and_semantics() {
     ui.frame();
     controls.visible.set(true);
     ui.frame();
-    assert_eq!(controls.changes.get(), [true, false, true]);
+    assert_eq!(controls.changes.get(), [true, false, true, false, true]);
 }
 
 #[test]
@@ -393,7 +448,6 @@ fn keyboard_feedback_cancellation_accessibility_and_retained_pixels_use_the_disc
 
 #[test]
 fn the_chevron_turns_a_quarter_between_the_collapsed_and_expanded_outlines() {
-    use super::{COLLAPSED, EXPANDED, chevron_points};
     for (turn, outline) in [(0.0, COLLAPSED), (1.0, EXPANDED)] {
         for (point, expected) in chevron_points(turn).iter().zip(outline) {
             assert!(

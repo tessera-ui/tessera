@@ -4,20 +4,26 @@
 //!
 //! Reveal or hide details in inspectors, settings, and hierarchical lists.
 
+use std::{array, f32::consts::FRAC_PI_2};
+
 use tessera_foundation::{
     modifier::{ClickableArgs, InteractionState, ModifierExt as _},
     pointer_gestures::TapGestureConfig,
 };
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color, Dp,
-    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, Modifier,
-    SemanticsModifierNode, State,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, KeyboardInput,
+    KeyboardInputModifierNode, Modifier, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     launch,
     layout::{Stack, layout},
     modifier::{CursorModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
-    winit::window::CursorIcon,
+    winit::{
+        event::ElementState,
+        keyboard::{Key, NamedKey},
+        window::CursorIcon,
+    },
 };
 
 use crate::{
@@ -29,9 +35,8 @@ use crate::{
 };
 
 use super::{
-    choice::ChoiceKeyboard,
-    motion::{DISCLOSURE, Eased, FOCUS_RING, focus_ring, focus_ring_color, ring_shape},
-    theme::{Appearance, HigTheme},
+    motion::{DISCLOSURE, Eased, FOCUS_RING, focus_ring, focus_ring_color_for, ring_shape},
+    theme::{Appearance, ControlSize, HigTheme},
 };
 
 #[cfg(test)]
@@ -50,6 +55,63 @@ impl Value {
         if self.enabled && self.expanded != expanded {
             self.callback.call(expanded);
         }
+    }
+}
+
+struct DisclosureKeyboard {
+    enabled: bool,
+    held: State<bool>,
+    value: State<Value>,
+    activate: Callback,
+}
+
+impl KeyboardInputModifierNode for DisclosureKeyboard {
+    fn on_keyboard_input(&self, input: KeyboardInput<'_>) {
+        if !self.enabled {
+            return;
+        }
+        let modified = input.key_modifiers.control_key()
+            || input.key_modifiers.alt_key()
+            || input.key_modifiers.super_key();
+        if modified && self.held.get() {
+            self.held.set(false);
+        }
+        input.keyboard_events.retain(|event| {
+            if modified {
+                return true;
+            }
+            match event.logical_key {
+                Key::Named(NamedKey::Space) => {
+                    match event.state {
+                        ElementState::Pressed => {
+                            if !self.held.get() && !event.repeat {
+                                self.held.set(true);
+                            }
+                        }
+                        ElementState::Released => {
+                            if self.held.get() {
+                                self.held.set(false);
+                                self.activate.call();
+                            }
+                        }
+                    }
+                    false
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if event.state == ElementState::Pressed {
+                        self.value.get().request(true);
+                    }
+                    false
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if event.state == ElementState::Pressed {
+                        self.value.get().request(false);
+                    }
+                    false
+                }
+                _ => true,
+            }
+        });
     }
 }
 
@@ -89,6 +151,7 @@ impl SemanticsModifierNode for DisclosureSemantics {
 struct Chevron {
     turn: f32,
     color: Color,
+    stroke_width: Dp,
 }
 
 const COLLAPSED: [[f32; 2]; 3] = [
@@ -110,10 +173,9 @@ fn chevron_points(turn: f32) -> [[f32; 2]; 3] {
         let (dx, dy) = (x - 0.5, y - 0.5);
         [0.5 + dx * cos - dy * sin, 0.5 + dx * sin + dy * cos]
     };
-    let quarter = std::f32::consts::FRAC_PI_2;
-    std::array::from_fn(|index| {
-        let turned = rotate(COLLAPSED[index], quarter * turn);
-        let end = rotate(COLLAPSED[index], quarter);
+    array::from_fn(|index| {
+        let turned = rotate(COLLAPSED[index], FRAC_PI_2 * turn);
+        let end = rotate(COLLAPSED[index], FRAC_PI_2);
         [
             turned[0] + (EXPANDED[index][0] - end[0]) * turn,
             turned[1] + (EXPANDED[index][1] - end[1]) * turn,
@@ -145,7 +207,7 @@ impl DrawModifierNode for Chevron {
                 stroke: Some(PerceptualStroke {
                     raster_mask: true,
                     color: self.color,
-                    width: Dp(1.465),
+                    width: self.stroke_width,
                     points,
                 }),
             });
@@ -153,13 +215,28 @@ impl DrawModifierNode for Chevron {
     }
 }
 
-#[tessera]
-fn disclosure_glyph(turn: f32, color: Color, ring: f32) {
-    let mut modifier = Modifier::new().size(Dp(13.0), Dp(13.0));
-    if ring > 0.0 {
-        modifier = modifier.border_with_shape(Dp(2.0), focus_ring_color(ring), ring_shape(Dp(3.0)));
+fn glyph_size_for(size: ControlSize) -> f64 {
+    match size {
+        ControlSize::Mini => 10.0,
+        ControlSize::Small => 11.0,
+        ControlSize::Regular => 13.0,
+        ControlSize::Large => 15.0,
+        ControlSize::ExtraLarge => 17.0,
     }
-    layout(Stack).modifier(modifier.push_draw(Chevron { turn, color }));
+}
+
+#[tessera]
+fn disclosure_glyph(turn: f32, color: Color, glyph_size: f64, ring_color: Option<Color>) {
+    let scale = glyph_size / 13.0;
+    let mut modifier = Modifier::new().size(Dp(glyph_size), Dp(glyph_size));
+    if let Some(ring_color) = ring_color {
+        modifier = modifier.border_with_shape(Dp(2.0), ring_color, ring_shape(Dp(3.0 * scale)));
+    }
+    layout(Stack).modifier(modifier.push_draw(Chevron {
+        turn,
+        color,
+        stroke_width: Dp(1.465 * scale),
+    }));
 }
 
 /// # disclosure_button
@@ -173,6 +250,8 @@ fn disclosure_glyph(turn: f32, color: Color, ring: f32) {
 /// ## Parameters
 ///
 /// - `expanded`, `on_expanded_change` — controlled disclosure state and requested updates.
+/// - `control_size` — chevron dimensions (`10` to `17` dp); defaults to [`ControlSize::Regular`]
+///   (`13` dp).
 /// - `enabled` — input and focus availability; defaults to true.
 /// - `window_active` — active-window appearance; defaults to true.
 /// - `modifier`, `focus_requester` — layout, semantics, and optional external focus handle.
@@ -182,24 +261,21 @@ fn disclosure_glyph(turn: f32, color: Color, ring: f32) {
 ///
 /// ```
 /// use tessera_components::experiment::hig::disclosure_button::disclosure_button;
-/// use tessera_ui::{remember, tessera, testing::UiTest};
+/// use tessera_ui::{remember, tessera};
+///
 /// #[tessera]
-/// fn app() {
+/// fn advanced_toggle() {
 ///     let expanded = remember(|| false);
-///     disclosure_button(expanded.get()).accessibility_label("Advanced settings")
+///     disclosure_button(expanded.get())
+///         .accessibility_label("Advanced settings")
 ///         .on_expanded_change(move |next| expanded.set(next));
 /// }
-/// let mut ui = UiTest::new().content(app);
-/// ui.frame();
-/// let (id, _) = ui.accessibility_node("Advanced settings");
-/// assert!(ui.accessibility_action(id, tessera_ui::accesskit::Action::Click));
-/// ui.frame();
-/// assert_eq!(ui.accessibility_node("Advanced settings").1.is_expanded(), Some(true));
 /// ```
 #[tessera]
 pub fn disclosure_button(
     expanded: bool,
     on_expanded_change: Option<CallbackWith<bool>>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -239,19 +315,16 @@ pub fn disclosure_button(
     let pressed = enabled
         && active
         && (held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered()));
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let color = if !enabled || !active {
-        let gray = match (dark, enabled) {
-            (true, true) => 0.2158605,
-            (true, false) => 0.05126946,
-            (false, true) => 0.5209956,
-            (false, false) => 0.7835378,
-        };
-        Color::from_rgb(gray, gray, gray)
+    let theme = use_context::<HigTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let dark = theme.appearance == Appearance::Dark;
+    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let color = if !enabled {
+        tint.with_alpha(if dark { 0.25 } else { 0.26 })
+    } else if !active {
+        tint.with_alpha(0.35)
     } else {
-        let tint = if dark { Color::WHITE } else { Color::BLACK };
         tint.with_alpha(match (dark, pressed) {
             (true, true) => 1.0,
             (true, false) | (false, true) => 0.85,
@@ -276,9 +349,10 @@ pub fn disclosure_button(
             },
             ..Default::default()
         })
-        .push_keyboard_input(ChoiceKeyboard {
+        .push_keyboard_input(DisclosureKeyboard {
             enabled,
             held,
+            value,
             activate,
         })
         .push_semantics(DisclosureSemantics(value))
@@ -290,15 +364,17 @@ pub fn disclosure_button(
     let focused = enabled && active && requester.is_focus_visible();
     let ring = remember(|| Eased::new(0.0, FOCUS_RING));
     launch(focused, focus_ring(ring, focused));
-    let ring = if focused {
+    let ring_fade = if focused {
         ring.with(Eased::value)
     } else {
         0.0
     };
+    let ring_color = (ring_fade > 0.0).then(|| focus_ring_color_for(theme.appearance, ring_fade));
+    let glyph_size = glyph_size_for(control_size.unwrap_or_default());
     boxed()
         .alignment(Alignment::Center)
         .modifier(modifier)
         .children(move || {
-            disclosure_glyph(turn, color, ring);
+            disclosure_glyph(turn, color, glyph_size).ring_color_optional(ring_color);
         });
 }

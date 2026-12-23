@@ -4,46 +4,59 @@
 //!
 //! Show messages, files, settings, or a sidebar of destinations in rows.
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use std::{cell::RefCell, rc::Rc};
+
+use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
-    CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-    FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy, Modifier, RenderSlot,
-    SemanticsModifierNode,
+    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusDirection, FocusRequester,
+    FocusState, FocusTraversalPolicy, LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px,
+    PxPosition, PxSize, RenderSlot, SemanticsModifierNode, StatefulLayoutPolicy,
     accesskit::Role,
     focus,
-    layout::{Stack, layout},
+    layout::{MeasureScope, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember, tessera, use_context,
 };
 
 use crate::{
-    alignment::CrossAxisAlignment, column::column,
-    pipelines::perceptual_fill::PerceptualFillCommand, row::row, spacer::spacer,
+    alignment::{Alignment, CrossAxisAlignment},
+    boxed::boxed,
+    column::column,
+    modifier::ModifierExt as _,
+    pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    row::row,
+    shape_def::{ResolvedShape, Shape},
 };
 
 use super::{
     scroll_view::scroll_view,
     text::text,
-    theme::{Appearance, HigTheme, TextStyle, hig_theme},
+    theme::{AccentColor, ContentColor, HigIdiom, HigTheme, TextStyle},
 };
 
 #[cfg(test)]
 #[path = "list_tests.rs"]
 mod tests;
 
+const INSET_GROUPED_RADIUS: Dp = Dp(20.0);
+const INSET_GROUPED_HORIZONTAL: Dp = Dp(16.0);
+
 /// The appearance of a [`list`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ListStyle {
-    /// The platform default, an inset list on macOS.
+    /// Uses [`ListStyle::InsetGrouped`] on touch idioms and [`ListStyle::Inset`] on desktop.
     #[default]
     Automatic,
-    /// Rows edge to edge, with square selection.
+    /// Rows edge to edge, with rectangular selection.
     Plain,
     /// Rows inset from the edges, with rounded selection.
     Inset,
-    /// An inset list inside a border.
+    /// Sections in continuous rounded cards over the grouped background, with inset dividers.
+    InsetGrouped,
+    /// An inset list inside a hairline border.
     Bordered,
-    /// A source list for a window's sidebar, without its own background.
+    /// A source list for a window's sidebar, with capsule selection and no opaque background.
     Sidebar,
 }
 
@@ -53,42 +66,168 @@ struct ListContext {
     on_select: Option<CallbackWith<usize>>,
     style: ListStyle,
     alternating: bool,
-    dark: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListSectionCardContext;
+
+#[derive(Clone, Default)]
+struct SharedSeparators(Rc<RefCell<Vec<Px>>>);
+
+impl PartialEq for SharedSeparators {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 #[derive(Clone, PartialEq)]
-struct Fill {
-    color: Color,
-    radius: Dp,
-    inset: Dp,
-    outline: Dp,
+struct SectionCardLayout {
+    separators: SharedSeparators,
 }
 
-impl DrawModifierNode for Fill {
+impl LayoutPolicy for SectionCardLayout {
+    fn measure_eq(&self, _other: &Self) -> bool {
+        true
+    }
+
+    fn placement_eq(&self, _other: &Self) -> bool {
+        true
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        if children.is_empty() {
+            if !scope.is_intrinsic() {
+                self.separators.0.borrow_mut().clear();
+            }
+            return Ok(LayoutResult::new(ComputedData {
+                width: parent.width.resolve_min(),
+                height: parent.height.resolve_min(),
+            }));
+        }
+
+        let child_width = match parent.width.resolve_max() {
+            Some(max) => AxisConstraint::exact(max),
+            None => AxisConstraint::new(parent.width.min, None),
+        };
+        let child_constraint = Constraint::new(child_width, AxisConstraint::new(Px::ZERO, None));
+        let rule_threshold = Px::from(Dp(2.0));
+
+        let mut measured = Vec::with_capacity(children.len());
+        let mut max_width = Px::ZERO;
+        for child in &children {
+            let size = child.measure(scope, &child_constraint)?.size();
+            max_width = max_width.max(size.width);
+            measured.push(size);
+        }
+
+        let mut result = LayoutResult::default();
+        let mut separator_ys = Vec::with_capacity(children.len().saturating_sub(1));
+        let mut y = Px::ZERO;
+        for (index, (child, size)) in children.into_iter().zip(&measured).enumerate() {
+            result.place_child(child, PxPosition::new(Px::ZERO, y));
+            y += size.height;
+            if index + 1 < measured.len()
+                && size.height > rule_threshold
+                && measured[index + 1].height > rule_threshold
+            {
+                separator_ys.push(y);
+            }
+        }
+
+        if !scope.is_intrinsic() {
+            *self.separators.0.borrow_mut() = separator_ys;
+        }
+
+        Ok(result.with_size(ComputedData {
+            width: parent
+                .width
+                .clamp(parent.width.resolve_max().unwrap_or(max_width)),
+            height: parent.height.clamp(y),
+        }))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct SectionCardDraw {
+    fill: Color,
+    separator_color: Color,
+    separator_inset: Dp,
+    radius: Dp,
+    separators: SharedSeparators,
+}
+
+impl DrawModifierNode for SectionCardDraw {
     fn draw(
         &self,
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        if self.color.a > 0.0 {
-            context
-                .render_input
-                .metadata_mut()
+        let shape = Shape::rounded_rectangle(self.radius);
+        let computed = {
+            let mut metadata = context.render_input.metadata_mut();
+            let size = metadata.computed_data().unwrap_or(ComputedData::ZERO);
+            if size.width > Px::ZERO && size.height > Px::ZERO && self.fill.a > 0.0 {
+                let px_size = PxSize::new(size.width, size.height);
+                if let ResolvedShape::Rounded {
+                    corner_radii,
+                    corner_g2,
+                } = shape.resolve_for_size(px_size)
+                {
+                    metadata
+                        .fragment_mut()
+                        .push_draw_command(ShapeCommand::Rect {
+                            color: self.fill,
+                            corner_radii,
+                            corner_g2,
+                        });
+                }
+            }
+            size
+        };
+
+        content.draw(context.render_input);
+
+        if computed.width <= Px::ZERO
+            || computed.height <= Px::ZERO
+            || self.separator_color.a <= 0.0
+        {
+            return;
+        }
+        let mut metadata = context.render_input.metadata_mut();
+        let total_height_dp = Dp::from_pixels_f32(computed.height.to_f32());
+        for &sep_y in self.separators.0.borrow().iter() {
+            let top = Dp((Dp::from_pixels_f32(sep_y.to_f32()).0 - 0.25).max(0.0));
+            let bottom = Dp((total_height_dp.0 - top.0 - 0.5).max(0.0));
+            metadata
                 .fragment_mut()
                 .push_draw_command(PerceptualFillCommand {
-                    outline_width: self.outline,
+                    outline_width: Dp::ZERO,
                     snap_to_pixels: false,
                     path: None,
-                    color: self.color,
-                    radii: [self.radius; 2],
-                    insets: [Dp::ZERO, self.inset, Dp::ZERO, self.inset],
+                    color: self.separator_color,
+                    radii: [Dp::ZERO; 2],
+                    insets: [top, Dp::ZERO, bottom, self.separator_inset],
                     clip_radius: None,
                     line: None,
                     edge_smoothness: 1.0,
                     stroke: None,
                 });
         }
-        content.draw(context.render_input);
+    }
+}
+
+fn resolve_style(style: ListStyle, idiom: HigIdiom) -> ListStyle {
+    match style {
+        ListStyle::Automatic => {
+            if idiom.is_touch() {
+                ListStyle::InsetGrouped
+            } else {
+                ListStyle::Inset
+            }
+        }
+        other => other,
     }
 }
 
@@ -104,8 +243,9 @@ impl DrawModifierNode for Fill {
 ///
 /// - `content` — the list's [`list_row`]s and [`list_section`]s.
 /// - `selection`, `on_select` — tag of the selected row and requested changes.
-/// - `style` — edge-to-edge, inset, bordered, or sidebar; defaults to [`ListStyle::Automatic`].
-/// - `alternating_row_backgrounds` — shades every other row; defaults to false.
+/// - `style` — edge-to-edge, inset, inset grouped, bordered, or sidebar; defaults to
+///   [`ListStyle::Automatic`].
+/// - `alternating_row_backgrounds` — shades every other row; defaults to `false`.
 /// - `modifier` — size and placement; the list fills the space its container offers.
 /// - `accessibility_label` — spoken name of the list.
 ///
@@ -144,30 +284,30 @@ pub fn list(
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
 ) {
-    let style = style.unwrap_or_default();
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let resolved_style = resolve_style(style.unwrap_or_default(), idiom);
     let context = ListContext {
         selection,
         on_select,
-        style,
+        style: resolved_style,
         alternating: alternating_row_backgrounds.unwrap_or(false),
-        dark,
     };
-    let background = match style {
+    let background = match resolved_style {
         ListStyle::Sidebar => Color::TRANSPARENT,
-        _ if dark => Color::from_rgb(0.0129, 0.0129, 0.0129),
-        _ => Color::WHITE,
+        ListStyle::InsetGrouped => theme.system_grouped_background(),
+        _ if idiom.is_touch() => theme.system_background(),
+        _ => theme.window_background(),
     };
     let mut modifier = modifier
         .unwrap_or_default()
-        .push_draw(Fill {
-            color: background,
-            radius: Dp::ZERO,
-            inset: Dp::ZERO,
-            outline: Dp::ZERO,
-        })
+        .background(background)
         .focus_group(None)
         .focus_traversal_policy(FocusTraversalPolicy::linear().single_tab_stop(true))
         .semantics(SemanticsArgs {
@@ -179,34 +319,33 @@ pub fn list(
             label: accessibility_label,
             ..Default::default()
         });
-    if style == ListStyle::Bordered {
-        modifier = modifier.push_draw(Fill {
-            color: if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.15),
-            radius: Dp::ZERO,
-            inset: Dp::ZERO,
-            outline: Dp(1.0),
-        });
+    if resolved_style == ListStyle::Bordered {
+        modifier = modifier.border(Dp(0.5), theme.separator_color());
     }
     let content = match content {
         Some(content) => content,
-        None => RenderSlot::new(|| {}),
+        None => RenderSlot::empty(),
     };
     provide_context(context, move || {
         scroll_view()
             .modifier(modifier.clone())
-            .child(move || list_body(style, content));
+            .child(move || list_body(resolved_style, content));
     });
 }
 
 #[tessera]
 fn list_body(style: ListStyle, content: RenderSlot) {
-    let vertical = if matches!(style, ListStyle::Plain) {
-        Dp::ZERO
-    } else {
-        Dp(5.0)
+    let (horizontal, vertical) = match style {
+        ListStyle::Plain => (Dp::ZERO, Dp::ZERO),
+        ListStyle::InsetGrouped => (INSET_GROUPED_HORIZONTAL, Dp(12.0)),
+        _ => (Dp::ZERO, Dp(6.0)),
     };
     column()
-        .modifier(Modifier::new().padding_symmetric(Dp::ZERO, vertical))
+        .modifier(
+            Modifier::new()
+                .fill_max_width()
+                .padding_symmetric(horizontal, vertical),
+        )
         .children_shared(content);
 }
 
@@ -228,12 +367,13 @@ impl SemanticsModifierNode for RowSelection {
 ///
 /// ## Usage
 ///
-/// Show one message, file, setting, or destination in a list.
+/// Show one message, file, setting, or destination in a list. Multi-line content such as a title
+/// and subtitle expands the row height naturally.
 ///
 /// ## Parameters
 ///
 /// - `tag` — identifies the row for the list's selection.
-/// - `content` — the row's content, laid out in a row.
+/// - `content` — the row's content, laid out horizontally.
 /// - `accessibility_label` — spoken name of the row.
 ///
 /// ## Examples
@@ -261,41 +401,88 @@ pub fn list_row(
     content: Option<RenderSlot>,
     #[prop(into)] accessibility_label: Option<String>,
 ) {
-    let context = use_context::<ListContext>().map(|context| context.get());
-    let style = context.map(|context| context.style).unwrap_or_default();
-    let dark = context.is_some_and(|context| context.dark);
-    let selected = context.is_some_and(|context| context.selection == Some(tag));
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let accent = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let context = use_context::<ListContext>().map(|ctx| ctx.get());
+    let in_section_card = use_context::<ListSectionCardContext>().is_some();
+    let touch = idiom.is_touch();
+    let style = context
+        .map(|ctx| ctx.style)
+        .unwrap_or_else(|| resolve_style(ListStyle::Automatic, idiom));
+    let selected = context.is_some_and(|ctx| ctx.selection == Some(tag));
     let requester = remember(FocusRequester::new).get();
-    let select = context.and_then(|context| context.on_select);
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
-    let rounded = !matches!(style, ListStyle::Plain);
+    let select = context.and_then(|ctx| ctx.on_select);
+
     let fill = if selected {
-        Color::from_rgb(0.0, 0.19461783, 1.0)
-    } else if context.is_some_and(|context| context.alternating) && tag % 2 == 1 {
-        tint.with_alpha(0.04)
+        accent
+    } else if context.is_some_and(|ctx| ctx.alternating) && tag % 2 == 1 {
+        theme.quaternary_system_fill()
     } else {
         Color::TRANSPARENT
     };
-    let height = if style == ListStyle::Sidebar {
-        28.0
-    } else {
-        24.0
+
+    let min_height = match style {
+        ListStyle::Sidebar => {
+            if touch {
+                Dp(40.0)
+            } else {
+                Dp(32.0)
+            }
+        }
+        ListStyle::InsetGrouped => Dp(44.0),
+        ListStyle::Plain | ListStyle::Inset | ListStyle::Bordered | ListStyle::Automatic => {
+            if touch { Dp(44.0) } else { Dp(28.0) }
+        }
     };
+
+    let (outer_inset, row_shape, inner_horizontal, inner_vertical) = match style {
+        ListStyle::Sidebar => (Dp(10.0), Shape::CAPSULE, Dp(12.0), Dp(6.0)),
+        ListStyle::Plain => (
+            Dp::ZERO,
+            Shape::RECTANGLE,
+            Dp(12.0),
+            if touch { Dp(10.0) } else { Dp(6.0) },
+        ),
+        ListStyle::InsetGrouped => (
+            Dp::ZERO,
+            if in_section_card {
+                Shape::RECTANGLE
+            } else {
+                Shape::rounded_rectangle(Dp(12.0))
+            },
+            INSET_GROUPED_HORIZONTAL,
+            Dp(10.0),
+        ),
+        ListStyle::Inset | ListStyle::Bordered | ListStyle::Automatic => (
+            Dp(10.0),
+            Shape::rounded_rectangle(Dp(8.0)),
+            Dp(10.0),
+            if touch { Dp(10.0) } else { Dp(6.0) },
+        ),
+    };
+
     let mut modifier = Modifier::new()
+        .padding_symmetric(outer_inset, Dp::ZERO)
         .fill_max_width()
-        .height(Dp(height))
-        .push_draw(Fill {
-            color: fill,
-            radius: if rounded { Dp(5.0) } else { Dp::ZERO },
-            inset: if rounded { Dp(10.0) } else { Dp::ZERO },
-            outline: Dp::ZERO,
-        });
+        .default_min_size(Dp::ZERO, min_height)
+        .background_with_shape(fill, row_shape);
+
     if let Some(select) = select {
         modifier = modifier
             .clickable(ClickableArgs {
-                on_click: tessera_ui::Callback::new(move || select.call(tag)),
+                on_click: Callback::new(move || select.call(tag)),
                 role: Some(Role::ListBoxOption),
-                label: accessibility_label.clone(),
+                label: accessibility_label,
                 focus_requester: Some(requester),
                 ..Default::default()
             })
@@ -318,48 +505,43 @@ pub fn list_row(
             ..Default::default()
         });
     }
+
+    modifier = modifier.padding_symmetric(inner_horizontal, inner_vertical);
     let content = match content {
         Some(content) => content,
-        None => RenderSlot::new(|| {}),
+        None => RenderSlot::empty(),
     };
-    let inset = if rounded { 20.0 } else { 10.0 };
-    // Selected rows show their content in white on the accent fill.
-    let appearance = if selected || dark {
-        Appearance::Dark
-    } else {
-        Appearance::Light
-    };
-    layout(Stack).modifier(modifier).child(move || {
-        hig_theme()
-            .theme(HigTheme { appearance })
-            .child(move || row_content(inset, content));
-    });
-}
 
-#[tessera]
-fn row_content(inset: f64, content: RenderSlot) {
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
-        .modifier(
-            Modifier::new()
-                .fill_max_size()
-                .padding_symmetric(Dp(inset), Dp::ZERO),
-        )
-        .children_shared(content);
+        .modifier(modifier)
+        .children(move || {
+            if selected {
+                provide_context(ContentColor(Color::WHITE), move || {
+                    content.render();
+                });
+            } else {
+                content.render();
+            }
+        });
 }
 
 /// # list_section
 ///
-/// Groups rows of a [`list`] under an optional header.
+/// Groups rows of a [`list`] with an optional natural-case header and footer.
 ///
 /// ## Usage
 ///
-/// Divide a sidebar into Favorites and Locations, or a list into related groups.
+/// Divide a sidebar into Favorites and Locations, or an inset-grouped list into rounded section
+/// cards with supporting footnotes.
 ///
 /// ## Parameters
 ///
-/// - `header` — optional header text above the rows.
+/// - `header` — optional natural-case header text above the rows.
 /// - `content` — the section's rows.
+/// - `footer` — optional supporting footnote text below the section.
+/// - `footer_slot` — optional custom footer content below the section; takes precedence over
+///   `footer` when both are set.
 ///
 /// ## Examples
 ///
@@ -383,44 +565,174 @@ fn row_content(inset: f64, content: RenderSlot) {
 /// # tessera_ui::testing::UiTest::new().content(component).frame();
 /// ```
 #[tessera]
-pub fn list_section(#[prop(into)] header: Option<String>, content: Option<RenderSlot>) {
-    let context = use_context::<ListContext>().map(|context| context.get());
-    let dark = context.is_some_and(|context| context.dark);
-    let rounded = !matches!(
-        context.map(|context| context.style).unwrap_or_default(),
-        ListStyle::Plain
-    );
-    if let Some(header) = header {
-        section_header(header, dark, if rounded { 20.0 } else { 10.0 });
-    }
-    if let Some(content) = content {
+pub fn list_section(
+    #[prop(into)] header: Option<String>,
+    content: Option<RenderSlot>,
+    #[prop(into)] footer: Option<String>,
+    footer_slot: Option<RenderSlot>,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let style = use_context::<ListContext>()
+        .map(|ctx| ctx.get().style)
+        .unwrap_or_else(|| resolve_style(ListStyle::Automatic, idiom));
+    let header = header.filter(|header| !header.is_empty());
+    let footer = footer.filter(|footer| !footer.is_empty());
+    let secondary = theme.secondary_label_color();
+    let content = match content {
+        Some(content) => content,
+        None => RenderSlot::empty(),
+    };
+
+    if style == ListStyle::InsetGrouped {
+        let separators = remember(SharedSeparators::default).get();
+        let card_fill = theme.secondary_system_grouped_background();
+        let separator_color = theme.separator_color();
+        column()
+            .modifier(
+                Modifier::new()
+                    .fill_max_width()
+                    .padding_symmetric(Dp::ZERO, Dp(8.0)),
+            )
+            .children(move || {
+                if let Some(header) = header.clone() {
+                    section_header(
+                        header,
+                        TextStyle::subheadline_emphasized(),
+                        secondary,
+                        INSET_GROUPED_HORIZONTAL,
+                    );
+                }
+
+                list_section_card(card_fill, separator_color, separators.clone(), content);
+
+                let section_footer = render_section_footer(secondary, INSET_GROUPED_HORIZONTAL)
+                    .footer_optional(footer.clone());
+                if let Some(footer_slot) = footer_slot {
+                    section_footer.footer_slot_shared(footer_slot);
+                }
+            });
+    } else {
+        let horizontal = match style {
+            ListStyle::Plain => Dp(12.0),
+            ListStyle::Sidebar => Dp(22.0),
+            _ => Dp(20.0),
+        };
+        let header_style = if idiom.is_touch() {
+            TextStyle::subheadline_emphasized()
+        } else {
+            TextStyle {
+                font_size: Dp(12.0),
+                line_height: Dp(16.0),
+                font_weight: 600,
+                ..Default::default()
+            }
+        };
+        if let Some(header) = header {
+            section_header(header, header_style, secondary, horizontal);
+        }
         content.render();
+        let section_footer = render_section_footer(secondary, horizontal).footer_optional(footer);
+        if let Some(footer_slot) = footer_slot {
+            section_footer.footer_slot_shared(footer_slot);
+        }
     }
 }
 
 #[tessera]
-fn section_header(header: String, dark: bool, inset: f64) {
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
+fn section_header(header: String, style: TextStyle, color: Color, inset: Dp) {
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
-        .modifier(Modifier::new().height(Dp(28.0)).semantics(SemanticsArgs {
-            role: Some(Role::Heading),
-            label: Some(header.clone()),
-            ..Default::default()
-        }))
-        .children(move || {
-            spacer().modifier(Modifier::new().width(Dp(inset - 10.0 + 8.0)));
-            text(header.clone())
-                .style(TextStyle {
-                    font_size: Dp(11.0),
-                    line_height: Dp(14.0),
-                    font_weight: 600,
+        .modifier(
+            Modifier::new()
+                .default_min_size(Dp::ZERO, Dp(28.0))
+                .padding(Padding {
+                    left: inset,
+                    right: inset,
+                    top: Dp(4.0),
+                    bottom: Dp(4.0),
                     ..Default::default()
                 })
-                .color(tint.with_alpha(0.5))
-                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                .semantics(SemanticsArgs {
+                    role: Some(Role::Heading),
+                    label: Some(header.clone()),
+                    ..Default::default()
+                }),
+        )
+        .children(move || {
+            text(header.clone()).style(style).color(color).modifier(
+                Modifier::new().clear_and_set_semantics(SemanticsArgs {
                     hidden: true,
                     ..Default::default()
-                }));
+                }),
+            );
         });
+}
+
+#[tessera]
+fn render_section_footer(
+    footer: Option<String>,
+    footer_slot: Option<RenderSlot>,
+    color: Color,
+    inset: Dp,
+) {
+    let padding = Padding {
+        left: inset,
+        right: inset,
+        top: Dp(6.0),
+        bottom: Dp(2.0),
+        ..Default::default()
+    };
+    if let Some(footer_slot) = footer_slot {
+        boxed()
+            .alignment(Alignment::TopStart)
+            .modifier(Modifier::new().padding(padding))
+            .children(move || {
+                provide_context(TextStyle::footnote(), move || {
+                    provide_context(ContentColor(color), move || {
+                        footer_slot.render();
+                    });
+                });
+            });
+    } else if let Some(footer) = footer {
+        text(footer)
+            .style(TextStyle::footnote())
+            .color(color)
+            .modifier(Modifier::new().padding(padding));
+    }
+}
+
+#[tessera]
+fn list_section_card(
+    card_fill: Color,
+    separator_color: Color,
+    separators: SharedSeparators,
+    content: RenderSlot,
+) {
+    layout(StatefulLayoutPolicy(SectionCardLayout {
+        separators: separators.clone(),
+    }))
+    .draw(SectionCardDraw {
+        fill: card_fill,
+        separator_color,
+        separator_inset: INSET_GROUPED_HORIZONTAL,
+        radius: INSET_GROUPED_RADIUS,
+        separators,
+    })
+    .modifier(
+        Modifier::new()
+            .fill_max_width()
+            .clip_shape(Shape::rounded_rectangle(INSET_GROUPED_RADIUS)),
+    )
+    .child(move || {
+        provide_context(ListSectionCardContext, move || {
+            content.render();
+        });
+    });
 }

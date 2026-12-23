@@ -4,11 +4,13 @@
 //!
 //! Collect names, passwords, search terms, and longer notes in forms and settings.
 
-use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, CursorEventContent, Dp, DrawModifierContent,
-    DrawModifierContext, DrawModifierNode, Modifier, PointerInput, PointerInputModifierNode, Px,
-    PxPosition, PxSize, State, launch,
+    Callback, CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
+    FocusProperties, Modifier, Px, PxPosition, PxSize, State,
+    accesskit::Role,
+    launch,
+    layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
 };
@@ -16,11 +18,6 @@ use tessera_ui::{
 use crate::{
     alignment::Alignment,
     boxed::boxed,
-    experiment::hig::{
-        motion::{Eased, FOCUS_RING, focus_ring},
-        text::text,
-        theme::{Appearance, HigTheme, TextStyle},
-    },
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
     shape_def::Shape,
@@ -30,14 +27,18 @@ use crate::{
 
 pub use crate::text_edit_core::TextEditorController as TextFieldController;
 
+use super::{
+    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for},
+    text::text,
+    theme::{AccentColor, Appearance, ControlSize, HigIdiom, HigTheme, TextStyle, srgb},
+};
+
 #[cfg(test)]
 #[path = "text_field_tests.rs"]
 mod tests;
 
-const HORIZONTAL_PADDING: Dp = Dp(6.0);
-const VERTICAL_PADDING: Dp = Dp(4.0);
-const BEZEL_WIDTH: Dp = Dp(1.0);
 const FOCUS_OUTSET: Dp = Dp(3.0);
+const DEFAULT_EDITOR_MIN_HEIGHT: Dp = Dp(84.0);
 
 #[derive(Clone, PartialEq)]
 struct FieldFocusRing(Option<Color>, Dp);
@@ -66,7 +67,7 @@ impl DrawModifierNode for FieldFocusRing {
             stroke: None,
             path: None,
             line: None,
-            outline_width: Dp(4.0),
+            outline_width: Dp(3.5),
             snap_to_pixels: false,
         });
         let op = &mut fragment.ops_mut()[index as usize];
@@ -81,10 +82,10 @@ impl DrawModifierNode for FieldFocusRing {
 /// The appearance of a [`text_field`] or [`secure_field`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextFieldStyle {
-    /// The platform default, a rounded border on macOS.
+    /// The platform default rounded border style.
     #[default]
     Automatic,
-    /// A field with a rounded border.
+    /// A field with a continuous rounded border.
     RoundedBorder,
     /// A field with a square border.
     SquareBorder,
@@ -95,10 +96,10 @@ pub enum TextFieldStyle {
 /// The appearance of a [`text_editor`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextEditorStyle {
-    /// The platform default, text on the text background color on macOS.
+    /// The platform default surface background and hairline border.
     #[default]
     Automatic,
-    /// The text alone, without a background.
+    /// The text alone, without a background or border.
     Plain,
 }
 
@@ -120,16 +121,11 @@ impl FieldKind {
         }
     }
 
-    fn radius(self) -> Dp {
-        match self {
-            Self::Rounded => Dp(6.0),
-            Self::Search => Dp(12.0),
-            _ => Dp::ZERO,
-        }
-    }
-
-    fn bezel(self) -> bool {
-        matches!(self, Self::Rounded | Self::Square | Self::Search)
+    fn shows_focus_ring(self) -> bool {
+        matches!(
+            self,
+            Self::Rounded | Self::Square | Self::Search | Self::Editor { background: true }
+        )
     }
 
     fn single_line(self) -> bool {
@@ -176,91 +172,230 @@ fn bullets(text: &str) -> String {
     std::iter::repeat_n(BULLET, text.chars().count()).collect()
 }
 
-#[derive(Clone, PartialEq)]
-struct FieldBezel(Color, Dp);
-
-impl DrawModifierNode for FieldBezel {
-    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
-        {
-            let mut metadata = ctx.render_input.metadata_mut();
-            if let Some(size) = metadata.computed_data() {
-                // The bezel extends past the field without expanding its hit target.
-                let outset = Px::from(BEZEL_WIDTH);
-                let fragment = metadata.fragment_mut();
-                let index = fragment.push_draw_command(PerceptualFillCommand {
-                    color: self.0,
-                    radii: [self.1; 2],
-                    insets: [Dp::ZERO; 4],
-                    clip_radius: None,
-                    edge_smoothness: 1.0,
-                    stroke: None,
-                    path: None,
-                    line: None,
-                    outline_width: BEZEL_WIDTH,
-                    snap_to_pixels: false,
-                });
-                let op = &mut fragment.ops_mut()[index as usize];
-                op.position_override = Some(PxPosition::new(-outset, -outset));
-                op.size_override = Some(PxSize::new(
-                    size.width + outset + outset,
-                    size.height + outset + outset,
-                ));
+fn default_text_style(touch: bool, size: ControlSize) -> TextStyle {
+    if touch {
+        match size {
+            ControlSize::Mini => TextStyle::footnote(),
+            ControlSize::Small => TextStyle::subheadline(),
+            ControlSize::Regular | ControlSize::Large | ControlSize::ExtraLarge => {
+                TextStyle::body()
             }
         }
-        content.draw(ctx.render_input);
-    }
-}
-
-struct FieldColors {
-    fill: Color,
-    outline: Color,
-    text: Color,
-    placeholder: Color,
-    selection: Color,
-}
-
-fn field_colors(appearance: Appearance, enabled: bool) -> FieldColors {
-    match appearance {
-        Appearance::Light => FieldColors {
-            fill: Color::WHITE,
-            outline: gray(0.831),
-            text: gray(if enabled { 0.0194 } else { 0.521 }),
-            placeholder: gray(0.216),
-            selection: gray(0.716),
-        },
-        Appearance::Dark => FieldColors {
-            fill: gray(0.00857),
-            outline: gray(0.0222),
-            text: gray(if enabled { 0.725 } else { 0.082 }),
-            placeholder: gray(0.305),
-            selection: gray(0.0612),
-        },
-    }
-}
-
-fn gray(linear: f32) -> Color {
-    Color::from_rgb(linear, linear, linear)
-}
-
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    let [r, g, b] = [r, g, b].map(|value| {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
+    } else {
+        match size {
+            ControlSize::Mini => TextStyle {
+                font_size: Dp(10.0),
+                line_height: Dp(13.0),
+                ..TextStyle::default()
+            },
+            ControlSize::Small => TextStyle {
+                font_size: Dp(11.0),
+                line_height: Dp(14.0),
+                ..TextStyle::default()
+            },
+            ControlSize::Regular => TextStyle::default(),
+            ControlSize::Large | ControlSize::ExtraLarge => TextStyle {
+                font_size: Dp(15.0),
+                line_height: Dp(20.0),
+                ..TextStyle::default()
+            },
         }
-    });
-    Color::from_rgb(r, g, b)
+    }
+}
+
+struct FieldMetrics {
+    min_height: Dp,
+    shape: Shape,
+    ring_radius: Dp,
+    fill: Option<Color>,
+    border: Option<(Dp, Color)>,
+    horizontal_pad: Dp,
+    vertical_pad: Dp,
+    text_color: Color,
+    placeholder_color: Color,
+    cursor_color: Color,
+    selection_color: Color,
+    selected_text_color: Color,
+}
+
+fn resolve_field_metrics(
+    kind: FieldKind,
+    touch: bool,
+    size: ControlSize,
+    editor_min_height: Option<Dp>,
+    theme: HigTheme,
+    idiom: HigIdiom,
+    tint: Color,
+    enabled: bool,
+    window_active: bool,
+) -> FieldMetrics {
+    let text_color = if enabled {
+        theme.primary_label_color(idiom)
+    } else {
+        theme.tertiary_label_color()
+    };
+    let placeholder_color = theme.placeholder_text_color();
+    let cursor_color = tint;
+    let selection_color = if window_active {
+        tint.with_alpha(0.24)
+    } else {
+        theme.quaternary_system_fill()
+    };
+    let selected_text_color = theme.primary_label_color(idiom);
+
+    let single_height = if touch {
+        match size {
+            ControlSize::Mini => Dp(28.0),
+            ControlSize::Small => Dp(30.0),
+            ControlSize::Regular => Dp(34.0),
+            ControlSize::Large => Dp(40.0),
+            ControlSize::ExtraLarge => Dp(44.0),
+        }
+    } else {
+        match size {
+            ControlSize::Mini => Dp(18.0),
+            ControlSize::Small => Dp(21.0),
+            ControlSize::Regular => Dp(24.0),
+            ControlSize::Large => Dp(28.0),
+            ControlSize::ExtraLarge => Dp(32.0),
+        }
+    };
+
+    match kind {
+        FieldKind::Rounded => {
+            if touch {
+                FieldMetrics {
+                    min_height: single_height,
+                    shape: Shape::rounded_rectangle(Dp(7.0)),
+                    ring_radius: Dp(9.0),
+                    fill: Some(theme.system_background()),
+                    border: Some((Dp(0.5), theme.separator_color())),
+                    horizontal_pad: Dp(10.0),
+                    vertical_pad: Dp(4.0),
+                    text_color,
+                    placeholder_color,
+                    cursor_color,
+                    selection_color,
+                    selected_text_color,
+                }
+            } else {
+                FieldMetrics {
+                    min_height: single_height,
+                    shape: Shape::rounded_rectangle(Dp(6.0)),
+                    ring_radius: Dp(8.0),
+                    fill: Some(theme.window_background()),
+                    border: Some((Dp(1.0), theme.separator_color())),
+                    horizontal_pad: Dp(8.0),
+                    vertical_pad: Dp(3.0),
+                    text_color,
+                    placeholder_color,
+                    cursor_color,
+                    selection_color,
+                    selected_text_color,
+                }
+            }
+        }
+        FieldKind::Square => FieldMetrics {
+            min_height: single_height,
+            shape: Shape::RECTANGLE,
+            ring_radius: Dp(2.0),
+            fill: Some(if touch {
+                theme.system_background()
+            } else {
+                theme.window_background()
+            }),
+            border: Some((Dp(1.0), theme.separator_color())),
+            horizontal_pad: if touch { Dp(10.0) } else { Dp(8.0) },
+            vertical_pad: Dp(3.0),
+            text_color,
+            placeholder_color,
+            cursor_color,
+            selection_color,
+            selected_text_color,
+        },
+        FieldKind::Plain => FieldMetrics {
+            min_height: single_height,
+            shape: Shape::RECTANGLE,
+            ring_radius: Dp::ZERO,
+            fill: None,
+            border: None,
+            horizontal_pad: Dp::ZERO,
+            vertical_pad: Dp(2.0),
+            text_color,
+            placeholder_color,
+            cursor_color,
+            selection_color,
+            selected_text_color,
+        },
+        FieldKind::Search => {
+            let min_height = if touch {
+                match size {
+                    ControlSize::Mini => Dp(30.0),
+                    ControlSize::Small => Dp(32.0),
+                    ControlSize::Regular => Dp(36.0),
+                    ControlSize::Large => Dp(40.0),
+                    ControlSize::ExtraLarge => Dp(44.0),
+                }
+            } else {
+                match size {
+                    ControlSize::Mini => Dp(22.0),
+                    ControlSize::Small => Dp(24.0),
+                    ControlSize::Regular => Dp(28.0),
+                    ControlSize::Large => Dp(32.0),
+                    ControlSize::ExtraLarge => Dp(36.0),
+                }
+            };
+            FieldMetrics {
+                min_height,
+                shape: Shape::CAPSULE,
+                ring_radius: Dp(min_height.0 * 0.5 + 2.0),
+                fill: Some(theme.tertiary_system_fill()),
+                border: if touch {
+                    None
+                } else {
+                    Some((Dp(0.5), theme.separator_color()))
+                },
+                horizontal_pad: if touch { Dp(32.0) } else { Dp(26.0) },
+                vertical_pad: Dp(3.0),
+                text_color,
+                placeholder_color,
+                cursor_color,
+                selection_color,
+                selected_text_color,
+            }
+        }
+        FieldKind::Editor { background } => FieldMetrics {
+            min_height: editor_min_height.unwrap_or(DEFAULT_EDITOR_MIN_HEIGHT),
+            shape: Shape::rounded_rectangle(Dp(10.0)),
+            ring_radius: Dp(12.0),
+            fill: if background {
+                Some(theme.secondary_system_grouped_background())
+            } else {
+                None
+            },
+            border: if background {
+                Some((Dp(1.0), theme.quaternary_label_color()))
+            } else {
+                None
+            },
+            horizontal_pad: if background { Dp(10.0) } else { Dp::ZERO },
+            vertical_pad: if background { Dp(8.0) } else { Dp(4.0) },
+            text_color,
+            placeholder_color,
+            cursor_color,
+            selection_color,
+            selected_text_color,
+        },
+    }
 }
 
 /// # text_field
 ///
-/// Provides a compact, editable single-line field for names, search terms, and settings.
+/// Provides a compact, editable single-line field for names, identifiers, and settings.
 ///
 /// ## Usage
 ///
-/// Collect one-line values in forms, search interfaces, and preference panes.
+/// Collect one-line values in forms, inspectors, and preference panes.
 ///
 /// ## Parameters
 ///
@@ -269,6 +404,7 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
 /// - `on_change` — optional value transformation and change callback.
 /// - `on_submit` — callback invoked when the user submits with Enter.
 /// - `style` — rounded, square, or no border; defaults to [`TextFieldStyle::Automatic`].
+/// - `control_size` — density scale; defaults to [`ControlSize::Regular`].
 /// - `enabled`, `read_only` — whether the field accepts focus and text edits.
 /// - `window_active` — whether to show active selection, caret, and focus visuals;
 ///   defaults to true.
@@ -281,18 +417,17 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
 /// ```
 /// use tessera_components::experiment::hig::text_field::text_field;
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let name = remember(String::new);
-/// text_field()
-///     .placeholder("Full name")
-///     .on_change(move |value: String| {
-///         name.set(value.clone());
-///         value
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn project_name_input() {
+///     let name = remember(String::new);
+///     text_field()
+///         .placeholder("Project Name")
+///         .on_change(move |value: String| {
+///             name.set(value.clone());
+///             value
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn text_field(
@@ -301,6 +436,7 @@ pub fn text_field(
     on_change: Option<CallbackWith<String, String>>,
     on_submit: Option<Callback>,
     style: Option<TextFieldStyle>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     read_only: Option<bool>,
     window_active: Option<bool>,
@@ -314,6 +450,7 @@ pub fn text_field(
         .initial_text_optional(initial_text)
         .on_change_optional(on_change)
         .on_submit_optional(on_submit)
+        .control_size_optional(control_size)
         .enabled_optional(enabled)
         .read_only_optional(read_only)
         .window_active_optional(window_active)
@@ -329,17 +466,20 @@ pub fn text_field(
 ///
 /// ## Usage
 ///
-/// Ask for passwords, passcodes, and keys in sign-in and settings forms.
+/// Ask for passwords, passcodes, and signing tokens in sign-in and settings forms.
 ///
 /// ## Parameters
 ///
 /// - `placeholder` — optional hint shown while the field is empty.
+/// - `initial_text` — initial secret value, masked immediately as bullets.
 /// - `on_change` — receives the entered secret and returns the value to keep.
 /// - `on_submit` — callback invoked when the user submits with Enter.
 /// - `style` — rounded, square, or no border; defaults to [`TextFieldStyle::Automatic`].
+/// - `control_size` — density scale; defaults to [`ControlSize::Regular`].
 /// - `enabled` — whether the field accepts focus and edits.
 /// - `window_active` — whether to show active selection, caret, and focus visuals.
 /// - `modifier` — layout and node behavior.
+/// - `controller` — optional external editor state.
 /// - `accessibility_label`, `accessibility_description` — spoken name and context.
 ///
 /// ## Examples
@@ -347,43 +487,52 @@ pub fn text_field(
 /// ```
 /// use tessera_components::experiment::hig::text_field::secure_field;
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let password = remember(String::new);
-/// secure_field().placeholder("Password").on_change(move |value: String| {
-///     password.set(value.clone());
-///     value
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn token_input() {
+///     let secret = remember(|| String::from("hunter2-liquid-glass"));
+///     secure_field()
+///         .placeholder("API secret key")
+///         .initial_text(secret.get())
+///         .on_change(move |value: String| {
+///             secret.set(value.clone());
+///             value
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn secure_field(
     #[prop(into)] placeholder: Option<String>,
+    #[prop(into)] initial_text: Option<String>,
     on_change: Option<CallbackWith<String, String>>,
     on_submit: Option<Callback>,
     style: Option<TextFieldStyle>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
+    controller: Option<State<TextFieldController>>,
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
 ) {
     field(FieldKind::from_style(style.unwrap_or_default()), true)
         .placeholder_optional(placeholder)
+        .initial_text_optional(initial_text)
         .on_change_optional(on_change)
         .on_submit_optional(on_submit)
+        .control_size_optional(control_size)
         .enabled_optional(enabled)
         .window_active_optional(window_active)
         .modifier_optional(modifier)
+        .controller_optional(controller)
         .accessibility_label_optional(accessibility_label)
         .accessibility_description_optional(accessibility_description);
 }
 
 /// # search_field
 ///
-/// Collects a search query in a rounded field with a search glyph and a clear button.
+/// Collects a search query in a capsule field with a leading search glyph and trailing clear
+/// button.
 ///
 /// ## Usage
 ///
@@ -391,9 +540,11 @@ pub fn secure_field(
 ///
 /// ## Parameters
 ///
-/// - `placeholder` — hint shown while the field is empty; defaults to "Search".
+/// - `placeholder` — hint shown while the field is empty; defaults to `"Search"`.
+/// - `initial_text` — initial query value when the field owns its controller.
 /// - `on_change` — receives each edit of the query and returns the value to keep.
 /// - `on_submit` — callback invoked when the user submits with Enter.
+/// - `control_size` — density scale; defaults to [`ControlSize::Regular`].
 /// - `enabled` — whether the field accepts focus and edits.
 /// - `modifier` — layout and node behavior.
 /// - `controller` — optional external editor state.
@@ -404,31 +555,38 @@ pub fn secure_field(
 /// ```
 /// use tessera_components::experiment::hig::text_field::search_field;
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let query = remember(String::new);
-/// search_field().on_change(move |value: String| {
-///     query.set(value.clone());
-///     value
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn symbol_search() {
+///     let query = remember(String::new);
+///     search_field().on_change(move |value: String| {
+///         query.set(value.clone());
+///         value
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn search_field(
     #[prop(into)] placeholder: Option<String>,
+    #[prop(into)] initial_text: Option<String>,
     on_change: Option<CallbackWith<String, String>>,
     on_submit: Option<Callback>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     modifier: Option<Modifier>,
     controller: Option<State<TextFieldController>>,
     #[prop(into)] accessibility_label: Option<String>,
 ) {
+    let resolved_placeholder = match placeholder {
+        Some(value) => value,
+        None => "Search".to_owned(),
+    };
     field(FieldKind::Search, false)
-        .placeholder(placeholder.unwrap_or_else(|| "Search".to_owned()))
+        .placeholder(resolved_placeholder)
+        .initial_text_optional(initial_text)
         .on_change_optional(on_change)
         .on_submit_optional(on_submit)
+        .control_size_optional(control_size)
         .enabled_optional(enabled)
         .modifier_optional(modifier)
         .controller_optional(controller)
@@ -437,21 +595,22 @@ pub fn search_field(
 
 /// # text_editor
 ///
-/// Edits multiple lines of plain text.
+/// Edits multiple lines of plain text inside a rounded container.
 ///
 /// ## Usage
 ///
-/// Write notes, descriptions, and other longer text in a form or inspector.
+/// Write notes, release descriptions, and other multi-line text in a form or inspector.
 ///
 /// ## Parameters
 ///
 /// - `initial_text` — initial value, used when the editor owns its controller.
 /// - `on_change` — optional value transformation and change callback.
-/// - `style` — with or without the text background; defaults to
+/// - `style` — with or without the surface background and border; defaults to
 ///   [`TextEditorStyle::Automatic`].
+/// - `min_height` — minimum height of the editor; defaults to `84.0 dp`.
 /// - `enabled`, `read_only` — whether the editor accepts focus and edits.
 /// - `window_active` — whether to show active selection and caret visuals.
-/// - `modifier` — size and node behavior; the editor is at least 80pt tall.
+/// - `modifier` — layout and node behavior.
 /// - `controller` — optional external editor state.
 /// - `accessibility_label`, `accessibility_description` — spoken name and context.
 ///
@@ -460,24 +619,24 @@ pub fn search_field(
 /// ```
 /// use tessera_components::experiment::hig::text_field::text_editor;
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let notes = remember(String::new);
-/// text_editor()
-///     .accessibility_label("Notes")
-///     .on_change(move |value: String| {
-///         notes.set(value.clone());
-///         value
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn release_notes_editor() {
+///     let notes = remember(String::new);
+///     text_editor()
+///         .accessibility_label("Release Notes")
+///         .on_change(move |value: String| {
+///             notes.set(value.clone());
+///             value
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn text_editor(
     #[prop(into)] initial_text: Option<String>,
     on_change: Option<CallbackWith<String, String>>,
     style: Option<TextEditorStyle>,
+    min_height: Option<Dp>,
     enabled: Option<bool>,
     read_only: Option<bool>,
     window_active: Option<bool>,
@@ -486,6 +645,10 @@ pub fn text_editor(
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
 ) {
+    let resolved_label = match accessibility_label {
+        Some(value) => value,
+        None => "Text editor".to_owned(),
+    };
     field(
         FieldKind::Editor {
             background: style.unwrap_or_default() == TextEditorStyle::Automatic,
@@ -494,12 +657,13 @@ pub fn text_editor(
     )
     .initial_text_optional(initial_text)
     .on_change_optional(on_change)
+    .editor_min_height_optional(min_height)
     .enabled_optional(enabled)
     .read_only_optional(read_only)
     .window_active_optional(window_active)
     .modifier_optional(modifier)
     .controller_optional(controller)
-    .accessibility_label(accessibility_label.unwrap_or_else(|| "Text editor".to_owned()))
+    .accessibility_label(resolved_label)
     .accessibility_description_optional(accessibility_description);
 }
 
@@ -511,6 +675,8 @@ fn field(
     #[prop(into)] initial_text: Option<String>,
     on_change: Option<CallbackWith<String, String>>,
     on_submit: Option<Callback>,
+    control_size: Option<ControlSize>,
+    editor_min_height: Option<Dp>,
     enabled: Option<bool>,
     read_only: Option<bool>,
     window_active: Option<bool>,
@@ -523,82 +689,131 @@ fn field(
     let enabled = enabled.unwrap_or(true);
     let read_only = read_only.unwrap_or(false);
     let window_active = window_active.unwrap_or(true);
-    let style = use_context::<TextStyle>()
-        .map(|style| style.get())
-        .unwrap_or_default();
-    let appearance = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance)
-        .unwrap_or_default();
-    let colors = field_colors(appearance, enabled);
-    let style = EditorTextStyle {
-        font_size: style.font_size,
-        line_height: Some(style.line_height),
-        font_weight: style.font_weight,
-        letter_spacing: style.letter_spacing,
-        font_family: style.font_family,
+    let size = control_size.unwrap_or_default();
+
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
     };
-    let controller = if let Some(controller) = controller {
-        controller
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let tint = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let touch = idiom.is_touch();
+    let text_style = if control_size.is_some() {
+        default_text_style(touch, size)
     } else {
-        remember(|| {
-            let mut controller = TextFieldController::new(style.font_size, style.line_height);
-            controller.set_single_line(single_line);
-            if let Some(initial_text) = initial_text.as_deref() {
-                controller.set_text(initial_text);
-            }
-            controller.set_text_raster_style(style, true);
-            controller
-        })
+        match use_context::<TextStyle>() {
+            Some(style) => style.get(),
+            None => default_text_style(touch, size),
+        }
     };
+
+    let metrics = resolve_field_metrics(
+        kind,
+        touch,
+        size,
+        editor_min_height,
+        theme,
+        idiom,
+        tint,
+        enabled,
+        window_active,
+    );
+    let editor_style = EditorTextStyle {
+        font_size: text_style.font_size,
+        line_height: Some(text_style.line_height),
+        font_weight: text_style.font_weight,
+        letter_spacing: text_style.letter_spacing,
+        font_family: text_style.font_family,
+    };
+
+    let initial_secret = if secure && controller.is_none() {
+        initial_text.clone().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let secret = remember(|| initial_secret.clone());
+
+    let controller = match controller {
+        Some(external) => external,
+        None => remember(|| {
+            let mut owned =
+                TextFieldController::new(editor_style.font_size, editor_style.line_height);
+            owned.set_single_line(single_line);
+            if secure {
+                if !initial_secret.is_empty() {
+                    owned.set_text(&bullets(&initial_secret));
+                }
+            } else if let Some(initial) = initial_text.as_deref() {
+                owned.set_text(initial);
+            }
+            owned.set_text_raster_style(editor_style, true);
+            owned
+        }),
+    };
+
+    if secure {
+        if controller.with(|editor| editor.text().chars().any(|c| c != BULLET)) {
+            let raw = controller.with(|editor| editor.text().to_string());
+            let masked = bullets(&raw);
+            secret.set(raw);
+            controller.with_mut(|editor| editor.set_text(&masked));
+        } else if controller.with(|editor| editor.text().is_empty())
+            && !secret.with(String::is_empty)
+        {
+            secret.set(String::new());
+        }
+    }
+
     if controller.with(TextFieldController::single_line) != single_line {
         controller.with_mut(|editor| editor.set_single_line(single_line));
     }
-    if controller.with(|editor| editor.text_style() != style || editor.native_ink().is_none()) {
-        controller.with_mut(|editor| editor.set_text_raster_style(style, true));
+    if controller
+        .with(|editor| editor.text_style() != editor_style || editor.native_ink().is_none())
+    {
+        controller.with_mut(|editor| editor.set_text_raster_style(editor_style, true));
     }
-    if controller.with(|editor| editor.text_color()) != colors.text {
-        controller.with_mut(|editor| editor.set_text_color(colors.text));
+    if controller.with(|editor| editor.text_color()) != metrics.text_color {
+        controller.with_mut(|editor| editor.set_text_color(metrics.text_color));
     }
-    let active_selection = if window_active {
-        match appearance {
-            Appearance::Light => Color::from_rgb(0.4508, 0.6795, 1.0),
-            Appearance::Dark => Color::from_rgb(0.0497, 0.125, 0.2582),
-        }
-    } else {
-        colors.selection
-    };
-    let cursor_color = srgb(0, 122, 255);
-    if controller.with(|editor| editor.cursor_color()) != cursor_color {
-        controller.with_mut(|editor| editor.set_cursor_color(cursor_color));
+    if controller.with(|editor| editor.cursor_color()) != metrics.cursor_color {
+        controller.with_mut(|editor| editor.set_cursor_color(metrics.cursor_color));
     }
-    if controller.with(|editor| editor.selection_color()) != active_selection {
-        controller.with_mut(|editor| editor.set_selection_color(active_selection));
+    if controller.with(|editor| editor.selection_color()) != metrics.selection_color {
+        controller.with_mut(|editor| editor.set_selection_color(metrics.selection_color));
     }
     if !enabled {
         controller
             .with(|editor| *editor.focus_handler())
             .clear_focus();
     }
+
     let focus = controller.with(|editor| *editor.focus_handler());
-    let focused = kind.bezel() && enabled && window_active && focus.is_focused();
+    let focused = kind.shows_focus_ring() && enabled && window_active && focus.is_focused();
     let ring = remember(|| Eased::new(0.0, FOCUS_RING));
     launch(focused, focus_ring(ring, focused));
-    let ring = if focused {
+    let ring_fade = if focused {
         ring.with(Eased::value)
     } else {
         0.0
     };
-    let focus_ring = (ring > 0.0).then(|| {
-        match appearance {
-            Appearance::Light => srgb(1, 103, 245),
-            Appearance::Dark => srgb(26, 170, 254),
-        }
-        .with_alpha(0.5 * ring)
-    });
-    let on_change = on_change.unwrap_or_else(CallbackWith::identity);
+    let ring_color = if ring_fade > 0.0 {
+        Some(focus_ring_color_for(theme.appearance, ring_fade))
+    } else {
+        None
+    };
+
+    let base_change = match on_change {
+        Some(callback) => callback,
+        None => CallbackWith::identity(),
+    };
     // A secure field edits bullets and keeps the real text beside them. The editor is being
     // written while it reports a change, so the shown text and selection are tracked here.
-    let secret = remember(String::new);
     let shown = remember(|| (String::new(), (0usize, 0usize)));
     if secure {
         let current = controller.with(|editor| {
@@ -613,11 +828,11 @@ fn field(
             shown.set(current);
         }
     }
-    let on_change = if secure {
+    let resolved_change = if secure {
         CallbackWith::new(move |next: String| {
             let (before, selection) = shown.get();
             let real = apply_secure_edit(&secret.get(), &before, &next, selection);
-            let kept = on_change.call(real);
+            let kept = base_change.call(real);
             let masked = bullets(&kept);
             let typed = next.chars().filter(|c| *c != BULLET).count();
             let caret = (selection.0.min(selection.1) + typed).min(masked.chars().count());
@@ -626,134 +841,181 @@ fn field(
             masked
         })
     } else {
-        on_change
+        base_change
     };
-    let horizontal = match kind {
-        FieldKind::Plain => Dp::ZERO,
-        FieldKind::Search => Dp(22.0),
-        _ => HORIZONTAL_PADDING,
+
+    let resolved_submit = match on_submit {
+        Some(callback) => callback,
+        None => Callback::noop(),
+    };
+    let resolved_label = match accessibility_label {
+        Some(label) => label,
+        None => match placeholder.clone() {
+            Some(hint) => hint,
+            None => "Text field".to_owned(),
+        },
     };
     let input = TextEditInput {
         enabled,
         read_only,
         is_secure: secure,
         single_line,
-        on_change,
-        on_submit: on_submit.unwrap_or_else(Callback::noop),
+        on_change: resolved_change,
+        on_submit: resolved_submit,
         input_transform: None,
-        accessibility_label: Some(accessibility_label.unwrap_or_else(|| {
-            placeholder
-                .clone()
-                .unwrap_or_else(|| "Text field".to_owned())
-        })),
+        accessibility_label: Some(resolved_label),
         accessibility_description,
         content_insets: TextEditInsets {
-            horizontal,
-            vertical: VERTICAL_PADDING,
+            horizontal: metrics.horizontal_pad,
+            vertical: metrics.vertical_pad,
             border: Dp::ZERO,
         },
     };
-    let radius = kind.radius();
-    let mut modifier = modifier
+
+    let mut outer = modifier
         .unwrap_or_default()
-        .default_min_size(Dp(160.0), if single_line { Dp(24.0) } else { Dp(80.0) });
-    if kind.bezel() {
-        modifier = modifier
-            .push_draw(FieldFocusRing(focus_ring, Dp(radius.0 + 2.0)))
-            .push_draw(FieldBezel(colors.outline, Dp(radius.0 + 1.0)));
+        .default_min_size(Dp(160.0), metrics.min_height);
+    if kind.shows_focus_ring() {
+        outer = outer.push_draw(FieldFocusRing(ring_color, metrics.ring_radius));
     }
-    if kind != FieldKind::Plain && kind != (FieldKind::Editor { background: false }) {
-        modifier = modifier.background_with_shape(colors.fill, Shape::rounded_rectangle(radius));
+    if let Some(fill) = metrics.fill {
+        outer = outer.background_with_shape(fill, metrics.shape);
     }
-    let modifier = modifier.then(
+    if let Some((border_width, border_color)) = metrics.border {
+        outer = outer.border_with_shape(border_width, border_color, metrics.shape);
+    }
+    if kind == FieldKind::Search {
+        outer = outer.push_draw(SearchMagnifier {
+            color: theme.secondary_label_color(),
+            touch,
+        });
+    }
+    outer = outer.then(
         Modifier::new()
             .focus_requester(focus)
             .focusable()
             .focus_properties(
-                tessera_ui::FocusProperties::new()
+                FocusProperties::new()
                     .can_focus(enabled)
                     .can_request_focus(enabled),
             ),
     );
+    outer = attach_text_edit_input(outer, input, controller);
+
     let placeholder_visible = controller.with(|editor| editor.text().is_empty());
-    let placeholder_color = colors.placeholder;
-    let modifier = if kind == FieldKind::Search {
-        let clear = if !placeholder_visible && enabled {
-            Some(Callback::new(move || {
-                let kept = on_change.call(String::new());
-                controller.with_mut(|editor| editor.set_text(&kept));
-            }))
-        } else {
-            None
-        };
-        modifier
-            .push_pointer_input(ClearPress(clear))
-            .push_draw(SearchDecorations {
-                color: placeholder_color,
-                clear: clear.is_some(),
-            })
+    let placeholder_color = metrics.placeholder_color;
+    let selected_text_color = metrics.selected_text_color;
+    let horizontal_pad = metrics.horizontal_pad;
+    let vertical_pad = metrics.vertical_pad;
+    let alignment = if single_line {
+        Alignment::CenterStart
     } else {
-        modifier
+        Alignment::TopStart
     };
-    let modifier = attach_text_edit_input(modifier, input, controller)
-        .padding_symmetric(horizontal, VERTICAL_PADDING);
-    boxed()
-        .alignment(Alignment::TopStart)
-        .modifier(modifier)
-        .children(move || {
-            if placeholder_visible && let Some(placeholder) = placeholder.as_deref() {
-                text(placeholder)
-                    .color(placeholder_color)
-                    .single_line(true)
-                    .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-                        hidden: true,
-                        ..Default::default()
-                    }));
-            }
-            text_edit_core()
-                .controller(controller)
-                .read_only(read_only)
-                .window_active(window_active)
-                .selected_text_color(match appearance {
-                    Appearance::Light => Color::BLACK,
-                    Appearance::Dark => Color::WHITE,
-                });
-        });
-}
 
-/// Clears a search field when the press lands on its trailing clear button.
-struct ClearPress(Option<Callback>);
+    let clear_action = if kind == FieldKind::Search && !placeholder_visible && enabled {
+        Some(Callback::new(move || {
+            let kept = resolved_change.call(String::new());
+            controller.with_mut(|editor| editor.set_text(&kept));
+            controller
+                .with(|editor| *editor.focus_handler())
+                .request_focus();
+        }))
+    } else {
+        None
+    };
+    let clear_badge_color = theme.secondary_label_color();
+    let clear_cross_color = match theme.appearance {
+        Appearance::Light => Color::WHITE,
+        Appearance::Dark => srgb(0x1C, 0x1C, 0x1E),
+    };
 
-impl PointerInputModifierNode for ClearPress {
-    fn on_pointer_input(&self, input: PointerInput<'_>) {
-        let Some(clear) = self.0 else {
-            return;
-        };
-        let Some(position) = input.cursor_position_rel else {
-            return;
-        };
-        let width = input.computed_data.width.to_f32();
-        if position.x < width - Dp(22.0).to_pixels_f32() {
-            return;
-        }
-        let mut pressed = false;
-        for change in input.pointer_changes.iter_mut() {
-            if !change.is_consumed() && matches!(change.content, CursorEventContent::Pressed(_)) {
-                change.consume();
-                pressed = true;
-            }
-        }
-        if pressed {
-            clear.call();
-        }
+    if kind == FieldKind::Search {
+        boxed()
+            .alignment(alignment)
+            .modifier(outer)
+            .children(move || {
+                boxed()
+                    .alignment(alignment)
+                    .modifier(Modifier::new().padding_symmetric(horizontal_pad, vertical_pad))
+                    .children(move || {
+                        if placeholder_visible && let Some(hint) = placeholder.as_deref() {
+                            text(hint)
+                                .style(text_style)
+                                .color(placeholder_color)
+                                .single_line(true)
+                                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                                    hidden: true,
+                                    ..Default::default()
+                                }));
+                        }
+                        text_edit_core()
+                            .controller(controller)
+                            .read_only(read_only)
+                            .window_active(window_active)
+                            .selected_text_color(selected_text_color);
+                    });
+                if let Some(clear) = clear_action {
+                    search_clear_button(clear, clear_badge_color, clear_cross_color, touch);
+                }
+            });
+    } else {
+        boxed()
+            .alignment(alignment)
+            .modifier(outer.padding_symmetric(horizontal_pad, vertical_pad))
+            .children(move || {
+                if placeholder_visible && let Some(hint) = placeholder.as_deref() {
+                    text(hint)
+                        .style(text_style)
+                        .color(placeholder_color)
+                        .single_line(single_line)
+                        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                            hidden: true,
+                            ..Default::default()
+                        }));
+                }
+                text_edit_core()
+                    .controller(controller)
+                    .read_only(read_only)
+                    .window_active(window_active)
+                    .selected_text_color(selected_text_color);
+            });
     }
 }
 
-/// The search glyph at the leading edge and, with text, the clear button at the trailing edge.
+#[tessera]
+fn search_clear_button(on_clear: Callback, badge_color: Color, cross_color: Color, touch: bool) {
+    let extent = if touch { Dp(32.0) } else { Dp(26.0) };
+    let badge_dp = if touch { 17.0 } else { 14.0 };
+    layout(Stack).modifier(
+        Modifier::new()
+            .align(Alignment::CenterEnd)
+            .size(extent, extent)
+            .clickable(ClickableArgs {
+                on_click: on_clear,
+                role: Some(Role::Button),
+                label: Some("Clear text".into()),
+                ..Default::default()
+            })
+            .push_draw(ClearBadge {
+                badge_color,
+                cross_color,
+                badge_dp,
+            }),
+    );
+}
+
 #[derive(Clone, PartialEq)]
-struct SearchDecorations {
+struct SearchMagnifier {
     color: Color,
-    clear: bool,
+    touch: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct ClearBadge {
+    badge_color: Color,
+    cross_color: Color,
+    badge_dp: f64,
 }
 
 fn decoration(color: Color, area: [Dp; 4]) -> PerceptualFillCommand {
@@ -771,7 +1033,12 @@ fn decoration(color: Color, area: [Dp; 4]) -> PerceptualFillCommand {
     }
 }
 
-fn line(color: Color, width: Dp, points: [[f32; 2]; 3], area: [Dp; 4]) -> PerceptualFillCommand {
+fn stroke_line(
+    color: Color,
+    width: Dp,
+    points: [[f32; 2]; 3],
+    area: [Dp; 4],
+) -> PerceptualFillCommand {
     PerceptualFillCommand {
         stroke: Some(PerceptualStroke {
             raster_mask: false,
@@ -783,49 +1050,85 @@ fn line(color: Color, width: Dp, points: [[f32; 2]; 3], area: [Dp; 4]) -> Percep
     }
 }
 
-impl DrawModifierNode for SearchDecorations {
+impl DrawModifierNode for SearchMagnifier {
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         let mut metadata = ctx.render_input.metadata_mut();
         if let Some(size) = metadata.computed_data() {
             let width = Dp::from_pixels_f32(size.width.to_f32()).0;
             let height = Dp::from_pixels_f32(size.height.to_f32()).0;
-            let top = (height - 12.0) * 0.5;
-            let bottom = height - top - 12.0;
+            let (glyph_size, lens_size, stroke_w, left) = if self.touch {
+                (14.5, 11.0, 1.6, 10.0)
+            } else {
+                (12.0, 9.0, 1.5, 8.0)
+            };
+            let top = ((height - glyph_size) * 0.5).max(0.0);
+            let bottom = (height - top - glyph_size).max(0.0);
+            let lens_right = (width - left - lens_size).max(0.0);
+            let lens_bottom = (height - top - lens_size).max(0.0);
+            let handle_left = left + lens_size - 1.2;
+            let handle_top = top + lens_size - 1.2;
+            let handle_right = (width - left - glyph_size).max(0.0);
             let fragment = metadata.fragment_mut();
             // Insets are top, right, bottom, left.
             fragment.push_draw_command(PerceptualFillCommand {
-                outline_width: Dp(1.5),
-                radii: [Dp(4.5); 2],
+                outline_width: Dp(stroke_w),
+                radii: [Dp(lens_size * 0.5); 2],
                 ..decoration(
                     self.color,
-                    [Dp(top), Dp(width - 16.0), Dp(bottom + 3.0), Dp(7.0)],
+                    [Dp(top), Dp(lens_right), Dp(lens_bottom), Dp(left)],
                 )
             });
-            fragment.push_draw_command(line(
+            fragment.push_draw_command(stroke_line(
                 self.color,
-                Dp(1.5),
+                Dp(stroke_w),
                 [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
-                [Dp(top + 8.0), Dp(width - 19.0), Dp(bottom), Dp(15.0)],
+                [
+                    Dp(handle_top),
+                    Dp(handle_right),
+                    Dp(bottom),
+                    Dp(handle_left),
+                ],
             ));
-            if self.clear {
-                fragment.push_draw_command(PerceptualFillCommand {
-                    radii: [Dp(6.0); 2],
-                    ..decoration(self.color, [Dp(top), Dp(6.0), Dp(bottom), Dp(width - 18.0)])
-                });
-                let cross = [Dp(top + 3.5), Dp(9.5), Dp(bottom + 3.5), Dp(width - 14.5)];
-                fragment.push_draw_command(line(
-                    Color::WHITE,
-                    Dp(1.3),
-                    [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
-                    cross,
-                ));
-                fragment.push_draw_command(line(
-                    Color::WHITE,
-                    Dp(1.3),
-                    [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]],
-                    cross,
-                ));
-            }
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+impl DrawModifierNode for ClearBadge {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let mut metadata = ctx.render_input.metadata_mut();
+        if let Some(size) = metadata.computed_data() {
+            let width = Dp::from_pixels_f32(size.width.to_f32()).0;
+            let height = Dp::from_pixels_f32(size.height.to_f32()).0;
+            let h_inset = ((width - self.badge_dp) * 0.5).max(0.0);
+            let v_inset = ((height - self.badge_dp) * 0.5).max(0.0);
+            let cross_pad = self.badge_dp * 0.29;
+            let cross = [
+                Dp(v_inset + cross_pad),
+                Dp(h_inset + cross_pad),
+                Dp(v_inset + cross_pad),
+                Dp(h_inset + cross_pad),
+            ];
+            let fragment = metadata.fragment_mut();
+            fragment.push_draw_command(PerceptualFillCommand {
+                radii: [Dp(self.badge_dp * 0.5); 2],
+                ..decoration(
+                    self.badge_color,
+                    [Dp(v_inset), Dp(h_inset), Dp(v_inset), Dp(h_inset)],
+                )
+            });
+            fragment.push_draw_command(stroke_line(
+                self.cross_color,
+                Dp(1.4),
+                [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+                cross,
+            ));
+            fragment.push_draw_command(stroke_line(
+                self.cross_color,
+                Dp(1.4),
+                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]],
+                cross,
+            ));
         }
         content.draw(ctx.render_input);
     }

@@ -11,7 +11,10 @@ use tessera_ui::{
 use crate::{column::column, modifier::ModifierExt as _};
 
 use super::{
-    super::button::{button, button_scope},
+    super::{
+        button::{button, button_scope},
+        theme::{ControlSize, HigIdiom, hig_theme},
+    },
     Segment, SegmentTracking, segmented_control,
 };
 
@@ -630,4 +633,85 @@ fn momentary_press_hides_only_the_adjacent_dividers() {
         "experiment::hig::segmented_control::tests::momentary_press_hides_only_the_adjacent_dividers",
         check_momentary_press_dividers,
     );
+}
+
+#[tessera]
+fn touch_tabs_fixture(probe: TestProbe<Option<State<usize>>>) {
+    let current = remember(|| 0usize);
+    probe.set(Some(current));
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        column().children(move || {
+            segmented_control(vec![
+                Segment::new("Light"),
+                Segment::new("Dark"),
+                Segment::new("Automatic"),
+            ])
+            .selected(current.get())
+            .tab_semantics(true)
+            .accessibility_label("Appearance")
+            .modifier(Modifier::new().width(Dp(300.0)))
+            .on_select(move |index| current.set(index));
+        });
+    });
+}
+
+#[tessera]
+fn large_segmented_fixture() {
+    column().children(|| {
+        segmented_control(vec![Segment::new("One"), Segment::new("Two")])
+            .selected(0)
+            .control_size(ControlSize::Large)
+            .accessibility_label("Scale");
+    });
+}
+
+#[test]
+fn tab_semantics_and_touch_capsule_scrub_across_segments() {
+    let selected = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 120)
+        .scale_factor(1.0)
+        .content(|| touch_tabs_fixture(selected.clone()));
+    ui.frame();
+    let current = selected.get().expect("selected state");
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let (_, list) = snapshot
+        .find("Appearance", Role::TabList)
+        .expect("tab list container");
+    let list_bounds = list.bounds().expect("tab list bounds");
+    assert_eq!(list_bounds.y1 - list_bounds.y0, 32.0, "32dp touch capsule");
+
+    let (_, light) = snapshot.find("Light", Role::Tab).expect("first tab");
+    let (_, dark) = snapshot.find("Dark", Role::Tab).expect("second tab");
+    assert_eq!(light.is_selected(), Some(true));
+    assert_eq!(light.toggled(), None);
+    assert_eq!(dark.is_selected(), Some(false));
+    assert_eq!(dark.toggled(), None);
+
+    // Touch horizontal scrub past touch slop across segments commits the final segment on release.
+    let start = center(&ui, "Light");
+    let mid = center(&ui, "Dark");
+    let end = center(&ui, "Automatic");
+    ui.touch_start(1, start);
+    ui.frames(1);
+    ui.touch_move(1, mid);
+    ui.frames(1);
+    ui.touch_move(1, end);
+    ui.frames(1);
+    ui.touch_end(1);
+    ui.frames(1);
+    assert_eq!(current.get(), 2);
+
+    // Desktop Large control_size also adopts the 32dp capsule track height.
+    let mut large_ui = UiTest::new()
+        .viewport(300, 80)
+        .scale_factor(1.0)
+        .content(|| large_segmented_fixture());
+    large_ui.frame();
+    let scale_bounds = large_ui
+        .accessibility_node("Scale")
+        .1
+        .bounds()
+        .expect("large bounds");
+    assert_eq!(scale_bounds.y1 - scale_bounds.y0, 32.0);
 }

@@ -802,7 +802,7 @@ fn interactive(index: usize, state: ExampleState, appearance: Appearance) {
             }
             "ui-hig-gauges" => {
                 gauge(values.fraction)
-                    .label(I18N.text("ui-hig-storage"))
+                    .title(I18N.text("ui-hig-storage"))
                     .modifier(Modifier::new().width(Dp(160.0)))
                     .accessibility_label(I18N.text("ui-hig-value"));
                 spacer().modifier(Modifier::new().height(Dp(16.0)));
@@ -1330,7 +1330,7 @@ fn static_state(index: usize, section: usize, row: usize, column: usize, appeara
         }
         ("ui-hig-gauges", 1) => {
             gauge(0.4)
-                .label(I18N.text("ui-hig-storage"))
+                .title(I18N.text("ui-hig-storage"))
                 .style(
                     [
                         GaugeStyle::LinearCapacity,
@@ -1343,7 +1343,7 @@ fn static_state(index: usize, section: usize, row: usize, column: usize, appeara
         }
         ("ui-hig-gauges", _) => {
             gauge(0.4)
-                .label("L")
+                .title("L")
                 .style(
                     [
                         GaugeStyle::AccessoryCircular,

@@ -5,12 +5,12 @@ use tessera_foundation::{
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, Color, Dp, DrawModifierContent,
     DrawModifierContext, DrawModifierNode, FocusRequester, KeyboardInput,
-    KeyboardInputModifierNode, Modifier, SemanticsModifierNode, State,
+    KeyboardInputModifierNode, Modifier, RenderSlot, SemanticsModifierNode, State,
     accesskit::{Role, Toggled},
     launch,
     layout::{Stack, layout},
     modifier::{CursorModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    provide_context, remember, tessera, use_context,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -27,9 +27,9 @@ use crate::{
 };
 
 use super::{
-    motion::{Eased, FOCUS_RING, SELECTION, focus_ring, focus_ring_color, mix, ring_shape},
+    motion::{Eased, FOCUS_RING, SELECTION, focus_ring, focus_ring_color_for, mix, ring_shape},
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{AccentColor, Appearance, ContentColor, ControlSize, HigTheme, TextStyle},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,11 +40,100 @@ pub(super) enum ChoiceMark {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+pub(super) struct ChoiceMetrics {
+    pub glyph_size: f64,
+    pub checkbox_radius: f64,
+    pub stroke_width: f64,
+    pub dot_width: f64,
+    pub label_gap: f64,
+    pub font_size: f64,
+    pub checkbox_line_height: f64,
+    pub radio_line_height: f64,
+    pub radio_row_spacing: f64,
+}
+
+pub(super) fn choice_metrics(control_size: ControlSize) -> ChoiceMetrics {
+    match control_size {
+        ControlSize::Mini => ChoiceMetrics {
+            glyph_size: 12.0,
+            checkbox_radius: 3.75,
+            stroke_width: 1.53,
+            dot_width: 3.75,
+            label_gap: 4.0,
+            font_size: 10.0,
+            checkbox_line_height: 13.0,
+            radio_line_height: 13.0,
+            radio_row_spacing: 4.5,
+        },
+        ControlSize::Small => ChoiceMetrics {
+            glyph_size: 14.0,
+            checkbox_radius: 4.375,
+            stroke_width: 1.785,
+            dot_width: 4.375,
+            label_gap: 4.5,
+            font_size: 11.0,
+            checkbox_line_height: 15.0,
+            radio_line_height: 14.5,
+            radio_row_spacing: 5.0,
+        },
+        ControlSize::Regular => ChoiceMetrics {
+            glyph_size: 16.0,
+            checkbox_radius: 5.0,
+            stroke_width: 2.04,
+            dot_width: 5.0,
+            label_gap: 5.0,
+            font_size: 13.0,
+            checkbox_line_height: 17.0,
+            radio_line_height: 49.0 / 3.0,
+            radio_row_spacing: 6.0,
+        },
+        ControlSize::Large | ControlSize::ExtraLarge => ChoiceMetrics {
+            glyph_size: 18.0,
+            checkbox_radius: 5.625,
+            stroke_width: 2.295,
+            dot_width: 5.625,
+            label_gap: 6.0,
+            font_size: 15.0,
+            checkbox_line_height: 19.0,
+            radio_line_height: 19.0,
+            radio_row_spacing: 7.0,
+        },
+    }
+}
+
+pub(super) fn active_choice_fill(dark: bool, pressed: bool, accent: Option<Color>) -> Color {
+    if let Some(accent) = accent {
+        if pressed {
+            if dark {
+                mix(accent, Color::WHITE, 0.16)
+            } else {
+                mix(accent, Color::BLACK, 0.22)
+            }
+        } else {
+            accent
+        }
+    } else if pressed {
+        if dark {
+            Color::from_rgb(0.012983031, 0.2541521, 1.0)
+        } else {
+            Color::from_rgb(0.0, 0.18, 0.60)
+        }
+    } else {
+        Color::from_rgb(0.0, 0.19461783, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ChoiceStyle {
     pub role: Role,
     pub mark: Option<ChoiceMark>,
+    pub glyph_size: Dp,
+    pub corner_radius: Dp,
+    pub stroke_width: f64,
+    pub dot_width: f64,
     /// Space between the glyph and the label.
     pub label_gap: Dp,
+    pub font_size: Dp,
     /// Height of the line the label is centred in.
     pub label_line_height: Dp,
 }
@@ -119,16 +208,37 @@ impl DrawModifierNode for Glyph {
 }
 
 #[tessera]
-fn choice_glyph(command: PerceptualFillCommand, ring: f32) {
-    let mut modifier = Modifier::new().size(Dp(16.0), Dp(16.0));
+fn choice_glyph(command: PerceptualFillCommand, glyph_size: Dp, appearance: Appearance, ring: f32) {
+    let mut modifier = Modifier::new().size(glyph_size, glyph_size);
     if ring > 0.0 {
         modifier = modifier.border_with_shape(
             Dp(2.0),
-            focus_ring_color(ring),
+            focus_ring_color_for(appearance, ring),
             ring_shape(command.radii[0]),
         );
     }
     layout(Stack).modifier(modifier.push_draw(Glyph(command)));
+}
+
+#[tessera]
+fn choice_icon(icon: RenderSlot, ink: Color, left_gap: Dp) {
+    layout(Stack)
+        .modifier(
+            Modifier::new()
+                .padding(Padding {
+                    left: left_gap,
+                    ..Default::default()
+                })
+                .clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }),
+        )
+        .child(move || {
+            provide_context(ContentColor(ink), move || {
+                icon.render();
+            });
+        });
 }
 
 #[tessera]
@@ -140,6 +250,8 @@ pub(super) fn choice_control(
     active: bool,
     modifier: Modifier,
     requester: FocusRequester,
+    tint: Option<Color>,
+    icon: Option<RenderSlot>,
     focus_modifier: Option<Modifier>,
     accessibility_label: Option<String>,
     description: Option<String>,
@@ -154,9 +266,17 @@ pub(super) fn choice_control(
         held.set(false);
     }
     let pressed = held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered());
-    let theme = use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
+    let theme = match use_context::<HigTheme>() {
+        Some(inherited) => inherited.get(),
+        None => HigTheme::default(),
+    };
+    let accent = match tint {
+        Some(color) => Some(color),
+        None => match use_context::<AccentColor>() {
+            Some(inherited) => Some(inherited.get().0),
+            None => None,
+        },
+    };
     let dark = theme.appearance == Appearance::Dark;
     let selected = style.mark.is_some();
     let target = if selected { 1.0 } else { 0.0 };
@@ -168,16 +288,12 @@ pub(super) fn choice_control(
     if style.mark.is_some() && shown_mark.get() != style.mark {
         shown_mark.set(style.mark);
     }
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let neutral_tint = if dark { Color::WHITE } else { Color::BLACK };
     let fill_for = |selected: bool| {
         if enabled && active && selected {
-            if pressed {
-                Color::from_rgb(0.0, 0.18, 0.60)
-            } else {
-                Color::from_rgb(0.0, 0.19461783, 1.0)
-            }
+            active_choice_fill(dark, pressed, accent)
         } else {
-            tint.with_alpha(match (enabled, selected, pressed && active) {
+            neutral_tint.with_alpha(match (enabled, selected, pressed && active) {
                 (false, false, _) => 0.05,
                 (false, true, _) => 0.07,
                 (true, _, true) => 0.20,
@@ -190,21 +306,19 @@ pub(super) fn choice_control(
     let ink = if enabled {
         theme.label_color()
     } else {
-        tint.with_alpha(if dark { 0.25 } else { 0.26 })
+        neutral_tint.with_alpha(if dark { 0.25 } else { 0.26 })
     };
     let mark_color = if enabled && active { Color::WHITE } else { ink };
     // Marks fade in while growing from 60% about the glyph centre; the dot grows from nothing.
     let scale = 0.6 + 0.4 * progress;
-    let stroke = shown_mark
-        .get()
-        .filter(|_| progress > 0.0)
-        .map(|mark| PerceptualStroke {
+    let stroke = match shown_mark.get() {
+        Some(mark) if progress > 0.0 => Some(PerceptualStroke {
             raster_mask: false,
             color: mark_color.with_alpha(mark_color.a * progress),
             width: Dp(if mark == ChoiceMark::Dot {
-                5.0 * f64::from(progress)
+                style.dot_width * f64::from(progress)
             } else {
-                2.04
+                style.stroke_width
             }),
             points: match mark {
                 ChoiceMark::Check => [[0.253, 0.548], [0.434, 0.750], [0.734, 0.298]],
@@ -212,12 +326,18 @@ pub(super) fn choice_control(
                 ChoiceMark::Dot => [[0.50, 0.50]; 3],
             }
             .map(|[x, y]| [0.5 + (x - 0.5) * scale, 0.5 + (y - 0.5) * scale]),
-        });
+        }),
+        _ => None,
+    };
+    let spoken = match accessibility_label {
+        Some(spoken) => spoken,
+        None => label.clone(),
+    };
     let modifier = modifier
         .clickable(ClickableArgs {
             enabled,
             on_click: activate,
-            label: Some(accessibility_label.unwrap_or_else(|| label.clone())),
+            label: Some(spoken),
             description,
             role: Some(style.role),
             focus_requester: Some(requester),
@@ -256,22 +376,24 @@ pub(super) fn choice_control(
                     snap_to_pixels: false,
                     path: None,
                     color: fill,
-                    radii: [Dp(if style.role == Role::RadioButton {
-                        8.0
-                    } else {
-                        5.0
-                    }); 2],
+                    radii: [style.corner_radius; 2],
                     stroke: stroke.clone(),
                     insets: [Dp(0.0); 4],
                     clip_radius: None,
                     line: None,
                     edge_smoothness: 1.0,
                 },
+                style.glyph_size,
+                theme.appearance,
                 ring,
             );
+            if let Some(icon) = icon {
+                choice_icon(icon, ink, style.label_gap);
+            }
             if !label.is_empty() {
                 text(label.clone())
                     .style(TextStyle {
+                        font_size: style.font_size,
                         line_height: style.label_line_height,
                         ..Default::default()
                     })

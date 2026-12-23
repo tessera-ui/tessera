@@ -28,6 +28,8 @@ pub mod picker;
 pub mod presentation;
 pub mod presentations;
 pub mod progress;
+mod progress_indeterminate_bar;
+mod progress_spinner;
 mod radio_button;
 pub mod scroll_view;
 pub mod searchable;

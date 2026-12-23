@@ -1,8 +1,12 @@
 use tessera_ui::{
-    Callback, CallbackWith, Dp, FocusRequester, Modifier, accesskit::Role, remember, tessera,
+    Callback, CallbackWith, Color, Dp, FocusRequester, Modifier, RenderSlot, accesskit::Role,
+    remember, tessera,
 };
 
-use super::choice::{ChoiceMark, ChoiceStyle, choice_control};
+use super::{
+    choice::{ChoiceMark, ChoiceStyle, choice_control, choice_metrics},
+    theme::ControlSize,
+};
 
 #[cfg(test)]
 #[path = "checkbox_tests.rs"]
@@ -24,6 +28,9 @@ pub(super) fn checkbox(
     mixed: Option<bool>,
     on_value_change: Option<CallbackWith<bool>>,
     #[prop(into)] label: Option<String>,
+    icon: Option<RenderSlot>,
+    control_size: Option<ControlSize>,
+    tint: Option<Color>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -33,11 +40,16 @@ pub(super) fn checkbox(
 ) {
     let enabled = enabled.unwrap_or(true);
     let mixed = mixed.unwrap_or(false);
+    let metrics = choice_metrics(control_size.unwrap_or_default());
+    let callback = match on_value_change {
+        Some(callback) => callback,
+        None => CallbackWith::default_value(),
+    };
     let next = Action {
         value,
         mixed,
         enabled,
-        callback: on_value_change.unwrap_or_else(CallbackWith::default_value),
+        callback,
     };
     let action = remember(|| next);
     if action.get() != next {
@@ -62,8 +74,13 @@ pub(super) fn checkbox(
             } else {
                 value.then_some(ChoiceMark::Check)
             },
-            label_gap: Dp(5.0),
-            label_line_height: Dp(17.0),
+            glyph_size: Dp(metrics.glyph_size),
+            corner_radius: Dp(metrics.checkbox_radius),
+            stroke_width: metrics.stroke_width,
+            dot_width: metrics.dot_width,
+            label_gap: Dp(metrics.label_gap),
+            font_size: Dp(metrics.font_size),
+            label_line_height: Dp(metrics.checkbox_line_height),
         },
         activate,
         label.unwrap_or_default(),
@@ -72,6 +89,8 @@ pub(super) fn checkbox(
         modifier.unwrap_or_default(),
         requester,
     )
+    .tint_optional(tint)
+    .icon_optional(icon)
     .accessibility_label_optional(accessibility_label)
     .description_optional(accessibility_description);
 }

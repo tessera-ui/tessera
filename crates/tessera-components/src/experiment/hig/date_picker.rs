@@ -1,14 +1,19 @@
-//! Date pickers with editable fields and a month calendar.
+//! Date pickers with compact calendar pills, editable segmented fields, and graphical calendars.
 //!
 //! ## Usage
 //!
-//! Choose a due date, a birthday, or a date range limit in a form.
+//! Choose a due date, a release schedule, or a date range limit in forms and settings.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, FloatRect, FocusRequester, FocusScopeNode,
+    AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color, Dp,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FloatRect, FocusRequester,
     FocusTraversalPolicy, KeyboardInput, KeyboardInputModifierNode, Modifier, RenderSlot,
+    SemanticsModifierNode, State,
     accesskit::Role,
+    layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
     winit::{
@@ -18,10 +23,11 @@ use tessera_ui::{
 };
 
 use crate::{
-    alignment::{Alignment, CrossAxisAlignment},
+    alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
+    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
     row::row,
     shape_def::Shape,
     spacer::spacer,
@@ -29,15 +35,16 @@ use crate::{
 
 use super::{
     button::{ButtonStyle, button},
-    menu::{MenuContext, present},
-    presentation::PopupPlacement,
+    presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
-    theme::{Appearance, HigTheme, TextStyle},
+    theme::{AccentColor, ControlSize, HigIdiom, HigTheme, TextStyle},
 };
 
 #[cfg(test)]
 #[path = "date_picker_tests.rs"]
 mod tests;
+
+const CELL_SIZE: Dp = Dp(36.0);
 
 /// A day in the proleptic Gregorian calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,6 +148,19 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
+fn current_utc_date() -> CalendarDate {
+    let seconds = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(_) => 0,
+    };
+    CalendarDate {
+        year: 1970,
+        month: 1,
+        day: 1,
+    }
+    .adding_days(seconds / 86_400)
+}
+
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -156,19 +176,41 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_spoken_date(date: CalendarDate) -> String {
+    format!(
+        "{} {}, {}",
+        MONTHS[usize::from(date.month) - 1],
+        date.day,
+        date.year
+    )
+}
+
+fn format_compact_date(date: CalendarDate) -> String {
+    format!(
+        "{} {}, {}",
+        SHORT_MONTHS[usize::from(date.month) - 1],
+        date.day,
+        date.year
+    )
+}
+
 /// The appearance of a [`date_picker`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DatePickerStyle {
-    /// The platform default, a compact field on macOS.
+    /// The platform default compact pill button that opens a graphical calendar popover.
     #[default]
     Automatic,
-    /// A field that shows a calendar when clicked.
+    /// An atomic pill button showing the formatted date that opens a calendar popover when clicked.
     Compact,
-    /// A field with editable month, day, and year.
+    /// A field with keyboard-editable month, day, and year segments.
     Field,
-    /// A field with a stepper beside it.
+    /// A segmented date field with an increment/decrement stepper beside it.
     StepperField,
-    /// A month calendar.
+    /// An inline month calendar grid.
     Graphical,
 }
 
@@ -191,51 +233,82 @@ impl Segment {
 
 /// # date_picker
 ///
-/// Chooses a calendar date in an editable field or a month calendar.
+/// Chooses a calendar date using a compact popover pill, an editable segmented field, or an inline
+/// month calendar.
 ///
 /// ## Usage
 ///
-/// Pick due dates, birthdays, and other days in forms and inspectors.
+/// Pick due dates, release schedules, and birthdays in forms and settings rows.
 ///
 /// ## Parameters
 ///
 /// - `selection`, `on_change` — the chosen date and requested changes.
-/// - `style` — field, stepper field, compact field with a calendar, or calendar; defaults to
-///   [`DatePickerStyle::Automatic`].
+/// - `label` — optional leading title rendered alongside the picker and used as the default
+///   accessible name.
+/// - `style` — compact pill with a calendar popover, segmented field, stepper field, or inline
+///   graphical calendar; defaults to [`DatePickerStyle::Automatic`].
 /// - `range` — earliest and latest selectable dates.
+/// - `today` — optional override for the highlighted current day in graphical calendars.
 /// - `enabled` — whether the date can change; defaults to true.
 /// - `modifier` — layout and additional semantics.
-/// - `accessibility_label` — spoken name of the picker.
-///
-/// The compact style's calendar appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
+/// - `accessibility_label` — spoken name override for the picker.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::date_picker::{CalendarDate, date_picker};
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let due = remember(|| CalendarDate::new(2026, 11, 21).expect("valid date"));
-/// date_picker(due.get())
-///     .accessibility_label("Due date")
-///     .on_change(move |date| due.set(date));
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn release_schedule_row() {
+///     let due = remember(|| CalendarDate::new(2026, 12, 23).unwrap_or(CalendarDate {
+///         year: 2026,
+///         month: 12,
+///         day: 23,
+///     }));
+///     date_picker(due.get())
+///         .label("Release Date")
+///         .on_change(move |date| due.set(date));
+/// }
 /// ```
 #[tessera]
 pub fn date_picker(
     selection: CalendarDate,
     on_change: Option<CallbackWith<CalendarDate>>,
+    #[prop(into)] label: Option<String>,
     style: Option<DatePickerStyle>,
     range: Option<(CalendarDate, CalendarDate)>,
+    today: Option<CalendarDate>,
     enabled: Option<bool>,
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
 ) {
     let enabled = enabled.unwrap_or(true);
+    let resolved_style = style.unwrap_or_default();
+    let resolved_today = today.unwrap_or_else(current_utc_date);
+    let visible_label = label.filter(|value| !value.is_empty());
+    let spoken_label = accessibility_label.or_else(|| visible_label.clone());
+    let spoken_value = format_spoken_date(selection);
+
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let label_style = if idiom.is_touch() {
+        TextStyle::body()
+    } else {
+        TextStyle::default()
+    };
+    let label_color = if enabled {
+        theme.primary_label_color(idiom)
+    } else {
+        theme.tertiary_label_color()
+    };
+
     let change = CallbackWith::new(move |date: CalendarDate| {
         let date = date.clamped(range);
         if enabled
@@ -245,97 +318,230 @@ pub fn date_picker(
             on_change.call(date);
         }
     });
-    let modifier = modifier.unwrap_or_default().semantics(SemanticsArgs {
-        role: Some(Role::DateInput),
-        label: accessibility_label,
-        value: Some(format!(
-            "{} {}, {}",
-            MONTHS[usize::from(selection.month) - 1],
-            selection.day,
-            selection.year
-        )),
-        ..Default::default()
-    });
-    match style.unwrap_or_default() {
-        DatePickerStyle::Graphical => {
-            calendar(selection, change).modifier(modifier);
+
+    let base_modifier = modifier.unwrap_or_default();
+
+    if let Some(title) = visible_label {
+        if resolved_style == DatePickerStyle::Graphical {
+            column().modifier(base_modifier).children(move || {
+                picker_label(title.clone(), label_style, label_color);
+                spacer().modifier(Modifier::new().height(Dp(8.0)));
+                calendar(selection, resolved_today, change).modifier(Modifier::new().semantics(
+                    date_input_semantics(spoken_label.clone(), spoken_value.clone()),
+                ));
+            });
+        } else {
+            row()
+                .main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(base_modifier)
+                .children(move || {
+                    picker_label(title.clone(), label_style, label_color);
+                    spacer().modifier(Modifier::new().width(Dp(12.0)));
+                    match resolved_style {
+                        DatePickerStyle::Field => {
+                            date_field(selection, change, false, enabled).modifier(
+                                Modifier::new().semantics(date_input_semantics(
+                                    spoken_label.clone(),
+                                    spoken_value.clone(),
+                                )),
+                            );
+                        }
+                        DatePickerStyle::StepperField => {
+                            date_field(selection, change, true, enabled).modifier(
+                                Modifier::new().semantics(date_input_semantics(
+                                    spoken_label.clone(),
+                                    spoken_value.clone(),
+                                )),
+                            );
+                        }
+                        DatePickerStyle::Automatic
+                        | DatePickerStyle::Compact
+                        | DatePickerStyle::Graphical => {
+                            compact_field(
+                                selection,
+                                resolved_today,
+                                change,
+                                enabled,
+                                spoken_value.clone(),
+                            )
+                            .spoken_label_optional(spoken_label.clone());
+                        }
+                    }
+                });
         }
-        DatePickerStyle::Field => {
-            date_field(selection, change, false, enabled).modifier(modifier);
-        }
-        DatePickerStyle::StepperField => {
-            date_field(selection, change, true, enabled).modifier(modifier);
-        }
-        DatePickerStyle::Automatic | DatePickerStyle::Compact => {
-            compact_field(selection, change, enabled).modifier(modifier);
+    } else {
+        match resolved_style {
+            DatePickerStyle::Graphical => {
+                calendar(selection, resolved_today, change).modifier(
+                    base_modifier.semantics(date_input_semantics(spoken_label, spoken_value)),
+                );
+            }
+            DatePickerStyle::Field => {
+                date_field(selection, change, false, enabled).modifier(
+                    base_modifier.semantics(date_input_semantics(spoken_label, spoken_value)),
+                );
+            }
+            DatePickerStyle::StepperField => {
+                date_field(selection, change, true, enabled).modifier(
+                    base_modifier.semantics(date_input_semantics(spoken_label, spoken_value)),
+                );
+            }
+            DatePickerStyle::Automatic | DatePickerStyle::Compact => {
+                compact_field(selection, resolved_today, change, enabled, spoken_value)
+                    .spoken_label_optional(spoken_label)
+                    .modifier(base_modifier);
+            }
         }
     }
+}
+
+fn date_input_semantics(label: Option<String>, value: String) -> SemanticsArgs {
+    SemanticsArgs {
+        role: Some(Role::DateInput),
+        label,
+        value: Some(value),
+        ..Default::default()
+    }
+}
+
+#[tessera]
+fn picker_label(title: String, style: TextStyle, color: Color) {
+    text(title)
+        .style(style)
+        .color(color)
+        .single_line(true)
+        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        }));
 }
 
 #[tessera]
 fn compact_field(
     selection: CalendarDate,
+    today: CalendarDate,
     change: CallbackWith<CalendarDate>,
     enabled: bool,
+    spoken_label: Option<String>,
+    spoken_value: String,
     modifier: Option<Modifier>,
 ) {
     let open = remember(|| false);
-    let anchor = remember(|| FloatRect::ZERO);
-    let scope = remember(FocusScopeNode::new).get();
+    if !enabled && open.get() {
+        open.set(false);
+    }
+    let is_open = open.get() && enabled;
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let tint = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let touch = idiom.is_touch();
+    let (pill_height, pill_shape, pill_text_style) = if touch {
+        (Dp(36.0), Shape::CAPSULE, TextStyle::body())
+    } else {
+        (
+            Dp(34.0),
+            Shape::rounded_rectangle(Dp(8.0)),
+            TextStyle {
+                font_size: Dp(13.0),
+                line_height: Dp(16.0),
+                font_weight: 500,
+                ..TextStyle::default()
+            },
+        )
+    };
+    let ink = if !enabled {
+        theme.tertiary_label_color()
+    } else if is_open {
+        tint
+    } else {
+        theme.primary_label_color(idiom)
+    };
+
     let dismiss = Callback::new(move || {
         if open.get() {
             open.set(false);
         }
     });
-    present(
-        open.get() && enabled,
-        anchor.get(),
-        PopupPlacement::Below,
-        RenderSlot::new(move || calendar_panel(selection, change)),
-        dismiss,
-        scope,
-        0.0,
-    );
-    date_field(selection, change, false, enabled).modifier(
-        modifier
-            .unwrap_or_default()
-            .on_globally_positioned_precise(move |rect| {
-                if anchor.get() != rect {
-                    anchor.set(rect);
-                }
-            })
-            .clickable(ClickableArgs {
-                on_click: Callback::new(move || open.set(!open.get())),
-                enabled,
-                ..Default::default()
-            }),
-    );
+    let toggle_open = Callback::new(move || open.set(!open.get()));
+    let calendar_slot = RenderSlot::new(move || calendar_panel(selection, today, change, dismiss));
+    let display_text = format_compact_date(selection);
+
+    boxed()
+        .modifier(modifier.unwrap_or_default())
+        .children(move || {
+            let spoken_label = spoken_label.clone();
+            let spoken_value = spoken_value.clone();
+            let display_text = display_text.clone();
+            boxed()
+                .alignment(Alignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .height(pill_height)
+                        .background_with_shape(theme.tertiary_system_fill(), pill_shape)
+                        .padding_symmetric(Dp(12.0), Dp::ZERO)
+                        .clickable(ClickableArgs {
+                            on_click: toggle_open,
+                            enabled,
+                            role: Some(Role::DateInput),
+                            label: spoken_label,
+                            ..Default::default()
+                        })
+                        .push_semantics(SegmentValue(spoken_value)),
+                )
+                .children(move || {
+                    text(display_text.clone())
+                        .style(pill_text_style)
+                        .color(ink)
+                        .single_line(true)
+                        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                            hidden: true,
+                            ..Default::default()
+                        }));
+                });
+            present_surface(
+                is_open,
+                FloatRect::ZERO,
+                SurfaceStyle {
+                    placement: PopupPlacement::Below,
+                    modal: false,
+                    radius: Dp(14.0),
+                    padding: Dp(12.0),
+                    focus: true,
+                },
+                calendar_slot,
+                dismiss,
+            );
+        });
 }
 
 #[tessera]
-fn calendar_panel(selection: CalendarDate, change: CallbackWith<CalendarDate>) {
-    let dismiss = use_context::<MenuContext>().map(|context| context.get().dismiss);
+fn calendar_panel(
+    selection: CalendarDate,
+    today: CalendarDate,
+    change: CallbackWith<CalendarDate>,
+    dismiss: Callback,
+) {
     let choose = CallbackWith::new(move |date: CalendarDate| {
         change.call(date);
-        if let Some(dismiss) = dismiss {
-            dismiss.call();
-        }
+        dismiss.call();
     });
-    boxed()
-        .modifier(Modifier::new().padding_symmetric(Dp(8.0), Dp(3.0)))
-        .children(move || {
-            calendar(selection, choose);
-        });
+    calendar(selection, today, choose);
 }
 
 struct SegmentValue(String);
 
-impl tessera_ui::SemanticsModifierNode for SegmentValue {
-    fn apply(
-        &self,
-        node: &mut tessera_ui::AccessibilityNode,
-        _: &mut Option<tessera_ui::AccessibilityActionHandler>,
-    ) {
+impl SemanticsModifierNode for SegmentValue {
+    fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
         node.value = Some(self.0.clone());
     }
 }
@@ -374,12 +580,33 @@ fn date_field(
     enabled: bool,
     modifier: Option<Modifier>,
 ) {
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let accent = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
     let last = remember(|| Segment::Day);
     let shape = Shape::rounded_rectangle(Dp(6.0));
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let height = if idiom.is_touch() { Dp(34.0) } else { Dp(24.0) };
+    let fill = if idiom.is_touch() {
+        theme.system_background()
+    } else {
+        theme.window_background()
+    };
+    let separator_ink = theme.secondary_label_color();
+    let label_ink = if enabled {
+        theme.primary_label_color(idiom)
+    } else {
+        theme.tertiary_label_color()
+    };
+
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .modifier(modifier.unwrap_or_default())
@@ -388,17 +615,10 @@ fn date_field(
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(
                     Modifier::new()
-                        .height(Dp(22.0))
-                        .background_with_shape(
-                            if dark {
-                                Color::from_rgb(0.0086, 0.0086, 0.0086)
-                            } else {
-                                Color::WHITE
-                            },
-                            shape,
-                        )
-                        .border_with_shape(Dp(1.0), tint.with_alpha(0.12), shape)
-                        .padding_symmetric(Dp(5.0), Dp::ZERO)
+                        .height(height)
+                        .background_with_shape(fill, shape)
+                        .border_with_shape(Dp(1.0), theme.separator_color(), shape)
+                        .padding_symmetric(Dp(6.0), Dp::ZERO)
                         .focus_group(None)
                         .focus_traversal_policy(FocusTraversalPolicy::linear()),
                 )
@@ -408,9 +628,9 @@ fn date_field(
                         .enumerate()
                     {
                         if index > 0 {
-                            text("/").color(tint.with_alpha(0.5));
+                            text("/").color(separator_ink);
                         }
-                        date_segment(segment, selection, change, enabled, last, tint);
+                        date_segment(segment, selection, change, enabled, last, label_ink, accent);
                     }
                 });
             if stepper {
@@ -426,8 +646,9 @@ fn date_segment(
     selection: CalendarDate,
     change: CallbackWith<CalendarDate>,
     enabled: bool,
-    last: tessera_ui::State<Segment>,
-    tint: Color,
+    last: State<Segment>,
+    label_ink: Color,
+    accent: Color,
 ) {
     let requester = remember(FocusRequester::new).get();
     let focused = requester.is_focused();
@@ -439,17 +660,10 @@ fn date_segment(
         Segment::Day => (selection.day.to_string(), "Day"),
         Segment::Year => (selection.year.to_string(), "Year"),
     };
-    let ink = if focused {
-        Color::WHITE
-    } else {
-        tint.with_alpha(if enabled { 0.85 } else { 0.25 })
-    };
-    let mut modifier = Modifier::new().padding_symmetric(Dp(2.0), Dp(1.0));
+    let ink = if focused { Color::WHITE } else { label_ink };
+    let mut modifier = Modifier::new().padding_symmetric(Dp(3.0), Dp(1.0));
     if focused {
-        modifier = modifier.background_with_shape(
-            Color::from_rgb(0.0, 0.19461783, 1.0),
-            Shape::rounded_rectangle(Dp(3.0)),
-        );
+        modifier = modifier.background_with_shape(accent, Shape::rounded_rectangle(Dp(4.0)));
     }
     modifier = modifier.clickable(ClickableArgs {
         on_click: Callback::noop(),
@@ -477,13 +691,13 @@ fn date_stepper(
     selection: CalendarDate,
     change: CallbackWith<CalendarDate>,
     enabled: bool,
-    last: tessera_ui::State<Segment>,
+    last: State<Segment>,
 ) {
     column().children(move || {
         for (label, by) in [("Increment", 1), ("Decrement", -1)] {
             button(if by > 0 { "▲" } else { "▼" })
                 .style(ButtonStyle::Borderless)
-                .control_size(super::theme::ControlSize::Mini)
+                .control_size(ControlSize::Mini)
                 .enabled(enabled)
                 .accessibility_label(label)
                 .on_click(move || change.call(last.get().step(selection, by)));
@@ -491,52 +705,126 @@ fn date_stepper(
     });
 }
 
-/// A month calendar showing the selection's month, with buttons to change month.
+#[derive(Clone, PartialEq)]
+struct ChevronGlyph {
+    color: Color,
+    forward: bool,
+}
+
+impl DrawModifierNode for ChevronGlyph {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let points = if self.forward {
+            [[0.38, 0.24], [0.64, 0.50], [0.38, 0.76]]
+        } else {
+            [[0.62, 0.24], [0.36, 0.50], [0.62, 0.76]]
+        };
+        ctx.render_input
+            .metadata_mut()
+            .fragment_mut()
+            .push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                path: None,
+                color: Color::TRANSPARENT,
+                radii: [Dp::ZERO; 2],
+                insets: [Dp(5.0); 4],
+                clip_radius: None,
+                line: None,
+                edge_smoothness: 1.0,
+                stroke: Some(PerceptualStroke {
+                    raster_mask: false,
+                    color: self.color,
+                    width: Dp(1.8),
+                    points,
+                }),
+            });
+        content.draw(ctx.render_input);
+    }
+}
+
+#[tessera]
+fn month_chevron_button(
+    #[prop(into)] label: String,
+    forward: bool,
+    color: Color,
+    on_click: Callback,
+) {
+    layout(Stack).modifier(
+        Modifier::new()
+            .size(Dp(28.0), Dp(28.0))
+            .clickable(ClickableArgs {
+                on_click,
+                role: Some(Role::Button),
+                label: Some(label),
+                ..Default::default()
+            })
+            .push_draw(ChevronGlyph { color, forward }),
+    );
+}
+
+/// A month calendar showing the selection's month, with chevron buttons to change month.
 #[tessera]
 fn calendar(
     selection: CalendarDate,
+    today: CalendarDate,
     change: CallbackWith<CalendarDate>,
     modifier: Option<Modifier>,
 ) {
     let shown = remember(|| (selection.year, selection.month));
     let (year, month) = shown.get();
     let first = CalendarDate::new(year, month, 1).unwrap_or(selection);
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let accent = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let primary_ink = theme.primary_label_color(idiom);
+    let muted_ink = theme.tertiary_label_color();
+
+    let prev_month = Callback::new(move || {
+        let next = first.adding_months(-1);
+        shown.set((next.year, next.month));
+    });
+    let next_month = Callback::new(move || {
+        let next = first.adding_months(1);
+        shown.set((next.year, next.month));
+    });
+
     column()
-        .modifier(modifier.unwrap_or_default().width(Dp(7.0 * 26.0)))
+        .modifier(modifier.unwrap_or_default().width(Dp(7.0 * CELL_SIZE.0)))
         .children(move || {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
-                .modifier(Modifier::new().fill_max_width().height(Dp(24.0)))
+                .modifier(Modifier::new().fill_max_width().height(Dp(32.0)))
                 .children(move || {
                     text(format!("{} {}", MONTHS[usize::from(month) - 1], year))
-                        .style(TextStyle {
-                            font_weight: 600,
-                            ..Default::default()
-                        })
-                        .color(tint.with_alpha(0.85));
+                        .style(TextStyle::subheadline_emphasized())
+                        .color(primary_ink);
                     spacer().modifier(Modifier::new().weight(1.0));
-                    for (label, by) in [("Previous Month", -1), ("Next Month", 1)] {
-                        button(if by < 0 { "‹" } else { "›" })
-                            .style(ButtonStyle::Borderless)
-                            .control_size(super::theme::ControlSize::Small)
-                            .accessibility_label(label)
-                            .on_click(move || {
-                                let next = first.adding_months(by);
-                                shown.set((next.year, next.month));
-                            });
-                    }
+                    month_chevron_button("Previous Month", false, accent, prev_month);
+                    spacer().modifier(Modifier::new().width(Dp(4.0)));
+                    month_chevron_button("Next Month", true, accent, next_month);
                 });
             row().children(move || {
                 for initial in ["S", "M", "T", "W", "T", "F", "S"] {
                     boxed()
                         .alignment(Alignment::Center)
-                        .modifier(Modifier::new().size(Dp(26.0), Dp(20.0)))
+                        .modifier(Modifier::new().size(CELL_SIZE, Dp(24.0)))
                         .children(move || {
-                            text(initial).color(tint.with_alpha(0.5));
+                            text(initial)
+                                .style(TextStyle::caption1().with_weight(600))
+                                .color(muted_ink)
+                                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                                    hidden: true,
+                                    ..Default::default()
+                                }));
                         });
                 }
             });
@@ -545,7 +833,16 @@ fn calendar(
                 row().children(move || {
                     for weekday in 0..7 {
                         let date = first.adding_days(week * 7 + weekday - lead);
-                        day_cell(date, date == selection, date.month == month, tint, change);
+                        day_cell(
+                            date,
+                            date == selection,
+                            date == today,
+                            date.month == month,
+                            accent,
+                            primary_ink,
+                            muted_ink,
+                            change,
+                        );
                     }
                 });
             }
@@ -556,40 +853,51 @@ fn calendar(
 fn day_cell(
     date: CalendarDate,
     selected: bool,
+    is_today: bool,
     in_month: bool,
-    tint: Color,
+    accent: Color,
+    primary_ink: Color,
+    muted_ink: Color,
     change: CallbackWith<CalendarDate>,
 ) {
     let ink = if selected {
         Color::WHITE
+    } else if is_today {
+        accent
     } else if in_month {
-        tint.with_alpha(0.85)
+        primary_ink
     } else {
-        tint.with_alpha(0.25)
+        muted_ink
     };
+    let weight = if selected || is_today { 700 } else { 400 };
+    let on_click = Callback::new(move || change.call(date));
     let mut modifier = Modifier::new()
-        .size(Dp(26.0), Dp(24.0))
+        .size(CELL_SIZE, CELL_SIZE)
         .clickable(ClickableArgs {
-            on_click: Callback::new(move || change.call(date)),
+            on_click,
             role: Some(Role::Button),
-            label: Some(format!(
-                "{} {}, {}",
-                MONTHS[usize::from(date.month) - 1],
-                date.day,
-                date.year
-            )),
+            label: Some(format_spoken_date(date)),
             ..Default::default()
         });
     if selected {
-        modifier = modifier.background_with_shape(
-            Color::from_rgb(0.0, 0.19461783, 1.0),
-            Shape::rounded_rectangle(Dp(12.0)),
-        );
+        modifier = modifier.background_with_shape(accent, Shape::Ellipse);
     }
     boxed()
         .alignment(Alignment::Center)
         .modifier(modifier)
         .children(move || {
-            text(date.day.to_string()).color(ink).single_line(true);
+            text(date.day.to_string())
+                .style(TextStyle {
+                    font_size: Dp(15.0),
+                    line_height: Dp(20.0),
+                    font_weight: weight,
+                    ..TextStyle::default()
+                })
+                .color(ink)
+                .single_line(true)
+                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }));
         });
 }

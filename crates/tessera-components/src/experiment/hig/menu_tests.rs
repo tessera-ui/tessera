@@ -1,16 +1,21 @@
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Dp, FocusRequester, MOUSE_POINTER_ID, Modifier, PressKeyEventType, PxPosition, State,
+    Color, Dp, FocusRequester, MOUSE_POINTER_ID, Modifier, PressKeyEventType, PxPosition, State,
     accesskit::{Action, Role},
+    modifier::FocusModifierExt as _,
     remember, tessera,
     testing::{TestProbe, UiTest},
-    winit::keyboard::NamedKey,
+    use_context,
+    winit::keyboard::{ModifiersState, NamedKey},
 };
 
 use crate::{column::column, spacer::spacer};
 
 use super::{
-    super::{button::button, presentation::presentation_host},
+    super::{
+        button::{ButtonRole, button},
+        theme::{ContentColor, HigTheme},
+    },
     context_menu, menu, menu_divider, menu_item,
 };
 
@@ -31,19 +36,17 @@ fn fixture(probe: TestProbe<Option<Controls>>) {
         behind,
         focus,
     }));
-    presentation_host().child(move || {
-        column().children(move || {
-            menu("Actions").content(move || {
-                menu_item("Copy").on_click(move || chosen.with_mut(|c| c.push("Copy")));
-                menu_item("Rename").enabled(false);
-                menu_divider();
-                menu_item("Delete").on_click(move || chosen.with_mut(|c| c.push("Delete")));
-            });
-            spacer().modifier(Modifier::new().height(Dp(120.0)));
-            button("Behind")
-                .focus_requester(focus)
-                .on_click(move || behind.set(behind.get() + 1));
+    column().children(move || {
+        menu("Actions").content(move || {
+            menu_item("Copy").on_click(move || chosen.with_mut(|c| c.push("Copy")));
+            menu_item("Rename").enabled(false);
+            menu_divider();
+            menu_item("Delete").on_click(move || chosen.with_mut(|c| c.push("Delete")));
         });
+        spacer().modifier(Modifier::new().height(Dp(120.0)));
+        button("Behind")
+            .focus_requester(focus)
+            .on_click(move || behind.set(behind.get() + 1));
     });
 }
 
@@ -85,7 +88,13 @@ fn choosing_an_item_runs_it_closes_the_menu_and_returns_focus_to_the_button() {
     );
     open(&mut ui);
     assert_eq!(items(&ui), ["Copy", "Rename", "Delete"]);
-    assert_eq!(ui.accessibility_node("Actions").1.is_expanded(), Some(true));
+    assert!(
+        ui.inspect_accessibility()
+            .expect("published semantics")
+            .find("Behind", Role::Button)
+            .is_none(),
+        "modal menu hides background content from assistive traversal while open"
+    );
     let (rename, node) = ui.accessibility_node("Rename");
     assert!(node.is_disabled());
     assert!(!ui.accessibility_action(rename, Action::Click));
@@ -94,6 +103,10 @@ fn choosing_an_item_runs_it_closes_the_menu_and_returns_focus_to_the_button() {
     ui.frames(3);
     assert_eq!(controls.chosen.get(), ["Delete"]);
     assert!(items(&ui).is_empty());
+    assert_eq!(
+        ui.accessibility_node("Actions").1.is_expanded(),
+        Some(false)
+    );
     assert_eq!(focused(&ui).as_deref(), Some("Actions"));
 }
 
@@ -105,17 +118,17 @@ fn escape_and_outside_clicks_dismiss_without_reaching_the_content_behind() {
         .content(|| fixture(probe.clone()));
     ui.frame();
     let controls = probe.get().expect("fixture state");
+    let behind = ui
+        .accessibility_node("Behind")
+        .1
+        .bounds()
+        .expect("button bounds");
     open(&mut ui);
     ui.press_key(NamedKey::Escape);
     ui.frames(2);
     assert!(items(&ui).is_empty());
 
     open(&mut ui);
-    let behind = ui
-        .accessibility_node("Behind")
-        .1
-        .bounds()
-        .expect("button bounds");
     ui.click_at(PxPosition::from_f32_xy(
         ((behind.x0 + behind.x1) / 2.0) as f32,
         ((behind.y0 + behind.y1) / 2.0) as f32,
@@ -149,44 +162,68 @@ fn arrow_keys_move_between_enabled_items_and_return_chooses() {
 }
 
 #[tessera]
-fn context_fixture(probe: TestProbe<Option<State<Vec<&'static str>>>>) {
+fn context_fixture(probe: TestProbe<Option<(State<Vec<&'static str>>, FocusRequester)>>) {
     let chosen = remember(Vec::new);
-    probe.set(Some(chosen));
-    presentation_host().child(move || {
-        context_menu()
-            .child(|| {
-                spacer().modifier(Modifier::new().size(Dp(200.0), Dp(100.0)));
-            })
-            .menu(move || {
-                menu_item("Open").on_click(move || chosen.with_mut(|c| c.push("Open")));
-            });
-    });
+    let focus = remember(FocusRequester::new).get();
+    probe.set(Some((chosen, focus)));
+    context_menu()
+        .modifier(Modifier::new().focus_requester(focus).focusable())
+        .child(|| {
+            spacer().modifier(Modifier::new().size(Dp(200.0), Dp(100.0)));
+        })
+        .menu(move || {
+            menu_item("Open").on_click(move || chosen.with_mut(|c| c.push("Open")));
+        });
 }
 
 #[test]
-fn secondary_clicks_and_the_show_menu_action_open_the_context_menu_at_the_pointer() {
+fn secondary_clicks_control_clicks_keys_and_show_menu_open_the_context_menu() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(400, 300)
         .content(|| context_fixture(probe.clone()));
     ui.frame();
-    let chosen = probe.get().expect("fixture state");
+    let (chosen, focus) = probe.get().expect("fixture state");
     let point = PxPosition::from_f32_xy(60.0, 40.0);
     ui.click_at(point);
     ui.frames(2);
     assert!(items(&ui).is_empty(), "primary clicks do not open the menu");
+
     ui.pointer_press(MOUSE_POINTER_ID, point, PressKeyEventType::Right);
     ui.pointer_release(MOUSE_POINTER_ID, point, PressKeyEventType::Right);
     ui.frames(3);
-    let (open, node) = ui.accessibility_node("Open");
+    let (open_id, node) = ui.accessibility_node("Open");
     let bounds = node.bounds().expect("item bounds");
     assert!(
         (bounds.x0 - 60.0).abs() <= 1.0 && bounds.y0 > 40.0 && bounds.y0 < 40.0 + 10.0,
         "the menu opens at the pointer: {bounds:?}"
     );
-    assert!(ui.accessibility_action(open, Action::Click));
+    assert!(ui.accessibility_action(open_id, Action::Click));
     ui.frames(3);
     assert_eq!(chosen.get(), ["Open"]);
+    assert!(items(&ui).is_empty());
+
+    ui.set_key_modifiers(ModifiersState::CONTROL);
+    ui.pointer_press(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
+    ui.pointer_release(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
+    ui.frames(3);
+    ui.set_key_modifiers(ModifiersState::empty());
+    assert_eq!(
+        items(&ui),
+        ["Open"],
+        "Control + primary click opens context menu"
+    );
+    ui.press_key(NamedKey::Escape);
+    ui.frames(2);
+    assert!(items(&ui).is_empty());
+
+    ui.run(|| focus.request_focus());
+    ui.frame();
+    ui.press_key(NamedKey::ContextMenu);
+    ui.frames(3);
+    assert_eq!(items(&ui), ["Open"], "ContextMenu key opens context menu");
+    ui.press_key(NamedKey::Escape);
+    ui.frames(2);
     assert!(items(&ui).is_empty());
 
     let target = ui
@@ -200,6 +237,81 @@ fn secondary_clicks_and_the_show_menu_action_open_the_context_menu_at_the_pointe
     assert!(ui.accessibility_action(target, Action::ShowContextMenu));
     ui.frames(3);
     assert_eq!(items(&ui), ["Open"]);
+}
+
+#[tessera]
+fn icon_color_probe(record: State<Option<Color>>) {
+    let color = use_context::<ContentColor>().map(|c| c.get().0);
+    if record.get() != color {
+        record.set(color);
+    }
+    spacer().modifier(Modifier::new().size(Dp(10.0), Dp(10.0)));
+}
+
+type SubmenuState = (State<Vec<&'static str>>, State<Option<Color>>);
+
+#[tessera]
+fn submenu_fixture(probe: TestProbe<Option<SubmenuState>>) {
+    let chosen = remember(Vec::new);
+    let destructive_ink = remember(|| None);
+    probe.set(Some((chosen, destructive_ink)));
+    column().children(move || {
+        menu("File").content(move || {
+            menu("Share").content(move || {
+                menu_item("AirDrop").on_click(move || chosen.with_mut(|c| c.push("AirDrop")));
+            });
+            button("Delete")
+                .role(ButtonRole::Destructive)
+                .icon(move || icon_color_probe(destructive_ink))
+                .on_click(move || chosen.with_mut(|c| c.push("Delete")));
+        });
+    });
+}
+
+#[test]
+fn nested_submenus_and_destructive_buttons_forward_role_icon_and_dismiss_hierarchy() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 300)
+        .content(|| submenu_fixture(probe.clone()));
+    ui.frame();
+    let (chosen, destructive_ink) = probe.get().expect("fixture state");
+    let (file_id, _) = ui.accessibility_node("File");
+    assert!(ui.accessibility_action(file_id, Action::Click));
+    ui.frames(3);
+    assert_eq!(items(&ui), ["Share", "Delete"]);
+    assert_eq!(
+        destructive_ink.get(),
+        Some(HigTheme::default().system_red()),
+        "destructive button inside menu forwards role and red ContentColor to menu_item"
+    );
+
+    assert_eq!(focused(&ui).as_deref(), Some("Share"));
+    ui.press_key(NamedKey::ArrowRight);
+    ui.frames(3);
+    assert_eq!(items(&ui), ["Share", "Delete", "AirDrop"]);
+    assert_eq!(focused(&ui).as_deref(), Some("AirDrop"));
+
+    ui.press_key(NamedKey::ArrowLeft);
+    ui.frames(3);
+    assert_eq!(
+        items(&ui),
+        ["Share", "Delete"],
+        "ArrowLeft closes only the submenu"
+    );
+    assert_eq!(focused(&ui).as_deref(), Some("Share"));
+
+    let (share_id, _) = ui.accessibility_node("Share");
+    assert!(ui.accessibility_action(share_id, Action::Click));
+    ui.frames(3);
+    let (airdrop_id, _) = ui.accessibility_node("AirDrop");
+    assert!(ui.accessibility_action(airdrop_id, Action::Click));
+    ui.frames(3);
+    assert_eq!(chosen.get(), ["AirDrop"]);
+    assert!(
+        items(&ui).is_empty(),
+        "choosing a submenu leaf dismisses the entire menu"
+    );
 }
 
 /// Rows below the menu button, where only the menu draws.

@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Color, Dp, FocusRequester, KeyboardEvent, MOUSE_POINTER_ID, Modifier, PressKeyEventType,
-    PxPosition, State,
+    CallbackWith, Color, Dp, FocusRequester, KeyboardEvent, MOUSE_POINTER_ID, Modifier,
+    PressKeyEventType, PxPosition, State,
     accesskit::{Action, Role},
     modifier::FocusModifierExt as _,
-    remember, scaled_box, tessera,
+    provide_context, remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
     winit::{
         event::ElementState,
@@ -17,7 +17,10 @@ use tessera_ui::{
 use crate::{alignment::Alignment, boxed::boxed, column::column, modifier::ModifierExt as _};
 
 use super::{
-    super::theme::{Appearance, HigTheme, hig_theme},
+    super::{
+        link::OpenUrlAction,
+        theme::{Appearance, ControlSize, HigTheme, hig_theme},
+    },
     help_link,
 };
 
@@ -138,6 +141,67 @@ fn pointer_release_reentry_cancellation_and_disabled_removal_use_the_help_target
     assert_eq!(controls.count.get(), 2);
 }
 
+type HelpState = (State<Vec<String>>, State<u32>);
+
+#[tessera]
+fn destination_and_sizes_fixture(probe: TestProbe<Option<HelpState>>) {
+    let urls = remember(Vec::<String>::new);
+    let custom = remember(|| 0u32);
+    probe.set(Some((urls, custom)));
+    let open = CallbackWith::new(move |url: String| urls.with_mut(|list| list.push(url)));
+    provide_context(OpenUrlAction::new(open), move || {
+        column().children(move || {
+            help_link()
+                .destination("https://example.com/help")
+                .accessibility_label("UrlHelp");
+            help_link()
+                .destination("https://example.com/ignored")
+                .accessibility_label("OverrideHelp")
+                .on_click(move || custom.set(custom.get() + 1));
+            for (tag, size) in [
+                ("mini", ControlSize::Mini),
+                ("small", ControlSize::Small),
+                ("regular", ControlSize::Regular),
+                ("large", ControlSize::Large),
+                ("extra", ControlSize::ExtraLarge),
+            ] {
+                help_link()
+                    .control_size(size)
+                    .modifier(Modifier::new().semantics(SemanticsArgs {
+                        test_tag: Some(tag.into()),
+                        ..Default::default()
+                    }));
+            }
+        });
+    });
+}
+
+#[test]
+fn destination_routes_to_open_url_action_and_control_sizes_scale_diameter() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(200, 200)
+        .content(|| destination_and_sizes_fixture(probe.clone()));
+    let frame = ui.frame();
+    let (urls, custom) = probe.get().expect("fixture state");
+    let diameters: Vec<i32> = ["mini", "small", "regular", "large", "extra"]
+        .iter()
+        .map(|tag| frame.node(tag).bounds().height.0)
+        .collect();
+    assert_eq!(diameters, [16, 20, 24, 28, 32]);
+
+    let (url_id, _) = ui.accessibility_node("UrlHelp");
+    assert!(ui.accessibility_action(url_id, Action::Click));
+    ui.frame();
+    assert_eq!(urls.get(), ["https://example.com/help"]);
+
+    let (override_id, _) = ui.accessibility_node("OverrideHelp");
+    assert!(ui.accessibility_action(override_id, Action::Click));
+    ui.frame();
+    assert_eq!(custom.get(), 1);
+    assert_eq!(urls.get(), ["https://example.com/help"]);
+}
+
 #[tessera]
 fn scaled_fixture(probe: TestProbe<Option<Controls>>) {
     scaled_box(1.25).child(move || fixture(probe.clone()));
@@ -204,10 +268,13 @@ fn check_keyboard_at_samples(samples: u32) {
     assert_eq!(node.toggled(), None);
     assert_eq!(node.is_expanded(), None);
     assert!(ui.accessibility_action(id, Action::Focus));
-    ui.frames(2);
+    ui.frames(4);
+    let fading = ui.read_pixels();
+    assert_ne!(initial, fading, "the focus ring fades in");
+    ui.frames(15);
     assert_eq!(controls.count.get(), 0);
     let focused = ui.read_pixels();
-    assert_ne!(initial, focused);
+    assert_ne!(fading, focused, "the focus ring settles");
     ui.press_key(NamedKey::Enter);
     ui.inject_key_event(KeyboardEvent::named(
         NamedKey::Enter,
@@ -281,7 +348,7 @@ fn check_keyboard_at_samples(samples: u32) {
         ElementState::Released,
     ));
     controls.visible.set(true);
-    ui.frame();
+    ui.frames(18);
     assert_eq!(controls.count.get(), 2);
     let restored = ui.read_pixels();
     ui.advance(Duration::from_secs(1));

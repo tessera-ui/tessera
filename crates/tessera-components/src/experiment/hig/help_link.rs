@@ -13,7 +13,8 @@ use tessera_ui::{
     DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy, LayoutResult,
     MeasurementError, Modifier, PxPosition,
     accesskit::Role,
-    layout::{MeasureScope, layout},
+    launch,
+    layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
     winit::window::CursorIcon,
@@ -27,7 +28,9 @@ use crate::{
 
 use super::{
     choice::ChoiceKeyboard,
-    theme::{Appearance, HigTheme},
+    link::OpenUrlAction,
+    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for},
+    theme::{Appearance, ControlSize, HigTheme},
 };
 
 #[cfg(test)]
@@ -35,12 +38,22 @@ use super::{
 mod tests;
 
 #[derive(Clone, Copy, PartialEq)]
-struct HelpLayout;
+struct HelpLayout {
+    diameter: Dp,
+}
 
 impl LayoutPolicy for HelpLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.diameter == other.diameter
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self.measure_eq(other)
+    }
+
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = scope.parent_constraint();
-        let diameter = Dp(24.0).into();
+        let diameter = self.diameter.into();
         let width = parent.width().clamp(diameter);
         let height = parent.height().clamp(diameter);
         let mut result = LayoutResult::new(ComputedData { width, height });
@@ -68,6 +81,7 @@ impl LayoutPolicy for HelpLayout {
 struct HelpBackground {
     background: Color,
     foreground: Color,
+    diameter: f64,
 }
 
 impl DrawModifierNode for HelpBackground {
@@ -76,20 +90,21 @@ impl DrawModifierNode for HelpBackground {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
+        let scale = self.diameter / 24.0;
         context
             .render_input
             .metadata_mut()
             .fragment_mut()
             .push_draw_command(PerceptualFillCommand {
                 color: self.background,
-                radii: [Dp(12.0); 2],
+                radii: [Dp(self.diameter * 0.5); 2],
                 insets: [Dp::ZERO; 4],
                 clip_radius: None,
                 edge_smoothness: 1.0,
                 stroke: None,
                 path: Some(PerceptualPath {
                     color: self.foreground,
-                    width: Dp(1.505),
+                    width: Dp(1.505 * scale),
                     points: [
                         [9.262, 9.088],
                         [9.410, 7.901],
@@ -107,7 +122,7 @@ impl DrawModifierNode for HelpBackground {
                     ]
                     .map(|point| point.map(|coordinate| coordinate / 24.0)),
                     dot: [11.763 / 24.0, 17.473 / 24.0],
-                    dot_radius: Dp(1.015),
+                    dot_radius: Dp(1.015 * scale),
                 }),
                 line: None,
                 outline_width: Dp::ZERO,
@@ -117,20 +132,35 @@ impl DrawModifierNode for HelpBackground {
     }
 }
 
+fn diameter_for(size: ControlSize) -> f64 {
+    match size {
+        ControlSize::Mini => 16.0,
+        ControlSize::Small => 20.0,
+        ControlSize::Regular => 24.0,
+        ControlSize::Large => 28.0,
+        ControlSize::ExtraLarge => 32.0,
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct HelpAction {
+    enabled: bool,
+    on_click: Option<Callback>,
+    destination: Option<String>,
+    open_url: Option<OpenUrlAction>,
+}
+
 #[tessera]
-fn help_face(background: Color, foreground: Color, focused: bool) {
+fn help_face(background: Color, foreground: Color, diameter: f64, ring_color: Option<Color>) {
     let mut modifier = Modifier::new().push_draw(HelpBackground {
         background,
         foreground,
+        diameter,
     });
-    if focused {
-        modifier = modifier.border_with_shape(
-            Dp(2.0),
-            Color::from_rgb(0.0, 0.19461783, 1.0).with_alpha(0.6),
-            Shape::Ellipse,
-        );
+    if let Some(ring_color) = ring_color {
+        modifier = modifier.border_with_shape(Dp(2.0), ring_color, Shape::Ellipse);
     }
-    layout(tessera_ui::layout::Stack).modifier(modifier);
+    layout(Stack).modifier(modifier);
 }
 
 /// # help_link
@@ -144,26 +174,32 @@ fn help_face(background: Color, foreground: Color, focused: bool) {
 /// ## Parameters
 ///
 /// - `on_click` — action requested by pointer release, Space release, or accessibility.
+/// - `destination` — optional help URL forwarded to [`OpenUrlAction`] in context when `on_click`
+///   is omitted.
+/// - `control_size` — circular diameter (`16` to `32` dp); defaults to [`ControlSize::Regular`]
+///   (`24` dp).
 /// - `enabled` — input and focus availability; defaults to true.
 /// - `window_active` — active-window feedback; defaults to true.
 /// - `modifier`, `focus_requester` — layout, semantics, and optional external focus handle.
-/// - `accessibility_label`, `accessibility_description` — spoken name (defaults to "Help") and context.
+/// - `accessibility_label`, `accessibility_description` — spoken name (defaults to "Help") and
+///   context.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::help_link::help_link;
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::tessera;
 ///
-/// help_link().on_click(|| println!("Show the export guide"));
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn export_help() {
+///     help_link().destination("https://example.com/docs/export");
+/// }
 /// ```
 #[tessera]
 pub fn help_link(
     on_click: Option<Callback>,
+    #[prop(into)] destination: Option<String>,
+    control_size: Option<ControlSize>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -173,15 +209,26 @@ pub fn help_link(
 ) {
     let enabled = enabled.unwrap_or(true);
     let active = window_active.unwrap_or(true);
-    let next = (enabled, on_click.unwrap_or_else(Callback::noop));
-    let value = remember(|| next);
-    if value.get() != next {
+    let open_url = use_context::<OpenUrlAction>().map(|action| action.get());
+    let next = HelpAction {
+        enabled,
+        on_click,
+        destination,
+        open_url,
+    };
+    let value = remember(|| next.clone());
+    if value.with(|current| current != &next) {
         value.set(next);
     }
     let activate = Callback::new(move || {
-        let (enabled, callback) = value.get();
-        if enabled {
+        let current = value.with(Clone::clone);
+        if !current.enabled {
+            return;
+        }
+        if let Some(callback) = current.on_click {
             callback.call();
+        } else if let (Some(url), Some(open_url)) = (current.destination, current.open_url) {
+            open_url.open(url);
         }
     });
     let requester = if let Some(requester) = focus_requester {
@@ -201,9 +248,10 @@ pub fn help_link(
     let pressed = enabled
         && active
         && (held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered()));
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
+    let theme = use_context::<HigTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let dark = theme.appearance == Appearance::Dark;
     let tint = if dark { Color::WHITE } else { Color::BLACK };
     let background = tint.with_alpha(if !enabled {
         0.04
@@ -213,6 +261,16 @@ pub fn help_link(
         0.075
     });
     let foreground = tint.with_alpha(if enabled { 0.85 } else { 0.26 });
+    let focused = enabled && active && requester.is_focus_visible();
+    let ring = remember(|| Eased::new(0.0, FOCUS_RING));
+    launch(focused, focus_ring(ring, focused));
+    let ring_fade = if focused {
+        ring.with(Eased::value)
+    } else {
+        0.0
+    };
+    let ring_color = (ring_fade > 0.0).then(|| focus_ring_color_for(theme.appearance, ring_fade));
+    let diameter = diameter_for(control_size.unwrap_or_default());
     let modifier = modifier
         .unwrap_or_default()
         .clickable(ClickableArgs {
@@ -237,11 +295,11 @@ pub fn help_link(
             activate,
         })
         .hover_cursor_icon(CursorIcon::Default);
-    layout(HelpLayout).modifier(modifier).child(move || {
-        help_face(
-            background,
-            foreground,
-            enabled && active && requester.is_focus_visible(),
-        );
+    layout(HelpLayout {
+        diameter: Dp(diameter),
+    })
+    .modifier(modifier)
+    .child(move || {
+        help_face(background, foreground, diameter).ring_color_optional(ring_color);
     });
 }

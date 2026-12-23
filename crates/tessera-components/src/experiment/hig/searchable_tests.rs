@@ -7,7 +7,7 @@ use tessera_ui::{
 
 use crate::column::column;
 
-use super::{super::presentation::presentation_host, searchable};
+use super::searchable;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Controls {
@@ -26,17 +26,15 @@ fn fixture(probe: TestProbe<Option<Controls>>) {
         tokens,
         scope,
     }));
-    presentation_host().child(move || {
-        column().children(move || {
-            searchable(query.get())
-                .tokens(tokens.get())
-                .on_tokens_change(move |next| tokens.set(next))
-                .suggestions(vec!["Invoices".into(), "Receipts".into()])
-                .scopes(vec!["All".into(), "Unread".into()])
-                .scope(scope.get())
-                .on_scope_change(move |next| scope.set(next))
-                .on_change(move |text| query.set(text));
-        });
+    column().children(move || {
+        searchable(query.get())
+            .tokens(tokens.get())
+            .on_tokens_change(move |next| tokens.set(next))
+            .suggestions(vec!["Invoices".into(), "Receipts".into()])
+            .scopes(vec!["All".into(), "Unread".into()])
+            .scope(scope.get())
+            .on_scope_change(move |next| scope.set(next))
+            .on_change(move |text| query.set(text));
     });
 }
 
@@ -111,6 +109,8 @@ fn tokens_are_removed_when_clicked_and_scopes_change_the_selection() {
     let controls = probe.get().expect("fixture state");
     let (pdf, node) = ui.accessibility_node("PDF");
     assert_eq!(node.role(), Role::Button);
+    let token_bounds = node.bounds().expect("token bounds");
+    assert!((token_bounds.y1 - token_bounds.y0 - 26.0).abs() < 1.0);
     assert!(ui.accessibility_action(pdf, Action::Click));
     ui.frames(2);
     assert_eq!(controls.tokens.get(), ["Shared"]);

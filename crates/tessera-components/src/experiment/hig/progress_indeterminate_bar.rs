@@ -15,7 +15,7 @@ use tessera_ui::{
 
 use crate::pipelines::perceptual_fill::PerceptualSweepCommand;
 
-use super::super::theme::{Appearance, ControlSize, HigTheme};
+use super::theme::{AccentColor, Appearance, ControlSize, HigIdiom, HigTheme};
 
 /// Size of an [`indeterminate_progress_bar`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -226,49 +226,74 @@ impl DrawModifierNode for BarPaint {
     }
 }
 
-/// The indeterminate linear style of [`progress_view`](super::progress_view).
+/// The indeterminate linear style of [`progress_view`](super::progress::progress_view).
 #[tessera]
 pub(super) fn indeterminate_progress_bar(
     running: bool,
     displayed_when_stopped: Option<bool>,
     size: Option<IndeterminateBarSize>,
+    tint: Option<Color>,
     window_active: Option<bool>,
+    compact: Option<bool>,
+    include_semantics: Option<bool>,
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
 ) {
     let displayed = displayed_when_stopped.unwrap_or(true);
-    let (height, track_height) = size.unwrap_or_default().heights();
+    let theme = use_context::<HigTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let touch = use_context::<HigIdiom>()
+        .map(|idiom| idiom.get())
+        .unwrap_or_default()
+        .is_touch();
+    let (height, track_height) = if touch {
+        (Dp(4.0), Dp(4.0))
+    } else {
+        let (row_height, track_height) = size.unwrap_or_default().heights();
+        (
+            if compact.unwrap_or(false) {
+                track_height
+            } else {
+                row_height
+            },
+            track_height,
+        )
+    };
     let motion = remember(|| None);
     launch((running, displayed), animate(motion, running, displayed));
     let mut modifier = modifier.unwrap_or_default();
     if running || displayed {
-        let dark = use_context::<HigTheme>()
-            .is_some_and(|theme| theme.get().appearance == Appearance::Dark);
-        let (track, lower_edge) = if dark {
+        let (track, lower_edge) = if touch {
+            (theme.system_fill(), 0.0)
+        } else if theme.appearance == Appearance::Dark {
             (Color::WHITE.with_alpha(0.078125), 0.0175)
         } else {
             (Color::BLACK.with_alpha(0.0625), 0.033)
         };
         let accent = if window_active.unwrap_or(true) {
-            Color::from_rgb(0.0, 0.19461783, 1.0)
+            let inherited_accent = use_context::<AccentColor>().map(|accent| accent.get().0);
+            tint.or(inherited_accent)
+                .unwrap_or_else(|| theme.tint_color())
         } else {
             Color::from_rgb(0.40197778, 0.40197778, 0.40197778)
         };
-        modifier = modifier
-            .clear_and_set_semantics(SemanticsArgs {
+        if include_semantics.unwrap_or(true) {
+            modifier = modifier.clear_and_set_semantics(SemanticsArgs {
                 role: Some(Role::ProgressIndicator),
                 label: accessibility_label,
                 description: accessibility_description,
                 ..Default::default()
-            })
-            .push_draw(BarPaint {
-                height: track_height,
-                track,
-                lower_edge,
-                accent,
-                motion,
             });
+        }
+        modifier = modifier.push_draw(BarPaint {
+            height: track_height,
+            track,
+            lower_edge,
+            accent,
+            motion,
+        });
     }
     layout(BarLayout(height)).modifier(modifier);
 }

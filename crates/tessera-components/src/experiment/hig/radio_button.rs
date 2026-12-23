@@ -1,7 +1,7 @@
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, Dp, FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy, Modifier,
-    RenderSlotWith,
+    Callback, Color, Dp, FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy,
+    Modifier, RenderSlotWith,
     accesskit::Role,
     focus,
     layout::{Stack, layout},
@@ -9,12 +9,21 @@ use tessera_ui::{
     remember, tessera,
 };
 
-use super::choice::{ChoiceMark, ChoiceStyle, choice_control};
+use super::{
+    choice::{ChoiceMark, ChoiceStyle, choice_control, choice_metrics},
+    theme::ControlSize,
+};
 
-/// Height of one radio row; three rows with [`RADIO_ROW_SPACING`] span 61pt.
-pub(super) const RADIO_ROW_HEIGHT: Dp = Dp(49.0 / 3.0);
-/// Space between radio rows.
+/// Space between regular radio rows.
 pub(super) const RADIO_ROW_SPACING: Dp = Dp(6.0);
+
+pub(super) fn radio_row_spacing(control_size: ControlSize) -> Dp {
+    if control_size == ControlSize::Regular {
+        RADIO_ROW_SPACING
+    } else {
+        Dp(choice_metrics(control_size).radio_row_spacing)
+    }
+}
 
 #[cfg(test)]
 #[path = "radio_button_tests.rs"]
@@ -66,6 +75,8 @@ pub(super) fn radio_button(
     on_select: Option<Callback>,
     #[prop(into)] label: Option<String>,
     group: Option<RadioGroupScope>,
+    control_size: Option<ControlSize>,
+    tint: Option<Color>,
     enabled: Option<bool>,
     window_active: Option<bool>,
     modifier: Option<Modifier>,
@@ -74,10 +85,12 @@ pub(super) fn radio_button(
     #[prop(into)] accessibility_description: Option<String>,
 ) {
     let enabled = enabled.unwrap_or(true);
-    let next = Action {
-        enabled,
-        callback: on_select.unwrap_or_else(Callback::noop),
+    let metrics = choice_metrics(control_size.unwrap_or_default());
+    let callback = match on_select {
+        Some(callback) => callback,
+        None => Callback::noop(),
     };
+    let next = Action { enabled, callback };
     let action = remember(|| next);
     if action.get() != next {
         action.set(next);
@@ -117,8 +130,13 @@ pub(super) fn radio_button(
         ChoiceStyle {
             role: Role::RadioButton,
             mark: selected.then_some(ChoiceMark::Dot),
-            label_gap: Dp(5.0),
-            label_line_height: RADIO_ROW_HEIGHT,
+            glyph_size: Dp(metrics.glyph_size),
+            corner_radius: Dp(metrics.glyph_size * 0.5),
+            stroke_width: metrics.stroke_width,
+            dot_width: metrics.dot_width,
+            label_gap: Dp(metrics.label_gap),
+            font_size: Dp(metrics.font_size),
+            label_line_height: Dp(metrics.radio_line_height),
         },
         activate,
         label.unwrap_or_default(),
@@ -127,6 +145,7 @@ pub(super) fn radio_button(
         modifier.unwrap_or_default(),
         requester,
     )
+    .tint_optional(tint)
     .focus_modifier(focus_modifier)
     .accessibility_label_optional(accessibility_label)
     .description_optional(accessibility_description);

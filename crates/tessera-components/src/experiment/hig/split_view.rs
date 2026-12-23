@@ -4,6 +4,8 @@
 //!
 //! Show a source list beside its detail, or an editor above its console.
 
+use std::{cell::Cell, rc::Rc};
+
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Color, ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent,
@@ -19,13 +21,12 @@ use tessera_ui::{
 
 use crate::pipelines::perceptual_fill::PerceptualFillCommand;
 
-use super::theme::{Appearance, HigTheme};
+use super::theme::HigTheme;
 
 #[cfg(test)]
 #[path = "split_view_tests.rs"]
 mod tests;
 
-/// Thickness of the divider and its drag target.
 const DIVIDER: f64 = 1.0;
 const DRAG_TARGET: f64 = 6.0;
 
@@ -35,28 +36,50 @@ pub(super) enum SplitAxis {
     Vertical,
 }
 
-/// Places the first pane, the divider, and the second pane along the axis. `first` is the
-/// first pane's extent in points, kept within `min` of both edges and at most `max_share` of
-/// the total.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 struct SplitLayout {
     axis: SplitAxis,
     first: f64,
-    min: f64,
+    min_first: f64,
+    max_first: Option<f64>,
+    min_second: f64,
     max_share: f64,
-    collapsed: bool,
+    reveal: f32,
+    bounds: Rc<Cell<(f64, f64)>>,
+}
+
+impl PartialEq for SplitLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.axis == other.axis
+            && self.first == other.first
+            && self.min_first == other.min_first
+            && self.max_first == other.max_first
+            && self.min_second == other.min_second
+            && self.max_share == other.max_share
+            && self.reveal == other.reveal
+            && Rc::ptr_eq(&self.bounds, &other.bounds)
+    }
 }
 
 impl SplitLayout {
-    fn first_extent(&self, total: Px) -> Px {
-        if self.collapsed {
-            return Px::ZERO;
+    fn extent_bounds(&self, total: Px) -> (f64, f64) {
+        let total_dp = f64::from(Dp::from_pixels_f32(total.to_f32()).0);
+        let min_first = self.min_first.max(0.0);
+        let min_second = self.min_second.max(0.0);
+        let mut upper = (total_dp - DIVIDER - min_second).min(total_dp * self.max_share);
+        if let Some(max_first) = self.max_first {
+            upper = upper.min(max_first.max(min_first));
         }
-        let total = Dp::from_pixels_f32(total.to_f32()).0;
-        let upper = (total - DIVIDER - self.min)
-            .min(total * self.max_share)
-            .max(self.min);
-        Px::from(Dp(self.first.clamp(self.min.min(upper), upper)))
+        let max_available = (total_dp - DIVIDER).max(0.0);
+        upper = upper.min(max_available).max(min_first.min(max_available));
+        let lower = min_first.min(upper);
+        (lower, upper)
+    }
+
+    fn uncollapsed_first_extent(&self, total: Px) -> Px {
+        let (lower, upper) = self.extent_bounds(total);
+        self.bounds.set((lower, upper));
+        Px::from(Dp(self.first.clamp(lower, upper)))
     }
 }
 
@@ -67,27 +90,45 @@ impl LayoutPolicy for SplitLayout {
         let height = parent.height.resolve_max().unwrap_or(Px::from(Dp(400.0)));
         let horizontal = self.axis == SplitAxis::Horizontal;
         let total = if horizontal { width } else { height };
-        let first = self.first_extent(total);
-        let divider = if self.collapsed {
-            Px::ZERO
-        } else {
-            Px::from(Dp(DIVIDER))
-        };
-        let second = (total - first - divider).max(Px::ZERO);
-        // Children are the two panes and then the divider, whose drag target overlaps both.
-        let target = if self.collapsed {
-            Px::ZERO
-        } else {
-            Px::from(Dp(DRAG_TARGET))
-        };
-        let target_start = first + divider / 2 - target / 2;
-        let slots = [
-            (Px::ZERO, first),
-            (first + divider, second),
-            (target_start, target),
-        ];
         let children = scope.children();
         let mut result = LayoutResult::new(ComputedData { width, height });
+
+        let reveal = self.reveal.clamp(0.0, 1.0);
+        if reveal <= 0.0 {
+            self.extent_bounds(total);
+            if let Some(&second_child) = children.get(1) {
+                let constraint = if horizontal {
+                    Constraint::new(AxisConstraint::exact(total), AxisConstraint::exact(height))
+                } else {
+                    Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(total))
+                };
+                second_child.measure(scope, &constraint)?;
+                result.place_child(second_child, PxPosition::ZERO);
+            }
+            return Ok(result);
+        }
+
+        let full_first = self.uncollapsed_first_extent(total);
+        let shown_first = if reveal >= 1.0 {
+            full_first
+        } else {
+            Px((full_first.to_f32() * reveal).round() as i32).clamp(Px::ZERO, full_first)
+        };
+        let divider = Px::from(Dp(DIVIDER));
+        let second = (total - shown_first - divider).max(Px::ZERO);
+        let target = if reveal >= 1.0 {
+            Px::from(Dp(DRAG_TARGET))
+        } else {
+            Px::ZERO
+        };
+        let target_start = shown_first + divider / 2 - target / 2;
+        let first_offset = shown_first - full_first;
+        let slots = [
+            (first_offset, full_first),
+            (shown_first + divider, second),
+            (target_start, target),
+        ];
+
         for (child, (offset, extent)) in children.into_iter().zip(slots) {
             let constraint = if horizontal {
                 Constraint::new(AxisConstraint::exact(extent), AxisConstraint::exact(height))
@@ -106,11 +147,11 @@ impl LayoutPolicy for SplitLayout {
     }
 }
 
-/// Drags the divider: moves `first` with the pointer while pressed.
 struct DividerDrag {
     axis: SplitAxis,
     first: State<f64>,
     anchor: State<Option<(f32, f64)>>,
+    bounds: Rc<Cell<(f64, f64)>>,
 }
 
 impl PointerInputModifierNode for DividerDrag {
@@ -126,10 +167,12 @@ impl PointerInputModifierNode for DividerDrag {
         } else {
             position.y
         };
+        let (lower, upper) = self.bounds.get();
         for change in input.pointer_changes.iter_mut() {
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left) if !change.is_consumed() => {
-                    self.anchor.set(Some((along, self.first.get())));
+                    self.anchor
+                        .set(Some((along, self.first.get().clamp(lower, upper))));
                     change.consume();
                 }
                 CursorEventContent::Released(PressKeyEventType::Left) => {
@@ -143,14 +186,14 @@ impl PointerInputModifierNode for DividerDrag {
         }
         if let Some((start, first)) = self.anchor.get() {
             let moved = f64::from(Dp::from_pixels_f32(along - start).0);
-            if (self.first.get() - (first + moved)).abs() > f64::EPSILON {
-                self.first.set(first + moved);
+            let clamped = (first + moved).clamp(lower, upper);
+            if (self.first.get() - clamped).abs() > f64::EPSILON {
+                self.first.set(clamped);
             }
         }
     }
 }
 
-/// The one-point line centred in the divider's drag target.
 #[derive(Clone, PartialEq)]
 struct DividerLine(Color, SplitAxis);
 
@@ -186,7 +229,6 @@ impl DrawModifierNode for DividerLine {
     }
 }
 
-/// Two panes with a divider; `first` is the first pane's width or height in points.
 #[tessera]
 pub(super) fn split(
     axis: SplitAxis,
@@ -194,31 +236,46 @@ pub(super) fn split(
     min: f64,
     collapsed: bool,
     first_pane: RenderSlot,
-    max_share: Option<f64>,
     second_pane: RenderSlot,
+    max_first: Option<f64>,
+    min_second: Option<f64>,
+    max_share: Option<f64>,
+    reveal: Option<f32>,
     modifier: Option<Modifier>,
 ) {
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let anchor = remember(|| None);
-    let color = if dark {
-        Color::from_rgb(0.0, 0.0, 0.0)
-    } else {
-        Color::BLACK.with_alpha(0.12)
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
     };
+    let color = theme.separator_color();
+    let anchor = remember(|| None);
+    let bounds = remember(|| Rc::new(Cell::new((min, f64::INFINITY)))).get();
+    let effective_reveal = match reveal {
+        Some(value) => value.clamp(0.0, 1.0),
+        None => {
+            if collapsed {
+                0.0
+            } else {
+                1.0
+            }
+        }
+    };
+    let interactive = !collapsed && effective_reveal >= 1.0;
     layout(SplitLayout {
         axis,
         first: first.get(),
-        min,
+        min_first: min,
+        max_first,
+        min_second: min_second.unwrap_or(min),
         max_share: max_share.unwrap_or(1.0),
-        collapsed,
+        reveal: effective_reveal,
+        bounds: bounds.clone(),
     })
     .modifier(modifier.unwrap_or_default().clip_to_bounds())
     .child(move || {
         pane(first_pane);
         pane(second_pane);
-        divider(axis, first, anchor, color, collapsed);
+        divider(axis, first, anchor, bounds.clone(), color, interactive);
     });
 }
 
@@ -234,8 +291,9 @@ fn divider(
     axis: SplitAxis,
     first: State<f64>,
     anchor: State<Option<(f32, f64)>>,
+    bounds: Rc<Cell<(f64, f64)>>,
     color: Color,
-    collapsed: bool,
+    interactive: bool,
 ) {
     let mut modifier = Modifier::new()
         .push_draw(DividerLine(color, axis))
@@ -243,12 +301,13 @@ fn divider(
             role: Some(Role::Splitter),
             ..Default::default()
         });
-    if !collapsed {
+    if interactive {
         modifier = modifier
             .push_pointer_input(DividerDrag {
                 axis,
                 first,
                 anchor,
+                bounds,
             })
             .hover_cursor_icon(match axis {
                 SplitAxis::Horizontal => CursorIcon::ColResize,
@@ -269,43 +328,61 @@ fn divider(
 /// ## Parameters
 ///
 /// - `leading`, `trailing` — the two panes.
-/// - `leading_width` — initial width of the leading pane; defaults to 200pt.
+/// - `leading_width` — initial width of the leading pane; defaults to `200.0` dp.
+/// - `min_leading` — minimum width of the leading pane; defaults to `60.0` dp.
+/// - `max_leading` — optional maximum width of the leading pane.
+/// - `min_trailing` — minimum width of the trailing pane; defaults to `60.0` dp.
 /// - `modifier` — size and placement; the view fills the space its container offers.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{split_view::h_split_view, text::text};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{Dp, tessera};
 ///
-/// h_split_view()
-///     .leading(|| {
-///         text("Files");
-///     })
-///     .trailing(|| {
-///         text("Preview");
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn browser_split() {
+///     h_split_view()
+///         .leading_width(Dp(220.0))
+///         .min_leading(Dp(140.0))
+///         .max_leading(Dp(360.0))
+///         .leading(|| {
+///             text("Files");
+///         })
+///         .trailing(|| {
+///             text("Preview");
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn h_split_view(
     leading: Option<RenderSlot>,
     trailing: Option<RenderSlot>,
     leading_width: Option<Dp>,
+    min_leading: Option<Dp>,
+    max_leading: Option<Dp>,
+    min_trailing: Option<Dp>,
     modifier: Option<Modifier>,
 ) {
     let width = remember(|| leading_width.unwrap_or(Dp(200.0)).0);
+    let leading_slot = match leading {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
+    let trailing_slot = match trailing {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
     split(
         SplitAxis::Horizontal,
         width,
-        60.0,
+        min_leading.unwrap_or(Dp(60.0)).0,
         false,
-        slot(leading),
-        slot(trailing),
+        leading_slot,
+        trailing_slot,
     )
+    .max_first_optional(max_leading.map(|extent| extent.0))
+    .min_second(min_trailing.unwrap_or(Dp(60.0)).0)
     .modifier_optional(modifier);
 }
 
@@ -320,46 +397,60 @@ pub fn h_split_view(
 /// ## Parameters
 ///
 /// - `top`, `bottom` — the two panes.
-/// - `top_height` — initial height of the top pane; defaults to 150pt.
+/// - `top_height` — initial height of the top pane; defaults to `150.0` dp.
+/// - `min_top` — minimum height of the top pane; defaults to `40.0` dp.
+/// - `max_top` — optional maximum height of the top pane.
+/// - `min_bottom` — minimum height of the bottom pane; defaults to `40.0` dp.
 /// - `modifier` — size and placement; the view fills the space its container offers.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::{split_view::v_split_view, text::text};
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::{Dp, tessera};
 ///
-/// v_split_view()
-///     .top(|| {
-///         text("Messages");
-///     })
-///     .bottom(|| {
-///         text("Message");
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn editor_split() {
+///     v_split_view()
+///         .top_height(Dp(180.0))
+///         .min_top(Dp(80.0))
+///         .max_top(Dp(320.0))
+///         .top(|| {
+///             text("Editor");
+///         })
+///         .bottom(|| {
+///             text("Console");
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn v_split_view(
     top: Option<RenderSlot>,
     bottom: Option<RenderSlot>,
     top_height: Option<Dp>,
+    min_top: Option<Dp>,
+    max_top: Option<Dp>,
+    min_bottom: Option<Dp>,
     modifier: Option<Modifier>,
 ) {
     let height = remember(|| top_height.unwrap_or(Dp(150.0)).0);
+    let top_slot = match top {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
+    let bottom_slot = match bottom {
+        Some(slot) => slot,
+        None => RenderSlot::empty(),
+    };
     split(
         SplitAxis::Vertical,
         height,
-        40.0,
+        min_top.unwrap_or(Dp(40.0)).0,
         false,
-        slot(top),
-        slot(bottom),
+        top_slot,
+        bottom_slot,
     )
+    .max_first_optional(max_top.map(|extent| extent.0))
+    .min_second(min_bottom.unwrap_or(Dp(40.0)).0)
     .modifier_optional(modifier);
-}
-
-fn slot(content: Option<RenderSlot>) -> RenderSlot {
-    content.unwrap_or_else(RenderSlot::empty)
 }

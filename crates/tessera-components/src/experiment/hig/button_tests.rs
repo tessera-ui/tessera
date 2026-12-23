@@ -4,17 +4,25 @@ use tessera_foundation::modifier::{InteractionState, ModifierExt as _, Semantics
 use tessera_ui::{
     Color, Dp, FocusRequester, KeyboardEvent, MOUSE_POINTER_ID, Modifier, PressKeyEventType,
     PxPosition, State,
+    accesskit::{Action, Role},
     modifier::FocusModifierExt as _,
     remember, tessera,
     testing::{TestProbe, UiTest},
+    use_context,
     winit::{event::ElementState, keyboard::NamedKey},
 };
 
-use crate::{column::column, modifier::ModifierExt as _};
+use crate::{
+    alignment::Alignment, boxed::boxed, column::column, modifier::ModifierExt as _, spacer::spacer,
+};
 
 use super::{
-    super::{text::text, theme::ControlSize},
-    ButtonRole, ButtonStyle, button, button_scope,
+    super::{
+        text::text,
+        theme::{Appearance, ContentColor, ControlSize, HigIdiom, HigTheme, hig_theme, srgb},
+        toggle::{ToggleStyle, toggle},
+    },
+    ButtonBorderShape, ButtonRole, ButtonStyle, button, button_scope,
 };
 
 #[derive(Clone, Copy)]
@@ -255,8 +263,6 @@ fn disabling_held_space_and_removing_the_default_prevent_later_activation() {
 }
 
 fn check_accessibility_and_pixels() {
-    use tessera_ui::accesskit::{Action, Role};
-
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(300, 120)
@@ -338,9 +344,6 @@ fn check_accessibility_and_pixels() {
 
 #[tessera]
 fn backdrop_fixture() {
-    use super::super::theme::{Appearance, HigTheme, hig_theme};
-    use crate::{alignment::Alignment, boxed::boxed};
-
     boxed().alignment(Alignment::TopStart).children(|| {
         for (index, (gray, dark)) in [
             (1.0, false),
@@ -433,20 +436,40 @@ fn tagged(tag: &str) -> Modifier {
 
 #[test]
 fn control_sizes_set_button_heights_and_bare_styles_drop_the_bezel_padding() {
-    let mut ui = UiTest::new().viewport(400, 400).content(|| {
+    let mut ui = UiTest::new().viewport(400, 600).content(|| {
         column().children(|| {
-            for (tag, size) in [
-                ("mini", ControlSize::Mini),
-                ("small", ControlSize::Small),
-                ("regular", ControlSize::Regular),
-                ("large", ControlSize::Large),
-                ("extra", ControlSize::ExtraLarge),
-            ] {
-                button("Go").control_size(size).modifier(tagged(tag));
-            }
-            button("Go")
-                .style(ButtonStyle::Plain)
-                .modifier(tagged("plain"));
+            hig_theme().idiom(HigIdiom::Desktop).child(|| {
+                column().children(|| {
+                    for (tag, size) in [
+                        ("mini", ControlSize::Mini),
+                        ("small", ControlSize::Small),
+                        ("regular", ControlSize::Regular),
+                        ("large", ControlSize::Large),
+                        ("extra", ControlSize::ExtraLarge),
+                    ] {
+                        button("Go").control_size(size).modifier(tagged(tag));
+                    }
+                    button("Go")
+                        .style(ButtonStyle::Plain)
+                        .modifier(tagged("plain"));
+                    button("Go")
+                        .style(ButtonStyle::Borderless)
+                        .modifier(tagged("borderless"));
+                });
+            });
+            hig_theme().idiom(HigIdiom::Touch).child(|| {
+                column().children(|| {
+                    for (tag, size) in [
+                        ("t_mini", ControlSize::Mini),
+                        ("t_small", ControlSize::Small),
+                        ("t_regular", ControlSize::Regular),
+                        ("t_large", ControlSize::Large),
+                        ("t_extra", ControlSize::ExtraLarge),
+                    ] {
+                        button("Go").control_size(size).modifier(tagged(tag));
+                    }
+                });
+            });
         });
     });
     let frame = ui.frame();
@@ -454,13 +477,20 @@ fn control_sizes_set_button_heights_and_bare_styles_drop_the_bezel_padding() {
         .iter()
         .map(|tag| frame.node(tag).bounds().height.0)
         .collect();
-    assert_eq!(heights, [16, 20, 24, 32, 40]);
+    assert_eq!(heights, [16, 20, 24, 28, 36]);
+    let touch_heights: Vec<i32> = ["t_mini", "t_small", "t_regular", "t_large", "t_extra"]
+        .iter()
+        .map(|tag| frame.node(tag).bounds().height.0)
+        .collect();
+    assert_eq!(touch_heights, [28, 28, 34, 50, 56]);
     let plain = frame.node("plain").bounds();
     assert_eq!(
         plain.height.0, 16,
         "a plain button is as tall as its title line"
     );
-    assert!(plain.width.0 < frame.node("regular").bounds().width.0 - 20);
+    let regular_width = frame.node("regular").bounds().width.0;
+    assert!(plain.width.0 < regular_width - 20);
+    assert!(frame.node("borderless").bounds().width.0 < regular_width - 10);
 }
 
 #[tessera]
@@ -517,6 +547,66 @@ fn every_style_is_an_activatable_button() {
             ButtonStyle::Glass,
             ButtonStyle::GlassProminent
         ]
+    );
+}
+
+#[tessera]
+fn icon_probe(record: State<Option<Color>>) {
+    let color = use_context::<ContentColor>().map(|c| c.get().0);
+    if record.get() != color {
+        record.set(color);
+    }
+    spacer().modifier(Modifier::new().size(Dp(12.0), Dp(12.0)));
+}
+
+type IconColors = (State<Option<Color>>, State<Option<Color>>);
+
+#[tessera]
+fn icon_fixture(colors: TestProbe<Option<IconColors>>, custom_tint: Color) {
+    let prominent_ink = remember(|| None);
+    let borderless_ink = remember(|| None);
+    colors.set(Some((prominent_ink, borderless_ink)));
+    column().children(move || {
+        button("Download")
+            .style(ButtonStyle::GlassProminent)
+            .modifier(tagged("with_label"))
+            .icon(move || icon_probe(prominent_ink));
+        button("")
+            .style(ButtonStyle::Borderless)
+            .tint(custom_tint)
+            .accessibility_label("Add")
+            .modifier(tagged("icon_only"))
+            .icon(move || icon_probe(borderless_ink));
+        button("")
+            .style(ButtonStyle::Glass)
+            .accessibility_label("Circle")
+            .modifier(tagged("glass_circle"))
+            .icon(|| {
+                spacer().modifier(Modifier::new().size(Dp(12.0), Dp(12.0)));
+            });
+    });
+}
+
+#[test]
+fn icon_slot_inherits_content_color_and_centers_when_unlabeled() {
+    let colors = TestProbe::default();
+    let custom_tint = srgb(0x34, 0xC7, 0x59);
+    let mut ui = UiTest::new()
+        .viewport(300, 200)
+        .content(|| icon_fixture(colors.clone(), custom_tint));
+    let frame = ui.frame();
+    let (prominent_ink, borderless_ink) = colors.get().expect("icon colors");
+    assert_eq!(prominent_ink.get(), Some(Color::WHITE));
+    assert_eq!(borderless_ink.get(), Some(custom_tint));
+    let circle = frame.node("glass_circle").bounds();
+    assert_eq!(
+        circle.width, circle.height,
+        "icon-only glass button is square"
+    );
+    assert!(frame.node("with_label").bounds().width.0 > circle.width.0 + 30);
+    assert_eq!(
+        ui.accessibility_node("Add").1.role(),
+        tessera_ui::accesskit::Role::Button
     );
 }
 
@@ -614,5 +704,91 @@ fn focus_rings_fade_in_and_disappear_at_once() {
     crate::test_utils::run_isolated_test(
         "experiment::hig::button::tests::focus_rings_fade_in_and_disappear_at_once",
         check_focus_ring_fade,
+    );
+}
+
+#[tessera]
+fn cancel_escape_fixture(probe: TestProbe<Option<(State<u32>, FocusRequester)>>) {
+    let cancelled = remember(|| 0u32);
+    let focus = remember(FocusRequester::new).get();
+    probe.set(Some((cancelled, focus)));
+    button_scope().child(move |scope| {
+        column()
+            .modifier(
+                Modifier::new()
+                    .fill_max_size()
+                    .background(srgb(240, 232, 248)),
+            )
+            .children(move || {
+                button("Cancel")
+                    .scope(scope)
+                    .role(ButtonRole::Cancel)
+                    .on_click(move || cancelled.set(cancelled.get() + 1));
+                button("Download")
+                    .focus_requester(focus)
+                    .style(ButtonStyle::GlassProminent)
+                    .modifier(tagged("glass_prominent"));
+                button("Preview")
+                    .style(ButtonStyle::Glass)
+                    .border_shape(ButtonBorderShape::RoundedRectangle)
+                    .modifier(tagged("glass_rounded"));
+                toggle(true)
+                    .label("On")
+                    .style(ToggleStyle::Button)
+                    .window_active(false)
+                    .modifier(Modifier::new().width(Dp(80.0)).semantics(SemanticsArgs {
+                        test_tag: Some("toggle_on".into()),
+                        ..Default::default()
+                    }));
+                toggle(false)
+                    .label("Off")
+                    .style(ToggleStyle::Button)
+                    .window_active(false)
+                    .modifier(Modifier::new().width(Dp(80.0)).semantics(SemanticsArgs {
+                        test_tag: Some("toggle_off".into()),
+                        ..Default::default()
+                    }));
+            });
+    });
+}
+
+fn check_cancel_escape_glass_and_inactive_toggle() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 220)
+        .scale_factor(1.0)
+        .rendered(crate::TesseraComponents)
+        .content(|| cancel_escape_fixture(probe.clone()));
+    let frame = ui.frames(2);
+    let (cancelled, focus) = probe.get().expect("fixture state");
+    ui.run(|| focus.request_focus());
+    ui.frame();
+    ui.press_key(NamedKey::Escape);
+    ui.frames(1);
+    assert_eq!(cancelled.get(), 1, "Escape triggers ButtonRole::Cancel");
+
+    let prominent = frame.node("glass_prominent").bounds();
+    let prominent_px = ui.pixel(prominent.x.0 as u32 + 6, prominent.y.0 as u32 + 12);
+    assert!(
+        prominent_px[2] > prominent_px[0] + 40,
+        "GlassProminent tints the liquid glass surface with system blue: {prominent_px:?}"
+    );
+
+    let on_bounds = frame.node("toggle_on").bounds();
+    let off_bounds = frame.node("toggle_off").bounds();
+    let on_px = ui.pixel(on_bounds.x.0 as u32 + 6, on_bounds.y.0 as u32 + 12);
+    let off_px = ui.pixel(off_bounds.x.0 as u32 + 6, off_bounds.y.0 as u32 + 12);
+    assert!(
+        on_px[0] + 6 < off_px[0],
+        "inactive toggled-on button remains darker than toggled-off: on={on_px:?}, off={off_px:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn cancel_role_responds_to_escape_and_glass_and_inactive_toggles_render_distinctly() {
+    crate::test_utils::run_isolated_test(
+        "experiment::hig::button::tests::cancel_role_responds_to_escape_and_glass_and_inactive_toggles_render_distinctly",
+        check_cancel_escape_glass_and_inactive_toggle,
     );
 }

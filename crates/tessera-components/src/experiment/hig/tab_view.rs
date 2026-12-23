@@ -2,49 +2,114 @@
 //!
 //! ## Usage
 //!
-//! Divide preferences or inspectors into pages chosen from a row of tabs.
+//! Divide settings, inspectors, or top-level app destinations into pages chosen from a tab bar,
+//! floating Liquid Glass capsule, or adaptive sidebar.
 
-use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::{ModifierExt as _, SelectableArgs, SemanticsArgs};
 use tessera_ui::{
-    AxisConstraint, CallbackWith, Color, ComputedData, Constraint, Dp, LayoutPolicy, LayoutResult,
-    MeasurementError, Modifier, Px, PxPosition, RenderSlotWith,
+    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlotWith,
     accesskit::Role,
-    layout::{MeasureScope, Stack, layout},
-    tessera, use_context,
+    layout::{LayoutChild, MeasureScope, Stack, layout},
+    modifier::ModifierCapabilityExt as _,
+    remember, tessera, use_context,
 };
 
 use crate::{
-    alignment::CrossAxisAlignment, column::column, modifier::ModifierExt as _, shape_def::Shape,
+    alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    boxed::boxed,
+    column::column,
+    modifier::ModifierExt as _,
+    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualLine},
+    row::row,
+    shape_def::Shape,
     spacer::spacer,
 };
 
 use super::{
+    glass::{GlassAppearance, GlassMaterial, glass},
     list::{ListStyle, list, list_row},
-    navigation_split_view::navigation_split_view,
     segmented_control::{Segment, segmented_control},
     text::text,
-    theme::{Appearance, HigTheme},
+    theme::{AccentColor, Appearance, HigIdiom, HigTheme, TextStyle, srgb},
+    toolbar::{ToolbarSymbol, symbol_glyph},
 };
 
 #[cfg(test)]
 #[path = "tab_view_tests.rs"]
 mod tests;
 
-/// The appearance of a [`tab_view`].
+const DEFAULT_COMPACT_BREAKPOINT: Dp = Dp(480.0);
+const SIDEBAR_TAB_WIDTH: Dp = Dp(180.0);
+const FLOATING_BAR_HEIGHT: Dp = Dp(62.0);
+const FLOATING_BAR_BOTTOM_MARGIN: Dp = Dp(12.0);
+const FLOATING_BAR_HORIZONTAL_MARGIN: Dp = Dp(16.0);
+const FLOATING_BAR_MAX_WIDTH: Dp = Dp(480.0);
+
+/// Metadata for a tab in a [`tab_view`], including an optional symbol and badge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabItem {
+    /// Display title and accessible label of the tab.
+    pub title: String,
+    /// Optional short badge text displayed on the tab.
+    pub badge: Option<String>,
+    /// Optional toolbar symbol displayed alongside or above the tab title.
+    pub icon: Option<ToolbarSymbol>,
+}
+
+impl TabItem {
+    /// Creates a tab item with `title`.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            badge: None,
+            icon: None,
+        }
+    }
+
+    /// Attaches badge text to the tab item.
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+
+    /// Attaches a [`ToolbarSymbol`] icon to the tab item.
+    pub fn symbol(mut self, symbol: ToolbarSymbol) -> Self {
+        self.icon = Some(symbol);
+        self
+    }
+}
+
+impl From<String> for TabItem {
+    fn from(title: String) -> Self {
+        Self::new(title)
+    }
+}
+
+impl From<&str> for TabItem {
+    fn from(title: &str) -> Self {
+        Self::new(title)
+    }
+}
+
+/// The appearance and navigation layout of a [`tab_view`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabViewStyle {
-    /// The platform default, tabs on the top edge of a box on macOS.
+    /// Uses [`Self::FloatingBar`] on touch idioms and [`Self::Grouped`] on desktop.
     #[default]
     Automatic,
     /// Tabs centred on the top edge of a box around the page.
     Grouped,
     /// Tabs above the page, without a box.
     TabBarOnly,
-    /// The tabs as a sidebar list beside the page.
+    /// A sidebar list in regular widths that switches to [`Self::FloatingBar`] below
+    /// `compact_breakpoint`.
     SidebarAdaptable,
+    /// Full-bleed page content with a floating Liquid Glass bottom tab capsule.
+    FloatingBar,
 }
 
-/// Places the tabs centred on the top edge of the page box.
 #[derive(Clone, Copy, PartialEq)]
 struct TabLayout;
 
@@ -97,77 +162,299 @@ impl LayoutPolicy for TabLayout {
     }
 }
 
+fn measure_floating_tab_view(
+    scope: &mut MeasureScope<'_>,
+    parent: Constraint,
+    page: LayoutChild,
+    bar: LayoutChild,
+) -> Result<LayoutResult, MeasurementError> {
+    let margin_x = Px::from(FLOATING_BAR_HORIZONTAL_MARGIN);
+    let margin_bottom = Px::from(FLOATING_BAR_BOTTOM_MARGIN);
+    let max_bar_w = Px::from(FLOATING_BAR_MAX_WIDTH);
+
+    if let Some(max_h) = parent.height.resolve_max() {
+        let width = parent.width.resolve_max().unwrap_or(Px::from(Dp(402.0)));
+        let height = parent.height.clamp(max_h);
+        page.measure(
+            scope,
+            &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(height)),
+        )?;
+        let bar_w = (width - margin_x * 2).max(Px::ZERO).min(max_bar_w);
+        let bar_h = Px::from(FLOATING_BAR_HEIGHT).min(height);
+        bar.measure(
+            scope,
+            &Constraint::new(AxisConstraint::exact(bar_w), AxisConstraint::exact(bar_h)),
+        )?;
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        result.place_child(page, PxPosition::ZERO);
+        result.place_child(
+            bar,
+            PxPosition::new(
+                (width - bar_w) / 2,
+                (height - bar_h - margin_bottom).max(Px::ZERO),
+            ),
+        );
+        return Ok(result);
+    }
+
+    let avail_w = parent.width.resolve_max();
+    let page_size = page
+        .measure(
+            scope,
+            &Constraint::new(
+                AxisConstraint::new(Px::ZERO, avail_w),
+                AxisConstraint::new(Px::ZERO, None),
+            ),
+        )?
+        .size();
+    let width = avail_w.unwrap_or_else(|| page_size.width.max(Px::from(Dp(320.0))));
+    let bar_w = (width - margin_x * 2).max(Px::ZERO).min(max_bar_w);
+    let bar_h = Px::from(FLOATING_BAR_HEIGHT);
+    bar.measure(
+        scope,
+        &Constraint::new(AxisConstraint::exact(bar_w), AxisConstraint::exact(bar_h)),
+    )?;
+    let height = page_size.height + margin_bottom * 2 + bar_h;
+    let mut result = LayoutResult::new(ComputedData { width, height });
+    result.place_child(page, PxPosition::ZERO);
+    result.place_child(
+        bar,
+        PxPosition::new((width - bar_w) / 2, page_size.height + margin_bottom),
+    );
+    Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FloatingTabLayout;
+
+impl LayoutPolicy for FloatingTabLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let [page, bar] = children.as_slice() else {
+            return Ok(LayoutResult::new(ComputedData::min_from_constraint(
+                &parent,
+            )));
+        };
+        measure_floating_tab_view(scope, parent, *page, *bar)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SidebarAdaptableLayout {
+    breakpoint: Dp,
+}
+
+impl LayoutPolicy for SidebarAdaptableLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let children = scope.children();
+        let [sidebar, page, bar] = children.as_slice() else {
+            return Ok(LayoutResult::new(ComputedData::min_from_constraint(
+                &parent,
+            )));
+        };
+        let avail_w = parent.width.resolve_max();
+        let is_compact = avail_w.is_some_and(|w| w < Px::from(self.breakpoint));
+        if is_compact {
+            return measure_floating_tab_view(scope, parent, *page, *bar);
+        }
+
+        let width = avail_w.unwrap_or(Px::from(Dp(600.0)));
+        let height = parent.height.resolve_max().unwrap_or(Px::from(Dp(400.0)));
+        let sidebar_w = (Px::from(SIDEBAR_TAB_WIDTH) + Px::from(Dp(1.0))).min(width);
+        let detail_w = (width - sidebar_w).max(Px::ZERO);
+        sidebar.measure(
+            scope,
+            &Constraint::new(
+                AxisConstraint::exact(sidebar_w),
+                AxisConstraint::exact(height),
+            ),
+        )?;
+        page.measure(
+            scope,
+            &Constraint::new(
+                AxisConstraint::exact(detail_w),
+                AxisConstraint::exact(height),
+            ),
+        )?;
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        result.place_child(*sidebar, PxPosition::ZERO);
+        result.place_child(*page, PxPosition::new(sidebar_w, Px::ZERO));
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TrailingBorder(Color);
+
+impl DrawModifierNode for TrailingBorder {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        content.draw(context.render_input);
+        let mut metadata = context.render_input.metadata_mut();
+        let Some(size) = metadata.computed_data() else {
+            return;
+        };
+        let width_dp = f64::from(Dp::from_pixels_f32(size.width.to_f32()).0);
+        if width_dp <= 1.0 {
+            return;
+        }
+        metadata
+            .fragment_mut()
+            .push_draw_command(PerceptualFillCommand {
+                outline_width: Dp::ZERO,
+                snap_to_pixels: true,
+                path: None,
+                color: self.0,
+                radii: [Dp::ZERO; 2],
+                insets: [Dp::ZERO, Dp::ZERO, Dp::ZERO, Dp(width_dp - 1.0)],
+                clip_radius: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+                line: Some(PerceptualLine {
+                    vertical: true,
+                    width: Dp(1.0),
+                    offset: Dp::ZERO,
+                }),
+            });
+    }
+}
+
 /// # tab_view
 ///
-/// Switches between pages of content with a row of tabs above a box.
+/// Switches between pages of content with a top segmented bar, adaptive sidebar, or floating
+/// Liquid Glass bottom tab capsule.
 ///
 /// ## Usage
 ///
-/// Divide a settings window or inspector into General, Appearance, and Advanced pages.
+/// Divide a settings window, inspector, or touch application into distinct pages.
 ///
 /// ## Parameters
 ///
-/// - `selection`, `on_select` — index of the shown page and requested changes.
-/// - `tabs` — tab titles, in order.
-/// - `content` — the page for a tab index.
-/// - `style` — tabs on a box, tabs alone, or a sidebar; defaults to [`TabViewStyle::Automatic`].
-/// - `modifier` — size and placement.
+/// - `selection`, `on_select` — index of the active page and selection callback.
+/// - `tabs` — tab titles in order (used when `items` is `None`).
+/// - `items` — optional [`TabItem`] descriptors providing symbols and badges for each tab.
+/// - `content` — page builder receiving the active tab index.
+/// - `style` — grouped box tabs, top tab bar, adaptive sidebar, or floating bottom capsule;
+///   defaults to [`TabViewStyle::Automatic`].
+/// - `compact_breakpoint` — width below which [`TabViewStyle::SidebarAdaptable`] switches to
+///   [`TabViewStyle::FloatingBar`]; defaults to `480.0` dp.
+/// - `modifier` — size and placement overrides.
 ///
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::{tab_view::tab_view, text::text};
+/// use tessera_components::experiment::hig::{
+///     tab_view::{TabItem, TabViewStyle, tab_view},
+///     text::text,
+///     toolbar::ToolbarSymbol,
+/// };
 /// use tessera_ui::{remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let page = remember(|| 0usize);
-/// tab_view(page.get(), vec!["General".into(), "Advanced".into()])
-///     .on_select(move |index| page.set(index))
-///     .content(|index| {
-///         text(if index == 0 { "General settings" } else { "Advanced settings" });
-///     });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn app_tabs() {
+///     let page = remember(|| 0usize);
+///     tab_view(page.get(), vec!["Browse".into(), "Search".into()])
+///         .style(TabViewStyle::FloatingBar)
+///         .items(vec![
+///             TabItem::new("Browse")
+///                 .symbol(ToolbarSymbol::Sidebar)
+///                 .badge("3"),
+///             TabItem::new("Search").symbol(ToolbarSymbol::Search),
+///         ])
+///         .on_select(move |index| page.set(index))
+///         .content(|index| {
+///             text(if index == 0 { "Browse" } else { "Search" });
+///         });
+/// }
 /// ```
 #[tessera]
 pub fn tab_view(
     selection: usize,
     tabs: Vec<String>,
+    items: Option<Vec<TabItem>>,
     on_select: Option<CallbackWith<usize>>,
     content: Option<RenderSlotWith<usize>>,
     style: Option<TabViewStyle>,
+    compact_breakpoint: Option<Dp>,
     modifier: Option<Modifier>,
 ) {
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
-    match style.unwrap_or_default() {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let resolved_items: Vec<TabItem> = match items {
+        Some(items) => items,
+        None => {
+            let mut built = Vec::with_capacity(tabs.len());
+            for title in tabs {
+                built.push(TabItem::new(title));
+            }
+            built
+        }
+    };
+
+    let resolved_style = match style.unwrap_or_default() {
+        TabViewStyle::Automatic => {
+            if idiom.is_touch() {
+                TabViewStyle::FloatingBar
+            } else {
+                TabViewStyle::Grouped
+            }
+        }
+        other => other,
+    };
+
+    match resolved_style {
         TabViewStyle::Automatic | TabViewStyle::Grouped => {}
         TabViewStyle::TabBarOnly => {
-            tab_bar_view(selection, tabs)
+            tab_bar_view(selection, resolved_items)
+                .on_select_optional(on_select)
+                .content_optional(content)
+                .modifier_optional(modifier);
+            return;
+        }
+        TabViewStyle::FloatingBar => {
+            floating_bar_tab_view(selection, resolved_items)
                 .on_select_optional(on_select)
                 .content_optional(content)
                 .modifier_optional(modifier);
             return;
         }
         TabViewStyle::SidebarAdaptable => {
-            sidebar_tab_view(selection, tabs)
-                .on_select_optional(on_select)
-                .content_optional(content)
-                .modifier_optional(modifier);
+            sidebar_adaptable_tab_view(
+                selection,
+                resolved_items,
+                compact_breakpoint.unwrap_or(DEFAULT_COMPACT_BREAKPOINT),
+            )
+            .on_select_optional(on_select)
+            .content_optional(content)
+            .modifier_optional(modifier);
             return;
         }
     }
+
+    let dark = theme.appearance == Appearance::Dark;
+    let tint = if dark { Color::WHITE } else { Color::BLACK };
     layout(TabLayout)
         .modifier(modifier.unwrap_or_default().semantics(SemanticsArgs {
             role: Some(Role::TabList),
             ..Default::default()
         }))
         .child(move || {
-            let control = segmented_control(tabs.iter().cloned().map(Segment::new).collect())
-                .selected(selection);
+            let mut segments = Vec::with_capacity(resolved_items.len());
+            for item in &resolved_items {
+                segments.push(Segment::new(item.title.clone()));
+            }
+            let control = segmented_control(segments).selected(selection);
             if let Some(on_select) = on_select {
                 control.on_select_shared(on_select);
             }
@@ -199,7 +486,7 @@ fn tab_page(selection: usize, tint: Color, content: Option<RenderSlotWith<usize>
 #[tessera]
 fn tab_bar_view(
     selection: usize,
-    tabs: Vec<String>,
+    items: Vec<TabItem>,
     on_select: Option<CallbackWith<usize>>,
     content: Option<RenderSlotWith<usize>>,
     modifier: Option<Modifier>,
@@ -211,8 +498,11 @@ fn tab_bar_view(
             ..Default::default()
         }))
         .children(move || {
-            let control = segmented_control(tabs.iter().cloned().map(Segment::new).collect())
-                .selected(selection);
+            let mut segments = Vec::with_capacity(items.len());
+            for item in &items {
+                segments.push(Segment::new(item.title.clone()));
+            }
+            let control = segmented_control(segments).selected(selection);
             if let Some(on_select) = on_select {
                 control.on_select_shared(on_select);
             }
@@ -224,7 +514,7 @@ fn tab_bar_view(
 #[tessera]
 fn tab_panel(selection: usize, content: Option<RenderSlotWith<usize>>) {
     layout(Stack)
-        .modifier(Modifier::new().semantics(SemanticsArgs {
+        .modifier(Modifier::new().fill_max_size().semantics(SemanticsArgs {
             role: Some(Role::TabPanel),
             ..Default::default()
         }))
@@ -236,35 +526,255 @@ fn tab_panel(selection: usize, content: Option<RenderSlotWith<usize>>) {
 }
 
 #[tessera]
-fn sidebar_tab_view(
+fn floating_bar_tab_view(
     selection: usize,
-    tabs: Vec<String>,
+    items: Vec<TabItem>,
     on_select: Option<CallbackWith<usize>>,
     content: Option<RenderSlotWith<usize>>,
     modifier: Option<Modifier>,
 ) {
-    navigation_split_view()
-        .sidebar_width(Dp(180.0))
-        .modifier_optional(modifier)
-        .sidebar(move || {
-            let tabs = tabs.clone();
+    layout(FloatingTabLayout)
+        .modifier(modifier.unwrap_or_default())
+        .child(move || {
+            tab_panel(selection).content_optional(content);
+            floating_tab_capsule(selection, items.clone()).on_select_optional(on_select);
+        });
+}
+
+#[tessera]
+fn sidebar_adaptable_tab_view(
+    selection: usize,
+    items: Vec<TabItem>,
+    breakpoint: Dp,
+    on_select: Option<CallbackWith<usize>>,
+    content: Option<RenderSlotWith<usize>>,
+    modifier: Option<Modifier>,
+) {
+    layout(SidebarAdaptableLayout { breakpoint })
+        .modifier(modifier.unwrap_or_default())
+        .child(move || {
+            sidebar_tab_column(selection, items.clone()).on_select_optional(on_select);
+            tab_panel(selection).content_optional(content);
+            floating_tab_capsule(selection, items.clone()).on_select_optional(on_select);
+        });
+}
+
+#[tessera]
+fn sidebar_tab_column(
+    selection: usize,
+    items: Vec<TabItem>,
+    on_select: Option<CallbackWith<usize>>,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let fill = match theme.appearance {
+        Appearance::Light => srgb(0xF2, 0xF2, 0xF7),
+        Appearance::Dark => srgb(0x14, 0x15, 0x18),
+    };
+    let label_color = theme.label_color();
+    let badge_bg = theme.system_red();
+    boxed()
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .background(fill)
+                .push_draw(TrailingBorder(theme.separator_color()))
+                .padding_symmetric(Dp(1.0), Dp::ZERO),
+        )
+        .children(move || {
+            let items = items.clone();
             let sidebar = list()
                 .style(ListStyle::Sidebar)
                 .selection(selection)
                 .content(move || {
-                    for (index, title) in tabs.iter().cloned().enumerate() {
+                    for (index, item) in items.iter().cloned().enumerate() {
+                        let title = item.title.clone();
+                        let badge = item.badge.clone();
+                        let icon = item.icon;
                         list_row(index)
                             .accessibility_label(title.clone())
                             .content(move || {
-                                text(title.clone()).single_line(true);
+                                let badge = badge.clone();
+                                row()
+                                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                                    .modifier(Modifier::new().fill_max_width())
+                                    .children(move || {
+                                        if let Some(symbol) = icon {
+                                            symbol_glyph(symbol, label_color);
+                                            spacer().modifier(Modifier::new().width(Dp(8.0)));
+                                        }
+                                        boxed().modifier(Modifier::new().weight(1.0)).children(
+                                            move || {
+                                                text(title.clone()).single_line(true);
+                                            },
+                                        );
+                                        if let Some(badge_text) = badge.clone() {
+                                            tab_badge_pill(badge_text, badge_bg);
+                                        }
+                                    });
                             });
                     }
                 });
             if let Some(on_select) = on_select {
                 sidebar.on_select_shared(on_select);
             }
-        })
-        .detail(move || {
-            tab_panel(selection).content_optional(content);
+        });
+}
+
+#[tessera]
+fn floating_tab_capsule(
+    selection: usize,
+    items: Vec<TabItem>,
+    on_select: Option<CallbackWith<usize>>,
+) {
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let tint_color = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    glass()
+        .material(GlassMaterial::Regular)
+        .appearance(GlassAppearance::from(theme.appearance))
+        .padding(Dp(4.0))
+        .block_input(true)
+        .accessibility_role(Role::TabList)
+        .modifier(Modifier::new().fill_max_size())
+        .child(move || {
+            let items = items.clone();
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    for (index, item) in items.iter().cloned().enumerate() {
+                        let tab_item =
+                            floating_tab_item(index, item, index == selection, tint_color, theme);
+                        if let Some(on_select) = on_select {
+                            tab_item.on_select_shared(on_select);
+                        }
+                    }
+                });
+        });
+}
+
+#[tessera]
+fn floating_tab_item(
+    index: usize,
+    item: TabItem,
+    is_selected: bool,
+    tint_color: Color,
+    theme: HigTheme,
+    on_select: Option<CallbackWith<usize>>,
+) {
+    let focus_requester = remember(FocusRequester::new).get();
+    let click = match on_select {
+        Some(callback) => Callback::new(move || callback.call(index)),
+        None => Callback::noop(),
+    };
+    let ink = if is_selected {
+        tint_color
+    } else {
+        theme.glass_ink_color().with_alpha(0.75)
+    };
+    let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
+    if is_selected {
+        let active_fill = tint_color.with_alpha(if theme.appearance == Appearance::Dark {
+            0.24
+        } else {
+            0.16
+        });
+        item_modifier = item_modifier.background_with_shape(active_fill, Shape::CAPSULE);
+    }
+    item_modifier = item_modifier.selectable(SelectableArgs {
+        selected: is_selected,
+        on_click: click,
+        role: Some(Role::Tab),
+        label: Some(item.title.clone()),
+        description: item.badge.clone(),
+        focus_requester: Some(focus_requester),
+        ..Default::default()
+    });
+
+    let title = item.title;
+    let badge = item.badge;
+    let icon = item.icon;
+    let badge_bg = theme.system_red();
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(item_modifier)
+        .children(move || {
+            let badge = badge.clone();
+            let title = title.clone();
+            column()
+                .main_axis_alignment(MainAxisAlignment::Center)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    if let Some(symbol) = icon {
+                        let badge = badge.clone();
+                        boxed().alignment(Alignment::TopEnd).children(move || {
+                            boxed()
+                                .modifier(Modifier::new().padding_symmetric(Dp(6.0), Dp(1.0)))
+                                .children(move || {
+                                    symbol_glyph(symbol, ink);
+                                });
+                            if let Some(badge_text) = badge.clone() {
+                                tab_badge_pill(badge_text, badge_bg);
+                            }
+                        });
+                        spacer().modifier(Modifier::new().height(Dp(2.0)));
+                    }
+                    let badge_inline = if icon.is_none() { badge.clone() } else { None };
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            text(title.clone())
+                                .single_line(true)
+                                .style(TextStyle {
+                                    font_size: Dp(11.0),
+                                    line_height: Dp(13.0),
+                                    font_weight: if is_selected { 600 } else { 500 },
+                                    ..Default::default()
+                                })
+                                .color(ink)
+                                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                                    hidden: true,
+                                    ..Default::default()
+                                }));
+                            if let Some(badge_text) = badge_inline.clone() {
+                                spacer().modifier(Modifier::new().width(Dp(4.0)));
+                                tab_badge_pill(badge_text, badge_bg);
+                            }
+                        });
+                });
+        });
+}
+
+#[tessera]
+fn tab_badge_pill(badge_text: String, background: Color) {
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(
+            Modifier::new()
+                .background_with_shape(background, Shape::CAPSULE)
+                .padding_symmetric(Dp(5.0), Dp(1.0))
+                .clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }),
+        )
+        .children(move || {
+            text(badge_text.clone())
+                .single_line(true)
+                .style(TextStyle {
+                    font_size: Dp(10.0),
+                    line_height: Dp(12.0),
+                    font_weight: 700,
+                    ..Default::default()
+                })
+                .color(Color::WHITE);
         });
 }

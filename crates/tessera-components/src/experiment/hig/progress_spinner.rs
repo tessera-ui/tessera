@@ -12,7 +12,7 @@ use tessera_ui::{
 
 use crate::pipelines::perceptual_fill::PerceptualSpokesCommand;
 
-use super::super::theme::{Appearance, ControlSize, HigTheme};
+use super::theme::{Appearance, ControlSize, HigTheme};
 
 /// Size of an indeterminate [`progress_spinner`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -110,12 +110,14 @@ impl DrawModifierNode for SpinnerPaint {
     }
 }
 
-/// The indeterminate circular style of [`progress_view`](super::progress_view).
+/// The indeterminate circular style of [`progress_view`](super::progress::progress_view).
 #[tessera]
 pub(super) fn progress_spinner(
     running: bool,
     displayed_when_stopped: Option<bool>,
     size: Option<SpinnerSize>,
+    tint: Option<Color>,
+    include_semantics: Option<bool>,
     modifier: Option<Modifier>,
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
@@ -124,13 +126,9 @@ pub(super) fn progress_spinner(
     let diameter = size.diameter();
     let mut modifier = modifier.unwrap_or_default().size(diameter, diameter);
     if running || displayed_when_stopped.unwrap_or(true) {
-        let tint = if use_context::<HigTheme>()
-            .is_some_and(|theme| theme.get().appearance == Appearance::Dark)
-        {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        };
+        let dark = use_context::<HigTheme>()
+            .is_some_and(|theme| theme.get().appearance == Appearance::Dark);
+        let tint = tint.unwrap_or(if dark { Color::WHITE } else { Color::BLACK });
         let phase = if running {
             let phase = remember(|| 0);
             launch((), async move {
@@ -147,14 +145,15 @@ pub(super) fn progress_spinner(
         } else {
             None
         };
-        modifier = modifier
-            .clear_and_set_semantics(SemanticsArgs {
+        if include_semantics.unwrap_or(true) {
+            modifier = modifier.clear_and_set_semantics(SemanticsArgs {
                 role: Some(Role::ProgressIndicator),
                 label: accessibility_label,
                 description: accessibility_description,
                 ..Default::default()
-            })
-            .push_draw(SpinnerPaint { size, tint, phase });
+            });
+        }
+        modifier = modifier.push_draw(SpinnerPaint { size, tint, phase });
     }
     layout(Stack).modifier(modifier);
 }

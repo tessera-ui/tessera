@@ -1,44 +1,44 @@
-//! Color pickers with a color well and a palette.
+//! Color pickers with a circular rainbow-spectrum color well and a swatch palette popover.
 //!
 //! ## Usage
 //!
-//! Choose a highlight, label, or accent color in settings and inspectors.
+//! Choose a highlight, glass tint, or accent color in forms, settings, and inspectors.
 
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, FloatRect, FocusScopeNode, Modifier, RenderSlot,
-    accesskit::Role, modifier::FocusModifierExt as _, remember, tessera, use_context,
+    Callback, CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
+    FloatRect, Modifier, RenderSlot, accesskit::Role, modifier::ModifierCapabilityExt as _,
+    remember, tessera, use_context,
 };
 
 use crate::{
-    alignment::CrossAxisAlignment, boxed::boxed, column::column, modifier::ModifierExt as _,
-    row::row, shape_def::Shape, spacer::spacer,
+    alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    boxed::boxed,
+    column::column,
+    modifier::ModifierExt as _,
+    pipelines::progress_arc::command::{ProgressArcCap, ProgressArcCommand},
+    row::row,
+    shape_def::Shape,
+    spacer::spacer,
 };
 
 use super::{
-    menu::{MenuContext, present},
-    presentation::PopupPlacement,
+    presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
-    theme::{Appearance, HigTheme},
+    theme::{AccentColor, Appearance, HigIdiom, HigTheme, TextStyle, srgb},
 };
 
 #[cfg(test)]
 #[path = "color_picker_tests.rs"]
 mod tests;
 
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    let channel = |value: u8| {
-        let value = f32::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    Color::from_rgb(channel(r), channel(g), channel(b))
-}
+const SPECTRUM_SEGMENTS: usize = 36;
+const SPECTRUM_RING_WIDTH: Dp = Dp(3.0);
+const SPECTRUM_RING_GAP: Dp = Dp(2.0);
+const DESKTOP_WELL_DIAMETER: Dp = Dp(28.0);
+const TOUCH_WELL_DIAMETER: Dp = Dp(32.0);
 
-/// The palette: named system colors, then a row of grays.
+/// Named system colors and grayscale swatches offered in the color palette popover.
 fn palette() -> [(&'static str, Color); 16] {
     [
         ("Red", srgb(255, 56, 60)),
@@ -60,38 +60,102 @@ fn palette() -> [(&'static str, Color); 16] {
     ]
 }
 
+fn hsv_to_srgb_bytes(hue_degrees: f32, saturation: f32, value: f32) -> (u8, u8, u8) {
+    let h = (hue_degrees.rem_euclid(360.0)) / 60.0;
+    let c = value * saturation;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let m = value - c;
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let to_byte = |channel: f32| ((channel + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_byte(r1), to_byte(g1), to_byte(b1))
+}
+
+fn spectrum_hue_color(angle_degrees: f32, enabled: bool, appearance: Appearance) -> Color {
+    let hue = (angle_degrees + 195.0).rem_euclid(360.0);
+    let (s, v) = if enabled {
+        (0.92, 0.98)
+    } else {
+        match appearance {
+            Appearance::Light => (0.22, 0.78),
+            Appearance::Dark => (0.22, 0.44),
+        }
+    };
+    let (r, g, b) = hsv_to_srgb_bytes(hue, s, v);
+    srgb(r, g, b)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SpectrumRing {
+    enabled: bool,
+    appearance: Appearance,
+}
+
+impl DrawModifierNode for SpectrumRing {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let stroke_px = SPECTRUM_RING_WIDTH.to_pixels_f32();
+        let step = 360.0 / SPECTRUM_SEGMENTS as f32;
+        {
+            let mut metadata = ctx.render_input.metadata_mut();
+            let fragment = metadata.fragment_mut();
+            for index in 0..SPECTRUM_SEGMENTS {
+                let start = index as f32 * step;
+                let mid = start + step * 0.5;
+                fragment.push_draw_command(ProgressArcCommand {
+                    color: spectrum_hue_color(mid, self.enabled, self.appearance),
+                    stroke_width_px: stroke_px,
+                    start_angle_degrees: start,
+                    sweep_angle_degrees: step,
+                    cap: ProgressArcCap::Butt,
+                });
+            }
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
 /// # color_picker
 ///
-/// Chooses a color from a palette shown by a color well.
+/// Chooses a color from an anchored swatch palette triggered by a circular rainbow-spectrum color
+/// well.
 ///
 /// ## Usage
 ///
-/// Pick highlight, label, or tag colors in settings and inspectors.
+/// Pick highlight, glass tint, or accent colors in settings rows and inspectors.
 ///
 /// ## Parameters
 ///
 /// - `selection`, `on_change` — the chosen color and requested changes.
-/// - `label` — leading title and accessible name.
+/// - `label` — optional leading title rendered alongside the well and used as the default
+///   accessible name.
 /// - `enabled` — whether the color can change; defaults to true.
 /// - `modifier` — layout and additional semantics.
-///
-/// The palette appears in the nearest
-/// [`presentation_host`](super::presentation::presentation_host).
+/// - `accessibility_label` — spoken name override for the color well.
 ///
 /// ## Examples
 ///
 /// ```
 /// use tessera_components::experiment::hig::color_picker::color_picker;
 /// use tessera_ui::{Color, remember, tessera};
-/// # #[tessera]
-/// # fn component() {
 ///
-/// let highlight = remember(|| Color::from_rgb(1.0, 0.8, 0.0));
-/// color_picker(highlight.get())
-///     .label("Highlight")
-///     .on_change(move |color| highlight.set(color));
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn tint_setting_row() {
+///     let tint = remember(|| Color::from_rgb(0.0, 0.53, 1.0));
+///     color_picker(tint.get())
+///         .label("Glass Tint")
+///         .on_change(move |color| tint.set(color));
+/// }
 /// ```
 #[tessera]
 pub fn color_picker(
@@ -100,114 +164,203 @@ pub fn color_picker(
     #[prop(into)] label: Option<String>,
     enabled: Option<bool>,
     modifier: Option<Modifier>,
+    #[prop(into)] accessibility_label: Option<String>,
 ) {
     let enabled = enabled.unwrap_or(true);
-    let open = remember(|| false);
-    let anchor = remember(|| FloatRect::ZERO);
-    let scope = remember(FocusScopeNode::new).get();
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let tint = if dark { Color::WHITE } else { Color::BLACK };
-    let dismiss = Callback::new(move || {
-        if open.get() {
-            open.set(false);
-        }
-    });
+    let visible_label = label.filter(|value| !value.is_empty());
+    let spoken_label = accessibility_label
+        .or_else(|| visible_label.clone())
+        .or_else(|| Some("Color".to_owned()));
+
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let touch = idiom.is_touch();
+    let label_style = if touch {
+        TextStyle::body()
+    } else {
+        TextStyle::default()
+    };
+    let label_color = if enabled {
+        theme.primary_label_color(idiom)
+    } else {
+        theme.tertiary_label_color()
+    };
     let choose = CallbackWith::new(move |color: Color| {
         if let Some(on_change) = on_change {
             on_change.call(color);
         }
     });
-    present(
-        open.get() && enabled,
-        anchor.get(),
-        PopupPlacement::Below,
-        RenderSlot::new(move || palette_panel(selection, choose, tint)),
-        dismiss,
-        scope,
-        0.0,
-    );
-    let shape = Shape::rounded_rectangle(Dp(5.0));
-    let well = Modifier::new()
-        .size(Dp(44.0), Dp(23.0))
-        .background_with_shape(tint.with_alpha(0.06), shape)
-        .border_with_shape(Dp(1.0), tint.with_alpha(0.15), shape)
-        .padding_all(Dp(4.0))
-        .on_globally_positioned_precise(move |rect| {
-            if anchor.get() != rect {
-                anchor.set(rect);
-            }
-        })
-        .clickable(ClickableArgs {
-            on_click: Callback::new(move || open.set(!open.get())),
-            enabled,
-            role: Some(Role::ColorWell),
-            label: label.clone(),
-            ..Default::default()
-        });
-    row()
-        .cross_axis_alignment(CrossAxisAlignment::Center)
-        .modifier(modifier.unwrap_or_default())
-        .children(move || {
-            if let Some(label) = label.clone() {
-                text(label).color(tint.with_alpha(0.85)).modifier(
-                    Modifier::new().clear_and_set_semantics(SemanticsArgs {
+    let base_modifier = modifier.unwrap_or_default();
+
+    if let Some(title) = visible_label {
+        row()
+            .main_axis_alignment(MainAxisAlignment::SpaceBetween)
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(base_modifier)
+            .children(move || {
+                text(title.clone())
+                    .style(label_style)
+                    .color(label_color)
+                    .single_line(true)
+                    .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
                         hidden: true,
                         ..Default::default()
-                    }),
-                );
-                spacer().modifier(Modifier::new().width(Dp(8.0)));
-            }
-            boxed().modifier(well.clone()).children(move || {
-                spacer().modifier(
-                    Modifier::new()
-                        .fill_max_size()
-                        .background_with_shape(selection, Shape::rounded_rectangle(Dp(2.0))),
-                );
+                    }));
+                spacer().modifier(Modifier::new().width(Dp(12.0)));
+                color_well(selection, choose, enabled, touch)
+                    .spoken_label_optional(spoken_label.clone());
             });
-        });
+    } else {
+        color_well(selection, choose, enabled, touch)
+            .spoken_label_optional(spoken_label)
+            .modifier(base_modifier);
+    }
 }
 
 #[tessera]
-fn palette_panel(selection: Color, choose: CallbackWith<Color>, tint: Color) {
-    let dismiss = use_context::<MenuContext>().map(|context| context.get().dismiss);
-    column()
-        .modifier(Modifier::new().padding_symmetric(Dp(8.0), Dp(3.0)))
+fn color_well(
+    selection: Color,
+    choose: CallbackWith<Color>,
+    enabled: bool,
+    spoken_label: Option<String>,
+    touch: bool,
+    modifier: Option<Modifier>,
+) {
+    let open = remember(|| false);
+    if !enabled && open.get() {
+        open.set(false);
+    }
+    let is_open = open.get() && enabled;
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let accent = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let diameter = if touch {
+        TOUCH_WELL_DIAMETER
+    } else {
+        DESKTOP_WELL_DIAMETER
+    };
+    let inset = Dp(SPECTRUM_RING_WIDTH.0 + SPECTRUM_RING_GAP.0);
+    let disc_color = if enabled {
+        selection
+    } else {
+        selection.with_alpha(selection.a * 0.45)
+    };
+    let disc_border = theme.separator_color();
+
+    let dismiss = Callback::new(move || {
+        if open.get() {
+            open.set(false);
+        }
+    });
+    let toggle_open = Callback::new(move || open.set(!open.get()));
+    let palette_slot = RenderSlot::new(move || {
+        palette_panel(selection, choose, dismiss, accent, disc_border);
+    });
+
+    boxed()
+        .modifier(modifier.unwrap_or_default())
         .children(move || {
-            for row_colors in palette().chunks(8) {
-                let row_colors = row_colors.to_vec();
-                row().children(move || {
-                    for (name, color) in row_colors.iter().copied() {
-                        swatch(name.to_string(), color, color == selection, tint).on_choose(
-                            move || {
-                                choose.call(color);
-                                if let Some(dismiss) = dismiss {
-                                    dismiss.call();
-                                }
-                            },
-                        );
-                    }
+            let spoken_label = spoken_label.clone();
+            boxed()
+                .alignment(Alignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .size(diameter, diameter)
+                        .push_draw(SpectrumRing {
+                            enabled,
+                            appearance: theme.appearance,
+                        })
+                        .padding_all(inset)
+                        .clickable(ClickableArgs {
+                            on_click: toggle_open,
+                            enabled,
+                            role: Some(Role::ColorWell),
+                            label: spoken_label,
+                            ..Default::default()
+                        }),
+                )
+                .children(move || {
+                    spacer().modifier(
+                        Modifier::new()
+                            .fill_max_size()
+                            .background_with_shape(disc_color, Shape::Ellipse)
+                            .border_with_shape(Dp(0.5), disc_border, Shape::Ellipse),
+                    );
                 });
-            }
+            present_surface(
+                is_open,
+                FloatRect::ZERO,
+                SurfaceStyle {
+                    placement: PopupPlacement::Below,
+                    modal: false,
+                    radius: Dp(14.0),
+                    padding: Dp(10.0),
+                    focus: true,
+                },
+                palette_slot,
+                dismiss,
+            );
         });
 }
 
 #[tessera]
-fn swatch(name: String, color: Color, selected: bool, tint: Color, on_choose: Option<Callback>) {
-    let shape = Shape::rounded_rectangle(Dp(4.0));
+fn palette_panel(
+    selection: Color,
+    choose: CallbackWith<Color>,
+    dismiss: Callback,
+    accent: Color,
+    border: Color,
+) {
+    column().children(move || {
+        for (row_index, row_colors) in palette().chunks(8).enumerate() {
+            if row_index > 0 {
+                spacer().modifier(Modifier::new().height(Dp(6.0)));
+            }
+            let row_colors = row_colors.to_vec();
+            row().children(move || {
+                for (col_index, (name, color)) in row_colors.iter().copied().enumerate() {
+                    if col_index > 0 {
+                        spacer().modifier(Modifier::new().width(Dp(6.0)));
+                    }
+                    swatch(name.to_string(), color, color == selection, accent, border).on_choose(
+                        move || {
+                            choose.call(color);
+                            dismiss.call();
+                        },
+                    );
+                }
+            });
+        }
+    });
+}
+
+#[tessera]
+fn swatch(
+    name: String,
+    color: Color,
+    selected: bool,
+    accent: Color,
+    border: Color,
+    on_choose: Option<Callback>,
+) {
     let mut modifier = Modifier::new()
-        .size(Dp(24.0), Dp(24.0))
-        .padding_all(Dp(2.0))
-        .background_with_shape(color, shape)
+        .size(Dp(26.0), Dp(26.0))
+        .background_with_shape(color, Shape::Ellipse)
         .border_with_shape(
-            Dp(if selected { 2.0 } else { 1.0 }),
-            if selected {
-                Color::from_rgb(0.0, 0.19461783, 1.0)
-            } else {
-                tint.with_alpha(0.12)
-            },
-            shape,
+            if selected { Dp(2.5) } else { Dp(0.5) },
+            if selected { accent } else { border },
+            Shape::Ellipse,
         );
     if let Some(on_choose) = on_choose {
         modifier = modifier.clickable(ClickableArgs {

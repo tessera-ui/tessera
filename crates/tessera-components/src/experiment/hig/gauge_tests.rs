@@ -1,22 +1,24 @@
 use std::{ops::RangeInclusive, time::Duration};
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Color, Dp, Modifier, PlacementModifierNode, PxPosition, State,
     accesskit::{Action, Role},
     modifier::ModifierCapabilityExt as _,
     remember, scaled_box, tessera,
     testing::{TestProbe, UiTest, WorkPhase},
+    use_context,
 };
 
-use crate::{alignment::Alignment, boxed::boxed, modifier::ModifierExt as _};
+use crate::{alignment::Alignment, boxed::boxed, column::column, modifier::ModifierExt as _};
 
 use super::{
     super::{
         button::button,
-        theme::{Appearance, HigTheme, hig_theme},
+        text::text,
+        theme::{Appearance, ContentColor, HigIdiom, HigTheme, TextStyle, hig_theme},
     },
-    GaugeStyle, gauge,
+    GaugeStyle, gauge, sample_gradient,
 };
 
 #[derive(Clone, Copy)]
@@ -140,7 +142,7 @@ fn caller_values_are_clamped_for_read_only_meter_semantics_without_edit_actions(
         assert_eq!(ui.accessibility_node("Storage").1.role(), Role::Meter);
     }
     let mut labelled = UiTest::new().content(|| {
-        gauge(0.5).label("Battery");
+        gauge(0.5).title("Battery");
     });
     labelled.frame();
     let (_, node) = labelled.accessibility_node("Battery");
@@ -301,4 +303,196 @@ fn capacity_fill_outline_pixel_alignment_and_collapsed_recovery_update_retained_
         "experiment::hig::gauge::tests::capacity_fill_outline_pixel_alignment_and_collapsed_recovery_update_retained_pixels",
         check_capacity_pixels,
     );
+}
+
+type StyleState = State<Option<(TextStyle, Color)>>;
+
+#[tessera]
+fn slot_probe(tag: String, label_text: String, out: StyleState) {
+    let style = use_context::<TextStyle>()
+        .map(|style| style.get())
+        .unwrap_or_default();
+    let color = use_context::<ContentColor>()
+        .map(|color| color.get().0)
+        .unwrap_or(Color::TRANSPARENT);
+    out.set_if_changed(Some((style, color)));
+    text(label_text).modifier(Modifier::new().semantics(SemanticsArgs {
+        test_tag: Some(tag),
+        ..Default::default()
+    }));
+}
+
+#[tessera]
+fn linear_capacity_slots_fixture(probe: TestProbe<Option<(StyleState, StyleState)>>) {
+    let current_ctx = remember(|| None);
+    let min_ctx = remember(|| None);
+    probe.set(Some((current_ctx, min_ctx)));
+    let theme = HigTheme::default();
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        boxed().alignment(Alignment::TopStart).children(move || {
+            gauge(0.34)
+                .style(GaugeStyle::LinearCapacity)
+                .gradient(vec![
+                    theme.system_green(),
+                    theme.system_yellow(),
+                    theme.system_orange(),
+                ])
+                .label(|| {
+                    text("120 Hz Frame Budget").modifier(Modifier::new().semantics(
+                        SemanticsArgs {
+                            test_tag: Some("header_label".into()),
+                            ..Default::default()
+                        },
+                    ));
+                })
+                .current_value_label(move || {
+                    slot_probe("header_value".into(), "34%".into(), current_ctx);
+                })
+                .minimum_value_label(move || {
+                    slot_probe("footer_min".into(), "0 ms".into(), min_ctx);
+                })
+                .maximum_value_label(|| {
+                    text("8.3 ms").modifier(Modifier::new().semantics(SemanticsArgs {
+                        test_tag: Some("footer_max".into()),
+                        ..Default::default()
+                    }));
+                })
+                .accessibility_label("Frame Budget")
+                .modifier(Modifier::new().width(Dp(300.0)));
+        });
+    });
+}
+
+#[test]
+fn linear_capacity_arranges_header_and_footer_slots_touch_capsule_and_gradient_stops() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 140)
+        .scale_factor(1.0)
+        .content(|| linear_capacity_slots_fixture(probe.clone()));
+    let frame = ui.frame();
+    let theme = HigTheme::default();
+    let (current_ctx, min_ctx) = probe.get().expect("slot contexts");
+
+    let header_label = frame.node("header_label").bounds();
+    let header_value = frame.node("header_value").bounds();
+    let bar = frame.node("capacity_bar").bounds();
+    let footer_min = frame.node("footer_min").bounds();
+    let footer_max = frame.node("footer_max").bounds();
+
+    assert!(header_value.x.0 > header_label.x.0 + header_label.width.0);
+    assert_eq!((bar.width.0, bar.height.0), (300, 14));
+    assert!(bar.y.0 >= header_label.y.0 + header_label.height.0 + 6);
+    assert!(footer_min.y.0 >= bar.y.0 + bar.height.0 + 4);
+    assert!(footer_max.x.0 > footer_min.x.0 + footer_min.width.0);
+
+    let (_, current_color) = current_ctx.get().expect("current_value_label context");
+    assert_eq!(current_color, theme.secondary_label_color());
+    let (min_style, min_color) = min_ctx.get().expect("minimum_value_label context");
+    assert_eq!(min_style.font_size, Dp(12.0));
+    assert_eq!(min_color, theme.secondary_label_color());
+
+    let stops = [
+        theme.system_green(),
+        theme.system_yellow(),
+        theme.system_orange(),
+    ];
+    assert_eq!(sample_gradient(&stops, 0.0), theme.system_green());
+    assert_eq!(sample_gradient(&stops, 0.5), theme.system_yellow());
+    assert_eq!(sample_gradient(&stops, 1.0), theme.system_orange());
+}
+
+#[tessera]
+fn accessory_gauges_fixture(probe: TestProbe<Option<StyleState>>) {
+    let center_ctx = remember(|| None);
+    probe.set(Some(center_ctx));
+    let theme = HigTheme::default();
+    column().children(move || {
+        gauge(0.62)
+            .style(GaugeStyle::AccessoryCircularCapacity)
+            .tint(theme.system_indigo())
+            .current_value_label(move || {
+                slot_probe(
+                    "ring_value".into(),
+                    "999.9% VRAMOVERFLOW".into(),
+                    center_ctx,
+                );
+            })
+            .accessibility_label("VRAM")
+            .modifier(Modifier::new().semantics(SemanticsArgs {
+                test_tag: Some("circular_capacity".into()),
+                ..Default::default()
+            }));
+        gauge(0.34)
+            .style(GaugeStyle::AccessoryCircular)
+            .tint(theme.system_teal())
+            .label(|| {
+                text("GPU").modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("dial_bottom".into()),
+                    ..Default::default()
+                }));
+            })
+            .current_value_label(|| {
+                text("34%").modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("dial_center".into()),
+                    ..Default::default()
+                }));
+            })
+            .accessibility_label("GPU Load")
+            .modifier(Modifier::new().semantics(SemanticsArgs {
+                test_tag: Some("circular_dial".into()),
+                ..Default::default()
+            }));
+        gauge(0.86)
+            .style(GaugeStyle::AccessoryLinearCapacity)
+            .tint(theme.system_green())
+            .label(|| {
+                text("Nominal").modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("acc_linear_label".into()),
+                    ..Default::default()
+                }));
+            })
+            .current_value_label(|| {
+                text("86%").modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("acc_linear_value".into()),
+                    ..Default::default()
+                }));
+            })
+            .accessibility_label("Thermal Headroom")
+            .modifier(Modifier::new().width(Dp(200.0)));
+    });
+}
+
+#[test]
+fn circular_and_accessory_linear_gauges_size_to_hig_metrics_and_contain_center_labels() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(260, 220)
+        .scale_factor(1.0)
+        .content(|| accessory_gauges_fixture(probe.clone()));
+    let frame = ui.frame();
+    let center_ctx = probe.get().expect("ring value style");
+    let (ring_style, _) = center_ctx.get().expect("captured style");
+    assert_eq!(ring_style.font_size, Dp(16.0));
+    assert_eq!(ring_style.font_weight, 600);
+
+    let ring_bounds = frame.node("circular_capacity").bounds();
+    assert_eq!((ring_bounds.width.0, ring_bounds.height.0), (58, 58));
+    let center_container = frame.node("circular_capacity_center").bounds();
+    assert!(
+        center_container.width.0 <= 42 && center_container.height.0 <= 42,
+        "center label box must stay inside the 47dp inner ring opening: {center_container:?}"
+    );
+
+    let dial_bounds = frame.node("circular_dial").bounds();
+    assert_eq!((dial_bounds.width.0, dial_bounds.height.0), (58, 58));
+    let dial_center = frame.node("dial_center").bounds();
+    let dial_bottom = frame.node("dial_bottom").bounds();
+    assert!(dial_bottom.y.0 > dial_center.y.0);
+
+    let acc_label = frame.node("acc_linear_label").bounds();
+    let acc_value = frame.node("acc_linear_value").bounds();
+    let acc_bar = frame.node("accessory_capacity_bar").bounds();
+    assert!(acc_value.x.0 > acc_label.x.0 + acc_label.width.0);
+    assert_eq!((acc_bar.width.0, acc_bar.height.0), (200, 6));
 }

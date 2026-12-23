@@ -1,18 +1,23 @@
 use std::time::Duration;
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Color, Dp, Modifier, PxPosition, State,
     accesskit::{Action, Role},
     remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
+    use_context,
 };
 
-use crate::{alignment::Alignment, boxed::boxed, modifier::ModifierExt as _};
+use crate::{alignment::Alignment, boxed::boxed, column::column, modifier::ModifierExt as _};
 
 use super::{
-    super::theme::{Appearance, HigTheme, hig_theme},
-    IndeterminateBarSize, SpinnerSize, indeterminate_progress_bar, progress_spinner, progress_view,
+    super::{
+        text::text,
+        theme::{Appearance, ContentColor, HigIdiom, HigTheme, TextStyle, hig_theme},
+    },
+    IndeterminateBarSize, ProgressViewStyle, SpinnerSize, indeterminate_progress_bar,
+    progress_spinner, progress_view,
 };
 
 #[tessera]
@@ -469,7 +474,19 @@ fn check_active_single_density_cap() {
         assert!(
             edge[..3]
                 .iter()
-                .zip([0_u8, 122, 255])
+                .zip([0_u8, 145, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 6),
+            "{edge:?}"
+        );
+    }
+    controls.dark.set(false);
+    ui.frame();
+    for y in [6, 13] {
+        let edge = ui.pixel(20, y);
+        assert!(
+            edge[..3]
+                .iter()
+                .zip([0_u8, 136, 255])
                 .all(|(a, b)| a.abs_diff(b) <= 6),
             "{edge:?}"
         );
@@ -482,5 +499,140 @@ fn active_single_density_fill_keeps_its_minimum_cap_and_covers_flat_edges() {
     crate::test_utils::run_isolated_test(
         "experiment::hig::progress::tests::active_single_density_fill_keeps_its_minimum_cap_and_covers_flat_edges",
         check_active_single_density_cap,
+    );
+}
+
+#[tessera]
+fn style_probe(tag: String, out: State<Option<(TextStyle, Color)>>) {
+    let style = use_context::<TextStyle>()
+        .map(|style| style.get())
+        .unwrap_or_default();
+    let color = use_context::<ContentColor>()
+        .map(|color| color.get().0)
+        .unwrap_or(Color::TRANSPARENT);
+    out.set_if_changed(Some((style, color)));
+    text(tag.clone()).modifier(Modifier::new().semantics(SemanticsArgs {
+        test_tag: Some(tag),
+        ..Default::default()
+    }));
+}
+
+type StyleState = State<Option<(TextStyle, Color)>>;
+
+#[tessera]
+fn labeled_progress_fixture(probe: TestProbe<Option<(StyleState, StyleState)>>) {
+    let current_ctx = remember(|| None);
+    let circular_ctx = remember(|| None);
+    probe.set(Some((current_ctx, circular_ctx)));
+    column().children(move || {
+        progress_view()
+            .value(0.68)
+            .label(|| {
+                text("Precompiling Pipelines").modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("linear_label".into()),
+                    ..Default::default()
+                }));
+            })
+            .current_value_label(move || {
+                style_probe("linear_value".into(), current_ctx);
+            })
+            .accessibility_label("Pipeline compilation")
+            .modifier(Modifier::new().width(Dp(240.0)));
+        progress_view()
+            .style(ProgressViewStyle::Circular)
+            .label(move || {
+                style_probe("circular_label".into(), circular_ctx);
+            })
+            .accessibility_label("Indexing Shaders")
+            .modifier(Modifier::new().semantics(SemanticsArgs {
+                test_tag: Some("circular_view".into()),
+                ..Default::default()
+            }));
+    });
+}
+
+#[test]
+fn labeled_linear_and_circular_progress_views_stack_captions_and_inherit_secondary_color() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 200)
+        .scale_factor(1.0)
+        .content(|| labeled_progress_fixture(probe.clone()));
+    let frame = ui.frame();
+    let theme = HigTheme::default();
+    let (current_ctx, circular_ctx) = probe.get().expect("style states");
+    let label_bounds = frame.node("linear_label").bounds();
+    let value_bounds = frame.node("linear_value").bounds();
+    // 6dp gap + 8dp desktop bar + 6dp gap = 20px between label bottom and current_value_label top.
+    assert_eq!(
+        value_bounds.y.0 - (label_bounds.y.0 + label_bounds.height.0),
+        20
+    );
+    let (value_style, value_color) = current_ctx.get().expect("current_value_label context");
+    assert_eq!(value_style.font_size, Dp(12.0));
+    assert_eq!(value_color, theme.secondary_label_color());
+
+    let circular_view = frame.node("circular_view").bounds();
+    let circular_label = frame.node("circular_label").bounds();
+    // 32dp regular spinner + 8dp gap = 40px offset from top of circular progress view.
+    assert_eq!(circular_label.y.0 - circular_view.y.0, 40);
+    let (_, circular_color) = circular_ctx.get().expect("circular label context");
+    assert_eq!(circular_color, theme.secondary_label_color());
+
+    let (_, linear_node) = ui.accessibility_node("Pipeline compilation");
+    assert_eq!(linear_node.role(), Role::ProgressIndicator);
+    assert_eq!(linear_node.numeric_value(), Some(0.68));
+    let (_, circular_node) = ui.accessibility_node("Indexing Shaders");
+    assert_eq!(circular_node.role(), Role::ProgressIndicator);
+    assert_eq!(circular_node.numeric_value(), None);
+}
+
+#[tessera]
+fn touch_progress_fixture() {
+    let theme = HigTheme::default();
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        column().children(move || {
+            progress_view()
+                .value(0.5)
+                .tint(theme.system_teal())
+                .accessibility_label("Touch determinate");
+            progress_view()
+                .style(ProgressViewStyle::Linear)
+                .tint(theme.system_teal())
+                .accessibility_label("Touch indeterminate");
+            progress_view()
+                .tint(theme.system_indigo())
+                .accessibility_label("Touch spinner");
+        });
+    });
+}
+
+#[test]
+fn touch_idiom_linear_bars_measure_four_dp_thickness_and_forward_indeterminate_tint() {
+    let mut ui = UiTest::new()
+        .viewport(240, 80)
+        .scale_factor(1.0)
+        .content(touch_progress_fixture);
+    ui.frame();
+    let det_bounds = ui
+        .accessibility_node("Touch determinate")
+        .1
+        .bounds()
+        .expect("determinate bounds");
+    assert_eq!((det_bounds.width(), det_bounds.height()), (160.0, 4.0));
+    let ind_bounds = ui
+        .accessibility_node("Touch indeterminate")
+        .1
+        .bounds()
+        .expect("indeterminate bounds");
+    assert_eq!((ind_bounds.width(), ind_bounds.height()), (160.0, 4.0));
+    let spinner_bounds = ui
+        .accessibility_node("Touch spinner")
+        .1
+        .bounds()
+        .expect("spinner bounds");
+    assert_eq!(
+        (spinner_bounds.width(), spinner_bounds.height()),
+        (32.0, 32.0)
     );
 }

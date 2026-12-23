@@ -1,8 +1,8 @@
-//! Grids that arrange views in columns.
+//! Grids that arrange views in rows and columns.
 //!
 //! ## Usage
 //!
-//! Show photos, app icons, or settings tiles in rows and columns.
+//! Show photos, app icons, or settings tiles in fixed, flexible, and adaptive columns.
 
 use tessera_ui::{
     AxisConstraint, ComputedData, Constraint, Dp, LayoutPolicy, LayoutResult, MeasurementError,
@@ -15,27 +15,27 @@ use tessera_ui::{
 #[path = "grid_tests.rs"]
 mod tests;
 
-/// How one column of a [`grid`] is sized.
+/// How one column specification of a [`grid`] is sized.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridItem {
-    /// A column of exactly this width.
+    /// A single column of this exact width.
     Fixed(Dp),
-    /// A column sharing the width left after fixed columns, within `min` and `max`.
+    /// A single column sharing space left after fixed columns, clamped to `min..=max`.
     Flexible {
-        /// Smallest width.
+        /// Smallest width of the column.
         min: Dp,
-        /// Largest width.
+        /// Largest width of the column.
         max: Dp,
     },
-    /// As many columns as fit, each at least `min` wide, sharing the width.
+    /// Expands into as many columns at least `min` wide as fit in this track's share of space.
     Adaptive {
-        /// Smallest width of each column.
+        /// Smallest width of each expanded column.
         min: Dp,
     },
 }
 
 impl GridItem {
-    /// A flexible column without limits.
+    /// Creates a flexible column without width limits.
     pub fn flexible() -> Self {
         Self::Flexible {
             min: Dp::ZERO,
@@ -52,57 +52,115 @@ struct GridLayout {
 
 impl GridLayout {
     fn widths(&self, available: Px) -> Vec<Px> {
-        let spacing = Px::from(self.spacing);
-        if let [GridItem::Adaptive { min }] = self.columns.as_slice() {
-            let min = Px::from(*min).max(Px(1));
-            let count = ((available + spacing).0 / (min + spacing).0).max(1);
-            let width = Px((available.0 - spacing.0 * (count - 1)) / count);
-            return vec![width; count as usize];
+        if self.columns.is_empty() {
+            return Vec::new();
         }
-        let gaps = spacing * (self.columns.len().saturating_sub(1) as i32);
-        let fixed: Px = self
+        let spacing = Px::from(self.spacing).max(Px::ZERO);
+        let outer_gaps = spacing * (self.columns.len().saturating_sub(1) as i32);
+        let mut resolved: Vec<Option<Px>> = self
             .columns
-            .iter()
-            .filter_map(|column| match column {
-                GridItem::Fixed(width) => Some(Px::from(*width)),
-                _ => None,
-            })
-            .fold(Px::ZERO, |sum, width| sum + width);
-        let flexible = self
-            .columns
-            .iter()
-            .filter(|column| !matches!(column, GridItem::Fixed(_)))
-            .count()
-            .max(1) as i32;
-        let share = Px(((available - fixed - gaps).0 / flexible).max(0));
-        self.columns
             .iter()
             .map(|column| match column {
-                GridItem::Fixed(width) => Px::from(*width),
-                GridItem::Flexible { min, max } => {
-                    let max = if max.0.is_finite() {
-                        Px::from(*max)
-                    } else {
-                        share
-                    };
-                    share.min(max).max(Px::from(*min))
-                }
-                GridItem::Adaptive { min } => share.max(Px::from(*min)),
+                GridItem::Fixed(width) => Some(Px::from(*width).max(Px::ZERO)),
+                GridItem::Flexible { .. } | GridItem::Adaptive { .. } => None,
             })
-            .collect()
+            .collect();
+        let fixed_total: Px = resolved
+            .iter()
+            .flatten()
+            .fold(Px::ZERO, |sum, width| sum + *width);
+        let mut pool = (available - fixed_total - outer_gaps).0.max(0);
+
+        loop {
+            let unlocked = resolved.iter().filter(|entry| entry.is_none()).count();
+            if unlocked == 0 {
+                break;
+            }
+            let share = pool / unlocked as i32;
+            let mut clamped_any = false;
+            for (index, column) in self.columns.iter().enumerate() {
+                if resolved[index].is_some() {
+                    continue;
+                }
+                if let GridItem::Flexible { min, max } = column {
+                    let min_px = Px::from(*min).0.max(0);
+                    let max_px = if max.0.is_finite() {
+                        Px::from(*max).0.max(min_px)
+                    } else {
+                        i32::MAX
+                    };
+                    if share < min_px {
+                        resolved[index] = Some(Px(min_px));
+                        pool = (pool - min_px).max(0);
+                        clamped_any = true;
+                    } else if share > max_px {
+                        resolved[index] = Some(Px(max_px));
+                        pool = (pool - max_px).max(0);
+                        clamped_any = true;
+                    }
+                }
+            }
+            if !clamped_any {
+                for slot in &mut resolved {
+                    if slot.is_none() {
+                        *slot = Some(Px(share));
+                    }
+                }
+                break;
+            }
+        }
+
+        let mut tracks = Vec::with_capacity(self.columns.len());
+        for (column, budget) in self.columns.iter().zip(resolved) {
+            let budget = budget.unwrap_or(Px::ZERO);
+            match column {
+                GridItem::Fixed(_) | GridItem::Flexible { .. } => {
+                    tracks.push(budget);
+                }
+                GridItem::Adaptive { min } => {
+                    let min_px = Px::from(*min).max(Px(1));
+                    let count = ((budget + spacing).0 / (min_px + spacing).0).max(1);
+                    let width = Px(((budget.0 - spacing.0 * (count - 1)) / count).max(0));
+                    tracks.extend(std::iter::repeat_n(width, count as usize));
+                }
+            }
+        }
+        tracks
     }
 }
 
 impl LayoutPolicy for GridLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.columns == other.columns && self.spacing == other.spacing
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self.measure_eq(other)
+    }
+
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
-        let spacing = Px::from(self.spacing);
+        if self.columns.is_empty() {
+            return Ok(LayoutResult::new(ComputedData {
+                width: parent.width.clamp(Px::ZERO),
+                height: parent.height.clamp(Px::ZERO),
+            }));
+        }
+
+        let spacing = Px::from(self.spacing).max(Px::ZERO);
         let available = parent
             .width
             .resolve_max()
-            .unwrap_or_else(|| Px::from(Dp(100.0 * self.columns.len().max(1) as f64)));
+            .unwrap_or_else(|| Px::from(Dp(100.0 * self.columns.len() as f64)));
         let widths = self.widths(available);
-        let count = widths.len().max(1);
+        if widths.is_empty() {
+            return Ok(LayoutResult::new(ComputedData {
+                width: parent.width.clamp(Px::ZERO),
+                height: parent.height.clamp(Px::ZERO),
+            }));
+        }
+
+        let count = widths.len();
         let children = scope.children();
         let mut sizes = Vec::with_capacity(children.len());
         for (index, child) in children.iter().enumerate() {
@@ -118,6 +176,7 @@ impl LayoutPolicy for GridLayout {
                 .size();
             sizes.push(size);
         }
+
         let row_heights: Vec<Px> = sizes
             .chunks(count)
             .map(|row| row.iter().map(|size| size.height).fold(Px::ZERO, Px::max))
@@ -132,20 +191,20 @@ impl LayoutPolicy for GridLayout {
             width: parent.width.clamp(width),
             height: parent.height.clamp(height),
         });
+
         let mut y = Px::ZERO;
         for (row, height) in row_heights.iter().enumerate() {
             let mut x = Px::ZERO;
-            for column in 0..count {
+            for (column, col_width) in widths.iter().copied().enumerate() {
                 let index = row * count + column;
                 let Some(child) = children.get(index) else {
                     break;
                 };
-                // Cells are centred in their column and row, like SwiftUI's default alignment.
                 let size = sizes[index];
-                let dx = Px((widths[column] - size.width).0.max(0) / 2);
+                let dx = Px((col_width - size.width).0.max(0) / 2);
                 let dy = Px((*height - size.height).0.max(0) / 2);
                 result.place_child(*child, PxPosition::new(x + dx, y + dy));
-                x += widths[column] + spacing;
+                x += col_width + spacing;
             }
             y += *height + spacing;
         }
@@ -155,18 +214,19 @@ impl LayoutPolicy for GridLayout {
 
 /// # grid
 ///
-/// Arranges views in rows, filling the columns described by its grid items.
+/// Arranges views in rows across fixed, flexible, and adaptive column specifications.
 ///
 /// ## Usage
 ///
-/// Show photos, icons, or tiles in a grid that adapts to the available width.
+/// Show photos, icons, or tiles in a multi-column grid that adapts to available width.
 ///
 /// ## Parameters
 ///
-/// - `columns` — how each column is sized; one adaptive item fits as many columns as possible.
-/// - `spacing` — space between rows and columns; defaults to 8pt.
+/// - `columns` — how columns are sized; [`GridItem::Adaptive`] tracks expand to fit as many
+///   columns as their share of remaining width allows.
+/// - `spacing` — space between rows and columns; defaults to `8 dp`.
 /// - `modifier` — size and placement.
-/// - `content` — the views, placed row by row.
+/// - `content` — child views, placed row by row and centered within each cell.
 ///
 /// ## Examples
 ///

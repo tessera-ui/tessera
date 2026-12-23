@@ -23,7 +23,7 @@ use crate::{
 use super::{
     super::{
         button::{button, button_scope},
-        theme::{Appearance, HigTheme, hig_theme},
+        theme::{Appearance, ControlSize, HigIdiom, HigTheme, hig_theme},
     },
     ThumbMotion, ThumbTarget, switch,
 };
@@ -736,4 +736,139 @@ fn releasing_during_the_lift_continues_from_the_current_height() {
         motion.lift() > before,
         "the rising lift keeps its speed briefly"
     );
+}
+
+#[tessera]
+fn sized_switch_fixture(idiom: HigIdiom, size: ControlSize) {
+    hig_theme().idiom(idiom).child(move || {
+        column().children(move || {
+            switch(true)
+                .control_size(size)
+                .accessibility_label("Sized switch")
+                .modifier(Modifier::new().semantics(SemanticsArgs {
+                    test_tag: Some("sized_switch".into()),
+                    ..Default::default()
+                }));
+        });
+    });
+}
+
+#[test]
+fn touch_idiom_and_control_sizes_scale_track_and_thumb_geometry() {
+    for (idiom, size, expected_track, expected_thumb, expected_on_x) in [
+        (HigIdiom::Desktop, ControlSize::Mini, (38, 16), (22, 12), 14),
+        (
+            HigIdiom::Desktop,
+            ControlSize::Small,
+            (46, 20),
+            (27, 16),
+            17,
+        ),
+        (
+            HigIdiom::Desktop,
+            ControlSize::Regular,
+            (54, 24),
+            (32, 20),
+            20,
+        ),
+        (
+            HigIdiom::Desktop,
+            ControlSize::Large,
+            (63, 28),
+            (37, 24),
+            24,
+        ),
+        (
+            HigIdiom::Touch,
+            ControlSize::Regular,
+            (63, 28),
+            (37, 24),
+            24,
+        ),
+    ] {
+        let mut ui = UiTest::new()
+            .viewport(120, 60)
+            .scale_factor(1.0)
+            .content(move || sized_switch_fixture(idiom, size));
+        let frame = ui.frames(1);
+        let track = frame.node("sized_switch").bounds();
+        let thumb = frame.node("switch_thumb").bounds();
+        assert_eq!((track.width.0, track.height.0), expected_track);
+        assert_eq!(
+            (
+                thumb.x.0 - track.x.0,
+                thumb.y.0 - track.y.0,
+                thumb.width.0,
+                thumb.height.0,
+            ),
+            (expected_on_x, 2, expected_thumb.0, expected_thumb.1)
+        );
+    }
+}
+
+#[test]
+fn horizontal_thumb_scrubbing_commits_across_the_track_midpoint() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 120)
+        .scale_factor(1.0)
+        .content(|| fixture(probe.clone()));
+    ui.frame();
+    let controls = probe.get().unwrap();
+
+    // Drag past slop but remain left of the midpoint (rest_off = 2, rest_on = 20, midpoint = 11):
+    // releasing keeps the switch off without requesting true.
+    ui.pointer_press(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(10.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(2);
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(16.0, 12.0));
+    ui.frames(6);
+    assert!(ui.frame().node("switch_thumb").bounds().x.0 > 0);
+    ui.pointer_release(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(16.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(1);
+    assert!(!controls.value.get());
+    assert!(controls.requests.get().is_empty());
+
+    // Drag horizontally across the midpoint and release: commits true.
+    ui.pointer_press(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(10.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(2);
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(32.0, 12.0));
+    ui.frames(12);
+    ui.pointer_release(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(32.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(1);
+    assert!(controls.value.get());
+    assert_eq!(controls.requests.get(), [true]);
+
+    // Drag back left across the midpoint and release: commits false.
+    ui.pointer_press(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(36.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(2);
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(14.0, 12.0));
+    ui.frames(12);
+    ui.pointer_release(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(14.0, 12.0),
+        PressKeyEventType::Left,
+    );
+    ui.frames(1);
+    assert!(!controls.value.get());
+    assert_eq!(controls.requests.get(), [true, false]);
 }

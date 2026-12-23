@@ -13,7 +13,14 @@ use tessera_ui::{
 
 use crate::spacer::spacer;
 
-use super::{super::toolbar::toolbar_button, navigation_stack};
+use super::{
+    super::{
+        text::text,
+        theme::{HigIdiom, hig_theme},
+        toolbar::{ToolbarSymbol, toolbar_button},
+    },
+    NavigationTitleDisplayMode, navigation_stack,
+};
 
 #[derive(Clone, Copy)]
 struct Controls {
@@ -131,4 +138,87 @@ fn command_bracket_goes_back_from_inside_the_page() {
     ui.frames(2);
     assert!(controls.path.get().is_empty());
     assert!(shows_title(&ui, "Library"));
+}
+
+#[tessera]
+fn touch_large_title_fixture(probe: TestProbe<Option<State<Vec<String>>>>) {
+    let path = remember(Vec::<String>::new);
+    probe.set(Some(path));
+    hig_theme().idiom(HigIdiom::Touch).child(move || {
+        navigation_stack("Liquid Glass")
+            .path(path.get())
+            .title_display_mode(NavigationTitleDisplayMode::Automatic)
+            .actions(|| {
+                toolbar_button()
+                    .symbol(ToolbarSymbol::Share)
+                    .accessibility_label("Share");
+            })
+            .search(|| {
+                text("Search Bar");
+            })
+            .bottom_accessory(|| {
+                text("Scope Pills");
+            })
+            .content(|| {
+                text("Body Content");
+            });
+    });
+}
+
+#[test]
+fn touch_root_uses_floating_toolbar_and_large_heading_below_toolbar_and_collapses_inline_when_pushed()
+ {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(402, 874)
+        .content(|| touch_large_title_fixture(probe.clone()));
+    ui.frames(2);
+    let path = probe.get().expect("path state");
+
+    let has_divider = ui
+        .inspect_components()
+        .nodes()
+        .iter()
+        .any(|node| node.name().ends_with("divider"));
+    assert!(
+        !has_divider,
+        "large-title touch stack uses floating toolbar without bottom divider"
+    );
+
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let (_, heading) = snapshot
+        .find("Liquid Glass", Role::Heading)
+        .expect("large title heading");
+    let heading_bounds = heading.bounds().expect("heading bounds");
+    let (_, share) = snapshot
+        .find("Share", Role::Button)
+        .expect("share toolbar button");
+    let share_bounds = share.bounds().expect("share bounds");
+    assert_eq!(
+        heading_bounds.x0, 18.0,
+        "large title uses 18dp horizontal inset"
+    );
+    assert!(
+        heading_bounds.y0 >= share_bounds.y1,
+        "large title sits below the floating toolbar row"
+    );
+    assert!(
+        heading_bounds.y1 - heading_bounds.y0 >= 34.0,
+        "large title uses 34dp typography"
+    );
+
+    let (_, search) = ui.accessibility_node("Search Bar");
+    let (_, accessory) = ui.accessibility_node("Scope Pills");
+    let (_, body) = ui.accessibility_node("Body Content");
+    let search_y = search.bounds().expect("search bounds").y0;
+    let accessory_y = accessory.bounds().expect("accessory bounds").y0;
+    let body_y = body.bounds().expect("body bounds").y0;
+    assert!(heading_bounds.y1 <= search_y && search_y < accessory_y && accessory_y < body_y);
+
+    path.set(vec!["Detail".into()]);
+    ui.frames(2);
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    assert!(snapshot.find("Detail", Role::Heading).is_none());
+    assert!(shows_title(&ui, "Detail"));
+    assert!(has(&ui, "Back", Role::Button));
 }

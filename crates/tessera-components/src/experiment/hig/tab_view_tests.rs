@@ -1,5 +1,6 @@
+use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    State,
+    Dp, Modifier, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
@@ -7,7 +8,10 @@ use tessera_ui::{
 
 use crate::column::column;
 
-use super::{super::text::text, TabViewStyle, tab_view};
+use super::{
+    super::{text::text, toolbar::ToolbarSymbol},
+    TabItem, TabViewStyle, tab_view,
+};
 
 #[tessera]
 fn fixture(probe: TestProbe<Option<State<usize>>>) {
@@ -113,5 +117,94 @@ fn tab_bar_tabs_sit_above_the_page_and_sidebar_tabs_are_list_rows() {
         ui.frames(2);
         assert_eq!(page.get(), 1, "{style:?}");
         assert!(shows(&ui, "Advanced page"), "{style:?}");
+    }
+}
+
+#[tessera]
+fn floating_bar_fixture(
+    style: TabViewStyle,
+    breakpoint: Option<Dp>,
+    probe: TestProbe<Option<State<usize>>>,
+) {
+    let page = remember(|| 0usize);
+    probe.set(Some(page));
+    tab_view(page.get(), vec!["Glass".into(), "Catalog".into()])
+        .style(style)
+        .compact_breakpoint_optional(breakpoint)
+        .items(vec![
+            TabItem::from("Glass")
+                .symbol(ToolbarSymbol::Appearance)
+                .badge("4"),
+            TabItem::new("Catalog").symbol(ToolbarSymbol::Filter),
+        ])
+        .modifier(Modifier::new().fill_max_size())
+        .on_select(move |index| page.set(index))
+        .content(|index| {
+            text(if index == 0 {
+                "Glass page"
+            } else {
+                "Catalog page"
+            });
+        });
+}
+
+#[test]
+fn floating_bar_and_compact_sidebar_adaptable_render_liquid_glass_bottom_capsule_tabs() {
+    for (style, breakpoint) in [
+        (TabViewStyle::FloatingBar, None),
+        (TabViewStyle::SidebarAdaptable, None),
+        (TabViewStyle::SidebarAdaptable, Some(Dp(440.0))),
+    ] {
+        let probe = TestProbe::default();
+        let fixture_probe = probe.clone();
+        let mut ui = UiTest::new().viewport(402, 874).content(move || {
+            floating_bar_fixture(style, fixture_probe.clone()).breakpoint_optional(breakpoint)
+        });
+        ui.frame();
+        let page = probe.get().expect("page state");
+
+        let snapshot = ui.inspect_accessibility().expect("published semantics");
+        assert!(
+            snapshot.find("Catalog", Role::ListBoxOption).is_none(),
+            "compact width must hide sidebar list options"
+        );
+        let (_, tab_list) = snapshot
+            .nodes()
+            .iter()
+            .find(|(_, node)| node.role() == Role::TabList)
+            .expect("floating tab list");
+        let bar_bounds = tab_list.bounds().expect("bar bounds");
+        assert_eq!(bar_bounds.x0, 16.0, "16dp horizontal margin");
+        assert_eq!(bar_bounds.x1, 386.0, "402 - 16dp horizontal margin");
+        assert_eq!(bar_bounds.y1 - bar_bounds.y0, 62.0, "62dp capsule height");
+        assert_eq!(bar_bounds.y1, 862.0, "874 - 12dp bottom margin");
+
+        let (_, panel) = snapshot
+            .nodes()
+            .iter()
+            .find(|(_, node)| node.role() == Role::TabPanel)
+            .expect("full-bleed tab panel");
+        let panel_bounds = panel.bounds().expect("panel bounds");
+        assert_eq!(
+            (
+                panel_bounds.x0,
+                panel_bounds.y0,
+                panel_bounds.x1,
+                panel_bounds.y1
+            ),
+            (0.0, 0.0, 402.0, 874.0),
+            "page content stays full-bleed behind the floating capsule"
+        );
+
+        let (_, glass_tab) = snapshot.find("Glass", Role::Tab).expect("glass tab");
+        assert_eq!(glass_tab.is_selected(), Some(true));
+        assert_eq!(glass_tab.description(), Some("4"));
+
+        let (catalog_id, catalog_tab) = snapshot.find("Catalog", Role::Tab).expect("catalog tab");
+        assert_eq!(catalog_tab.is_selected(), Some(false));
+        assert!(ui.accessibility_action(catalog_id, Action::Click));
+        ui.frames(2);
+        assert_eq!(page.get(), 1);
+        assert!(shows(&ui, "Catalog page"));
     }
 }

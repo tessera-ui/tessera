@@ -1,11 +1,20 @@
+use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    State,
+    Dp, Modifier, State,
     accesskit::{Action, Role, Toggled},
     remember, tessera,
     testing::{TestProbe, UiTest},
 };
 
-use super::{ToggleStyle, toggle};
+use crate::column::column;
+
+use super::{
+    super::{
+        text::text,
+        theme::{HigIdiom, hig_theme},
+    },
+    ToggleStyle, toggle,
+};
 
 #[derive(Clone, Copy)]
 struct Controls {
@@ -24,14 +33,30 @@ fn fixture(style: ToggleStyle, probe: TestProbe<Option<Controls>>) {
         mixed,
         requests,
     }));
-    toggle(on.get())
-        .label("Option")
-        .style(style)
-        .mixed(mixed.get())
-        .on_value_change(move |next| {
-            requests.with_mut(|requests| requests.push(next));
-            on.set(next);
+    column().children(move || {
+        toggle(on.get())
+            .label("Option")
+            .style(style)
+            .mixed(mixed.get())
+            .on_value_change(move |next| {
+                requests.with_mut(|requests| requests.push(next));
+                on.set(next);
+            });
+    });
+}
+
+#[tessera]
+fn touch_wide_switch_fixture() {
+    hig_theme().idiom(HigIdiom::Touch).child(|| {
+        column().children(|| {
+            toggle(true)
+                .label("Wi-Fi")
+                .icon(|| {
+                    text("W");
+                })
+                .modifier(Modifier::new().width(Dp(260.0)));
         });
+    });
 }
 
 fn activate(ui: &mut UiTest, role: Role) -> Option<Toggled> {
@@ -72,6 +97,7 @@ fn switch_labels_lead_the_switch_and_read_as_one_control() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new()
         .viewport(300, 80)
+        .scale_factor(1.0)
         .content(|| fixture(ToggleStyle::Switch, probe.clone()));
     ui.frame();
     let text = ui.node("text_node").bounds();
@@ -89,6 +115,29 @@ fn switch_labels_lead_the_switch_and_read_as_one_control() {
             .nodes()
             .iter()
             .filter(|(_, node)| !node.is_hidden() && node.label() == Some("Option"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn automatic_resolves_to_switch_on_touch_and_stretches_switch_to_trailing_edge() {
+    let mut ui = UiTest::new()
+        .viewport(300, 80)
+        .scale_factor(1.0)
+        .content(|| touch_wide_switch_fixture());
+    ui.frame();
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let (_, switch) = snapshot.find("Wi-Fi", Role::Switch).expect("touch switch");
+    let bounds = switch.bounds().expect("switch bounds");
+    assert_eq!(bounds.x1 - bounds.x0, 63.0);
+    assert_eq!(bounds.y1 - bounds.y0, 28.0);
+    assert_eq!(bounds.x1, 260.0, "switch aligns flush on the trailing edge");
+    assert_eq!(
+        snapshot
+            .nodes()
+            .iter()
+            .filter(|(_, node)| !node.is_hidden() && node.label() == Some("Wi-Fi"))
             .count(),
         1
     );

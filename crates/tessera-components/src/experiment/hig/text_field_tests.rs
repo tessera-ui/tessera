@@ -1,12 +1,15 @@
 use tessera_ui::{
-    Dp, KeyboardEvent, PxPosition, State,
+    Dp, KeyboardEvent, Modifier, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
     winit::{event::ElementState, keyboard::NamedKey},
 };
 
+use crate::column::column;
+
 use super::{
+    super::theme::{HigIdiom, hig_theme},
     BULLET, TextFieldController, apply_secure_edit, search_field, secure_field, text_editor,
     text_field,
 };
@@ -35,7 +38,7 @@ fn field_exposes_editable_text_semantics_and_preserves_its_value_when_disabled()
     let mut ui = UiTest::new().content(|| fixture(probe.clone()));
     ui.frame();
 
-    let (enabled, controller, _) = probe.get().unwrap();
+    let (enabled, controller, _) = probe.get().expect("fixture state");
     let (id, node) = ui.accessibility_node("Enter a name");
     assert_eq!(node.role(), Role::TextInput);
     assert_eq!(node.description(), Some("Text value"));
@@ -65,9 +68,9 @@ fn pointer_focus_ime_commit_and_submit_update_the_owned_editor() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new().content(|| fixture(probe.clone()));
     ui.frame();
-    let (_, controller, submits) = probe.get().unwrap();
+    let (_, controller, submits) = probe.get().expect("fixture state");
     let (_, node) = ui.accessibility_node("Enter a name");
-    let bounds = node.bounds().unwrap();
+    let bounds = node.bounds().expect("field bounds");
     let center = PxPosition::from_f32_xy(
         ((bounds.x0 + bounds.x1) * 0.5) as f32,
         ((bounds.y0 + bounds.y1) * 0.5) as f32,
@@ -127,9 +130,9 @@ fn read_only_field_keeps_its_value_when_focused_and_given_text_input() {
     let probe = TestProbe::default();
     let mut ui = UiTest::new().content(|| read_only_field(probe.clone()));
     ui.frame();
-    let controller = probe.get().unwrap();
+    let controller = probe.get().expect("fixture state");
     let (_, node) = ui.accessibility_node("Managed value");
-    let bounds = node.bounds().unwrap();
+    let bounds = node.bounds().expect("field bounds");
     ui.click_at(PxPosition::from_f32_xy(
         ((bounds.x0 + bounds.x1) * 0.5) as f32,
         ((bounds.y0 + bounds.y1) * 0.5) as f32,
@@ -230,13 +233,67 @@ fn secure_fields_report_real_text_but_show_and_publish_only_bullets() {
 }
 
 #[tessera]
+fn prepopulated_secure_fixture(
+    probe: TestProbe<Option<(State<Vec<String>>, State<TextFieldController>)>>,
+) {
+    let values = remember(Vec::new);
+    let controller = remember(|| {
+        let mut controller = TextFieldController::new(Dp(13.0), Some(Dp(16.0)));
+        controller.set_text("hunter2-liquid-glass");
+        controller
+    });
+    probe.set(Some((values, controller)));
+    column().children(move || {
+        hig_theme().idiom(HigIdiom::Touch).child(move || {
+            secure_field()
+                .placeholder("Signing Token")
+                .controller(controller)
+                .on_change(move |value: String| {
+                    values.with_mut(|values| values.push(value.clone()));
+                    value
+                });
+        });
+    });
+}
+
+#[test]
+fn prepopulated_secure_field_masks_initial_secret_and_uses_touch_metrics() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 80)
+        .content(|| prepopulated_secure_fixture(probe.clone()));
+    ui.frame();
+    let (values, controller) = probe.get().expect("fixture state");
+    assert_eq!(
+        controller.with(|editor| editor.text()),
+        std::iter::repeat_n(BULLET, "hunter2-liquid-glass".chars().count()).collect::<String>()
+    );
+    let (id, node) = ui.accessibility_node("Signing Token");
+    assert_eq!(node.role(), Role::PasswordInput);
+    assert!(node.value().is_none());
+    let bounds = node.bounds().expect("touch field bounds");
+    assert!((bounds.y1 - bounds.y0 - 34.0).abs() < 1.0);
+
+    assert!(ui.accessibility_action(id, Action::Focus));
+    ui.frame();
+    ui.press_key(NamedKey::End);
+    ui.frame();
+    ui.press_key(NamedKey::Backspace);
+    ui.frame();
+    assert_eq!(
+        values.get().last().map(String::as_str),
+        Some("hunter2-liquid-glas")
+    );
+}
+
+#[tessera]
 fn search_fixture(probe: TestProbe<Option<(State<Vec<String>>, State<TextFieldController>)>>) {
     let values = remember(Vec::new);
     let controller = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
     probe.set(Some((values, controller)));
     search_field()
         .controller(controller)
-        .modifier(tessera_ui::Modifier::new())
+        .modifier(Modifier::new())
         .on_change(move |value: String| {
             values.with_mut(|values| values.push(value.clone()));
             value
@@ -251,6 +308,14 @@ fn the_search_clear_button_empties_the_query() {
         .content(|| search_fixture(probe.clone()));
     ui.frame();
     let (values, controller) = probe.get().expect("fixture state");
+    assert!(
+        ui.inspect_accessibility()
+            .expect("published semantics")
+            .find("Clear text", Role::Button)
+            .is_none(),
+        "empty search fields hide the clear button"
+    );
+
     focus_center(&mut ui, "Search");
     ui.inject_text("tessera");
     ui.frames(2);
@@ -258,6 +323,10 @@ fn the_search_clear_button_empties_the_query() {
         controller.with(|editor| editor.text().to_string()),
         "tessera"
     );
+    let (_, clear_node) = ui.accessibility_node("Clear text");
+    assert_eq!(clear_node.role(), Role::Button);
+    assert!(clear_node.supports_action(Action::Click));
+
     let bounds = ui
         .accessibility_node("Search")
         .1
@@ -270,6 +339,13 @@ fn the_search_clear_button_empties_the_query() {
     ui.frames(2);
     assert_eq!(controller.with(|editor| editor.text().to_string()), "");
     assert_eq!(values.get().last().map(String::as_str), Some(""));
+
+    ui.inject_text("hig");
+    ui.frames(2);
+    let (clear_id, _) = ui.accessibility_node("Clear text");
+    assert!(ui.accessibility_action(clear_id, Action::Click));
+    ui.frames(2);
+    assert_eq!(controller.with(|editor| editor.text().to_string()), "");
 }
 
 #[tessera]
@@ -294,7 +370,7 @@ fn text_editors_take_several_lines() {
         .1
         .bounds()
         .expect("editor bounds");
-    assert!(bounds.y1 - bounds.y0 >= 80.0);
+    assert!(bounds.y1 - bounds.y0 >= 84.0);
     focus_center(&mut ui, "Notes");
     ui.inject_text("first");
     ui.frame();
