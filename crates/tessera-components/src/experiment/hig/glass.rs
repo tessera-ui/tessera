@@ -3,10 +3,16 @@
 //! ## Usage
 //!
 //! Use as a translucent background for floating controls, panels, and toolbars.
+
+use std::{array, f32::consts::FRAC_PI_2};
+
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, ComputedData, Constraint, Dp, FocusRequester, LayoutResult, MeasurementError,
-    Modifier, Px, PxPosition, RenderSlot, accesskit::Role, layout::MeasureScope, remember, tessera,
+    Callback, Color, ComputedData, Constraint, Dp, FocusRequester, LayoutResult, MeasurementError,
+    Modifier, Px, PxPosition, RenderSlot,
+    accesskit::Role,
+    layout::{MeasureScope, layout},
+    remember, tessera, use_context,
 };
 
 use crate::{
@@ -15,6 +21,8 @@ use crate::{
         LiquidGlassCommand, LiquidGlassElement, LiquidGlassMaterial, ToneMatrix,
     },
 };
+
+use super::theme::{Appearance, HigTheme};
 
 /// Selects how the glass filters its backdrop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,9 +44,44 @@ pub enum GlassAppearance {
     Dark,
 }
 
+impl From<Appearance> for GlassAppearance {
+    fn from(appearance: Appearance) -> Self {
+        match appearance {
+            Appearance::Light => Self::Light,
+            Appearance::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<GlassAppearance> for Appearance {
+    fn from(appearance: GlassAppearance) -> Self {
+        match appearance {
+            GlassAppearance::Light => Self::Light,
+            GlassAppearance::Dark => Self::Dark,
+        }
+    }
+}
+
+fn linear_to_srgb_channel(channel: f32) -> f32 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn color_to_srgba(color: Color) -> [f32; 4] {
+    [
+        linear_to_srgb_channel(color.r),
+        linear_to_srgb_channel(color.g),
+        linear_to_srgb_channel(color.b),
+        color.a.clamp(0.0, 1.0),
+    ]
+}
+
 impl GlassMaterial {
     pub(crate) fn optics(self, appearance: GlassAppearance) -> LiquidGlassMaterial {
-        const HIGHLIGHT_ANGLE: f32 = std::f32::consts::FRAC_PI_2;
         match self {
             Self::Regular => {
                 let dark = appearance == GlassAppearance::Dark;
@@ -73,6 +116,7 @@ impl GlassMaterial {
                             fill: [1.0, 1.0, 1.0, 0.2],
                         }
                     },
+                    face_rows: None,
                     face_max_luma: if dark { 0.6 } else { 0.94 },
                     face_opacity: 1.0,
                     shadow: ToneMatrix {
@@ -86,7 +130,7 @@ impl GlassMaterial {
                     shadow_offset: 8.0,
                     ring: [8.0, 4.0, 5.0, 0.06, 1.0],
                     highlight: [
-                        HIGHLIGHT_ANGLE,
+                        FRAC_PI_2,
                         1.0,
                         if dark { 1.308_997 } else { 1.850_049 },
                         0.4,
@@ -120,6 +164,7 @@ impl GlassMaterial {
                     saturation: 1.06,
                     fill: [1.0, 1.0, 1.0, 0.0],
                 },
+                face_rows: None,
                 face_max_luma: 1.0,
                 face_opacity: 1.0,
                 shadow: ToneMatrix {
@@ -132,7 +177,7 @@ impl GlassMaterial {
                 shadow_radius: 0.0,
                 shadow_offset: 8.0,
                 ring: [0.0; 5],
-                highlight: [HIGHLIGHT_ANGLE, 1.0, 1.308_997, 0.4, -1.0, -0.25],
+                highlight: [FRAC_PI_2, 1.0, 1.308_997, 0.4, -1.0, -0.25],
                 clamp: 1.191_748,
                 vibrant: [
                     [1.3192, -0.0478, -0.0047, 0.0, 0.2],
@@ -142,6 +187,47 @@ impl GlassMaterial {
                 ],
             },
         }
+    }
+
+    pub(crate) fn with_tint(
+        self,
+        appearance: GlassAppearance,
+        tint: Option<Color>,
+    ) -> LiquidGlassMaterial {
+        let mut base = self.optics(appearance);
+        let Some(color) = tint else {
+            return base;
+        };
+        let [tr, tg, tb, ta] = color_to_srgba(color);
+        let alpha = (0.88 * ta).clamp(0.0, 0.96);
+        if alpha <= 0.0 {
+            return base;
+        }
+        let t = [tr, tg, tb];
+        let untinted = base.face.rows();
+        let (luma_scale, bias_scale) = match appearance {
+            GlassAppearance::Light => {
+                base.face_max_luma = 1.0;
+                (0.20, 0.80)
+            }
+            GlassAppearance::Dark => {
+                base.face_max_luma = 1.0_f32.min(0.6 + 0.4 * alpha);
+                (0.22, 0.82)
+            }
+        };
+        const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+        let rows = array::from_fn(|i| {
+            let u = untinted[i].to_array();
+            let tinted = [
+                luma_scale * t[i] * LUMA[0],
+                luma_scale * t[i] * LUMA[1],
+                luma_scale * t[i] * LUMA[2],
+                bias_scale * t[i],
+            ];
+            array::from_fn(|j| u[j] + (tinted[j] - u[j]) * alpha)
+        });
+        base.face_rows = Some(rows);
+        base
     }
 }
 
@@ -156,7 +242,9 @@ impl GlassMaterial {
 /// ## Parameters
 ///
 /// - `material` — backdrop treatment; defaults to [`GlassMaterial::Regular`].
-/// - `appearance` — light or dark treatment; defaults to light.
+/// - `appearance` — light or dark treatment; defaults to an enclosing [`HigTheme`] or light.
+/// - `tint` — optional translucent surface tint blended into the glass face while keeping
+///   refraction, blur, and highlights.
 /// - `corner_radius` — corner radius of the continuous-corner shape; defaults to a capsule.
 /// - `modifier` — modifier chain applied to the glass.
 /// - `padding` — inner padding around the child.
@@ -171,20 +259,24 @@ impl GlassMaterial {
 /// ## Examples
 ///
 /// ```
-/// use tessera_components::experiment::hig::{glass::{GlassMaterial, glass}, text::text};
+/// use tessera_components::experiment::hig::{
+///     glass::{GlassMaterial, glass},
+///     text::text,
+/// };
+/// use tessera_ui::tessera;
 ///
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
-/// glass().material(GlassMaterial::Clear).child(|| {
-///     text("Content on glass");
-/// });
-/// # }
+/// #[tessera]
+/// fn status_pill() {
+///     glass().material(GlassMaterial::Clear).child(|| {
+///         text("Content on glass");
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn glass(
     material: Option<GlassMaterial>,
     appearance: Option<GlassAppearance>,
+    tint: Option<Color>,
     corner_radius: Option<Dp>,
     modifier: Option<Modifier>,
     padding: Option<Dp>,
@@ -196,6 +288,13 @@ pub fn glass(
     accessibility_focusable: Option<bool>,
     child: Option<RenderSlot>,
 ) {
+    let appearance = match appearance {
+        Some(appearance) => appearance,
+        None => match use_context::<HigTheme>() {
+            Some(theme) => GlassAppearance::from(theme.get().appearance),
+            None => GlassAppearance::Light,
+        },
+    };
     let block_input = block_input.unwrap_or(false);
     let accessibility_focusable = accessibility_focusable.unwrap_or(false);
     let focus_requester = remember(FocusRequester::new).get();
@@ -216,22 +315,28 @@ pub fn glass(
             modifier = modifier.block_touch_propagation();
         }
         if role.is_some() || accessibility_label.is_some() || accessibility_description.is_some() {
-            modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            let args = SemanticsArgs {
                 role,
                 label: accessibility_label,
                 description: accessibility_description,
                 focusable: accessibility_focusable,
                 ..Default::default()
-            });
+            };
+            modifier = if role == Some(Role::Button) {
+                modifier.clear_and_set_semantics(args)
+            } else {
+                modifier.semantics(args)
+            };
         }
     }
     let policy = GlassLayout {
         material: material.unwrap_or_default(),
-        appearance: appearance.unwrap_or_default(),
+        appearance,
+        tint,
         corner_radius,
         padding: padding.unwrap_or(Dp(0.0)),
     };
-    tessera_ui::layout::layout(policy)
+    layout(policy)
         .modifier(modifier)
         .draw(policy)
         .child(move || {
@@ -245,6 +350,7 @@ pub fn glass(
 struct GlassLayout {
     material: GlassMaterial,
     appearance: GlassAppearance,
+    tint: Option<Color>,
     corner_radius: Option<Dp>,
     padding: Dp,
 }
@@ -301,7 +407,7 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
             .metadata_mut()
             .fragment_mut()
             .push_draw_command(LiquidGlassCommand {
-                material: self.material.optics(self.appearance),
+                material: self.material.with_tint(self.appearance, self.tint),
                 elements: vec![LiquidGlassElement {
                     x: 0.0,
                     y: 0.0,

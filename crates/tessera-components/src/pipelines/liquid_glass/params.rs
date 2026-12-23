@@ -114,7 +114,14 @@ fn compression(amount: f32) -> f32 {
 pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
     let m = command.material;
     let o = m.blur_opacity;
-    let face = m.face.rows();
+    let face = match m.face_rows {
+        Some(rows) => [
+            Vec4::from_array(rows[0]),
+            Vec4::from_array(rows[1]),
+            Vec4::from_array(rows[2]),
+        ],
+        None => m.face.rows(),
+    };
     let shadow = m.shadow.rows();
     let [
         ring_offset,

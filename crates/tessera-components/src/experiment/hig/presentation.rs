@@ -1,23 +1,44 @@
-//! A host for menus and other temporary surfaces presented above window content.
+//! Popup surface presentation and legacy host pass-through for HIG overlays.
 //!
 //! ## Usage
 //!
-//! Wrap window content so menus, pop-up buttons, and context menus can appear above it.
+//! Present menus, tooltips, popovers, alerts, and sheets above window content from the control
+//! that owns them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use tessera_ui::{
-    Callback, ComputedData, Constraint, CursorEventContent, Dp, FloatRect, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerInput,
-    PointerInputModifierNode, Px, PxPosition, RenderSlot, State, key, launch,
-    layout::{MeasureScope, Stack, layout},
-    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    provide_context, remember, tessera,
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
-use super::theme::{HigTheme, hig_theme};
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_ui::{
+    Callback, Color, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
+    DrawModifierNode, FloatRect, FocusScopeNode, Modifier, PointerEventPass, PointerInput,
+    PointerInputModifierNode, PxPosition, RenderSlot, State, focus, key, launch,
+    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
+    popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
+    provide_context, remember, tessera, use_context,
+};
 
-/// Where a popup appears relative to its anchor rectangle.
+use crate::{
+    animation::animate_to,
+    column::column,
+    pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    shape_def::ResolvedShape,
+};
+
+use super::{
+    motion::Eased,
+    theme::{Appearance, HigTheme, hig_theme, srgb, srgba},
+};
+
+/// Duration of a popup fading in or out.
+const POPUP_FADE: Duration = Duration::from_millis(180);
+/// Distance a top- or bottom-centred sheet slides while appearing.
+const SHEET_SLIDE: f64 = 12.0;
+
+/// Where a popup appears relative to its anchor rectangle or available bounds.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PopupPlacement {
     /// Below the anchor, aligned to its leading edge.
@@ -27,13 +48,58 @@ pub(super) enum PopupPlacement {
     Over(f32),
     /// With its top-leading corner at the anchor's origin.
     At,
-    /// Centred in the host.
+    /// Centred in the available bounds.
     Center,
-    /// Centred horizontally at the top of the host.
+    /// Centred horizontally at the top of the available bounds.
     TopCenter,
+    /// Centred horizontally at the bottom of the available bounds.
+    BottomCenter,
 }
 
-/// A surface shown by a presenting control.
+/// Positions a HIG surface or menu popup in window coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SurfacePositionPolicy {
+    pub anchor: FloatRect,
+    pub placement: PopupPlacement,
+}
+
+impl PopupPositionPolicy for SurfacePositionPolicy {
+    fn position(&self, input: &PopupPositionInput) -> PxPosition {
+        let anchor = if self.anchor != FloatRect::ZERO {
+            self.anchor
+        } else {
+            input.anchor.window_bounds()
+        };
+        let bounds = input.bounds;
+        let popup_w = input.popup_size.width.to_f32();
+        let popup_h = input.popup_size.height.to_f32();
+        let (x, y) = match self.placement {
+            PopupPlacement::Below => (anchor.x, anchor.y + anchor.height + Dp(2.0).to_pixels_f32()),
+            PopupPlacement::Over(row) => (anchor.x, anchor.y + anchor.height * 0.5 - row),
+            PopupPlacement::At => (anchor.x, anchor.y),
+            PopupPlacement::Center => (
+                bounds.x + (bounds.width - popup_w) * 0.5,
+                bounds.y + (bounds.height - popup_h) * 0.5,
+            ),
+            PopupPlacement::TopCenter => (bounds.x + (bounds.width - popup_w) * 0.5, bounds.y),
+            PopupPlacement::BottomCenter => (
+                bounds.x + (bounds.width - popup_w) * 0.5,
+                bounds.y + bounds.height - popup_h,
+            ),
+        };
+        let clamp = |value: f32, start: f32, available: f32, extent: f32| {
+            let max = (start + available - extent).max(start);
+            value.clamp(start, max).round()
+        };
+        PxPosition::from_f32_xy(
+            clamp(x, bounds.x, bounds.width, popup_w),
+            clamp(y, bounds.y, bounds.height, popup_h),
+        )
+    }
+}
+
+/// A surface shown by a legacy host-registered presenting control.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Popup {
     /// Anchor in window coordinates.
@@ -48,12 +114,7 @@ pub(super) struct Popup {
     pub modal: bool,
 }
 
-/// Duration of a popup fading in or out.
-const POPUP_FADE: std::time::Duration = std::time::Duration::from_millis(180);
-/// Distance a top-centred popup slides while appearing.
-const SHEET_SLIDE: f64 = 12.0;
-
-/// A shown popup; closing popups fade out before they are removed.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq)]
 struct Entry {
     key: u64,
@@ -61,13 +122,14 @@ struct Entry {
     closing: bool,
 }
 
-/// Popups currently shown by a [`presentation_host`].
+/// Legacy popup registry kept so existing callers of [`presentation_host`] continue to work.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Presentations {
     popups: State<Vec<Entry>>,
-    origin: State<FloatRect>,
 }
 
+#[allow(dead_code)]
 impl Presentations {
     /// Shows or updates the popup registered under `key`.
     pub(super) fn show(self, key: u64, popup: Popup) {
@@ -134,12 +196,14 @@ impl Presentations {
 }
 
 /// A key identifying one presenting control.
+#[allow(dead_code)]
 pub(super) fn next_popup_key() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Removes a control's popup when the control leaves the tree.
+#[allow(dead_code)]
 pub(super) struct PopupLease {
     pub presentations: Presentations,
     pub key: u64,
@@ -151,76 +215,7 @@ impl Drop for PopupLease {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct HostLayout {
-    origin: FloatRect,
-    catcher: bool,
-    popups: Vec<(FloatRect, PopupPlacement)>,
-}
-
-impl LayoutPolicy for HostLayout {
-    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let parent = *scope.parent_constraint().as_ref();
-        let children = scope.children();
-        let Some((content, rest)) = children.split_first() else {
-            return Ok(LayoutResult::new(ComputedData::min_from_constraint(
-                &parent,
-            )));
-        };
-        let measured = content.measure(scope, &parent)?.size();
-        // The host covers the window so popups can extend past the content's own bounds.
-        let size = ComputedData {
-            width: parent.width.resolve_max().unwrap_or(measured.width),
-            height: parent.height.resolve_max().unwrap_or(measured.height),
-        };
-        let mut result = LayoutResult::new(size);
-        result.place_child(*content, PxPosition::ZERO);
-        let loose = Constraint::new(
-            tessera_ui::AxisConstraint::new(Px::ZERO, Some(size.width)),
-            tessera_ui::AxisConstraint::new(Px::ZERO, Some(size.height)),
-        );
-        let mut rest = rest.iter();
-        if self.catcher
-            && let Some(catcher) = rest.next()
-        {
-            catcher.measure(
-                scope,
-                &Constraint::new(
-                    tessera_ui::AxisConstraint::exact(size.width),
-                    tessera_ui::AxisConstraint::exact(size.height),
-                ),
-            )?;
-            result.place_child(*catcher, PxPosition::ZERO);
-        }
-        for (child, (anchor, placement)) in rest.zip(&self.popups) {
-            let popup = child.measure(scope, &loose)?.size();
-            let left = anchor.x - self.origin.x;
-            let top = anchor.y - self.origin.y;
-            let (x, y) = match placement {
-                PopupPlacement::Below => (left, top + anchor.height + Dp(2.0).to_pixels_f32()),
-                PopupPlacement::Over(row) => (left, top + anchor.height * 0.5 - row),
-                PopupPlacement::At => (left, top),
-                PopupPlacement::Center => (
-                    (size.width - popup.width).to_f32() * 0.5,
-                    (size.height - popup.height).to_f32() * 0.5,
-                ),
-                PopupPlacement::TopCenter => ((size.width - popup.width).to_f32() * 0.5, 0.0),
-            };
-            let clamp = |value: f32, extent: Px, available: Px| {
-                value.min((available - extent).to_f32()).max(0.0).round() as i32
-            };
-            result.place_child(
-                *child,
-                PxPosition::new(
-                    Px(clamp(x, popup.width, size.width)),
-                    Px(clamp(y, popup.height, size.height)),
-                ),
-            );
-        }
-        Ok(result)
-    }
-}
-
+#[allow(dead_code)]
 struct DismissOnPress(Presentations);
 
 impl PointerInputModifierNode for DismissOnPress {
@@ -246,15 +241,17 @@ impl PointerInputModifierNode for DismissOnPress {
 
 /// # presentation_host
 ///
-/// Shows menus and other temporary surfaces presented by HIG controls above window content.
+/// Zero-node compatibility pass-through for HIG content.
 ///
 /// ## Usage
 ///
-/// Wrap a window's content once so its menus, pop-up buttons, and context menus can appear.
+/// HIG overlays render directly from their owning components via `tessera_ui::popup::popup` and
+/// no longer require an enclosing `presentation_host`. Existing callers that wrap content in
+/// `presentation_host` continue to render `child` directly without adding a wrapper layout node.
 ///
 /// ## Parameters
 ///
-/// - `child` — window content.
+/// - `child` — content rendered directly in place.
 ///
 /// ## Examples
 ///
@@ -263,121 +260,91 @@ impl PointerInputModifierNode for DismissOnPress {
 ///     menu::{menu, menu_item},
 ///     presentation::presentation_host,
 /// };
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
+/// use tessera_ui::tessera;
 ///
-/// presentation_host().child(|| {
-///     menu("File").content(|| {
-///         menu_item("Open").on_click(|| println!("open"));
+/// #[tessera]
+/// fn file_bar() {
+///     presentation_host().child(|| {
+///         menu("File").content(|| {
+///             menu_item("Open").on_click(|| {});
+///         });
 ///     });
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// }
 /// ```
 #[tessera]
 pub fn presentation_host(child: Option<RenderSlot>) {
-    let popups = remember(Vec::new);
-    let origin = remember(|| FloatRect::ZERO);
-    let presentations = Presentations { popups, origin };
+    let popups = remember(Vec::<Entry>::new);
+    let presentations = Presentations { popups };
     let shown = popups.get();
     let catcher = shown.iter().any(|entry| !entry.closing);
-    let policy = HostLayout {
-        origin: origin.get(),
-        catcher,
-        popups: shown
-            .iter()
-            .map(|entry| (entry.popup.anchor, entry.popup.placement))
-            .collect(),
-    };
     provide_context(presentations, move || {
-        let shown = shown.clone();
-        layout(policy.clone())
-            .modifier(Modifier::new().on_globally_positioned_precise(move |rect| {
-                if origin.get() != rect {
-                    origin.set(rect);
-                }
-            }))
-            .child(move || {
-                if let Some(child) = child {
-                    host_content(child);
-                }
-                if catcher {
-                    dismiss_layer(presentations);
-                }
-                for entry in shown.iter().copied() {
-                    key(entry.key, move || {
-                        popup_layer(entry.popup, entry.closing, presentations, entry.key);
-                    });
-                }
+        if let Some(child) = child {
+            child.render();
+        }
+        if catcher {
+            legacy_dismiss_popup(presentations);
+        }
+        for entry in shown.iter().copied() {
+            key(entry.key, move || {
+                legacy_popup_layer(entry.popup, entry.closing, presentations, entry.key);
             });
+        }
     });
 }
 
+#[allow(dead_code)]
 #[tessera]
-fn host_content(child: RenderSlot) {
-    layout(Stack).child(child);
+fn legacy_dismiss_popup(presentations: Presentations) {
+    popup(WindowOrigin)
+        .dismiss_on_outside_press(false)
+        .dismiss_on_escape(false)
+        .dismiss_on_back(false)
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .push_pointer_input(DismissOnPress(presentations)),
+        );
 }
 
+#[allow(dead_code)]
 #[tessera]
-fn dismiss_layer(presentations: Presentations) {
-    layout(Stack).modifier(Modifier::new().push_pointer_input(DismissOnPress(presentations)));
-}
-
-#[tessera]
-fn popup_layer(popup: Popup, closing: bool, presentations: Presentations, key: u64) {
+fn legacy_popup_layer(popup_item: Popup, closing: bool, presentations: Presentations, key: u64) {
     let target = if closing { 0.0 } else { 1.0 };
-    let shown = remember(|| super::motion::Eased::new(0.0, POPUP_FADE));
+    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
     launch(closing, async move {
-        crate::animation::animate_to(shown, target).await;
+        animate_to(shown, target).await;
         if closing {
             presentations.remove(key);
         }
     });
-    let visibility = shown.with(super::motion::Eased::value);
-    let slide = if popup.placement == PopupPlacement::TopCenter {
-        Dp(-SHEET_SLIDE * f64::from(1.0 - visibility))
-    } else {
-        Dp::ZERO
+    let visibility = shown.with(Eased::value);
+    let slide = match popup_item.placement {
+        PopupPlacement::TopCenter => Dp(-SHEET_SLIDE * f64::from(1.0 - visibility)),
+        PopupPlacement::BottomCenter => Dp(SHEET_SLIDE * f64::from(1.0 - visibility)),
+        _ => Dp::ZERO,
     };
-    let mut modifier = tessera_foundation::modifier::ModifierExt::alpha(
-        tessera_foundation::modifier::ModifierExt::offset(Modifier::new(), Dp::ZERO, slide),
-        visibility,
-    );
+    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(visibility);
     if closing {
-        modifier = tessera_foundation::modifier::ModifierExt::clear_and_set_semantics(
-            modifier,
-            tessera_foundation::modifier::SemanticsArgs {
-                hidden: true,
-                ..Default::default()
-            },
-        );
-    }
-    layout(Stack).modifier(modifier).child(move || {
-        hig_theme().theme(popup.theme).child_shared(popup.content);
-    });
-}
-
-struct SurfaceKeys(Callback);
-
-impl tessera_ui::KeyboardInputModifierNode for SurfaceKeys {
-    fn on_keyboard_input(&self, input: tessera_ui::KeyboardInput<'_>) {
-        let mut dismiss = false;
-        input.keyboard_events.retain(|event| {
-            if event.logical_key
-                == tessera_ui::winit::keyboard::Key::Named(
-                    tessera_ui::winit::keyboard::NamedKey::Escape,
-                )
-            {
-                dismiss |= event.state == tessera_ui::winit::event::ElementState::Pressed;
-                return false;
-            }
-            true
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
         });
-        if dismiss {
-            self.0.call();
-        }
     }
+    popup(SurfacePositionPolicy {
+        anchor: popup_item.anchor,
+        placement: popup_item.placement,
+    })
+    .modal(!closing && popup_item.modal)
+    .dismiss_on_outside_press(false)
+    .dismiss_on_escape(!closing)
+    .dismiss_on_back(!closing)
+    .on_dismiss_request(popup_item.dismiss)
+    .modifier(modifier)
+    .child(move || {
+        hig_theme()
+            .theme(popup_item.theme)
+            .child_shared(popup_item.content);
+    });
 }
 
 /// How a presented surface looks and behaves.
@@ -392,7 +359,7 @@ pub(super) struct SurfaceStyle {
 }
 
 /// Shows `content` on a rounded surface while `open`, anchored to `anchor` in window
-/// coordinates. Escape calls `dismiss`.
+/// coordinates (or the enclosing layout node when `anchor` is [`FloatRect::ZERO`]).
 #[tessera]
 pub(super) fn present_surface(
     open: bool,
@@ -401,47 +368,87 @@ pub(super) fn present_surface(
     content: RenderSlot,
     dismiss: Callback,
 ) {
-    let presentations = tessera_ui::use_context::<Presentations>().map(|context| context.get());
-    let theme = tessera_ui::use_context::<HigTheme>()
-        .map(|theme| theme.get())
-        .unwrap_or_default();
-    let key = remember(next_popup_key).get();
-    let scope = remember(tessera_ui::FocusScopeNode::new).get();
-    let Some(presentations) = presentations else {
-        return;
-    };
-    remember(|| PopupLease { presentations, key });
-    if open {
-        presentations.show(
-            key,
-            Popup {
-                anchor,
-                placement: style.placement,
-                content: RenderSlot::new(move || surface_panel(content, dismiss, style, scope)),
-                dismiss,
-                theme,
-                modal: style.modal,
-            },
-        );
-    } else {
-        presentations.hide(key);
+    let mounted = remember(|| open);
+    if open && !mounted.get() {
+        mounted.set(true);
     }
+    if open || mounted.get() {
+        presented_surface(open, mounted, anchor, style, content, dismiss);
+    }
+}
+
+#[tessera]
+fn presented_surface(
+    open: bool,
+    mounted: State<bool>,
+    anchor: FloatRect,
+    style: SurfaceStyle,
+    content: RenderSlot,
+    dismiss: Callback,
+) {
+    let closing = !open;
+    let target = if closing { 0.0 } else { 1.0 };
+    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    launch(closing, async move {
+        animate_to(shown, target).await;
+        if closing && mounted.is_alive() {
+            mounted.set(false);
+        }
+    });
+    let visibility = shown.with(Eased::value);
+    let slide = match style.placement {
+        PopupPlacement::TopCenter => Dp(-SHEET_SLIDE * f64::from(1.0 - visibility)),
+        PopupPlacement::BottomCenter => Dp(SHEET_SLIDE * f64::from(1.0 - visibility)),
+        _ => Dp::ZERO,
+    };
+    let scope = remember(FocusScopeNode::new).get();
+    let entered = remember(|| false);
+    if !open {
+        if entered.get() {
+            entered.set(false);
+        }
+    } else if style.focus && !entered.get() {
+        entered.set(true);
+        focus::defer_keyboard_until_layout();
+        scope.request_focus();
+    }
+    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(visibility);
+    if closing {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    popup(SurfacePositionPolicy {
+        anchor,
+        placement: style.placement,
+    })
+    .modal(open && style.modal)
+    .dismiss_on_outside_press(open && !style.modal)
+    .dismiss_on_escape(open)
+    .dismiss_on_back(open)
+    .on_dismiss_request(dismiss)
+    .modifier(modifier)
+    .child(move || {
+        surface_panel(content, style, scope);
+    });
 }
 
 #[derive(Clone, PartialEq)]
 struct SurfaceBackground {
-    color: tessera_ui::Color,
-    border: tessera_ui::Color,
+    color: Color,
+    border: Color,
     radius: Dp,
+    dark: bool,
 }
 
-impl tessera_ui::DrawModifierNode for SurfaceBackground {
+impl DrawModifierNode for SurfaceBackground {
     fn draw(
         &self,
-        context: &mut tessera_ui::DrawModifierContext<'_, '_>,
-        content: &mut dyn tessera_ui::DrawModifierContent,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
     ) {
-        let fill = |color, outline| crate::pipelines::perceptual_fill::PerceptualFillCommand {
+        let fill = |color, outline| PerceptualFillCommand {
             outline_width: outline,
             snap_to_pixels: false,
             path: None,
@@ -455,9 +462,9 @@ impl tessera_ui::DrawModifierNode for SurfaceBackground {
         };
         let mut metadata = context.render_input.metadata_mut();
         let fragment = metadata.fragment_mut();
-        fragment.push_draw_command(crate::pipelines::shape::command::ShapeCommand::Shadow {
-            color: tessera_ui::Color::BLACK.with_alpha(0.25),
-            shape: crate::shape_def::ResolvedShape::Rounded {
+        fragment.push_draw_command(ShapeCommand::Shadow {
+            color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
+            shape: ResolvedShape::Rounded {
                 corner_radii: [self.radius.to_pixels_f32(); 4],
                 corner_g2: [2.0; 4],
             },
@@ -470,61 +477,31 @@ impl tessera_ui::DrawModifierNode for SurfaceBackground {
 }
 
 #[tessera]
-fn surface_panel(
-    content: RenderSlot,
-    dismiss: Callback,
-    style: SurfaceStyle,
-    scope: tessera_ui::FocusScopeNode,
-) {
-    let dark = tessera_ui::use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == super::theme::Appearance::Dark)
+fn surface_panel(content: RenderSlot, style: SurfaceStyle, scope: FocusScopeNode) {
+    let dark = use_context::<HigTheme>()
+        .map(|theme| theme.get().appearance == Appearance::Dark)
         .unwrap_or(false);
-    // The surface itself takes focus so Escape reaches it even without focusable content.
-    let requester = remember(tessera_ui::FocusRequester::new).get();
-    let entered = remember(|| false);
-    if style.focus && !entered.get() {
-        entered.set(true);
-        tessera_ui::focus::defer_keyboard_until_layout();
-        scope.request_focus();
-    }
     let color = if dark {
-        tessera_ui::Color::from_rgb(0.03, 0.03, 0.03)
+        srgb(36, 36, 38)
     } else {
-        tessera_ui::Color::from_rgb(0.92, 0.92, 0.92)
+        srgba(246, 246, 248, 0.96)
     };
     let border = if dark {
-        tessera_ui::Color::WHITE
+        Color::WHITE.with_alpha(0.14)
     } else {
-        tessera_ui::Color::BLACK
-    }
-    .with_alpha(0.12);
-    let modifier = Modifier::new()
-        .focus_scope(Some(scope))
-        .push_keyboard_input(SurfaceKeys(dismiss))
-        .push_draw(SurfaceBackground {
-            color,
-            border,
-            radius: style.radius,
-        });
-    layout(Stack).modifier(modifier).child(move || {
-        surface_content(style.padding, content)
-            .requester_optional(style.focus.then_some(requester));
-    });
-}
-
-#[tessera]
-fn surface_content(
-    padding: Dp,
-    content: RenderSlot,
-    requester: Option<tessera_ui::FocusRequester>,
-) {
-    let mut modifier = Modifier::new();
-    if let Some(requester) = requester {
-        modifier = modifier.focus_requester(requester).focusable();
-    }
-    crate::column::column()
-        .modifier(tessera_foundation::modifier::ModifierExt::padding_all(
-            modifier, padding,
-        ))
+        Color::BLACK.with_alpha(0.10)
+    };
+    column()
+        .modifier(
+            Modifier::new()
+                .focus_scope(Some(scope))
+                .push_draw(SurfaceBackground {
+                    color,
+                    border,
+                    radius: style.radius,
+                    dark,
+                })
+                .padding_all(style.padding),
+        )
         .children_shared(content);
 }

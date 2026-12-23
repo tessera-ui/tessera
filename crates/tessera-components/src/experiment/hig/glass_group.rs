@@ -3,19 +3,21 @@
 //! ## Usage
 //!
 //! Group toolbar buttons or segmented actions whose glass shapes blend together when close.
-use std::sync::Arc;
 
-use parking_lot::Mutex;
+use std::{cell::RefCell, rc::Rc};
+
 use tessera_ui::{
-    AxisConstraint, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier, Px,
-    PxPosition, RenderSlot,
+    AxisConstraint, Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier,
+    Px, PxPosition, RenderSlot,
     layout::{MeasureScope, layout},
-    remember, tessera,
+    remember, tessera, use_context,
 };
 
-use crate::{
-    experiment::hig::glass::{GlassAppearance, GlassMaterial},
-    pipelines::liquid_glass::{LiquidGlassCommand, LiquidGlassElement},
+use crate::pipelines::liquid_glass::{LiquidGlassCommand, LiquidGlassElement};
+
+use super::{
+    glass::{GlassAppearance, GlassMaterial},
+    theme::HigTheme,
 };
 
 #[cfg(test)]
@@ -34,8 +36,9 @@ mod tests;
 /// ## Parameters
 ///
 /// - `material` — Regular or Clear glass; defaults to [`GlassMaterial::Regular`].
-/// - `appearance` — light or dark treatment; defaults to light.
-/// - `spacing` — distance below which neighbouring shapes fuse; defaults to zero.
+/// - `appearance` — light or dark treatment; defaults to an enclosing [`HigTheme`] or light.
+/// - `tint` — optional translucent surface tint blended into the fused glass face.
+/// - `spacing` — distance below which neighbouring shapes fuse; defaults to `20.0` dp.
 /// - `gap` — space between children; defaults to zero.
 /// - `corner_radius` — element corner radius; defaults to a capsule.
 /// - `modifier` — modifier chain applied to the group.
@@ -45,33 +48,40 @@ mod tests;
 ///
 /// ```
 /// use tessera_components::experiment::hig::{glass_group::glass_group, text::text};
-/// use tessera_ui::Dp;
+/// use tessera_ui::{Dp, tessera};
 ///
-/// # use tessera_ui::tessera;
-/// # #[tessera]
-/// # fn component() {
-/// glass_group().spacing(Dp(16.0)).gap(Dp(8.0)).child(|| {
-///     text("Back");
-///     text("Forward");
-/// });
-/// # }
-/// # tessera_ui::testing::UiTest::new().content(component).frame();
+/// #[tessera]
+/// fn navigation_controls() {
+///     glass_group().spacing(Dp(16.0)).gap(Dp(8.0)).child(|| {
+///         text("Back");
+///         text("Forward");
+///     });
+/// }
 /// ```
 #[tessera]
 pub fn glass_group(
     material: Option<GlassMaterial>,
     appearance: Option<GlassAppearance>,
+    tint: Option<Color>,
     spacing: Option<Dp>,
     gap: Option<Dp>,
     corner_radius: Option<Dp>,
     modifier: Option<Modifier>,
     child: Option<RenderSlot>,
 ) {
-    let cache = remember(|| Arc::new(Mutex::new(Vec::new()))).get();
+    let appearance = match appearance {
+        Some(appearance) => appearance,
+        None => match use_context::<HigTheme>() {
+            Some(theme) => GlassAppearance::from(theme.get().appearance),
+            None => GlassAppearance::Light,
+        },
+    };
+    let cache = remember(|| Rc::new(RefCell::new(Vec::new()))).get();
     let policy = GlassGroupLayout {
         material: material.unwrap_or_default(),
-        appearance: appearance.unwrap_or_default(),
-        spacing: spacing.unwrap_or(Dp(0.0)),
+        appearance,
+        tint,
+        spacing: spacing.unwrap_or(Dp(20.0)),
         gap: gap.unwrap_or(Dp(0.0)),
         corner_radius,
         rects: cache,
@@ -87,12 +97,13 @@ pub fn glass_group(
 }
 
 /// Child rectangles in pixels, written during measurement and read when drawing.
-type ChildRects = Arc<Mutex<Vec<[f32; 4]>>>;
+type ChildRects = Rc<RefCell<Vec<[f32; 4]>>>;
 
 #[derive(Clone)]
 struct GlassGroupLayout {
     material: GlassMaterial,
     appearance: GlassAppearance,
+    tint: Option<Color>,
     spacing: Dp,
     gap: Dp,
     corner_radius: Option<Dp>,
@@ -101,9 +112,10 @@ struct GlassGroupLayout {
 
 impl PartialEq for GlassGroupLayout {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.rects, &other.rects)
+        Rc::ptr_eq(&self.rects, &other.rects)
             && self.material == other.material
             && self.appearance == other.appearance
+            && self.tint == other.tint
             && self.spacing == other.spacing
             && self.gap == other.gap
             && self.corner_radius == other.corner_radius
@@ -112,7 +124,11 @@ impl PartialEq for GlassGroupLayout {
 
 impl tessera_ui::LayoutPolicy for GlassGroupLayout {
     fn measure_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.rects, &other.rects) && self.gap == other.gap
+        Rc::ptr_eq(&self.rects, &other.rects) && self.gap == other.gap
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self.measure_eq(other)
     }
 
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
@@ -138,7 +154,7 @@ impl tessera_ui::LayoutPolicy for GlassGroupLayout {
             x += size.width.to_f32() + gap;
         }
         let width = Px((x - gap).max(0.0).ceil() as i32);
-        *self.rects.lock() = rects;
+        *self.rects.borrow_mut() = rects;
         Ok(result.with_size(ComputedData {
             width: parent.width.clamp(width),
             height: parent.height.clamp(height),
@@ -153,11 +169,11 @@ impl tessera_ui::DrawModifierNode for GlassGroupLayout {
         content: &mut dyn tessera_ui::DrawModifierContent,
     ) {
         {
-            let material = self.material.optics(self.appearance);
+            let material = self.material.with_tint(self.appearance, self.tint);
             let scale = Dp(1.0).to_pixels_f32();
             let elements = self
                 .rects
-                .lock()
+                .borrow()
                 .iter()
                 .map(|&[x, y, width, height]| {
                     let (width, height) = (width / scale, height / scale);

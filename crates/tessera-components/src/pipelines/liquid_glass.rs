@@ -21,7 +21,7 @@ pub(crate) struct ToneMatrix {
 impl ToneMatrix {
     /// Rows of a 3x4 matrix: saturation compensated for the black/white contrast, the contrast
     /// remap, then a blend toward the fill colour by its alpha.
-    fn rows(self) -> [Vec4; 3] {
+    pub(crate) fn rows(self) -> [Vec4; 3] {
         let contrast = self.white - self.black;
         let saturation = if contrast != 0.0 {
             self.saturation / contrast
@@ -61,6 +61,7 @@ pub(crate) struct LiquidGlassMaterial {
     /// Darken, lighten and normal opacities of the blur fill.
     pub blur_fill: [f32; 3],
     pub face: ToneMatrix,
+    pub face_rows: Option<[[f32; 4]; 3]>,
     pub face_max_luma: f32,
     pub face_opacity: f32,
     pub shadow: ToneMatrix,

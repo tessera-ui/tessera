@@ -39,6 +39,7 @@ const BODY: LiquidGlassMaterial = LiquidGlassMaterial {
         saturation: 1.0,
         fill: [1.0, 1.0, 1.0, 0.0],
     },
+    face_rows: None,
     face_max_luma: 1.0,
     face_opacity: 1.0,
     shadow: ToneMatrix {

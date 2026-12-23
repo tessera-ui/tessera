@@ -2,7 +2,7 @@
 //!
 //! ## Usage
 //!
-//! Distinguish sections of a form, toolbar, sidebar, or menu.
+//! Distinguish sections of a form, toolbar, sidebar, list, or menu.
 
 use tessera_ui::{
     Color, ComputedData, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
@@ -14,7 +14,7 @@ use tessera_ui::{
 
 use crate::pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualLine};
 
-use super::theme::{Appearance, HigTheme};
+use super::theme::HigTheme;
 
 #[cfg(test)]
 #[path = "divider_tests.rs"]
@@ -60,6 +60,7 @@ impl LayoutPolicy for DividerLayout {
 struct DividerDraw {
     orientation: DividerOrientation,
     color: Color,
+    inset: Dp,
 }
 
 impl DrawModifierNode for DividerDraw {
@@ -69,33 +70,45 @@ impl DrawModifierNode for DividerDraw {
         content: &mut dyn DrawModifierContent,
     ) {
         let vertical = self.orientation == DividerOrientation::Vertical;
-        context
-            .render_input
-            .metadata_mut()
-            .fragment_mut()
-            .push_draw_command(PerceptualFillCommand {
-                outline_width: Dp::ZERO,
-                snap_to_pixels: false,
-                path: None,
-                color: self.color,
-                radii: [Dp::ZERO; 2],
-                insets: [Dp::ZERO; 4],
-                clip_radius: None,
-                edge_smoothness: 1.0,
-                stroke: None,
-                line: Some(PerceptualLine {
-                    vertical,
-                    width: Dp(1.0),
-                    offset: if vertical { Dp::ZERO } else { Dp(-1.0) },
-                }),
+        let insets = if vertical {
+            [self.inset, Dp::ZERO, Dp::ZERO, Dp::ZERO]
+        } else {
+            [Dp::ZERO, Dp::ZERO, Dp::ZERO, self.inset]
+        };
+        {
+            let mut metadata = context.render_input.metadata_mut();
+            let fits = metadata.computed_data().is_none_or(|size| {
+                let extent = if vertical { size.height } else { size.width };
+                extent.to_f32() > self.inset.to_pixels_f32()
             });
+            if fits {
+                metadata
+                    .fragment_mut()
+                    .push_draw_command(PerceptualFillCommand {
+                        outline_width: Dp::ZERO,
+                        snap_to_pixels: false,
+                        path: None,
+                        color: self.color,
+                        radii: [Dp::ZERO; 2],
+                        insets,
+                        clip_radius: None,
+                        edge_smoothness: 1.0,
+                        stroke: None,
+                        line: Some(PerceptualLine {
+                            vertical,
+                            width: Dp(1.0),
+                            offset: if vertical { Dp::ZERO } else { Dp(-1.0) },
+                        }),
+                    });
+            }
+        }
         content.draw(context.render_input);
     }
 }
 
 /// # divider
 ///
-/// Visually separates groups of settings, menu items, or toolbar content.
+/// Visually separates groups of settings, list rows, menu items, or toolbar content.
 ///
 /// ## Usage
 ///
@@ -103,7 +116,10 @@ impl DrawModifierNode for DividerDraw {
 ///
 /// ## Parameters
 ///
-/// - `orientation` — direction to extend; defaults to horizontal.
+/// - `orientation` — direction to extend; defaults to [`DividerOrientation::Horizontal`].
+/// - `color` — hairline color override; defaults to [`HigTheme::separator_color`].
+/// - `inset` — leading inset for horizontal dividers or top inset for vertical dividers; defaults
+///   to [`Dp::ZERO`].
 /// - `modifier` — sizing, placement, clipping, and optional authored semantics.
 ///
 /// ## Examples
@@ -111,32 +127,37 @@ impl DrawModifierNode for DividerDraw {
 /// ```
 /// use tessera_components::{column::column, experiment::hig::divider::divider};
 /// use tessera_foundation::modifier::ModifierExt as _;
-/// use tessera_ui::{Dp, Modifier, tessera, testing::UiTest};
+/// use tessera_ui::{Dp, Modifier, tessera};
+///
 /// #[tessera]
-/// fn app() {
+/// fn section_rule() {
 ///     column().children(|| {
-///         divider().modifier(Modifier::new().width(Dp(120.0)));
+///         divider()
+///             .inset(Dp(16.0))
+///             .modifier(Modifier::new().width(Dp(240.0)));
 ///     });
 /// }
-/// let mut ui = UiTest::new().content(app);
-/// let frame = ui.frame();
-/// assert_eq!(frame.node("divider").bounds().width.0, 120);
-/// assert_eq!(frame.node("divider").bounds().height.0, 1);
 /// ```
 #[tessera]
-pub fn divider(orientation: Option<DividerOrientation>, modifier: Option<Modifier>) {
+pub fn divider(
+    orientation: Option<DividerOrientation>,
+    color: Option<Color>,
+    inset: Option<Dp>,
+    modifier: Option<Modifier>,
+) {
     let orientation = orientation.unwrap_or_default();
-    let dark = use_context::<HigTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let color = if dark {
-        Color::WHITE.with_alpha(0.12)
-    } else {
-        Color::BLACK.with_alpha(0.10)
-    };
-    layout(DividerLayout(orientation)).modifier(
-        modifier
+    let color = color.unwrap_or_else(|| {
+        use_context::<HigTheme>()
+            .map(|theme| theme.get())
             .unwrap_or_default()
-            .push_draw(DividerDraw { orientation, color }),
-    );
+            .separator_color()
+    });
+    let inset = Dp(inset.unwrap_or(Dp::ZERO).0.max(0.0));
+    layout(DividerLayout(orientation)).modifier(modifier.unwrap_or_default().push_draw(
+        DividerDraw {
+            orientation,
+            color,
+            inset,
+        },
+    ));
 }

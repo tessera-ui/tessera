@@ -7,6 +7,8 @@ use crate::{
     shape_def::{RoundedCorner, Shape},
 };
 
+use super::theme::{Appearance, HigTheme};
+
 #[cfg(test)]
 #[path = "motion_tests.rs"]
 mod tests;
@@ -101,9 +103,15 @@ pub(super) async fn focus_ring(ring: State<Eased>, focused: bool) {
     }
 }
 
+/// Color of a focus ring for `appearance` at `fade` of its full opacity.
+pub(super) fn focus_ring_color_for(appearance: Appearance, fade: f32) -> Color {
+    let base = HigTheme { appearance }.focus_indicator_color();
+    base.with_alpha(base.a * fade)
+}
+
 /// Color of a focus ring at `fade` of its full opacity.
 pub(super) fn focus_ring_color(fade: f32) -> Color {
-    Color::from_rgb(0.0, 0.19461783, 1.0).with_alpha(0.6 * fade)
+    focus_ring_color_for(Appearance::Light, fade)
 }
 
 /// A rounded rectangle with continuous corners of `radius`.
