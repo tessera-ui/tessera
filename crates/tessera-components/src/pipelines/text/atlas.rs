@@ -564,6 +564,21 @@ pub(crate) struct TextBatchRenderer {
     params: ViewportParams,
 }
 
+fn scaled_glyph_font_size(run_font_size: f32, area_scale: f32) -> Option<f32> {
+    if !run_font_size.is_finite()
+        || run_font_size <= 0.0
+        || !area_scale.is_finite()
+        || area_scale <= 0.0
+    {
+        return None;
+    }
+    // Quantize to 26.6 fixed-point (1/64 px, matching skrifa's internal Size
+    // precision) so sub-pixel touch jitter during interactive scale gestures
+    // reuses cached atlas glyphs.
+    let quantized = (run_font_size * area_scale * 64.0).round() * (1.0 / 64.0);
+    (quantized.is_finite() && quantized > 0.0).then_some(quantized)
+}
+
 impl TextBatchRenderer {
     const INITIAL_VERTEX_BYTES: u64 = 4096;
 
@@ -619,7 +634,11 @@ impl TextBatchRenderer {
         self.vertices.clear();
         for area in areas {
             let bounds = area.bounds;
-            if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+            if bounds.right <= bounds.left
+                || bounds.bottom <= bounds.top
+                || !area.scale.is_finite()
+                || area.scale <= 0.0
+            {
                 continue;
             }
             for line in area.layout.lines() {
@@ -636,8 +655,11 @@ impl TextBatchRenderer {
                         continue;
                     };
                     let run = glyph_run.run();
+                    let Some(font_size) = scaled_glyph_font_size(run.font_size(), area.scale)
+                    else {
+                        continue;
+                    };
                     let font_data = run.font();
-                    let font_size = run.font_size();
                     let coords: Vec<NormalizedCoord> = run
                         .normalized_coords()
                         .iter()
@@ -783,5 +805,26 @@ impl TextBatchRenderer {
         pass.set_bind_group(1, &self.params_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..4, 0..self.vertices.len() as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scaled_glyph_font_size;
+
+    #[test]
+    fn scaled_glyph_font_size_tracks_transform_scale_and_coalesces_subpixel_jitter() {
+        assert_eq!(scaled_glyph_font_size(56.0, 1.0), Some(56.0));
+        assert_eq!(scaled_glyph_font_size(56.0, 0.625), Some(35.0));
+        assert_eq!(scaled_glyph_font_size(32.0, 1.5), Some(48.0));
+
+        let base = scaled_glyph_font_size(56.0, 0.8).expect("valid scaled font size");
+        assert!((base - 44.8).abs() <= 1.0 / 128.0);
+        assert_eq!(scaled_glyph_font_size(56.0, 0.800_05), Some(base));
+
+        for invalid in [0.0, -0.5, f32::NAN, f32::INFINITY, 1.0e-5] {
+            assert_eq!(scaled_glyph_font_size(56.0, invalid), None);
+            assert_eq!(scaled_glyph_font_size(invalid, 0.8), None);
+        }
     }
 }
