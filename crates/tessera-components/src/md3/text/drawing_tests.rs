@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{
     Color, ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext,
@@ -7,13 +9,17 @@ use tessera_ui::{
     modifier::ModifierCapabilityExt as _,
     remember, tessera,
     testing::{TestProbe, UiTest},
+    visual_layer,
 };
 
 use crate::{
     boxed::boxed,
-    md3::{text::text, theme::material_theme},
+    md3::{
+        text::text,
+        theme::{TextStyle, material_theme},
+    },
     modifier::ModifierExt as _,
-    pipelines::shape::command::ShapeCommand,
+    pipelines::{shape::command::ShapeCommand, text::pipeline::register_font_bytes},
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -307,6 +313,94 @@ fn paint_state_updates_pixels() {
             assert_eq!(&changed[pixel..pixel + 4], &[0, 0, 255, 255]);
             renderer.frames(3);
             assert!(changed == renderer.read_pixels());
+        },
+    );
+}
+
+#[tessera]
+fn visual_layer_scaled_text_fixture(probe: TestProbe<Option<State<f32>>>) {
+    remember(|| {
+        register_font_bytes(
+            "Tessera Visual Layer Test",
+            Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec()),
+        )
+    });
+    let scale = remember(|| 1.0_f32);
+    probe.set(Some(scale));
+    boxed()
+        .modifier(Modifier::new().fill_max_size().background(Color::WHITE))
+        .children(move || {
+            visual_layer()
+                .scale(scale.get())
+                .pivot([0.0, 0.0])
+                .child(|| {
+                    text("Pacer About").color(Color::BLACK).style(TextStyle {
+                        font_family: Some("Tessera Visual Layer Test"),
+                        font_size: Dp(48.0),
+                        line_height: Some(Dp(56.0)),
+                        ..Default::default()
+                    });
+                });
+        });
+}
+
+fn ink_extents(pixels: &[u8], width: usize, height: usize) -> (usize, usize) {
+    let mut min_x = width;
+    let mut max_x = 0usize;
+    let mut min_y = height;
+    let mut max_y = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            if pixels[idx] < 240 || pixels[idx + 1] < 240 || pixels[idx + 2] < 240 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(
+        min_x <= max_x && min_y <= max_y,
+        "expected rendered glyph ink"
+    );
+    (max_x - min_x + 1, max_y - min_y + 1)
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn visual_layer_scales_rendered_glyph_dimensions_proportionally() {
+    crate::test_utils::run_isolated_test(
+        "md3::text::drawing_tests::visual_layer_scales_rendered_glyph_dimensions_proportionally",
+        || {
+            let probe = TestProbe::default();
+            let observed = probe.clone();
+            let (vw, vh) = (560usize, 180usize);
+            let mut renderer = UiTest::new()
+                .viewport(vw as u32, vh as u32)
+                .scale_factor(1.0)
+                .rendered(crate::TesseraComponents)
+                .content(move || visual_layer_scaled_text_fixture(probe.clone()));
+            renderer.frames(2);
+            let (base_w, base_h) = ink_extents(&renderer.read_pixels(), vw, vh);
+            assert!(base_h >= 30, "unexpected base glyph height {base_h}");
+
+            let scale_state = observed.get().expect("mounted scale state");
+            for factor in [0.8_f32, 0.5_f32, 1.5_f32] {
+                scale_state.set(factor);
+                renderer.frames(2);
+                let (scaled_w, scaled_h) = ink_extents(&renderer.read_pixels(), vw, vh);
+                let expected_w = base_w as f32 * factor;
+                let expected_h = base_h as f32 * factor;
+                assert!(
+                    (scaled_w as f32 - expected_w).abs() <= 4.0,
+                    "width at scale {factor}: got {scaled_w}, expected ~{expected_w} (base {base_w})"
+                );
+                assert!(
+                    (scaled_h as f32 - expected_h).abs() <= 3.0,
+                    "height at scale {factor}: got {scaled_h}, expected ~{expected_h} (base {base_h})"
+                );
+            }
         },
     );
 }
