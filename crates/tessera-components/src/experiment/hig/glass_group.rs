@@ -4,25 +4,52 @@
 //!
 //! Group toolbar buttons or segmented actions whose glass shapes blend together when close.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{any::TypeId, cell::RefCell, rc::Rc};
 
 use tessera_ui::{
     AxisConstraint, Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier,
-    Px, PxPosition, RenderSlot,
+    ParentDataMap, ParentDataModifierNode, Px, PxPosition, RenderSlot,
     layout::{MeasureScope, layout},
-    remember, tessera, use_context,
+    provide_context, remember, tessera, use_context,
 };
 
 use crate::pipelines::liquid_glass::{LiquidGlassCommand, LiquidGlassElement};
 
 use super::{
-    glass::{GlassAppearance, GlassMaterial},
+    glass::{GlassAppearance, GlassMaterial, color_to_srgba},
     theme::HigTheme,
 };
 
 #[cfg(test)]
 #[path = "glass_group_tests.rs"]
 mod tests;
+
+/// Marker context provided to direct children of a [`glass_group`] so nested `glass()` controls
+/// participate in the shared fused SDF instead of emitting separate glass commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GlassGroupContext;
+
+/// Per-child configuration supplied by a `glass()` control inside a [`glass_group`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GlassGroupChildConfig {
+    pub tint: Option<Color>,
+    pub corner_radius: Option<Dp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GlassGroupChildData(pub GlassGroupChildConfig);
+
+impl ParentDataModifierNode for GlassGroupChildData {
+    fn apply_parent_data(&self, data: &mut ParentDataMap) {
+        data.insert(TypeId::of::<GlassGroupChildConfig>(), Box::new(self.0));
+    }
+
+    fn equivalent(&self, other: &dyn ParentDataModifierNode) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other)
+    }
+}
 
 /// # glass_group
 ///
@@ -90,14 +117,22 @@ pub fn glass_group(
         .modifier(modifier.unwrap_or_default())
         .draw(policy)
         .child(move || {
-            if let Some(child) = child.as_ref() {
-                child.render();
-            }
+            provide_context(GlassGroupContext, move || {
+                if let Some(child) = child.as_ref() {
+                    child.render();
+                }
+            });
         });
 }
 
-/// Child rectangles in pixels, written during measurement and read when drawing.
-type ChildRects = Rc<RefCell<Vec<[f32; 4]>>>;
+#[derive(Clone, Copy)]
+struct MeasuredElement {
+    rect: [f32; 4],
+    config: Option<GlassGroupChildConfig>,
+}
+
+/// Child rectangles and optional per-child glass configs written during measurement.
+type ChildRects = Rc<RefCell<Vec<MeasuredElement>>>;
 
 #[derive(Clone)]
 struct GlassGroupLayout {
@@ -140,17 +175,22 @@ impl tessera_ui::LayoutPolicy for GlassGroupLayout {
         let gap = self.gap.to_pixels_f32();
         let children = input.children();
         let mut sizes = Vec::with_capacity(children.len());
+        let mut configs = Vec::with_capacity(children.len());
         for &child in &children {
             sizes.push(child.measure(input, &child_constraint)?.size());
+            configs.push(child.parent_data::<GlassGroupChildConfig>(input));
         }
         let height = sizes.iter().map(|size| size.height).max().unwrap_or(Px(0));
         let mut result = LayoutResult::default();
         let mut rects = Vec::with_capacity(children.len());
         let mut x = 0.0;
-        for (child, size) in children.into_iter().zip(sizes) {
+        for ((child, size), config) in children.into_iter().zip(sizes).zip(configs) {
             let y = (height - size.height).to_f32() * 0.5;
             result.place_child(child, PxPosition::from_f32_xy(x, y));
-            rects.push([x, y, size.width.to_f32(), size.height.to_f32()]);
+            rects.push(MeasuredElement {
+                rect: [x, y, size.width.to_f32(), size.height.to_f32()],
+                config,
+            });
             x += size.width.to_f32() + gap;
         }
         let width = Px((x - gap).max(0.0).ceil() as i32);
@@ -162,43 +202,80 @@ impl tessera_ui::LayoutPolicy for GlassGroupLayout {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GLASS_COMMANDS: RefCell<Vec<LiquidGlassCommand>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn record_glass_command(command: &LiquidGlassCommand) {
+    TEST_GLASS_COMMANDS.with(|commands| commands.borrow_mut().push(command.clone()));
+}
+
+impl GlassGroupLayout {
+    fn build_command(&self, scale: f32) -> LiquidGlassCommand {
+        let measured = self.rects.borrow();
+        let has_child_tint = measured
+            .iter()
+            .any(|entry| entry.config.and_then(|config| config.tint).is_some());
+        let material = if has_child_tint {
+            self.material.optics(self.appearance)
+        } else {
+            self.material.with_tint(self.appearance, self.tint)
+        };
+        let elements = measured
+            .iter()
+            .map(|entry| {
+                let [x, y, width, height] = entry.rect;
+                let (width, height) = (width / scale, height / scale);
+                let tint = if has_child_tint {
+                    entry
+                        .config
+                        .and_then(|config| config.tint)
+                        .or(self.tint)
+                        .map(color_to_srgba)
+                        .unwrap_or([0.0; 4])
+                } else {
+                    [0.0; 4]
+                };
+                LiquidGlassElement {
+                    x: x / scale,
+                    y: y / scale,
+                    width,
+                    height,
+                    radius: entry
+                        .config
+                        .and_then(|config| config.corner_radius)
+                        .or(self.corner_radius)
+                        .map_or(width.min(height) * 0.5, |radius| radius.0 as f32),
+                    tint,
+                }
+            })
+            .collect();
+        LiquidGlassCommand {
+            material,
+            elements,
+            smoothness: self.spacing.0 as f32,
+            pixels_per_point: scale,
+            opacity: 1.0,
+            dark: self.appearance == GlassAppearance::Dark,
+        }
+    }
+}
+
 impl tessera_ui::DrawModifierNode for GlassGroupLayout {
     fn draw(
         &self,
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
         content: &mut dyn tessera_ui::DrawModifierContent,
     ) {
-        {
-            let material = self.material.with_tint(self.appearance, self.tint);
-            let scale = Dp(1.0).to_pixels_f32();
-            let elements = self
-                .rects
-                .borrow()
-                .iter()
-                .map(|&[x, y, width, height]| {
-                    let (width, height) = (width / scale, height / scale);
-                    LiquidGlassElement {
-                        x: x / scale,
-                        y: y / scale,
-                        width,
-                        height,
-                        radius: self
-                            .corner_radius
-                            .map_or(width.min(height) * 0.5, |radius| radius.0 as f32),
-                    }
-                })
-                .collect();
-            ctx.render_input
-                .metadata_mut()
-                .fragment_mut()
-                .push_draw_command(LiquidGlassCommand {
-                    material,
-                    elements,
-                    smoothness: self.spacing.0 as f32,
-                    pixels_per_point: scale,
-                    opacity: 1.0,
-                });
-        }
+        let command = self.build_command(Dp(1.0).to_pixels_f32());
+        #[cfg(test)]
+        record_glass_command(&command);
+        ctx.render_input
+            .metadata_mut()
+            .fragment_mut()
+            .push_draw_command(command);
         content.draw(ctx.render_input);
     }
 }

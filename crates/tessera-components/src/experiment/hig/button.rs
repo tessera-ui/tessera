@@ -757,6 +757,7 @@ pub(super) fn push_button(
         style,
         ButtonStyle::Automatic | ButtonStyle::Bordered | ButtonStyle::BorderedProminent
     ) || highlighted;
+    let touch_toggle_button = touch && active && toggled.is_some() && !is_glass && !grouped;
     let fill = if grouped {
         base_tint.with_alpha(if pressed && enabled && active {
             0.08
@@ -770,6 +771,19 @@ pub(super) fn push_button(
             srgb(15, 98, 187)
         } else {
             srgb(72, 154, 244)
+        }
+    } else if touch_toggle_button && enabled {
+        if toggled == Some(true) {
+            fill_accent.with_alpha(match (dark, pressed) {
+                (true, true) => 0.30,
+                (true, false) => 0.24,
+                (false, true) => 0.24,
+                (false, false) => 0.16,
+            })
+        } else if pressed {
+            base_tint.with_alpha(0.08)
+        } else {
+            Color::TRANSPARENT
         }
     } else if enabled && highlighted && active {
         if pressed {
@@ -842,6 +856,8 @@ pub(super) fn push_button(
         } else {
             theme.glass_ink_color()
         }
+    } else if touch_toggle_button && enabled {
+        fill_accent
     } else if filled || on {
         Color::WHITE.with_alpha(if filled { 1.0 } else { 0.5 })
     } else if !enabled {

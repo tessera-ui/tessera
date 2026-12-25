@@ -237,7 +237,13 @@ fn large_title_header(title: String, color: Color) {
         .children(move || {
             text(title.clone())
                 .single_line(true)
-                .style(TextStyle::large_title_emphasized())
+                .style(TextStyle {
+                    font_size: Dp(30.0),
+                    line_height: Dp(36.0),
+                    font_weight: 700,
+                    letter_spacing: Dp(-0.4),
+                    ..TextStyle::large_title_emphasized()
+                })
                 .color(color)
                 .modifier(Modifier::new().semantics(SemanticsArgs {
                     role: Some(Role::Heading),

@@ -39,7 +39,7 @@ use super::{
 #[path = "list_tests.rs"]
 mod tests;
 
-const INSET_GROUPED_RADIUS: Dp = Dp(20.0);
+const INSET_GROUPED_RADIUS: Dp = Dp(26.0);
 const INSET_GROUPED_HORIZONTAL: Dp = Dp(16.0);
 
 /// The appearance of a [`list`].
@@ -164,7 +164,7 @@ impl DrawModifierNode for SectionCardDraw {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        let shape = Shape::rounded_rectangle(self.radius);
+        let shape = Shape::continuous_rounded_rectangle(self.radius);
         let computed = {
             let mut metadata = context.render_input.metadata_mut();
             let size = metadata.computed_data().unwrap_or(ComputedData::ZERO);
@@ -458,14 +458,14 @@ pub fn list_row(
             if in_section_card {
                 Shape::RECTANGLE
             } else {
-                Shape::rounded_rectangle(Dp(12.0))
+                Shape::continuous_rounded_rectangle(Dp(12.0))
             },
             INSET_GROUPED_HORIZONTAL,
             Dp(10.0),
         ),
         ListStyle::Inset | ListStyle::Bordered | ListStyle::Automatic => (
             Dp(10.0),
-            Shape::rounded_rectangle(Dp(8.0)),
+            Shape::continuous_rounded_rectangle(Dp(8.0)),
             Dp(10.0),
             if touch { Dp(10.0) } else { Dp(6.0) },
         ),
@@ -728,7 +728,7 @@ fn list_section_card(
     .modifier(
         Modifier::new()
             .fill_max_width()
-            .clip_shape(Shape::rounded_rectangle(INSET_GROUPED_RADIUS)),
+            .clip_shape(Shape::continuous_rounded_rectangle(INSET_GROUPED_RADIUS)),
     )
     .child(move || {
         provide_context(ListSectionCardContext, move || {

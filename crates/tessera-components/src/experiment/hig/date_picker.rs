@@ -198,6 +198,49 @@ fn format_compact_date(date: CalendarDate) -> String {
     )
 }
 
+/// A wall-clock time with 24-hour `hour` (`0..=23`) and `minute` (`0..=59`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClockTime {
+    /// Hour of the day from `0` to `23`.
+    pub hour: u8,
+    /// Minute of the hour from `0` to `59`.
+    pub minute: u8,
+}
+
+impl ClockTime {
+    /// Creates a clock time, or `None` when `hour >= 24` or `minute >= 60`.
+    pub fn new(hour: u8, minute: u8) -> Option<Self> {
+        (hour < 24 && minute < 60).then_some(Self { hour, minute })
+    }
+
+    /// Returns a time shifted by `hours` (wrapping across midnight).
+    pub fn adding_hours(self, hours: i32) -> Self {
+        let hour = (i32::from(self.hour) + hours).rem_euclid(24) as u8;
+        Self {
+            hour,
+            minute: self.minute,
+        }
+    }
+
+    /// Returns a time shifted by `minutes` (wrapping across hours and midnight).
+    pub fn adding_minutes(self, minutes: i32) -> Self {
+        let total = (i32::from(self.hour) * 60 + i32::from(self.minute) + minutes).rem_euclid(1440);
+        Self {
+            hour: (total / 60) as u8,
+            minute: (total % 60) as u8,
+        }
+    }
+}
+
+fn format_compact_time(time: ClockTime) -> String {
+    let suffix = if time.hour < 12 { "AM" } else { "PM" };
+    let hour12 = match time.hour % 12 {
+        0 => 12,
+        other => other,
+    };
+    format!("{hour12}:{:02} {suffix}", time.minute)
+}
+
 /// The appearance of a [`date_picker`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DatePickerStyle {
@@ -243,6 +286,8 @@ impl Segment {
 /// ## Parameters
 ///
 /// - `selection`, `on_change` — the chosen date and requested changes.
+/// - `time`, `on_time_change` — optional wall-clock time shown in a companion compact pill beside
+///   the date pill, with a lightweight popover for adjusting hours and minutes.
 /// - `label` — optional leading title rendered alongside the picker and used as the default
 ///   accessible name.
 /// - `style` — compact pill with a calendar popover, segmented field, stepper field, or inline
@@ -275,6 +320,8 @@ impl Segment {
 pub fn date_picker(
     selection: CalendarDate,
     on_change: Option<CallbackWith<CalendarDate>>,
+    time: Option<ClockTime>,
+    on_time_change: Option<CallbackWith<ClockTime>>,
     #[prop(into)] label: Option<String>,
     style: Option<DatePickerStyle>,
     range: Option<(CalendarDate, CalendarDate)>,
@@ -318,6 +365,14 @@ pub fn date_picker(
             on_change.call(date);
         }
     });
+    let change_time = CallbackWith::new(move |next: ClockTime| {
+        if enabled
+            && Some(next) != time
+            && let Some(on_time_change) = on_time_change
+        {
+            on_time_change.call(next);
+        }
+    });
 
     let base_modifier = modifier.unwrap_or_default();
 
@@ -336,7 +391,12 @@ pub fn date_picker(
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(base_modifier)
                 .children(move || {
-                    picker_label(title.clone(), label_style, label_color);
+                    boxed()
+                        .alignment(Alignment::CenterStart)
+                        .modifier(Modifier::new().weight(1.0))
+                        .children(move || {
+                            picker_label(title.clone(), label_style, label_color);
+                        });
                     spacer().modifier(Modifier::new().width(Dp(12.0)));
                     match resolved_style {
                         DatePickerStyle::Field => {
@@ -362,9 +422,11 @@ pub fn date_picker(
                                 selection,
                                 resolved_today,
                                 change,
+                                change_time,
                                 enabled,
                                 spoken_value.clone(),
                             )
+                            .time_optional(time)
                             .spoken_label_optional(spoken_label.clone());
                         }
                     }
@@ -388,9 +450,17 @@ pub fn date_picker(
                 );
             }
             DatePickerStyle::Automatic | DatePickerStyle::Compact => {
-                compact_field(selection, resolved_today, change, enabled, spoken_value)
-                    .spoken_label_optional(spoken_label)
-                    .modifier(base_modifier);
+                compact_field(
+                    selection,
+                    resolved_today,
+                    change,
+                    change_time,
+                    enabled,
+                    spoken_value,
+                )
+                .time_optional(time)
+                .spoken_label_optional(spoken_label)
+                .modifier(base_modifier);
             }
         }
     }
@@ -422,6 +492,8 @@ fn compact_field(
     selection: CalendarDate,
     today: CalendarDate,
     change: CallbackWith<CalendarDate>,
+    time: Option<ClockTime>,
+    change_time: CallbackWith<ClockTime>,
     enabled: bool,
     spoken_label: Option<String>,
     spoken_value: String,
@@ -450,7 +522,7 @@ fn compact_field(
     } else {
         (
             Dp(34.0),
-            Shape::rounded_rectangle(Dp(8.0)),
+            Shape::continuous_rounded_rectangle(Dp(8.0)),
             TextStyle {
                 font_size: Dp(13.0),
                 line_height: Dp(16.0),
@@ -475,10 +547,16 @@ fn compact_field(
     let toggle_open = Callback::new(move || open.set(!open.get()));
     let calendar_slot = RenderSlot::new(move || calendar_panel(selection, today, change, dismiss));
     let display_text = format_compact_date(selection);
+    let time_label = spoken_label
+        .as_deref()
+        .map(|label| format!("{label} Time"))
+        .unwrap_or_else(|| "Time".to_owned());
 
-    boxed()
-        .modifier(modifier.unwrap_or_default())
-        .children(move || {
+    let date_pill = RenderSlot::new(move || {
+        let spoken_label = spoken_label.clone();
+        let spoken_value = spoken_value.clone();
+        let display_text = display_text.clone();
+        boxed().children(move || {
             let spoken_label = spoken_label.clone();
             let spoken_value = spoken_value.clone();
             let display_text = display_text.clone();
@@ -521,6 +599,160 @@ fn compact_field(
                 calendar_slot,
                 dismiss,
             );
+        });
+    });
+
+    if let Some(clock) = time {
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(modifier.unwrap_or_default())
+            .children(move || {
+                date_pill.render();
+                spacer().modifier(Modifier::new().width(Dp(6.0)));
+                compact_time_pill(
+                    clock,
+                    change_time,
+                    enabled,
+                    time_label.clone(),
+                    pill_height,
+                    pill_shape,
+                    pill_text_style,
+                );
+            });
+    } else {
+        boxed()
+            .modifier(modifier.unwrap_or_default())
+            .children_shared(date_pill);
+    }
+}
+
+#[tessera]
+fn compact_time_pill(
+    time: ClockTime,
+    change_time: CallbackWith<ClockTime>,
+    enabled: bool,
+    spoken_label: String,
+    pill_height: Dp,
+    pill_shape: Shape,
+    pill_text_style: TextStyle,
+) {
+    let open = remember(|| false);
+    if !enabled && open.get() {
+        open.set(false);
+    }
+    let is_open = open.get() && enabled;
+    let theme = match use_context::<HigTheme>() {
+        Some(theme) => theme.get(),
+        None => HigTheme::default(),
+    };
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let tint = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let ink = if !enabled {
+        theme.tertiary_label_color()
+    } else if is_open {
+        tint
+    } else {
+        theme.primary_label_color(idiom)
+    };
+    let dismiss = Callback::new(move || {
+        if open.get() {
+            open.set(false);
+        }
+    });
+    let toggle_open = Callback::new(move || open.set(!open.get()));
+    let formatted = format_compact_time(time);
+    let panel_slot = RenderSlot::new(move || {
+        time_panel(time, change_time, dismiss);
+    });
+
+    boxed().children(move || {
+        let formatted = formatted.clone();
+        let spoken_label = spoken_label.clone();
+        boxed()
+            .alignment(Alignment::Center)
+            .modifier(
+                Modifier::new()
+                    .height(pill_height)
+                    .background_with_shape(theme.tertiary_system_fill(), pill_shape)
+                    .padding_symmetric(Dp(12.0), Dp::ZERO)
+                    .clickable(ClickableArgs {
+                        on_click: toggle_open,
+                        enabled,
+                        role: Some(Role::DateInput),
+                        label: Some(spoken_label),
+                        ..Default::default()
+                    })
+                    .push_semantics(SegmentValue(formatted.clone())),
+            )
+            .children(move || {
+                text(formatted.clone())
+                    .style(pill_text_style)
+                    .color(ink)
+                    .single_line(true)
+                    .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                        hidden: true,
+                        ..Default::default()
+                    }));
+            });
+        present_surface(
+            is_open,
+            FloatRect::ZERO,
+            SurfaceStyle {
+                placement: PopupPlacement::Below,
+                modal: false,
+                radius: Dp(14.0),
+                padding: Dp(12.0),
+                focus: true,
+            },
+            panel_slot,
+            dismiss,
+        );
+    });
+}
+
+#[tessera]
+fn time_panel(time: ClockTime, change_time: CallbackWith<ClockTime>, dismiss: Callback) {
+    let display = format_compact_time(time);
+    column()
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .children(move || {
+            text(display.clone())
+                .style(TextStyle::headline())
+                .single_line(true);
+            spacer().modifier(Modifier::new().height(Dp(10.0)));
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    button("-1h")
+                        .style(ButtonStyle::Bordered)
+                        .accessibility_label("Previous Hour")
+                        .on_click(move || change_time.call(time.adding_hours(-1)));
+                    spacer().modifier(Modifier::new().width(Dp(6.0)));
+                    button("+1h")
+                        .style(ButtonStyle::Bordered)
+                        .accessibility_label("Next Hour")
+                        .on_click(move || change_time.call(time.adding_hours(1)));
+                    spacer().modifier(Modifier::new().width(Dp(10.0)));
+                    button("-15m")
+                        .style(ButtonStyle::Bordered)
+                        .accessibility_label("Previous 15 Minutes")
+                        .on_click(move || change_time.call(time.adding_minutes(-15)));
+                    spacer().modifier(Modifier::new().width(Dp(6.0)));
+                    button("+15m")
+                        .style(ButtonStyle::Bordered)
+                        .accessibility_label("Next 15 Minutes")
+                        .on_click(move || change_time.call(time.adding_minutes(15)));
+                });
+            spacer().modifier(Modifier::new().height(Dp(10.0)));
+            button("Done")
+                .style(ButtonStyle::BorderedProminent)
+                .on_click_shared(dismiss);
         });
 }
 
@@ -593,7 +825,7 @@ fn date_field(
         None => theme.tint_color(),
     };
     let last = remember(|| Segment::Day);
-    let shape = Shape::rounded_rectangle(Dp(6.0));
+    let shape = Shape::continuous_rounded_rectangle(Dp(6.0));
     let height = if idiom.is_touch() { Dp(34.0) } else { Dp(24.0) };
     let fill = if idiom.is_touch() {
         theme.system_background()
@@ -663,7 +895,8 @@ fn date_segment(
     let ink = if focused { Color::WHITE } else { label_ink };
     let mut modifier = Modifier::new().padding_symmetric(Dp(3.0), Dp(1.0));
     if focused {
-        modifier = modifier.background_with_shape(accent, Shape::rounded_rectangle(Dp(4.0)));
+        modifier =
+            modifier.background_with_shape(accent, Shape::continuous_rounded_rectangle(Dp(4.0)));
     }
     modifier = modifier.clickable(ClickableArgs {
         on_click: Callback::noop(),

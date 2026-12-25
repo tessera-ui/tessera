@@ -143,3 +143,61 @@ fn compact_pill_opens_standalone_calendar_on_pointer_tap_and_closes_on_selection
         "choosing a day closes the calendar popover"
     );
 }
+
+#[tessera]
+fn compact_date_time_fixture(probe: TestProbe<Option<State<super::ClockTime>>>) {
+    let selection = remember(|| date(2026, 12, 23));
+    let time = remember(|| super::ClockTime::new(8, 1).expect("valid time"));
+    probe.set(Some(time));
+    column().children(move || {
+        date_picker(selection.get())
+            .label("Quiet Hours Start")
+            .style(DatePickerStyle::Compact)
+            .time(time.get())
+            .on_time_change(move |next| time.set(next));
+    });
+}
+
+#[test]
+fn compact_date_time_pill_renders_companion_time_and_updates_via_popover() {
+    assert_eq!(
+        super::format_compact_time(super::ClockTime::new(8, 1).expect("time")),
+        "8:01 AM"
+    );
+    assert_eq!(
+        super::format_compact_time(super::ClockTime::new(0, 5).expect("time")),
+        "12:05 AM"
+    );
+    assert_eq!(
+        super::format_compact_time(super::ClockTime::new(12, 0).expect("time")),
+        "12:00 PM"
+    );
+    assert_eq!(
+        super::format_compact_time(super::ClockTime::new(23, 59).expect("time")),
+        "11:59 PM"
+    );
+    assert!(super::ClockTime::new(24, 0).is_none());
+
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(420, 420)
+        .content(|| compact_date_time_fixture(probe.clone()));
+    ui.frame();
+    let time = probe.get().expect("time state");
+    let (_, time_pill) = ui.accessibility_node("Quiet Hours Start Time");
+    assert_eq!(time_pill.value(), Some("8:01 AM"));
+    let bounds = time_pill.bounds().expect("time pill bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    ));
+    ui.frames(3);
+    let (next_hour, _) = ui.accessibility_node("Next Hour");
+    assert!(ui.accessibility_action(next_hour, Action::Click));
+    ui.frames(2);
+    assert_eq!(time.get(), super::ClockTime::new(9, 1).expect("9:01"));
+    assert_eq!(
+        ui.accessibility_node("Quiet Hours Start Time").1.value(),
+        Some("9:01 AM")
+    );
+}

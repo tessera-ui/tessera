@@ -120,19 +120,19 @@ fn floating_toolbar_omits_divider_and_fuses_grouped_buttons_with_active_toggle_s
         .iter()
         .filter(|node| node.name() == "glass_group")
         .count();
-    let standalone_glass_count = ui
+    let glass_count = ui
         .inspect_components()
         .nodes()
         .iter()
         .filter(|node| node.name() == "glass")
         .count();
     assert_eq!(
-        group_count, 1,
-        "toolbar_group renders one shared glass_group"
+        group_count, 0,
+        "toolbar_group renders one continuous glass capsule instead of pinched metaballs"
     );
     assert_eq!(
-        standalone_glass_count, 2,
-        "only Pin and More outside toolbar_group emit standalone glass"
+        glass_count, 3,
+        "Pin, the shared toolbar_group capsule, and More each emit one glass surface"
     );
 
     let filter = bounds(&ui, "Filter");

@@ -470,25 +470,25 @@ pub fn gauge(
         GaugeStyle::Automatic | GaugeStyle::LinearCapacity => {
             let default_fill = tint.unwrap_or_else(|| theme.system_green());
             let brush = FillBrush::from_stops_or_color(gradient, default_fill);
-            let has_header = label.is_some() || title.is_some() || current_value_label.is_some();
-            let has_footer = minimum_value_label.is_some() || maximum_value_label.is_some();
+            let has_label = label.is_some() || title.is_some();
+            let has_bounds = minimum_value_label.is_some() || maximum_value_label.is_some();
             let header_label_style = if touch {
                 TextStyle::subheadline_emphasized()
             } else {
                 TextStyle::default().with_weight(500)
             };
-            let header_value_style = if touch {
+            let current_value_style = if touch {
                 TextStyle::subheadline()
             } else {
                 TextStyle::default()
             };
             column()
-                .cross_axis_alignment(CrossAxisAlignment::Start)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(modifier)
                 .children(move || {
-                    if has_header {
-                        row()
-                            .cross_axis_alignment(CrossAxisAlignment::Center)
+                    if has_label {
+                        boxed()
+                            .alignment(Alignment::Center)
                             .modifier(Modifier::new().fill_max_width())
                             .children(move || {
                                 if let Some(label) = label {
@@ -496,33 +496,38 @@ pub fn gauge(
                                 } else if let Some(title) = title.clone() {
                                     gauge_label(title, header_label_style, primary_ink);
                                 }
-                                if current_value_label.is_some() {
-                                    spacer().modifier(Modifier::new().weight(1.0));
-                                }
-                                if let Some(current_value_label) = current_value_label {
-                                    gauge_slot(
-                                        current_value_label,
-                                        header_value_style,
-                                        secondary_ink,
-                                    );
-                                }
                             });
                         spacer().modifier(Modifier::new().height(Dp(6.0)));
                     }
-                    capacity_bar(fraction, brush.clone(), theme, touch);
-                    if has_footer {
-                        spacer().modifier(Modifier::new().height(Dp(4.0)));
+                    if has_bounds {
                         row()
                             .cross_axis_alignment(CrossAxisAlignment::Center)
                             .modifier(Modifier::new().fill_max_width())
                             .children(move || {
                                 if let Some(min_label) = minimum_value_label {
                                     gauge_slot(min_label, TextStyle::caption1(), secondary_ink);
+                                    spacer().modifier(Modifier::new().width(Dp(8.0)));
                                 }
-                                spacer().modifier(Modifier::new().weight(1.0));
+                                boxed()
+                                    .modifier(Modifier::new().weight(1.0))
+                                    .children(move || {
+                                        capacity_bar(fraction, brush.clone(), theme, touch);
+                                    });
                                 if let Some(max_label) = maximum_value_label {
+                                    spacer().modifier(Modifier::new().width(Dp(8.0)));
                                     gauge_slot(max_label, TextStyle::caption1(), secondary_ink);
                                 }
+                            });
+                    } else {
+                        capacity_bar(fraction, brush.clone(), theme, touch);
+                    }
+                    if let Some(current_value_label) = current_value_label {
+                        spacer().modifier(Modifier::new().height(Dp(4.0)));
+                        boxed()
+                            .alignment(Alignment::Center)
+                            .modifier(Modifier::new().fill_max_width())
+                            .children(move || {
+                                gauge_slot(current_value_label, current_value_style, secondary_ink);
                             });
                     }
                 });

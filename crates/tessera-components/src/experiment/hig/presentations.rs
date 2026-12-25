@@ -34,7 +34,7 @@ use crate::{
         shape::command::ShapeCommand,
     },
     row::row,
-    shape_def::{ResolvedShape, Shape},
+    shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape, Shape},
     spacer::spacer,
 };
 
@@ -145,7 +145,7 @@ impl DrawModifierNode for CardSurfaceDraw {
                 color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
                 shape: ResolvedShape::Rounded {
                     corner_radii: [self.radius.to_pixels_f32(); 4],
-                    corner_g2: [2.0; 4],
+                    corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
                 },
                 smoothness: Dp(30.0).to_pixels_f32(),
             });

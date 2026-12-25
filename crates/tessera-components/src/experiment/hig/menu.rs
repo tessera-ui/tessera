@@ -36,7 +36,7 @@ use crate::{
         shape::command::ShapeCommand,
     },
     row::row,
-    shape_def::ResolvedShape,
+    shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
     spacer::spacer,
 };
 
@@ -208,11 +208,18 @@ pub fn menu(
             .accessibility_description_optional(accessibility_description);
         return;
     }
-    let button_style = match style.unwrap_or_default() {
+    let resolved_style = style.unwrap_or_default();
+    let idiom = match use_context::<HigIdiom>() {
+        Some(idiom) => idiom.get(),
+        None => HigIdiom::default(),
+    };
+    let button_style = match resolved_style {
         MenuStyle::BorderlessButton => ButtonStyle::Borderless,
         _ => ButtonStyle::Bordered,
     };
-    let indicator = (style != Some(MenuStyle::Button)).then_some(ButtonIndicator::PullDown);
+    let indicator = (resolved_style != MenuStyle::Button
+        && !(idiom.is_touch() && resolved_style == MenuStyle::Automatic))
+        .then_some(ButtonIndicator::PullDown);
     let open = remember(|| false);
     let requester = remember(FocusRequester::new).get();
     let scope = remember(FocusScopeNode::new).get();
@@ -468,7 +475,7 @@ impl DrawModifierNode for PanelBackground {
             color: Color::BLACK.with_alpha(0.2),
             shape: ResolvedShape::Rounded {
                 corner_radii: [self.radius.to_pixels_f32(); 4],
-                corner_g2: [2.0; 4],
+                corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
             },
             smoothness: Dp(20.0).to_pixels_f32(),
         });

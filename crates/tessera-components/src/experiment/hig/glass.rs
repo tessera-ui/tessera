@@ -12,6 +12,7 @@ use tessera_ui::{
     Modifier, Px, PxPosition, RenderSlot,
     accesskit::Role,
     layout::{MeasureScope, layout},
+    modifier::ModifierCapabilityExt as _,
     remember, tessera, use_context,
 };
 
@@ -22,7 +23,10 @@ use crate::{
     },
 };
 
-use super::theme::{Appearance, HigTheme};
+use super::{
+    glass_group::{GlassGroupChildConfig, GlassGroupChildData, GlassGroupContext},
+    theme::{Appearance, HigTheme},
+};
 
 /// Selects how the glass filters its backdrop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,7 +75,7 @@ fn linear_to_srgb_channel(channel: f32) -> f32 {
     }
 }
 
-fn color_to_srgba(color: Color) -> [f32; 4] {
+pub(super) fn color_to_srgba(color: Color) -> [f32; 4] {
     [
         linear_to_srgb_channel(color.r),
         linear_to_srgb_channel(color.g),
@@ -199,32 +203,30 @@ impl GlassMaterial {
             return base;
         };
         let [tr, tg, tb, ta] = color_to_srgba(color);
-        let alpha = (0.88 * ta).clamp(0.0, 0.96);
-        if alpha <= 0.0 {
+        if ta <= 0.0 {
             return base;
         }
         let t = [tr, tg, tb];
         let untinted = base.face.rows();
-        let (luma_scale, bias_scale) = match appearance {
-            GlassAppearance::Light => {
-                base.face_max_luma = 1.0;
-                (0.20, 0.80)
-            }
-            GlassAppearance::Dark => {
-                base.face_max_luma = 1.0_f32.min(0.6 + 0.4 * alpha);
-                (0.22, 0.82)
-            }
-        };
+        base.face_max_luma = base.face_max_luma + (1.0 - base.face_max_luma) * ta;
         const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
         let rows = array::from_fn(|i| {
             let u = untinted[i].to_array();
-            let tinted = [
-                luma_scale * t[i] * LUMA[0],
-                luma_scale * t[i] * LUMA[1],
-                luma_scale * t[i] * LUMA[2],
-                bias_scale * t[i],
-            ];
-            array::from_fn(|j| u[j] + (tinted[j] - u[j]) * alpha)
+            let tinted = match appearance {
+                GlassAppearance::Light => [
+                    0.14 * t[i] * LUMA[0],
+                    0.14 * t[i] * LUMA[1],
+                    0.14 * t[i] * LUMA[2],
+                    0.84 * t[i],
+                ],
+                GlassAppearance::Dark => [
+                    if i == 0 { 0.14 } else { 0.0 },
+                    if i == 1 { 0.14 } else { 0.0 },
+                    if i == 2 { 0.14 } else { 0.0 },
+                    0.96 * t[i],
+                ],
+            };
+            array::from_fn(|j| u[j] + (tinted[j] - u[j]) * ta)
         });
         base.face_rows = Some(rows);
         base
@@ -329,12 +331,20 @@ pub fn glass(
             };
         }
     }
+    let in_glass_group = use_context::<GlassGroupContext>().is_some();
+    if in_glass_group {
+        modifier = modifier.push_parent_data(GlassGroupChildData(GlassGroupChildConfig {
+            tint,
+            corner_radius,
+        }));
+    }
     let policy = GlassLayout {
         material: material.unwrap_or_default(),
         appearance,
         tint,
         corner_radius,
         padding: padding.unwrap_or(Dp(0.0)),
+        draw_glass: !in_glass_group,
     };
     layout(policy)
         .modifier(modifier)
@@ -353,6 +363,7 @@ struct GlassLayout {
     tint: Option<Color>,
     corner_radius: Option<Dp>,
     padding: Dp,
+    draw_glass: bool,
 }
 
 impl tessera_ui::LayoutPolicy for GlassLayout {
@@ -397,16 +408,14 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
         ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
         content: &mut dyn tessera_ui::DrawModifierContent,
     ) {
-        let scale = Dp(1.0).to_pixels_f32();
-        let Some(size) = ctx.render_input.metadata_mut().computed_data() else {
-            content.draw(ctx.render_input);
-            return;
-        };
-        let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
-        ctx.render_input
-            .metadata_mut()
-            .fragment_mut()
-            .push_draw_command(LiquidGlassCommand {
+        if self.draw_glass {
+            let scale = Dp(1.0).to_pixels_f32();
+            let Some(size) = ctx.render_input.metadata_mut().computed_data() else {
+                content.draw(ctx.render_input);
+                return;
+            };
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            let command = LiquidGlassCommand {
                 material: self.material.with_tint(self.appearance, self.tint),
                 elements: vec![LiquidGlassElement {
                     x: 0.0,
@@ -416,11 +425,20 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
                     radius: self
                         .corner_radius
                         .map_or(width.min(height) * 0.5, |radius| radius.0 as f32),
+                    tint: [0.0; 4],
                 }],
                 smoothness: 0.0,
                 pixels_per_point: scale,
                 opacity: 1.0,
-            });
+                dark: self.appearance == GlassAppearance::Dark,
+            };
+            #[cfg(test)]
+            super::glass_group::record_glass_command(&command);
+            ctx.render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(command);
+        }
         content.draw(ctx.render_input);
     }
 }

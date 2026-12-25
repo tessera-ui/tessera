@@ -20,7 +20,7 @@ use tessera_ui::{
 use crate::{
     column::column,
     pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
-    shape_def::ResolvedShape,
+    shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
     spacer::spacer,
 };
 
@@ -237,7 +237,7 @@ impl DrawModifierNode for PopUpPanelBackground {
             color: Color::BLACK.with_alpha(0.2),
             shape: ResolvedShape::Rounded {
                 corner_radii: [Dp(POP_UP_PANEL_RADIUS).to_pixels_f32(); 4],
-                corner_g2: [2.0; 4],
+                corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
             },
             smoothness: Dp(20.0).to_pixels_f32(),
         });

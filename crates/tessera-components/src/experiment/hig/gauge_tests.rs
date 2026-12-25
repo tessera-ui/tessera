@@ -380,11 +380,23 @@ fn linear_capacity_arranges_header_and_footer_slots_touch_capsule_and_gradient_s
     let footer_min = frame.node("footer_min").bounds();
     let footer_max = frame.node("footer_max").bounds();
 
-    assert!(header_value.x.0 > header_label.x.0 + header_label.width.0);
-    assert_eq!((bar.width.0, bar.height.0), (300, 14));
-    assert!(bar.y.0 >= header_label.y.0 + header_label.height.0 + 6);
-    assert!(footer_min.y.0 >= bar.y.0 + bar.height.0 + 4);
-    assert!(footer_max.x.0 > footer_min.x.0 + footer_min.width.0);
+    assert_eq!(bar.height.0, 14);
+    assert!(
+        bar.y.0 >= header_label.y.0 + header_label.height.0 + 6,
+        "label sits above capacity bar: label={header_label:?}, bar={bar:?}"
+    );
+    assert!(
+        bar.x.0 >= footer_min.x.0 + footer_min.width.0 + 8,
+        "minimum label flanks left of bar: min={footer_min:?}, bar={bar:?}"
+    );
+    assert!(
+        footer_max.x.0 >= bar.x.0 + bar.width.0 + 8,
+        "maximum label flanks right of bar: bar={bar:?}, max={footer_max:?}"
+    );
+    assert!(
+        header_value.y.0 >= bar.y.0 + bar.height.0 + 4,
+        "current value sits centered below capacity bar: bar={bar:?}, value={header_value:?}"
+    );
 
     let (_, current_color) = current_ctx.get().expect("current_value_label context");
     assert_eq!(current_color, theme.secondary_label_color());

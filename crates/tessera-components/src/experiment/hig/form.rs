@@ -356,7 +356,7 @@ impl DrawModifierNode for GroupedCardDraw {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        let shape = Shape::rounded_rectangle(self.radius);
+        let shape = Shape::continuous_rounded_rectangle(self.radius);
         let computed = {
             let mut metadata = context.render_input.metadata_mut();
             let size = metadata.computed_data().unwrap_or(ComputedData::ZERO);
@@ -708,7 +708,7 @@ pub fn form_section(
     };
 
     if grouped {
-        let radius = if touch { Dp(20.0) } else { Dp(12.0) };
+        let radius = if touch { Dp(26.0) } else { Dp(12.0) };
         let min_row_height = if touch { Dp(44.0) } else { Dp(32.0) };
         let border_width = if touch { Dp::ZERO } else { Dp(0.5) };
         let separators = remember(SharedSeparators::default).get();
@@ -848,7 +848,7 @@ fn grouped_section_card(
     .modifier(
         Modifier::new()
             .fill_max_width()
-            .clip_shape(Shape::rounded_rectangle(radius)),
+            .clip_shape(Shape::continuous_rounded_rectangle(radius)),
     )
     .child(move || {
         provide_context(FormSectionCardContext, move || {

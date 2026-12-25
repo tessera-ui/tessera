@@ -262,6 +262,24 @@ fn sidebar_panel(
         return;
     }
     let label_color = theme.primary_label_color(idiom);
+    let touch = idiom.is_touch();
+    let header_padding = if touch { Dp(16.0) } else { Dp(12.0) };
+    let has_leading = sidebar_leading.is_some();
+    let title_alignment = if touch && !has_leading {
+        Alignment::Center
+    } else {
+        Alignment::CenterStart
+    };
+    let title_style = if touch {
+        TextStyle::headline()
+    } else {
+        TextStyle {
+            font_size: Dp(15.0),
+            line_height: Dp(20.0),
+            font_weight: 600,
+            ..Default::default()
+        }
+    };
     column()
         .modifier(Modifier::new().fill_max_size().background(fill))
         .children(move || {
@@ -272,26 +290,23 @@ fn sidebar_panel(
                     Modifier::new()
                         .fill_max_width()
                         .height(SIDEBAR_HEADER_HEIGHT)
-                        .padding_symmetric(Dp(12.0), Dp::ZERO),
+                        .padding_symmetric(header_padding, Dp::ZERO),
                 )
                 .children(move || {
                     if let Some(leading) = sidebar_leading {
                         leading.render();
                         spacer().modifier(Modifier::new().width(Dp(8.0)));
+                    } else if touch && on_column_visibility_change.is_some() {
+                        spacer().modifier(Modifier::new().width(Dp(40.0)));
                     }
                     boxed()
-                        .alignment(Alignment::CenterStart)
+                        .alignment(title_alignment)
                         .modifier(Modifier::new().weight(1.0).fill_max_height())
                         .children(move || {
                             if let Some(title) = sidebar_title.clone() {
                                 text(title)
                                     .single_line(true)
-                                    .style(TextStyle {
-                                        font_size: Dp(15.0),
-                                        line_height: Dp(20.0),
-                                        font_weight: 600,
-                                        ..Default::default()
-                                    })
+                                    .style(title_style)
                                     .color(label_color)
                                     .modifier(Modifier::new().semantics(SemanticsArgs {
                                         role: Some(Role::Heading),

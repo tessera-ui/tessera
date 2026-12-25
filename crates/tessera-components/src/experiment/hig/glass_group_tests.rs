@@ -212,3 +212,56 @@ fn inherited_theme_appearance_tint_and_panel_semantics_repaint_without_remeasuri
         );
     }
 }
+
+#[tessera]
+fn mixed_tint_fixture() {
+    let cyan = HigTheme {
+        appearance: Appearance::Dark,
+    }
+    .system_cyan();
+    hig_theme()
+        .theme(HigTheme {
+            appearance: Appearance::Dark,
+        })
+        .child(move || {
+            glass_group()
+                .spacing(Dp(20.0))
+                .gap(Dp(12.0))
+                .child(move || {
+                    glass().child(|| {
+                        spacer().modifier(Modifier::new().size(Dp(80.0), Dp(36.0)));
+                    });
+                    glass().tint(cyan).child(|| {
+                        spacer().modifier(Modifier::new().size(Dp(100.0), Dp(36.0)));
+                    });
+                });
+        });
+}
+
+#[test]
+fn mixed_tint_glass_children_fuse_into_one_command_with_distinct_tints() {
+    super::TEST_GLASS_COMMANDS.with(|commands| commands.borrow_mut().clear());
+    let mut ui = UiTest::new()
+        .viewport(320, 120)
+        .with_render_graph()
+        .content(mixed_tint_fixture);
+    ui.frame();
+    let commands = super::TEST_GLASS_COMMANDS.with(|commands| commands.borrow().clone());
+    assert_eq!(commands.len(), 1, "expected one fused liquid glass command");
+    let command = &commands[0];
+    assert!(command.dark);
+    assert_eq!(command.smoothness, 20.0);
+    assert_eq!(command.elements.len(), 2);
+    assert_eq!(command.elements[0].tint, [0.0; 4]);
+    let expected_cyan = super::super::glass::color_to_srgba(
+        HigTheme {
+            appearance: Appearance::Dark,
+        }
+        .system_cyan(),
+    );
+    assert_eq!(command.elements[1].tint, expected_cyan);
+    assert_eq!(
+        command.material,
+        GlassMaterial::Regular.optics(GlassAppearance::Dark)
+    );
+}

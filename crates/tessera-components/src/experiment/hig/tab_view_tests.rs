@@ -208,3 +208,52 @@ fn floating_bar_and_compact_sidebar_adaptable_render_liquid_glass_bottom_capsule
         assert!(shows(&ui, "Catalog page"));
     }
 }
+
+#[tessera]
+fn custom_icon_tab_fixture(
+    active_probe: TestProbe<Option<tessera_ui::Color>>,
+    inactive_probe: TestProbe<Option<tessera_ui::Color>>,
+) {
+    let active_icon = tessera_ui::RenderSlot::new(move || {
+        active_probe.set(
+            tessera_ui::use_context::<super::super::theme::ContentColor>()
+                .map(|color| color.get().0),
+        );
+        crate::spacer::spacer().modifier(Modifier::new().size(Dp(18.0), Dp(18.0)));
+    });
+    let inactive_icon = tessera_ui::RenderSlot::new(move || {
+        inactive_probe.set(
+            tessera_ui::use_context::<super::super::theme::ContentColor>()
+                .map(|color| color.get().0),
+        );
+        crate::spacer::spacer().modifier(Modifier::new().size(Dp(18.0), Dp(18.0)));
+    });
+    tab_view(0, vec!["Glass".into(), "Catalog".into()])
+        .style(TabViewStyle::FloatingBar)
+        .items(vec![
+            TabItem::new("Glass").custom_icon(active_icon),
+            TabItem::new("Catalog").custom_icon(inactive_icon),
+        ])
+        .modifier(Modifier::new().fill_max_size())
+        .content(|_| {
+            text("Page");
+        });
+}
+
+#[test]
+fn floating_bar_custom_icon_inherits_active_and_inactive_content_colors() {
+    let active_probe = TestProbe::default();
+    let inactive_probe = TestProbe::default();
+    let mut ui = UiTest::new().viewport(402, 874).content(|| {
+        custom_icon_tab_fixture(active_probe.clone(), inactive_probe.clone());
+    });
+    ui.frame();
+    let theme = super::super::theme::HigTheme::default();
+    assert_eq!(active_probe.get(), Some(theme.tint_color()));
+    let inactive_ink = inactive_probe.get().expect("inactive icon ContentColor");
+    assert_ne!(inactive_ink, theme.tint_color());
+    assert!(
+        inactive_ink.a >= 0.8,
+        "unselected tab icon keeps crisp contrast: {inactive_ink:?}"
+    );
+}

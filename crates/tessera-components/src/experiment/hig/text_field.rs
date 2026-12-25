@@ -266,7 +266,7 @@ fn resolve_field_metrics(
             if touch {
                 FieldMetrics {
                     min_height: single_height,
-                    shape: Shape::rounded_rectangle(Dp(7.0)),
+                    shape: Shape::continuous_rounded_rectangle(Dp(7.0)),
                     ring_radius: Dp(9.0),
                     fill: Some(theme.system_background()),
                     border: Some((Dp(0.5), theme.separator_color())),
@@ -281,7 +281,7 @@ fn resolve_field_metrics(
             } else {
                 FieldMetrics {
                     min_height: single_height,
-                    shape: Shape::rounded_rectangle(Dp(6.0)),
+                    shape: Shape::continuous_rounded_rectangle(Dp(6.0)),
                     ring_radius: Dp(8.0),
                     fill: Some(theme.window_background()),
                     border: Some((Dp(1.0), theme.separator_color())),
@@ -366,7 +366,7 @@ fn resolve_field_metrics(
         }
         FieldKind::Editor { background } => FieldMetrics {
             min_height: editor_min_height.unwrap_or(DEFAULT_EDITOR_MIN_HEIGHT),
-            shape: Shape::rounded_rectangle(Dp(10.0)),
+            shape: Shape::continuous_rounded_rectangle(Dp(10.0)),
             ring_radius: Dp(12.0),
             fill: if background {
                 Some(theme.secondary_system_grouped_background())

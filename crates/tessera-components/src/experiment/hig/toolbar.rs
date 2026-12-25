@@ -10,11 +10,11 @@ use std::sync::Arc;
 use glam::Vec2;
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
 use tessera_ui::{
-    AccessibilityActionHandler, AccessibilityNode, Callback, Color, Dp, DrawModifierContent,
-    DrawModifierContext, DrawModifierNode, FocusRequester, Modifier, RenderSlot,
-    SemanticsModifierNode,
+    AccessibilityActionHandler, AccessibilityNode, Callback, Color, ComputedData, Constraint, Dp,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, SemanticsModifierNode,
     accesskit::{Role, Toggled},
-    layout::{Stack, layout},
+    layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
     provide_context, remember,
     renderer::AppTitleBar,
@@ -40,7 +40,6 @@ use crate::{
 use super::{
     divider::divider,
     glass::{GlassAppearance, GlassMaterial, glass},
-    glass_group::glass_group,
     text::text,
     theme::{AccentColor, Appearance, ContentColor, HigIdiom, HigTheme, TextStyle, srgb},
 };
@@ -402,18 +401,66 @@ impl SemanticsModifierNode for StaticButtonSemantics {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ToolbarGroupRowLayout {
+    gap: Dp,
+    inset: Dp,
+}
+
+impl LayoutPolicy for ToolbarGroupRowLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let gap = self.gap.to_pixels_f32();
+        let inset = self.inset.to_pixels_f32();
+        let children = scope.children();
+        let child_constraint = Constraint::new(
+            tessera_ui::AxisConstraint::new(Px::ZERO, parent.width.resolve_max()),
+            tessera_ui::AxisConstraint::new(Px::ZERO, parent.height.resolve_max()),
+        );
+        let mut sizes = Vec::with_capacity(children.len());
+        for &child in &children {
+            sizes.push(child.measure(scope, &child_constraint)?.size());
+        }
+        let max_height = sizes.iter().map(|s| s.height).max().unwrap_or(Px::ZERO);
+        let mut x = inset;
+        let mut result = LayoutResult::default();
+        for (child, size) in children.into_iter().zip(sizes) {
+            let y = (max_height - size.height).to_f32() * 0.5;
+            result.place_child(child, PxPosition::from_f32_xy(x, y));
+            x += size.width.to_f32() + gap;
+        }
+        let width_f = if x > inset {
+            x - gap + inset
+        } else {
+            inset * 2.0
+        };
+        Ok(result.with_size(ComputedData {
+            width: parent.width.clamp(Px(width_f.ceil() as i32)),
+            height: parent.height.clamp(max_height),
+        }))
+    }
+}
+
 /// # toolbar_group
 ///
-/// Groups related [`toolbar_button`]s inside a single fused Liquid Glass capsule.
+/// Groups related [`toolbar_button`]s inside a single continuous Liquid Glass capsule.
 ///
 /// ## Usage
 ///
-/// Cluster related actions such as filtering and sharing so they fuse into one shared glass pill
+/// Cluster related actions such as filtering and sharing inside one smooth shared glass pill
 /// rather than floating as detached circles.
 ///
 /// ## Parameters
 ///
-/// - `spacing` — fusion smoothness distance; defaults to `24.0` dp.
+/// - `spacing` — kept for API compatibility with fused groups.
 /// - `gap` — spacing between adjacent buttons in the group; defaults to `2.0` dp.
 /// - `modifier` — layout and semantics overrides for the group container.
 /// - `content` — the grouped [`toolbar_button`] items.
@@ -447,25 +494,31 @@ pub fn toolbar_group(
     modifier: Option<Modifier>,
     content: Option<RenderSlot>,
 ) {
+    let _ = spacing;
     let theme = match use_context::<HigTheme>() {
         Some(theme) => theme.get(),
         None => HigTheme::default(),
     };
-    glass_group()
+    let gap = gap.unwrap_or(Dp(2.0));
+    glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))
-        .spacing(spacing.unwrap_or(Dp(24.0)))
-        .gap(gap.unwrap_or(Dp(2.0)))
         .modifier(
             modifier
                 .unwrap_or_default()
                 .push_semantics(ToolbarGroupSemantics),
         )
         .child(move || {
-            provide_context(ToolbarGroupContext, move || {
-                if let Some(content) = content {
-                    content.render();
-                }
+            layout(ToolbarGroupRowLayout {
+                gap,
+                inset: Dp(4.0),
+            })
+            .child(move || {
+                provide_context(ToolbarGroupContext, move || {
+                    if let Some(content) = content {
+                        content.render();
+                    }
+                });
             });
         });
 }
@@ -688,7 +741,7 @@ pub(super) fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
 
 #[tessera]
 fn panel_frame_glyph(color: Color, trailing: bool) {
-    let frame = Shape::rounded_rectangle(Dp(3.5));
+    let frame = Shape::continuous_rounded_rectangle(Dp(3.5));
     let rule_x = if trailing { Dp(11.1) } else { Dp(6.5) };
     let line_x = if trailing { Dp(13.8) } else { Dp(2.6) };
     boxed()

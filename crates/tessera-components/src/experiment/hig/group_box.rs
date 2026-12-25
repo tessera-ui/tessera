@@ -29,6 +29,9 @@ mod tests;
 const CARD_RADIUS: Dp = Dp(12.0);
 const CARD_PADDING: f64 = 16.0;
 const HEADER_SPACING: f64 = 10.0;
+const TOUCH_CARD_RADIUS: Dp = Dp(8.0);
+const TOUCH_CARD_PADDING: f64 = 18.0;
+const TOUCH_HEADER_SPACING: f64 = 12.0;
 
 struct GroupSemantics(Option<String>);
 
@@ -75,10 +78,12 @@ fn group_box_content(child: RenderSlot) {
         });
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct GroupLayout {
     has_header: bool,
     custom_label: bool,
+    padding: f64,
+    header_spacing: f64,
 }
 
 impl LayoutPolicy for GroupLayout {
@@ -93,7 +98,7 @@ impl LayoutPolicy for GroupLayout {
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let children = scope.children();
-        let padding_total = Px::from(Dp(CARD_PADDING * 2.0));
+        let padding_total = Px::from(Dp(self.padding * 2.0));
         let mut result = LayoutResult::default();
 
         let header = if self.has_header {
@@ -116,7 +121,7 @@ impl LayoutPolicy for GroupLayout {
         };
 
         let header_block = header.map_or(Px::ZERO, |measured| {
-            measured.height + Px::from(Dp(HEADER_SPACING))
+            measured.height + Px::from(Dp(self.header_spacing))
         });
         let vertical_overhead = padding_total + header_block;
         let content = children[usize::from(self.has_header)];
@@ -133,7 +138,7 @@ impl LayoutPolicy for GroupLayout {
             .max(header.map_or(Px::ZERO, |header| header.width));
         let width = parent.width.clamp(inner_width + padding_total);
         let height = parent.height.clamp(measured.height + vertical_overhead);
-        let pad_px = Dp(CARD_PADDING).to_pixels_f32();
+        let pad_px = Dp(self.padding).to_pixels_f32();
 
         if self.has_header {
             result.place_child(
@@ -202,10 +207,16 @@ pub fn group_box(
         Some(idiom) => idiom.get(),
         None => HigIdiom::default(),
     };
-    let header_style = if idiom.is_touch() {
+    let touch = idiom.is_touch();
+    let header_style = if touch {
         TextStyle::headline()
     } else {
         TextStyle::subheadline_emphasized()
+    };
+    let (card_radius, card_padding, header_spacing) = if touch {
+        (TOUCH_CARD_RADIUS, TOUCH_CARD_PADDING, TOUCH_HEADER_SPACING)
+    } else {
+        (CARD_RADIUS, CARD_PADDING, HEADER_SPACING)
     };
     let content = match child {
         Some(child) => child,
@@ -215,6 +226,8 @@ pub fn group_box(
     layout(GroupLayout {
         has_header,
         custom_label,
+        padding: card_padding,
+        header_spacing,
     })
     .modifier(
         modifier
@@ -222,7 +235,7 @@ pub fn group_box(
             .push_semantics(GroupSemantics(title.clone()))
             .background_with_shape(
                 theme.secondary_system_background(),
-                Shape::rounded_rectangle(CARD_RADIUS),
+                Shape::continuous_rounded_rectangle(card_radius),
             ),
     )
     .child(move || {

@@ -9,11 +9,11 @@ use tessera_foundation::modifier::{ModifierExt as _, SelectableArgs, SemanticsAr
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlotWith,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, RenderSlotWith,
     accesskit::Role,
     layout::{LayoutChild, MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    remember, tessera, use_context,
+    provide_context, remember, tessera, use_context,
 };
 
 use crate::{
@@ -32,7 +32,7 @@ use super::{
     list::{ListStyle, list, list_row},
     segmented_control::{Segment, segmented_control},
     text::text,
-    theme::{AccentColor, Appearance, HigIdiom, HigTheme, TextStyle, srgb},
+    theme::{AccentColor, Appearance, ContentColor, HigIdiom, HigTheme, TextStyle, srgb},
     toolbar::{ToolbarSymbol, symbol_glyph},
 };
 
@@ -47,8 +47,8 @@ const FLOATING_BAR_BOTTOM_MARGIN: Dp = Dp(12.0);
 const FLOATING_BAR_HORIZONTAL_MARGIN: Dp = Dp(16.0);
 const FLOATING_BAR_MAX_WIDTH: Dp = Dp(480.0);
 
-/// Metadata for a tab in a [`tab_view`], including an optional symbol and badge.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Metadata for a tab in a [`tab_view`], including an optional symbol, custom icon, and badge.
+#[derive(Clone, PartialEq)]
 pub struct TabItem {
     /// Display title and accessible label of the tab.
     pub title: String,
@@ -56,6 +56,20 @@ pub struct TabItem {
     pub badge: Option<String>,
     /// Optional toolbar symbol displayed alongside or above the tab title.
     pub icon: Option<ToolbarSymbol>,
+    /// Optional custom icon slot rendered with inherited [`ContentColor`]; takes precedence over
+    /// `icon`.
+    pub custom_icon: Option<RenderSlot>,
+}
+
+impl std::fmt::Debug for TabItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabItem")
+            .field("title", &self.title)
+            .field("badge", &self.badge)
+            .field("icon", &self.icon)
+            .field("has_custom_icon", &self.custom_icon.is_some())
+            .finish()
+    }
 }
 
 impl TabItem {
@@ -65,6 +79,7 @@ impl TabItem {
             title: title.into(),
             badge: None,
             icon: None,
+            custom_icon: None,
         }
     }
 
@@ -77,6 +92,12 @@ impl TabItem {
     /// Attaches a [`ToolbarSymbol`] icon to the tab item.
     pub fn symbol(mut self, symbol: ToolbarSymbol) -> Self {
         self.icon = Some(symbol);
+        self
+    }
+
+    /// Attaches a custom icon slot rendered with inherited [`ContentColor`].
+    pub fn custom_icon(mut self, icon: RenderSlot) -> Self {
+        self.custom_icon = Some(icon);
         self
     }
 }
@@ -464,7 +485,7 @@ pub fn tab_view(
 
 #[tessera]
 fn tab_page(selection: usize, tint: Color, content: Option<RenderSlotWith<usize>>) {
-    let shape = Shape::rounded_rectangle(Dp(8.0));
+    let shape = Shape::continuous_rounded_rectangle(Dp(8.0));
     layout(Stack)
         .modifier(
             Modifier::new()
@@ -593,6 +614,7 @@ fn sidebar_tab_column(
                         let title = item.title.clone();
                         let badge = item.badge.clone();
                         let icon = item.icon;
+                        let custom_icon = item.custom_icon;
                         list_row(index)
                             .accessibility_label(title.clone())
                             .content(move || {
@@ -601,7 +623,12 @@ fn sidebar_tab_column(
                                     .cross_axis_alignment(CrossAxisAlignment::Center)
                                     .modifier(Modifier::new().fill_max_width())
                                     .children(move || {
-                                        if let Some(symbol) = icon {
+                                        if let Some(slot) = custom_icon {
+                                            provide_context(ContentColor(label_color), move || {
+                                                slot.render();
+                                            });
+                                            spacer().modifier(Modifier::new().width(Dp(8.0)));
+                                        } else if let Some(symbol) = icon {
                                             symbol_glyph(symbol, label_color);
                                             spacer().modifier(Modifier::new().width(Dp(8.0)));
                                         }
@@ -675,18 +702,21 @@ fn floating_tab_item(
         Some(callback) => Callback::new(move || callback.call(index)),
         None => Callback::noop(),
     };
+    let dark = theme.appearance == Appearance::Dark;
     let ink = if is_selected {
         tint_color
     } else {
-        theme.glass_ink_color().with_alpha(0.75)
+        theme
+            .glass_ink_color()
+            .with_alpha(if dark { 0.94 } else { 0.82 })
     };
     let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
     if is_selected {
-        let active_fill = tint_color.with_alpha(if theme.appearance == Appearance::Dark {
-            0.24
+        let active_fill = if dark {
+            Color::BLACK.with_alpha(0.75)
         } else {
-            0.16
-        });
+            Color::BLACK.with_alpha(0.07)
+        };
         item_modifier = item_modifier.background_with_shape(active_fill, Shape::CAPSULE);
     }
     item_modifier = item_modifier.selectable(SelectableArgs {
@@ -702,6 +732,8 @@ fn floating_tab_item(
     let title = item.title;
     let badge = item.badge;
     let icon = item.icon;
+    let custom_icon = item.custom_icon;
+    let has_icon = custom_icon.is_some() || icon.is_some();
     let badge_bg = theme.system_red();
     boxed()
         .alignment(Alignment::Center)
@@ -713,13 +745,19 @@ fn floating_tab_item(
                 .main_axis_alignment(MainAxisAlignment::Center)
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
-                    if let Some(symbol) = icon {
+                    if has_icon {
                         let badge = badge.clone();
                         boxed().alignment(Alignment::TopEnd).children(move || {
                             boxed()
                                 .modifier(Modifier::new().padding_symmetric(Dp(6.0), Dp(1.0)))
                                 .children(move || {
-                                    symbol_glyph(symbol, ink);
+                                    if let Some(slot) = custom_icon {
+                                        provide_context(ContentColor(ink), move || {
+                                            slot.render();
+                                        });
+                                    } else if let Some(symbol) = icon {
+                                        symbol_glyph(symbol, ink);
+                                    }
                                 });
                             if let Some(badge_text) = badge.clone() {
                                 tab_badge_pill(badge_text, badge_bg);
@@ -727,7 +765,7 @@ fn floating_tab_item(
                         });
                         spacer().modifier(Modifier::new().height(Dp(2.0)));
                     }
-                    let badge_inline = if icon.is_none() { badge.clone() } else { None };
+                    let badge_inline = if !has_icon { badge.clone() } else { None };
                     row()
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children(move || {

@@ -543,6 +543,7 @@ impl DrawModifierNode for ThumbLens {
                     width: self.width,
                     height: self.height,
                     radius: self.height * 0.5,
+                    tint: [0.0; 4],
                 },
                 pixels_per_point: Dp(1.0).to_pixels_f32(),
                 opacity: self.opacity,
