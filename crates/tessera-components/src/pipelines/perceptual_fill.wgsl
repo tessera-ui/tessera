@@ -29,14 +29,44 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }
 
+fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let c0 = 1.52866495;
+    let c1 = -0.528664947;
+    let r = clamp(radius, 0.0, max(min(half_size.x, half_size.y), 0.0));
+    if r <= 0.0 {
+        return max(p_abs.x - half_size.x, p_abs.y - half_size.y);
+    }
+    let len = r * c0;
+    let wx = select(clamp((len - half_size.x) / (len - r), 0.0, 1.0), 0.0, len == r);
+    let wy = select(clamp((len - half_size.y) / (len - r), 0.0, 1.0), 0.0, len == r);
+    let extent = len + (r - len) * max(wx, wy);
+    let qe = p_abs - half_size + extent;
+    let u = max(vec2(0.0), (p_abs - half_size + len) / len);
+    let norm = length(u);
+    let hi = max(u.x, u.y);
+    let lo = min(u.x, u.y);
+    let t = select(clamp(lo / hi, 0.0, 1.0), 0.0, hi == 0.0);
+    let poly = (((-0.926054 * t + 3.15601) * t - 3.64122) * t + 1.26803) * t + 0.268531;
+    let denom = 1.0 - t * t * clamp(norm, 0.0, 1.0) * poly;
+    let continuous = norm + 1.0 - 1.0 / denom;
+    let circle = length(max(vec2(0.0), u * c0 + c1)) * 0.654166 + 0.345834;
+    let fx = continuous + (circle - continuous) * wx;
+    let fy = continuous + (circle - continuous) * wy;
+    let s = select(-1.0, 1.0, u.y > u.x);
+    let w = clamp(0.5 - s + s * t, 0.0, 1.0);
+    let f = fx + (fy - fx) * w - 1.0;
+    return min(max(qe.x, qe.y), 0.0) + len * f;
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let half_size = uniforms.rect.zw * 0.5;
     let radii = uniforms.corner.xy;
-    let point = abs(position.xy - uniforms.rect.xy - half_size) - half_size;
-    let q = point + radii;
-    var distance = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radii.x;
+    let p_abs = abs(position.xy - uniforms.rect.xy - half_size);
+    let point = p_abs - half_size;
+    var distance = continuous_box_sdf(p_abs, half_size, radii.x);
     if radii.x != radii.y {
+        let q = point + radii;
         distance = max(point.x, point.y);
         if all(q > vec2(0.0)) {
             let normalized = q / max(radii, vec2(0.000001));
@@ -48,15 +78,14 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if uniforms.outline.x > 0.0 {
         let inner_half = max(half_size - uniforms.outline.x, vec2(0.0));
         let inner_radius = max(radii.x - uniforms.outline.x, 0.0);
-        let inner_q = abs(position.xy - uniforms.rect.xy - half_size) - inner_half + inner_radius;
-        let inner_distance = length(max(inner_q, vec2(0.0))) + min(max(inner_q.x, inner_q.y), 0.0) - inner_radius;
+        let inner_distance = continuous_box_sdf(p_abs, inner_half, inner_radius);
         let inner_coverage = clamp(0.5 - inner_distance / uniforms.corner.z, 0.0, 1.0);
         coverage = max(coverage - inner_coverage, 0.0);
     }
     if uniforms.corner.w >= 0.0 {
         let clip_half_size = uniforms.raster_rect.zw * 0.5;
-        let clip_q = abs(position.xy - uniforms.raster_rect.xy - clip_half_size) - clip_half_size + uniforms.corner.w;
-        let clip_distance = length(max(clip_q, vec2(0.0))) + min(max(clip_q.x, clip_q.y), 0.0) - uniforms.corner.w;
+        let clip_abs = abs(position.xy - uniforms.raster_rect.xy - clip_half_size);
+        let clip_distance = continuous_box_sdf(clip_abs, clip_half_size, uniforms.corner.w);
         coverage = min(coverage, clamp(0.5 - clip_distance / uniforms.corner.z, 0.0, 1.0));
     }
     let alpha = uniforms.color.a * coverage;

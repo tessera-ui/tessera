@@ -5254,10 +5254,14 @@ fn map_clip_region(
         region.size[0] * transform.scale(),
         region.size[1] * transform.scale(),
     ];
-    if let crate::render::ClipShape::RoundedRectangle { ref mut radii, .. } = region.shape {
-        for radius in radii {
-            *radius *= transform.scale();
+    match region.shape {
+        crate::render::ClipShape::RoundedRectangle { ref mut radii, .. }
+        | crate::render::ClipShape::ContinuousRoundedRectangle { ref mut radii } => {
+            for radius in radii {
+                *radius *= transform.scale();
+            }
         }
+        crate::render::ClipShape::Ellipse => {}
     }
     region
 }

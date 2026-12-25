@@ -9,6 +9,7 @@ pub(super) const MAX_LEVELS: usize = 6;
 pub(super) struct ElementData {
     pub rect: Vec4,
     pub corner: Vec4,
+    pub tint: Vec4,
 }
 
 #[derive(ShaderType, Clone, Debug, PartialEq)]
@@ -213,8 +214,13 @@ pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
             m.vibrant[2][4],
             m.vibrant[3][4],
         ),
-        // The blur chain samples a half-resolution capture.
-        sampling: Vec4::new(command.pixels_per_point * 0.5, 0.0, 0.0, 0.0),
+        // The blur chain samples a half-resolution capture; y carries dark-mode tint blending.
+        sampling: Vec4::new(
+            command.pixels_per_point * 0.5,
+            f32::from(u8::from(command.dark)),
+            0.0,
+            0.0,
+        ),
         ..Default::default()
     }
 }
@@ -227,6 +233,7 @@ pub(super) fn element_data(command: &LiquidGlassCommand) -> Elements {
             .map(|element| ElementData {
                 rect: Vec4::new(element.x, element.y, element.width, element.height),
                 corner: element.corner(),
+                tint: Vec4::from_array(element.tint),
             })
             .collect(),
     }

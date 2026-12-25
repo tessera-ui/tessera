@@ -179,6 +179,10 @@ impl ShapeClipper {
                     0,
                 )
             }
+            ClipShape::ContinuousRoundedRectangle { radii } => {
+                let max = size[0].min(size[1]) * 0.5;
+                (radii.map(|radius| finite_radius(radius, max)), [0.0; 4], 2)
+            }
             ClipShape::Ellipse => ([0.0; 4], [2.0; 4], 1),
         };
         MaskInstance {

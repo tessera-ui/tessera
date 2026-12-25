@@ -8,6 +8,8 @@ struct Element {
     rect: vec4<f32>,
     // radius, horizontal corner weight, vertical corner weight, unused.
     corner: vec4<f32>,
+    // Optional per-element sRGBA tint; a == 0 falls back to the group face transform.
+    tint: vec4<f32>,
 };
 
 struct Params {
@@ -167,6 +169,55 @@ fn group_field(p: vec2<f32>, padding: f32) -> vec4<f32> {
     return field;
 }
 
+struct FieldTint {
+    field: vec4<f32>,
+    tint: vec4<f32>,
+};
+
+// Same smooth-union distance field as `group_field`, paired with a Voronoi-blended per-element tint
+// that only transitions across a 4pt band where differently tinted shapes physically meet.
+fn group_field_with_tint(p: vec2<f32>, padding: f32) -> FieldTint {
+    let smoothness = params.field.x;
+    var field = vec4(10000.0, 0.0, 0.0, 0.0);
+    var best_d = 10000.0;
+    var best_tint = vec4(0.0);
+    var second_d = 10000.0;
+    var second_tint = vec4(0.0);
+    let count = u32(params.field.w);
+    for (var i = 0u; i < count; i++) {
+        let element = elements[i];
+        let half_size = element.rect.zw * 0.5;
+        let local = p - (element.rect.xy + half_size);
+        if any(abs(local) > half_size + padding) {
+            continue;
+        }
+        let a = element_field(p, element);
+        if a.x < best_d {
+            second_d = best_d;
+            second_tint = best_tint;
+            best_d = a.x;
+            best_tint = element.tint;
+        } else if a.x < second_d {
+            second_d = a.x;
+            second_tint = element.tint;
+        }
+        let k = clamp(0.5 - 0.5 * dot(a.yz, field.yz), 0.0, 1.0) * smoothness;
+        var h = clamp((field.x - a.x) * 0.5 / k + 0.5, 0.0, 1.0);
+        if h != h {
+            h = 0.5;
+        }
+        let d = field.x + (a.x - field.x) * h - k * h * (1.0 - h);
+        let g = field.yz + (a.yz - field.yz) * h;
+        field = vec4(d, g, 1.0);
+    }
+    var resolved_tint = best_tint;
+    if second_d < 9999.0 && any(best_tint != second_tint) {
+        let w = smoothstep(-2.0, 2.0, best_d - second_d);
+        resolved_tint = mix(best_tint, second_tint, w);
+    }
+    return FieldTint(field, resolved_tint);
+}
+
 // Screen-space width of a field value. A pixel quad straddling the edge of an element's padded
 // quad sees the far sentinel of `group_field` beside a real distance, so the width is bounded to
 // a few pixels to keep that edge from blending glass into the backdrop.
@@ -257,7 +308,8 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
 
 // Glass colour (premultiplied) over the destination, before the diffuse highlight.
 fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
-    let field = group_field(p, params.field.y);
+    let ft = group_field_with_tint(p, params.field.y);
+    let field = ft.field;
     let d = field.x;
     let grad = field.yz;
     let alpha = field.w;
@@ -330,7 +382,17 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
         }
         let face = params.mix_opacity.w;
         if face > 0.0 {
-            colour = vec4(colour.rgb + (face_transform(colour.rgb) - colour.rgb) * face, colour.a);
+            let untinted = face_transform(colour.rgb);
+            var faced = untinted;
+            if ft.tint.a > 0.0 {
+                let tinted = select(
+                    ft.tint.rgb * (0.84 + 0.14 * dot(colour.rgb, LUMA)),
+                    clamp(ft.tint.rgb * 0.96 + colour.rgb * 0.14, vec3(0.0), vec3(1.0)),
+                    params.sampling.y > 0.5,
+                );
+                faced = mix(untinted, tinted, ft.tint.a);
+            }
+            colour = vec4(colour.rgb + (faced - colour.rgb) * face, colour.a);
         }
         body = colour;
     }

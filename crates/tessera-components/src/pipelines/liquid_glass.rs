@@ -85,6 +85,8 @@ pub(crate) struct LiquidGlassElement {
     pub width: f32,
     pub height: f32,
     pub radius: f32,
+    /// Optional per-element sRGBA tint (`a == 0.0` falls back to the group material face).
+    pub tint: [f32; 4],
 }
 
 impl LiquidGlassElement {
@@ -117,6 +119,8 @@ pub(crate) struct LiquidGlassCommand {
     pub smoothness: f32,
     pub pixels_per_point: f32,
     pub opacity: f32,
+    /// Selects dark-appearance tint blending for per-element tints.
+    pub dark: bool,
 }
 
 impl LiquidGlassCommand {

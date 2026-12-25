@@ -83,6 +83,7 @@ impl LiquidLensCommand {
             smoothness: 0.0,
             pixels_per_point: self.pixels_per_point,
             opacity: self.opacity,
+            dark: false,
         }
     }
 }

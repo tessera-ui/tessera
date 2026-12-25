@@ -10,12 +10,21 @@ use tessera_ui::{PxSize, dp::Dp};
 /// Capsule shapes use a constant `g2_k_value` to maintain circular ends.
 pub const CAPSULE_G2_K_VALUE: f32 = 2.0;
 
+/// Sentinel `g2_k_value` encoding Apple-style QuartzCore G2 continuous curvature
+/// rather than a p-norm superellipse exponent.
+pub const CONTINUOUS_G2_K_VALUE: f32 = -1.0;
+
 /// A fixed or size-relative corner radius with per-corner curvature.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RoundedCorner {
     /// Capsule radius derived from `min(width, height) / 2.0`, with
     /// `CAPSULE_G2_K_VALUE`.
     Capsule,
+    /// Continuous G2 corner radius matching QuartzCore's continuous curve.
+    Continuous {
+        /// Corner radius in device-independent pixels.
+        radius: Dp,
+    },
     /// Manual radius (in `Dp`) with per-corner G2.
     Manual {
         /// Corner radius in device-independent pixels.
@@ -50,6 +59,11 @@ impl RoundedCorner {
         }
     }
 
+    /// Creates a corner using Apple-style continuous G2 curvature.
+    pub const fn continuous(radius: Dp) -> Self {
+        Self::Continuous { radius }
+    }
+
     /// Helper to create a manual corner.
     pub const fn manual(radius: Dp, g2_k_value: f32) -> Self {
         Self::Manual { radius, g2_k_value }
@@ -74,6 +88,7 @@ impl RoundedCorner {
                 size.width.to_f32().min(size.height.to_f32()) / 2.0,
                 CAPSULE_G2_K_VALUE,
             ),
+            RoundedCorner::Continuous { radius } => (radius.to_pixels_f32(), CONTINUOUS_G2_K_VALUE),
             RoundedCorner::Manual { radius, g2_k_value } => (radius.to_pixels_f32(), g2_k_value),
             RoundedCorner::Relative {
                 fraction,
@@ -147,6 +162,17 @@ impl Shape {
         }
     }
 
+    /// Creates a uniform rounded rectangle using Apple-style continuous G2
+    /// corner curves.
+    pub const fn continuous_rounded_rectangle(radius: Dp) -> Self {
+        Shape::RoundedRectangle {
+            top_left: RoundedCorner::continuous(radius),
+            top_right: RoundedCorner::continuous(radius),
+            bottom_right: RoundedCorner::continuous(radius),
+            bottom_left: RoundedCorner::continuous(radius),
+        }
+    }
+
     /// A uniform capsule on all corners.
     pub const CAPSULE: Self = Shape::RoundedRectangle {
         top_left: RoundedCorner::Capsule,
@@ -185,6 +211,19 @@ mod tests {
     use tessera_ui::Px;
 
     use super::*;
+
+    #[test]
+    fn continuous_rounded_rectangle_resolves_with_continuous_sentinel() {
+        let shape = Shape::continuous_rounded_rectangle(Dp(26.0));
+        let resolved = shape.resolve_for_size(PxSize::new(Px(300), Px(200)));
+        assert_eq!(
+            resolved,
+            ResolvedShape::Rounded {
+                corner_radii: [Dp(26.0).to_pixels_f32(); 4],
+                corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
+            }
+        );
+    }
 
     #[test]
     fn relative_corners_follow_measured_bounds_and_clamp_after_interpolation() {
