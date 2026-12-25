@@ -6,6 +6,7 @@ use tessera_components::{
     experiment::hig::{
         divider::divider,
         group_box::group_box,
+        picker::{PickerStyle, picker},
         scroll_view::scroll_view,
         searchable::searchable,
         text::text,
@@ -29,8 +30,8 @@ const INITIAL_RELEASE_NOTES: &str = "• Adopted Liquid Glass navigation chrome 
 /// Showcases searchable scopes, tokens, rounded text fields, secure inputs, and multiline editing.
 #[tessera]
 pub(crate) fn search_and_inputs_screen() {
-    let search_query = remember(|| String::from("glassEffect"));
-    let search_scope = remember(|| 0usize);
+    let local_query = remember(|| String::from("glassEffect"));
+    let local_scope = remember(|| 0usize);
     let release_notes = remember(|| String::from(INITIAL_RELEASE_NOTES));
 
     let theme = match use_context::<HigTheme>() {
@@ -41,35 +42,61 @@ pub(crate) fn search_and_inputs_screen() {
         Some(accent) => accent.get().0,
         None => theme.tint_color(),
     };
-    let compact = match use_context::<ShowcaseEnv>() {
-        Some(env) => env.get().viewport_width.get() < Dp(680.0),
-        None => false,
+    let env = use_context::<ShowcaseEnv>().map(|ctx| ctx.get());
+    let (search_query, search_scope, compact) = match env {
+        Some(env) => (
+            env.search_query,
+            env.search_scope,
+            env.viewport_width.get() < Dp(680.0),
+        ),
+        None => (local_query, local_scope, false),
     };
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    searchable(search_query.get())
-                        .prompt("Search HIG components, symbols, tokens")
-                        .scopes(vec![
-                            "All".into(),
-                            "Controls".into(),
-                            "Shaders".into(),
-                            "Tokens".into(),
-                        ])
-                        .scope(search_scope.get())
-                        .suggestions(vec![
-                            "GlassEffectContainer".into(),
-                            "GlassButtonStyle".into(),
-                            "NavigationSplitView".into(),
-                        ])
-                        .on_change(move |next| search_query.set(next))
-                        .on_scope_change(move |index| search_scope.set(index))
+                    if compact {
+                        searchable(search_query.get())
+                            .prompt("Search HIG components, symbols, tokens")
+                            .scopes(vec![
+                                "All".into(),
+                                "Controls".into(),
+                                "Shaders".into(),
+                                "Tokens".into(),
+                            ])
+                            .scope(search_scope.get())
+                            .suggestions(vec![
+                                "GlassEffectContainer".into(),
+                                "GlassButtonStyle".into(),
+                                "NavigationSplitView".into(),
+                            ])
+                            .on_change(move |next| search_query.set(next))
+                            .on_scope_change(move |index| search_scope.set(index))
+                            .modifier(Modifier::new().fill_max_width());
+                    } else {
+                        picker(
+                            search_scope.get(),
+                            vec![
+                                "All".into(),
+                                "Controls".into(),
+                                "Shaders".into(),
+                                "Tokens".into(),
+                            ],
+                        )
+                        .style(PickerStyle::Segmented)
+                        .accessibility_label("Search Scope")
+                        .on_select(move |index| search_scope.set(index))
                         .modifier(Modifier::new().fill_max_width());
+                    }
 
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     tokens_and_matches_card(theme, accent, search_query);
@@ -177,13 +204,10 @@ fn suggestion_row(
             column()
                 .modifier(Modifier::new().weight(1.0))
                 .children(move || {
-                    text(title.clone())
-                        .style(TextStyle::subheadline_emphasized())
-                        .single_line(true);
+                    text(title.clone()).style(TextStyle::subheadline_emphasized());
                     text(detail.clone())
                         .style(TextStyle::caption1())
-                        .color(secondary)
-                        .single_line(true);
+                        .color(secondary);
                 });
             spacer().modifier(Modifier::new().width(Dp(8.0)));
             hig_symbol(HigSymbol::ArrowUpLeft, Dp(13.0)).color(tertiary);

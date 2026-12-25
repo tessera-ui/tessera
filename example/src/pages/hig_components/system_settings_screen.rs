@@ -6,7 +6,7 @@ use tessera_components::{
     column::column,
     experiment::hig::{
         color_picker::color_picker,
-        date_picker::{CalendarDate, DatePickerStyle, date_picker},
+        date_picker::{CalendarDate, ClockTime, DatePickerStyle, date_picker},
         disclosure_group::disclosure_group,
         form::{FormStyle, form, form_section, labeled_content},
         link::link,
@@ -20,7 +20,6 @@ use tessera_components::{
     },
     image::image,
     row::row,
-    shape_def::Shape,
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
@@ -28,7 +27,9 @@ use tessera_ui::{Color, Dp, Modifier, State, remember, tessera, use_context};
 
 use super::{
     ShowcaseEnv, ThemeMode,
-    shared::{HigSymbol, colored_badge, hig_symbol, linear_gradient_image, settings_badge_label},
+    shared::{
+        HigSymbol, circular_linear_gradient_image, colored_badge, hig_symbol, settings_badge_label,
+    },
 };
 
 /// Showcases a grouped Settings form wired to live appearance and accent state.
@@ -46,6 +47,7 @@ pub(crate) fn system_settings_screen() {
         month: 12,
         day: 23,
     });
+    let scheduled_time = remember(|| ClockTime { hour: 8, minute: 1 });
     let advanced_expanded = remember(|| true);
 
     let theme = match use_context::<HigTheme>() {
@@ -73,7 +75,12 @@ pub(crate) fn system_settings_screen() {
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(16.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
@@ -106,10 +113,12 @@ pub(crate) fn system_settings_screen() {
                                 move || {
                                     let section = schedule_rows(
                                         theme,
+                                        compact,
                                         local_accent,
                                         active_accent,
                                         retry_budget,
                                         scheduled_date,
+                                        scheduled_time,
                                         advanced_expanded,
                                     );
                                     if let Some(env) = env {
@@ -127,9 +136,8 @@ pub(crate) fn system_settings_screen() {
 
 #[tessera]
 fn profile_header_row(theme: HigTheme) {
-    let avatar = linear_gradient_image(
-        64,
-        64,
+    let avatar = circular_linear_gradient_image(
+        52.0,
         &[theme.system_cyan(), theme.system_blue()],
         [0.0, 0.0],
         [1.0, 1.0],
@@ -145,11 +153,7 @@ fn profile_header_row(theme: HigTheme) {
         .children(move || {
             boxed()
                 .alignment(Alignment::Center)
-                .modifier(
-                    Modifier::new()
-                        .size(Dp(52.0), Dp(52.0))
-                        .clip_shape(Shape::Ellipse),
-                )
+                .modifier(Modifier::new().size(Dp(52.0), Dp(52.0)))
                 .children(move || {
                     image()
                         .painter(avatar.clone())
@@ -329,19 +333,32 @@ fn display_rows(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn schedule_rows(
     theme: HigTheme,
+    compact: bool,
     env: Option<ShowcaseEnv>,
     local_accent: State<Color>,
     active_accent: Color,
     retry_budget: State<f64>,
     scheduled_date: State<CalendarDate>,
+    scheduled_time: State<ClockTime>,
     advanced_expanded: State<bool>,
 ) {
     let green = theme.system_green();
     let secondary = theme.secondary_label_color();
     let retries = retry_budget.get().round() as i32;
+    let retry_title = if compact {
+        "Retry Budget"
+    } else {
+        "Frame Retry Budget"
+    };
+    let quiet_title = if compact {
+        "Quiet Hours"
+    } else {
+        "Quiet Hours Start"
+    };
 
     stepper(retry_budget.get())
         .range(1.0..=10.0)
@@ -356,7 +373,7 @@ fn schedule_rows(
                     boxed()
                         .modifier(Modifier::new().weight(1.0))
                         .children(move || {
-                            settings_badge_label("Frame Retry Budget", HigSymbol::Clockwise, green);
+                            settings_badge_label(retry_title, HigSymbol::Clockwise, green);
                         });
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(format!("{retries}×"))
@@ -369,9 +386,12 @@ fn schedule_rows(
         .modifier(Modifier::new().fill_max_width());
 
     date_picker(scheduled_date.get())
-        .label("Quiet Hours Start")
+        .label(quiet_title)
+        .accessibility_label("Quiet Hours Start")
         .style(DatePickerStyle::Compact)
+        .time(scheduled_time.get())
         .on_change(move |date| scheduled_date.set(date))
+        .on_time_change(move |time| scheduled_time.set(time))
         .modifier(Modifier::new().fill_max_width());
 
     color_picker(active_accent)

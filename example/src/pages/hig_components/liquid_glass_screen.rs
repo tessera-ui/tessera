@@ -11,7 +11,7 @@ use tessera_components::{
         scroll_view::scroll_view,
         slider::slider,
         text::text,
-        theme::{HigTheme, TextStyle},
+        theme::{Appearance, HigTheme, TextStyle},
     },
     flow_row::flow_row,
     image::{ImageData, image},
@@ -31,7 +31,10 @@ use tessera_ui::{
 
 use super::{
     ShowcaseEnv,
-    shared::{HigSymbol, blend_over, hig_symbol, linear_gradient_image, mesh_gradient_image},
+    shared::{
+        HigSymbol, blend_over, hig_symbol, rounded_linear_gradient_image,
+        rounded_mesh_gradient_image,
+    },
 };
 
 /// Showcases Liquid Glass over a chromatic mesh stage, glass buttons, and fused clusters.
@@ -43,23 +46,35 @@ pub(crate) fn liquid_glass_screen() {
         Some(theme) => theme.get(),
         None => HigTheme::default(),
     };
-    let compact = match use_context::<ShowcaseEnv>() {
-        Some(env) => env.get().viewport_width.get() < Dp(680.0),
-        None => false,
+    let viewport_width = match use_context::<ShowcaseEnv>() {
+        Some(env) => env.get().viewport_width.get().0,
+        None => 1024.0,
     };
+    let compact = viewport_width < 680.0;
+    let card_width_dp = (if compact {
+        viewport_width - 36.0
+    } else {
+        viewport_width - 296.0 - 36.0
+    })
+    .max(240.0) as f32;
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    hero_glass_stage(theme, playback_active, volume, compact);
+                    hero_glass_stage(theme, playback_active, volume, compact, card_width_dp);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    glass_buttons_card(theme, volume);
+                    glass_buttons_card(theme, volume, card_width_dp);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    fused_glass_card(theme);
+                    fused_glass_card(theme, card_width_dp);
                     if compact {
                         spacer().modifier(Modifier::new().height(Dp(84.0)));
                     }
@@ -93,14 +108,10 @@ impl LayoutPolicy for BackgroundStack {
 }
 
 #[tessera]
-fn gradient_card(bg: ImageData, radius: Dp, child: Option<RenderSlot>) {
+fn gradient_card(bg: ImageData, child: Option<RenderSlot>) {
     let content = child.unwrap_or_else(RenderSlot::empty);
     layout(BackgroundStack)
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .clip_shape(Shape::rounded_rectangle(radius)),
-        )
+        .modifier(Modifier::new().fill_max_width())
         .child(move || {
             image().painter(bg.clone());
             column()
@@ -117,10 +128,12 @@ fn hero_glass_stage(
     playback_active: State<bool>,
     volume: State<f64>,
     compact: bool,
+    card_width_dp: f32,
 ) {
-    let mesh = mesh_gradient_image(
-        192,
-        128,
+    let mesh = rounded_mesh_gradient_image(
+        card_width_dp,
+        300.0,
+        28.0,
         [
             [
                 theme.system_indigo(),
@@ -146,12 +159,7 @@ fn hero_glass_stage(
 
     boxed()
         .alignment(Alignment::TopStart)
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .height(Dp(310.0))
-                .clip_shape(Shape::rounded_rectangle(Dp(28.0))),
-        )
+        .modifier(Modifier::new().fill_max_width().height(Dp(300.0)))
         .children(move || {
             image()
                 .painter(mesh.clone())
@@ -208,7 +216,11 @@ fn hero_glass_stage(
                         });
                 });
 
-            let bright_ink = Color::BLACK.with_alpha(0.86);
+            let pill_ink = if theme.appearance == Appearance::Dark {
+                Color::WHITE
+            } else {
+                Color::BLACK.with_alpha(0.88)
+            };
             boxed()
                 .alignment(Alignment::BottomStart)
                 .modifier(Modifier::new().fill_max_size().padding_all(Dp(16.0)))
@@ -217,55 +229,71 @@ fn hero_glass_stage(
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
-                            glass()
+                            glass_group()
                                 .material(GlassMaterial::Regular)
-                                .accessibility_role(Role::Button)
-                                .accessibility_label(if active { "Playing" } else { "Paused" })
-                                .on_click(move || playback_active.set(!playback_active.get()))
+                                .spacing(Dp(20.0))
+                                .gap(Dp(12.0))
                                 .child(move || {
-                                    row()
-                                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                                        .modifier(
-                                            Modifier::new().padding_symmetric(Dp(16.0), Dp(10.0)),
-                                        )
-                                        .children(move || {
-                                            hig_symbol(
-                                                if active {
-                                                    HigSymbol::Pause
-                                                } else {
-                                                    HigSymbol::Play
-                                                },
-                                                Dp(14.0),
-                                            )
-                                            .color(ink);
-                                            spacer().modifier(Modifier::new().width(Dp(8.0)));
-                                            text(if active { "Playing" } else { "Paused" })
-                                                .style(TextStyle::subheadline_emphasized())
-                                                .color(ink)
-                                                .single_line(true);
+                                    glass()
+                                        .material(GlassMaterial::Regular)
+                                        .accessibility_role(Role::Button)
+                                        .accessibility_label(if active {
+                                            "Playing"
+                                        } else {
+                                            "Paused"
+                                        })
+                                        .on_click(move || {
+                                            playback_active.set(!playback_active.get())
+                                        })
+                                        .child(move || {
+                                            row()
+                                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                                .modifier(
+                                                    Modifier::new()
+                                                        .padding_symmetric(Dp(16.0), Dp(10.0)),
+                                                )
+                                                .children(move || {
+                                                    hig_symbol(
+                                                        if active {
+                                                            HigSymbol::Pause
+                                                        } else {
+                                                            HigSymbol::Play
+                                                        },
+                                                        Dp(14.0),
+                                                    )
+                                                    .color(ink);
+                                                    spacer()
+                                                        .modifier(Modifier::new().width(Dp(8.0)));
+                                                    text(if active { "Playing" } else { "Paused" })
+                                                        .style(TextStyle::subheadline_emphasized())
+                                                        .color(ink)
+                                                        .single_line(true);
+                                                });
                                         });
-                                });
 
-                            spacer().modifier(Modifier::new().width(Dp(12.0)));
-
-                            glass()
-                                .material(GlassMaterial::Regular)
-                                .tint(cyan)
-                                .child(move || {
-                                    row()
-                                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                                        .modifier(
-                                            Modifier::new().padding_symmetric(Dp(14.0), Dp(10.0)),
-                                        )
-                                        .children(move || {
-                                            hig_symbol(HigSymbol::SpeakerWave, Dp(15.0))
-                                                .color(bright_ink);
-                                            spacer().modifier(Modifier::new().width(Dp(8.0)));
-                                            text(format!("Spatial {pct}%"))
-                                                .style(TextStyle::subheadline().with_weight(500))
-                                                .color(bright_ink)
-                                                .single_line(true);
-                                        });
+                                    glass().material(GlassMaterial::Regular).tint(cyan).child(
+                                        move || {
+                                            row()
+                                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                                .modifier(
+                                                    Modifier::new()
+                                                        .padding_symmetric(Dp(14.0), Dp(10.0)),
+                                                )
+                                                .children(move || {
+                                                    hig_symbol(HigSymbol::SpeakerWave, Dp(15.0))
+                                                        .color(pill_ink);
+                                                    spacer()
+                                                        .modifier(Modifier::new().width(Dp(8.0)));
+                                                    text(format!("Spatial {pct}%"))
+                                                        .style(
+                                                            TextStyle::subheadline()
+                                                                .with_weight(500),
+                                                        )
+                                                        .color(pill_ink)
+                                                        .single_line(true);
+                                                });
+                                        },
+                                    );
                                 });
 
                             spacer().modifier(Modifier::new().weight(1.0));
@@ -283,7 +311,7 @@ fn hero_glass_stage(
                                         .modifier(Modifier::new().fill_max_size())
                                         .children(move || {
                                             hig_symbol(HigSymbol::AirPlay, Dp(18.0))
-                                                .color(bright_ink);
+                                                .color(pill_ink);
                                         });
                                 });
                         });
@@ -304,7 +332,7 @@ fn metric_tile(
                 .weight(1.0)
                 .background_with_shape(
                     Color::BLACK.with_alpha(0.20),
-                    Shape::rounded_rectangle(Dp(16.0)),
+                    Shape::continuous_rounded_rectangle(Dp(16.0)),
                 )
                 .padding_all(if compact { Dp(10.0) } else { Dp(12.0) }),
         )
@@ -328,11 +356,12 @@ fn metric_tile(
 }
 
 #[tessera]
-fn glass_buttons_card(theme: HigTheme, volume: State<f64>) {
-    let base = theme.secondary_system_background();
-    let bg = linear_gradient_image(
-        160,
-        96,
+fn glass_buttons_card(theme: HigTheme, volume: State<f64>, card_width_dp: f32) {
+    let base = theme.system_background();
+    let bg = rounded_linear_gradient_image(
+        card_width_dp,
+        196.0,
+        24.0,
         &[
             blend_over(theme.system_blue(), 0.28, base),
             blend_over(theme.system_purple(), 0.26, base),
@@ -343,7 +372,7 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>) {
     );
     let secondary = theme.secondary_label_color();
 
-    gradient_card(bg, Dp(24.0)).child(move || {
+    gradient_card(bg).child(move || {
         text("Native Glass Button Styles")
             .style(TextStyle::headline())
             .single_line(true);
@@ -383,11 +412,12 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>) {
 }
 
 #[tessera]
-fn fused_glass_card(theme: HigTheme) {
-    let base = theme.secondary_system_background();
-    let bg = linear_gradient_image(
-        160,
-        72,
+fn fused_glass_card(theme: HigTheme, card_width_dp: f32) {
+    let base = theme.system_background();
+    let bg = rounded_linear_gradient_image(
+        card_width_dp,
+        156.0,
+        24.0,
         &[
             blend_over(theme.system_teal(), 0.35, base),
             blend_over(theme.system_indigo(), 0.35, base),
@@ -398,10 +428,8 @@ fn fused_glass_card(theme: HigTheme) {
     let secondary = theme.secondary_label_color();
     let ink = theme.glass_ink_color();
 
-    gradient_card(bg, Dp(24.0)).child(move || {
-        text("Fused GlassEffectContainer Cluster")
-            .style(TextStyle::headline())
-            .single_line(true);
+    gradient_card(bg).child(move || {
+        text("Fused GlassEffectContainer Cluster").style(TextStyle::headline());
         spacer().modifier(Modifier::new().height(Dp(2.0)));
         text(
             "Adjacent glass shapes within the container spacing threshold merge smoothly at rest.",

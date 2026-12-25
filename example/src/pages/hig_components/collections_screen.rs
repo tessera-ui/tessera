@@ -139,7 +139,12 @@ fn regular_collections(theme: HigTheme, selected_id: State<usize>, sort: State<T
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
@@ -183,7 +188,10 @@ fn pipeline_table_card(
                 .modifier(
                     Modifier::new()
                         .fill_max_width()
-                        .background_with_shape(elevated, Shape::rounded_rectangle(Dp(12.0)))
+                        .background_with_shape(
+                            elevated,
+                            Shape::continuous_rounded_rectangle(Dp(12.0)),
+                        )
                         .padding_all(Dp(8.0)),
                 )
                 .children(move || {
@@ -231,7 +239,10 @@ fn outline_hierarchy_card(elevated: Color, theme: HigTheme) {
                 .modifier(
                     Modifier::new()
                         .fill_max_width()
-                        .background_with_shape(elevated, Shape::rounded_rectangle(Dp(16.0)))
+                        .background_with_shape(
+                            elevated,
+                            Shape::continuous_rounded_rectangle(Dp(16.0)),
+                        )
                         .padding_symmetric(Dp(14.0), Dp(10.0)),
                 )
                 .children(move || {
@@ -306,6 +317,9 @@ fn compact_collections(theme: HigTheme, crates_expanded: State<bool>) {
                 .content(move || {
                     list_row(0).content(move || {
                         disclosure_group("crates/tessera-components")
+                            .header(move || {
+                                outline_file_row("crates/tessera-components".into(), theme);
+                            })
                             .expanded(crates_expanded.get())
                             .on_expanded_change(move |open| crates_expanded.set(open))
                             .modifier(Modifier::new().fill_max_width())

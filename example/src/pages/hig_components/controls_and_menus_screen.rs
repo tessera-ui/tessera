@@ -54,7 +54,12 @@ pub(crate) fn controls_and_menus_screen() {
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
@@ -63,7 +68,7 @@ pub(crate) fn controls_and_menus_screen() {
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     control_sizes_card(theme);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    menus_and_groups_card(sort_choice);
+                    menus_and_groups_card(idiom, sort_choice);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     choice_controls_card(
                         idiom,
@@ -169,7 +174,7 @@ fn control_sizes_card(theme: HigTheme) {
 }
 
 #[tessera]
-fn menus_and_groups_card(sort_choice: State<usize>) {
+fn menus_and_groups_card(idiom: HigIdiom, sort_choice: State<usize>) {
     let sort_label = match sort_choice.get() {
         1 => "Name",
         2 => "Size",
@@ -241,9 +246,11 @@ fn menus_and_groups_card(sort_choice: State<usize>) {
                                         .on_click(|| {});
                                 });
 
-                            help_link().destination(
-                                "https://developer.apple.com/design/human-interface-guidelines",
-                            );
+                            if !idiom.is_touch() {
+                                help_link().destination(
+                                    "https://developer.apple.com/design/human-interface-guidelines",
+                                );
+                            }
                         });
                 })
                 .menu(move || {

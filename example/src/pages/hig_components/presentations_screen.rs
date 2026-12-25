@@ -162,7 +162,12 @@ fn presentations_body(
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
@@ -264,7 +269,7 @@ fn sheet_specimen_card(theme: HigTheme) {
     let border = theme.separator_color();
     let grabber = theme.tertiary_label_color();
     let secondary = theme.secondary_label_color();
-    let shape = Shape::rounded_rectangle(Dp(22.0));
+    let shape = Shape::continuous_rounded_rectangle(Dp(22.0));
 
     group_box()
         .title("Sheet Chrome & Detent Handle Specimen")
@@ -306,8 +311,7 @@ fn sheet_specimen_card(theme: HigTheme) {
                                 .modifier(Modifier::new().weight(1.0))
                                 .children(|| {
                                     text("New Capture Profile")
-                                        .style(TextStyle::subheadline_emphasized())
-                                        .single_line(true);
+                                        .style(TextStyle::subheadline_emphasized());
                                 });
                             spacer().modifier(Modifier::new().width(Dp(8.0)));
                             button("Done")
@@ -316,7 +320,7 @@ fn sheet_specimen_card(theme: HigTheme) {
                         });
                     divider();
                     column()
-                        .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                        .modifier(Modifier::new().fill_max_width().padding_all(Dp(14.0)))
                         .children(move || {
                             specimen_kv("Target Device", "iPhone 18 Pro · macOS 27", secondary);
                             spacer().modifier(Modifier::new().height(Dp(10.0)));
@@ -338,9 +342,9 @@ fn specimen_kv(#[prop(into)] key: String, #[prop(into)] value: String, value_col
             text(key.clone())
                 .style(TextStyle::subheadline())
                 .single_line(true);
-            spacer().modifier(Modifier::new().width(Dp(12.0)));
+            spacer().modifier(Modifier::new().width(Dp(10.0)));
             text(value.clone())
-                .style(TextStyle::subheadline())
+                .style(TextStyle::footnote())
                 .color(value_color)
                 .single_line(true);
         });
@@ -353,7 +357,7 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
     let secondary = theme.secondary_label_color();
     let red = theme.system_red();
     let yellow = theme.system_yellow();
-    let shape = Shape::rounded_rectangle(Dp(22.0));
+    let shape = Shape::continuous_rounded_rectangle(Dp(22.0));
 
     group_box()
         .title("Critical Alert & Suppression Specimen")
@@ -402,16 +406,12 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
                                                 ),
                                         )
                                         .children(move || {
-                                            text("!")
-                                                .style(TextStyle::caption2().with_weight(800))
-                                                .color(yellow)
-                                                .single_line(true);
+                                            hig_symbol(HigSymbol::WarningTriangle, Dp(13.0))
+                                                .color(yellow);
                                         });
                                 });
                             spacer().modifier(Modifier::new().height(Dp(14.0)));
-                            text("Delete Cached Golden Captures?")
-                                .style(TextStyle::headline())
-                                .single_line(true);
+                            text("Delete Cached Golden Captures?").style(TextStyle::headline());
                             spacer().modifier(Modifier::new().height(Dp(6.0)));
                             text("Removing this snapshot set cannot be undone. Future runs will re-render every screen from scratch.")
                                 .style(TextStyle::footnote())

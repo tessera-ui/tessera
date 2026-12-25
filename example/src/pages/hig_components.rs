@@ -5,12 +5,14 @@ use tessera_components::{
     boxed::boxed,
     column::column,
     experiment::hig::{
+        glass::{GlassMaterial, glass},
         list::{ListStyle, list, list_row, list_section},
         navigation_split_view::{NavigationSplitViewVisibility, navigation_split_view},
         navigation_stack::{NavigationTitleDisplayMode, navigation_stack},
         picker::{PickerStyle, picker},
         tab_view::{TabItem, TabViewStyle, tab_view},
         text::text,
+        text_field::{TextFieldStyle, text_field},
         theme::{Appearance, HigIdiom, HigTheme, TextStyle, hig_theme},
         toolbar::{ToolbarSymbol, toolbar_button, toolbar_group},
     },
@@ -20,10 +22,9 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_i18n::{I18n, langid};
 use tessera_shard::shard;
 use tessera_ui::{
-    Callback, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, State,
+    Callback, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot, State,
     modifier::FocusModifierExt as _, provide_context, remember, tessera, use_context,
 };
 
@@ -180,6 +181,8 @@ pub(crate) struct ShowcaseEnv {
     pub idiom: State<HigIdiom>,
     pub custom_accent: State<Option<Color>>,
     pub viewport_width: State<Dp>,
+    pub search_query: State<String>,
+    pub search_scope: State<usize>,
     pub system_dark: bool,
 }
 
@@ -189,6 +192,8 @@ struct ShowcaseModel {
     idiom: State<HigIdiom>,
     custom_accent: State<Option<Color>>,
     viewport_width: State<Dp>,
+    search_query: State<String>,
+    search_scope: State<usize>,
     visibility: State<NavigationSplitViewVisibility>,
     catalog_screen: State<ShowcaseScreen>,
 }
@@ -201,6 +206,8 @@ impl ModelInit for ShowcaseModel {
             idiom: State::new(HigIdiom::Touch),
             custom_accent: State::new(None),
             viewport_width: State::new(Dp(1024.0)),
+            search_query: State::new(String::from("glassEffect")),
+            search_scope: State::new(0usize),
             visibility: State::new(NavigationSplitViewVisibility::All),
             catalog_screen: State::new(ShowcaseScreen::Collections),
         }
@@ -209,18 +216,29 @@ impl ModelInit for ShowcaseModel {
 
 #[shard]
 pub fn hig_components_page(model: Model<ShowcaseModel>) {
-    let (screen, theme_mode, idiom, custom_accent, viewport_width, visibility, catalog_screen) =
-        model.with(|m| {
-            (
-                m.screen,
-                m.theme_mode,
-                m.idiom,
-                m.custom_accent,
-                m.viewport_width,
-                m.visibility,
-                m.catalog_screen,
-            )
-        });
+    let (
+        screen,
+        theme_mode,
+        idiom,
+        custom_accent,
+        viewport_width,
+        search_query,
+        search_scope,
+        visibility,
+        catalog_screen,
+    ) = model.with(|m| {
+        (
+            m.screen,
+            m.theme_mode,
+            m.idiom,
+            m.custom_accent,
+            m.viewport_width,
+            m.search_query,
+            m.search_scope,
+            m.visibility,
+            m.catalog_screen,
+        )
+    });
     let system_dark = match use_context::<MaterialTheme>() {
         Some(theme) => theme.get().color_scheme.is_dark,
         None => false,
@@ -231,6 +249,8 @@ pub fn hig_components_page(model: Model<ShowcaseModel>) {
         idiom,
         custom_accent,
         viewport_width,
+        search_query,
+        search_scope,
         system_dark,
     };
     hig_showcase_shell(env, visibility, catalog_screen);
@@ -251,6 +271,8 @@ pub(crate) fn hig_showcase_preview(
     let idiom = remember(|| idiom_value);
     let custom_accent = remember(|| None::<Color>);
     let viewport_width = remember(|| Dp(1024.0));
+    let search_query = remember(|| String::from("glassEffect"));
+    let search_scope = remember(|| 0usize);
     let visibility = remember(|| NavigationSplitViewVisibility::All);
     let catalog_screen = remember(|| match screen_value {
         ShowcaseScreen::Collections
@@ -264,6 +286,8 @@ pub(crate) fn hig_showcase_preview(
         idiom,
         custom_accent,
         viewport_width,
+        search_query,
+        search_scope,
         system_dark: appearance == Appearance::Dark,
     };
     hig_showcase_shell(env, visibility, catalog_screen);
@@ -364,7 +388,7 @@ fn split_shell(
     );
 
     let split = navigation_split_view()
-        .sidebar_width(Dp(280.0))
+        .sidebar_width(Dp(296.0))
         .sidebar_title("Tessera HIG")
         .column_visibility(visibility.get())
         .on_column_visibility_change(move |next| visibility.set(next))
@@ -417,7 +441,7 @@ fn sidebar_list(env: ShowcaseEnv, theme: HigTheme) {
                             item.accent_color(theme)
                         };
                         let subtitle_color = if is_selected {
-                            Color::WHITE.with_alpha(0.82)
+                            Color::WHITE.with_alpha(0.84)
                         } else {
                             secondary
                         };
@@ -426,15 +450,28 @@ fn sidebar_list(env: ShowcaseEnv, theme: HigTheme) {
                             .content(move || {
                                 row()
                                     .cross_axis_alignment(CrossAxisAlignment::Center)
-                                    .modifier(Modifier::new().fill_max_width())
+                                    .modifier(
+                                        Modifier::new()
+                                            .fill_max_width()
+                                            .padding_symmetric(Dp(2.0), Dp(5.0)),
+                                    )
                                     .children(move || {
-                                        hig_symbol(item.symbol(), Dp(20.0)).color(icon_color);
+                                        boxed()
+                                            .alignment(Alignment::Center)
+                                            .modifier(Modifier::new().size(Dp(26.0), Dp(26.0)))
+                                            .children(move || {
+                                                hig_symbol(item.symbol(), Dp(22.0))
+                                                    .color(icon_color);
+                                            });
                                         spacer().modifier(Modifier::new().width(Dp(12.0)));
                                         column().modifier(Modifier::new().weight(1.0)).children(
                                             move || {
                                                 text(title.clone())
-                                                    .style(TextStyle::body())
+                                                    .style(TextStyle::body().with_weight(
+                                                        if is_selected { 600 } else { 500 },
+                                                    ))
                                                     .single_line(true);
+                                                spacer().modifier(Modifier::new().height(Dp(2.0)));
                                                 text(subtitle.clone())
                                                     .style(TextStyle::caption1())
                                                     .color(subtitle_color)
@@ -467,11 +504,21 @@ fn compact_tab_shell(
     };
 
     let items = vec![
-        TabItem::new(I18N.text("ui-hig-tab-glass")).symbol(ToolbarSymbol::Appearance),
-        TabItem::new(I18N.text("ui-hig-tab-settings")).symbol(ToolbarSymbol::Filter),
-        TabItem::new(I18N.text("ui-hig-tab-controls")).symbol(ToolbarSymbol::Inspector),
-        TabItem::new(I18N.text("ui-hig-tab-inputs")).symbol(ToolbarSymbol::Search),
-        TabItem::new(I18N.text("ui-hig-tab-catalog")).symbol(ToolbarSymbol::More),
+        TabItem::new(I18N.text("ui-hig-tab-glass")).custom_icon(RenderSlot::new(|| {
+            hig_symbol(HigSymbol::SparklesStack, Dp(21.0));
+        })),
+        TabItem::new(I18N.text("ui-hig-tab-settings")).custom_icon(RenderSlot::new(|| {
+            hig_symbol(HigSymbol::Gear, Dp(21.0));
+        })),
+        TabItem::new(I18N.text("ui-hig-tab-controls")).custom_icon(RenderSlot::new(|| {
+            hig_symbol(HigSymbol::SliderGrid, Dp(21.0));
+        })),
+        TabItem::new(I18N.text("ui-hig-tab-inputs")).custom_icon(RenderSlot::new(|| {
+            hig_symbol(HigSymbol::SearchCircle, Dp(21.0));
+        })),
+        TabItem::new(I18N.text("ui-hig-tab-catalog")).custom_icon(RenderSlot::new(|| {
+            hig_symbol(HigSymbol::SquareGrid, Dp(20.0));
+        })),
     ];
     let titles: Vec<String> = items.iter().map(|item| item.title.clone()).collect();
 
@@ -513,6 +560,37 @@ fn compact_tab_shell(
 }
 
 #[tessera]
+fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
+    let ink = theme.glass_ink_color();
+    glass()
+        .material(GlassMaterial::Regular)
+        .modifier(Modifier::new().width(Dp(200.0)).height(Dp(40.0)))
+        .child(move || {
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .fill_max_size()
+                        .padding_symmetric(Dp(12.0), Dp::ZERO),
+                )
+                .children(move || {
+                    hig_symbol(HigSymbol::SearchCircle, Dp(15.0)).color(ink.with_alpha(0.75));
+                    spacer().modifier(Modifier::new().width(Dp(6.0)));
+                    text_field()
+                        .style(TextFieldStyle::Plain)
+                        .placeholder("Search")
+                        .initial_text(search_query.get())
+                        .accessibility_label("Toolbar Search")
+                        .on_change(move |next: String| {
+                            search_query.set(next.clone());
+                            next
+                        })
+                        .modifier(Modifier::new().weight(1.0));
+                });
+        });
+}
+
+#[tessera]
 fn showcase_detail_stack(
     env: ShowcaseEnv,
     theme: HigTheme,
@@ -526,7 +604,7 @@ fn showcase_detail_stack(
         ShowcaseScreen::Collections if is_compact => theme.system_grouped_background(),
         _ => theme.system_background(),
     };
-    let locale = I18n::try_current();
+    let show_toolbar_search = current == ShowcaseScreen::SearchAndInputs && !is_compact;
 
     column()
         .modifier(Modifier::new().fill_max_size().background(detail_bg))
@@ -543,45 +621,11 @@ fn showcase_detail_stack(
                             .symbol(ToolbarSymbol::Share)
                             .accessibility_label(I18N.text("ui-hig-share"))
                             .on_click(|| {});
-                        toolbar_button()
-                            .symbol(ToolbarSymbol::Appearance)
-                            .accessibility_label(I18N.text("ui-hig-toggle-appearance"))
-                            .on_click(move || {
-                                let next = match env.theme_mode.get() {
-                                    ThemeMode::Light => ThemeMode::Dark,
-                                    ThemeMode::Dark => ThemeMode::Automatic,
-                                    ThemeMode::Automatic => ThemeMode::Light,
-                                };
-                                env.theme_mode.set(next);
-                            });
-                        if let Some(locale) = locale.clone() {
-                            let chinese = locale.locale() == langid!("zh-CN");
-                            toolbar_button()
-                                .label(if chinese { "EN" } else { "中" })
-                                .accessibility_label(
-                                    I18N.format(
-                                        "ui-switch-language",
-                                        [(
-                                            "language",
-                                            I18N.text(if chinese {
-                                                "ui-english"
-                                            } else {
-                                                "ui-language-chinese"
-                                            })
-                                            .into(),
-                                        )],
-                                    ),
-                                )
-                                .on_click(move || {
-                                    let next_locale = if chinese {
-                                        langid!("en")
-                                    } else {
-                                        langid!("zh-CN")
-                                    };
-                                    locale.set_locale(next_locale);
-                                });
-                        }
                     });
+                    if show_toolbar_search {
+                        spacer().modifier(Modifier::new().width(Dp(8.0)));
+                        toolbar_search_capsule(theme, env.search_query);
+                    }
                 });
 
             let stack = if let Some(opener) = drawer_opener {

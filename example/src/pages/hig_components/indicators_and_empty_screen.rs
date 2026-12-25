@@ -40,14 +40,19 @@ pub(crate) fn indicators_and_empty_screen() {
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
-        .content_padding(Padding::all(Dp(20.0)))
+        .content_padding(Padding {
+            left: Dp(18.0),
+            right: Dp(18.0),
+            top: Dp(12.0),
+            bottom: Dp(20.0),
+        })
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
                     progress_card(theme, compile_progress);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    gauges_card(theme, compact);
+                    gauges_card(theme);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     empty_state_card(theme, compile_progress);
                     if compact {
@@ -86,7 +91,6 @@ fn progress_card(theme: HigTheme, compile_progress: State<f64>) {
                                 .children(move || {
                                     text("Precompiling Metal & WebGPU Pipelines")
                                         .style(TextStyle::subheadline().with_weight(500))
-                                        .single_line(true)
                                         .modifier(Modifier::new().weight(1.0));
                                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                                     text(format!("{pct}%"))
@@ -122,17 +126,12 @@ fn progress_card(theme: HigTheme, compile_progress: State<f64>) {
 }
 
 #[tessera]
-fn gauges_card(theme: HigTheme, compact: bool) {
+fn gauges_card(theme: HigTheme) {
     let green = theme.system_green();
     let mint = theme.system_mint();
     let cyan = theme.system_cyan();
     let indigo = theme.system_indigo();
     let secondary = theme.secondary_label_color();
-    let budget_label = if compact {
-        "120 Hz Budget (2.8/8.3 ms)"
-    } else {
-        "120 Hz Frame Budget (2.8 ms / 8.33 ms)"
-    };
 
     group_box()
         .title("Capacity & Accessory Gauges")
@@ -148,10 +147,9 @@ fn gauges_card(theme: HigTheme, compact: bool) {
                         .range(0.0..=1.0)
                         .style(GaugeStyle::LinearCapacity)
                         .gradient(vec![green, mint, cyan])
-                        .label(move || {
-                            text(budget_label)
-                                .style(TextStyle::subheadline().with_weight(500))
-                                .single_line(true);
+                        .label(|| {
+                            text("120 Hz Frame Budget (2.8 ms / 8.33 ms)")
+                                .style(TextStyle::subheadline().with_weight(500));
                         })
                         .current_value_label(|| {
                             text("34%").single_line(true);

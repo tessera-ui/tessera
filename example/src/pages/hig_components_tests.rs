@@ -109,8 +109,8 @@ fn render_all_seven_hig_showcase_screens_in_light_and_dark() {
     }
 
     for screen in ShowcaseScreen::ALL {
-        let light_pixels = render_screen_pixels(screen, Appearance::Light, 1024, 1366);
-        let dark_pixels = render_screen_pixels(screen, Appearance::Dark, 402, 874);
+        let light_pixels = render_screen_pixels(screen, Appearance::Light, 1668, 2388);
+        let dark_pixels = render_screen_pixels(screen, Appearance::Dark, 804, 1748);
 
         assert!(
             light_pixels.chunks_exact(4).any(|p| p[3] > 0),
@@ -132,8 +132,8 @@ fn render_all_seven_hig_showcase_screens_in_light_and_dark() {
         if let Some(dir) = &capture_dir {
             let light_path = Path::new(dir).join(format!("ipad_{}_light.png", screen.id()));
             let dark_path = Path::new(dir).join(format!("iphone_{}_dark.png", screen.id()));
-            write_rgba_png(&light_path, 1024, 1366, &light_pixels);
-            write_rgba_png(&dark_path, 402, 874, &dark_pixels);
+            write_rgba_png(&light_path, 1668, 2388, &light_pixels);
+            write_rgba_png(&dark_path, 804, 1748, &dark_pixels);
         }
     }
 }
@@ -153,10 +153,15 @@ fn render_screen_pixels(
     registry.register_package(crate::pages::FONTS);
     let mut ui = UiTest::new()
         .viewport(width, height)
-        .scale_factor(1.0)
+        .scale_factor(2.0)
+        .samples(4)
         .rendered(registry.finish())
         .content(move || hig_showcase_preview(screen, appearance, HigIdiom::Touch));
-    ui.frames(4);
+    ui.frames(3);
+    // Allow progressive GPU texture uploads (4 MiB per-frame budget) to complete.
+    for _ in 0..3 {
+        ui.frame();
+    }
     ui.read_pixels()
 }
 
