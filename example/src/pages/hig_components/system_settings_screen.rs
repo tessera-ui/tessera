@@ -298,7 +298,7 @@ fn display_rows(
                     hig_symbol(HigSymbol::SunMin, Dp(17.0)).color(secondary);
                 })
                 .maximum_value_label(move || {
-                    hig_symbol(HigSymbol::SunMax, Dp(19.0)).color(secondary);
+                    hig_symbol(HigSymbol::SunMax, Dp(18.0)).color(secondary);
                 })
                 .on_value_change(move |value| brightness.set(value))
                 .modifier(Modifier::new().fill_max_width());
@@ -373,7 +373,8 @@ fn schedule_rows(
                     boxed()
                         .modifier(Modifier::new().weight(1.0))
                         .children(move || {
-                            settings_badge_label(retry_title, HigSymbol::Clockwise, green);
+                            settings_badge_label(retry_title, HigSymbol::Clockwise, green)
+                                .icon_size(Dp(14.0));
                         });
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(format!("{retries}×"))

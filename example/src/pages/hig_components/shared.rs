@@ -217,359 +217,501 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Returns the opaque `24×24` SVG body using `currentColor` for `symbol`.
+/// Returns `(vb_w, vb_h, svg_body)` using `currentColor` for `symbol`.
 ///
+/// Each glyph uses an intrinsic optical viewBox normalized around the `24.0` baseline so
+/// non-square symbols preserve their exact proportions when `hig_symbol` scales by `size / 24.0`.
 /// Every path avoids `<clipPath>`, `<mask>`, `<filter>`, `stroke-dasharray`, gradients, and text
 /// so `usvg`/`lyon` tessellates every glyph cleanly into GPU MSAA4 vector geometry.
-fn symbol_svg_body(symbol: HigSymbol) -> &'static str {
+pub(crate) fn symbol_svg_spec(symbol: HigSymbol) -> (f32, f32, &'static str) {
     match symbol {
-        // sparkles.rectangle.stack.fill
-        HigSymbol::SparklesStack => {
-            r##"<rect x="6.4" y="2.2" width="11.2" height="1.7" rx="0.85" fill="currentColor"/>
-<rect x="4.0" y="5.1" width="16.0" height="1.8" rx="0.9" fill="currentColor"/>
-<path fill="currentColor" fill-rule="evenodd" d="M4.8 8.3 H19.2 A3.2 3.2 0 0 1 22.4 11.5 V18.3 A3.2 3.2 0 0 1 19.2 21.5 H4.8 A3.2 3.2 0 0 1 1.6 18.3 V11.5 A3.2 3.2 0 0 1 4.8 8.3 Z M10.2 10.7 Q10.9 14.0 14.2 14.9 Q10.9 15.8 10.2 19.1 Q9.5 15.8 6.2 14.9 Q9.5 14.0 10.2 10.7 Z M16.6 10.2 Q17.0 11.9 18.7 12.4 Q17.0 12.9 16.6 14.6 Q16.2 12.9 14.5 12.4 Q16.2 11.9 16.6 10.2 Z"/>"##
-        }
-        // gearshape.fill
-        HigSymbol::Gear => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M19.46 10.55 L22.51 10.62 A10.6 10.6 0 0 1 22.51 13.38 L19.46 13.45 A7.6 7.6 0 0 1 18.30 16.25 L20.41 18.45 A10.6 10.6 0 0 1 18.45 20.41 L16.25 18.30 A7.6 7.6 0 0 1 13.45 19.46 L13.38 22.51 A10.6 10.6 0 0 1 10.62 22.51 L10.55 19.46 A7.6 7.6 0 0 1 7.75 18.30 L5.55 20.41 A10.6 10.6 0 0 1 3.59 18.45 L5.70 16.25 A7.6 7.6 0 0 1 4.54 13.45 L1.49 13.38 A10.6 10.6 0 0 1 1.49 10.62 L4.54 10.55 A7.6 7.6 0 0 1 5.70 7.75 L3.59 5.55 A10.6 10.6 0 0 1 5.55 3.59 L7.75 5.70 A7.6 7.6 0 0 1 10.55 4.54 L10.62 1.49 A10.6 10.6 0 0 1 13.38 1.49 L13.45 4.54 A7.6 7.6 0 0 1 16.25 5.70 L18.45 3.59 A10.6 10.6 0 0 1 20.41 5.55 L18.30 7.75 A7.6 7.6 0 0 1 19.46 10.55 Z M12.0 8.45 A3.55 3.55 0 1 0 12.0 15.55 A3.55 3.55 0 1 0 12.0 8.45 Z"/>"##
-        }
-        // slider.horizontal.below.square.filled.and.square
-        HigSymbol::SliderGrid => {
-            r##"<rect x="1.8" y="1.8" width="9.2" height="9.2" rx="2.1" fill="currentColor"/>
-<rect x="13.9" y="2.7" width="7.4" height="7.4" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M2.0 18.2 H5.4 M11.0 18.2 H22.0"/>
-<circle cx="8.2" cy="18.2" r="2.5" fill="none" stroke="currentColor" stroke-width="2.0"/>"##
-        }
-        // magnifyingglass.circle.fill
-        HigSymbol::SearchCircleFill => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.4 A10.6 10.6 0 1 0 12.0 22.6 A10.6 10.6 0 1 0 12.0 1.4 Z M14.91 13.57 L17.35 16.01 A0.95 0.95 0 0 1 16.01 17.35 L13.57 14.91 A5.05 5.05 0 1 1 14.91 13.57 Z M10.7 7.3 A3.4 3.4 0 1 0 10.7 14.1 A3.4 3.4 0 1 0 10.7 7.3 Z"/>"##
-        }
-        // sparkle.magnifyingglass
-        HigSymbol::SparkleMagnifyingGlass => {
-            r##"<circle cx="10.4" cy="10.4" r="7.2" fill="none" stroke="currentColor" stroke-width="2.0"/>
-<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" d="M15.6 15.6 L21.0 21.0"/>
-<path fill="currentColor" d="M10.4 6.2 Q11.0 9.6 14.4 10.4 Q11.0 11.2 10.4 14.6 Q9.8 11.2 6.4 10.4 Q9.8 9.6 10.4 6.2 Z"/>"##
-        }
-        // magnifyingglass
-        HigSymbol::MagnifyingGlass => {
-            r##"<circle cx="10.2" cy="10.2" r="6.7" fill="none" stroke="currentColor" stroke-width="2.2"/>
-<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M15.1 15.1 L20.8 20.8"/>"##
-        }
-        // xmark.circle.fill
-        HigSymbol::XmarkCircleFill => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.6 A10.4 10.4 0 1 0 12.0 22.4 A10.4 10.4 0 1 0 12.0 1.6 Z M8.3 6.9 L12.0 10.6 L15.7 6.9 L17.1 8.3 L13.4 12.0 L17.1 15.7 L15.7 17.1 L12.0 13.4 L8.3 17.1 L6.9 15.7 L10.6 12.0 L6.9 8.3 Z"/>"##
-        }
-        // sidebar.squares.left
-        HigSymbol::SidebarSquares => {
-            r##"<rect x="1.8" y="3.8" width="20.4" height="16.4" rx="2.9" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<path fill="none" stroke="currentColor" stroke-width="1.8" d="M9.4 4.4 V19.6"/>
-<rect x="4.1" y="6.2" width="3.1" height="2.8" rx="0.7" fill="currentColor"/>
-<rect x="4.1" y="10.6" width="3.1" height="2.8" rx="0.7" fill="currentColor"/>
-<rect x="4.1" y="15.0" width="3.1" height="2.8" rx="0.7" fill="currentColor"/>"##
-        }
-        // square.grid.2x2.fill
-        HigSymbol::SquareGrid => {
-            r##"<rect x="2.0" y="2.0" width="8.7" height="8.7" rx="2.3" fill="currentColor"/>
-<rect x="13.3" y="2.0" width="8.7" height="8.7" rx="2.3" fill="currentColor"/>
-<rect x="2.0" y="13.3" width="8.7" height="8.7" rx="2.3" fill="currentColor"/>
-<rect x="13.3" y="13.3" width="8.7" height="8.7" rx="2.3" fill="currentColor"/>"##
-        }
-        // gauge.with.dots.needle.67percent
-        HigSymbol::GaugeDotsNeedle => {
-            r##"<circle cx="4.2" cy="17.8" r="1.45" fill="currentColor"/>
-<circle cx="2.9" cy="13.1" r="1.45" fill="currentColor"/>
-<circle cx="4.4" cy="8.4" r="1.45" fill="currentColor"/>
-<circle cx="7.8" cy="4.9" r="1.45" fill="currentColor"/>
-<circle cx="12.0" cy="3.6" r="1.45" fill="currentColor"/>
-<circle cx="16.2" cy="4.9" r="1.45" fill="currentColor"/>
-<circle cx="19.6" cy="8.4" r="1.45" fill="currentColor"/>
-<circle cx="21.1" cy="13.1" r="1.45" fill="currentColor"/>
-<circle cx="19.8" cy="17.8" r="1.45" fill="currentColor"/>
-<path fill="currentColor" d="M10.2 13.7 L17.3 9.0 A0.9 0.9 0 0 1 18.4 10.3 L13.4 16.2 A2.5 2.5 0 1 1 10.2 13.7 Z"/>"##
-        }
-        // gauge.with.needle.fill
-        HigSymbol::GaugeNeedleFill => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.4 A10.6 10.6 0 1 0 12.0 22.6 A10.6 10.6 0 1 0 12.0 1.4 Z M13.4 11.1 A2.4 2.4 0 1 1 10.4 14.3 L7.6 8.3 A0.75 0.75 0 0 1 8.8 7.5 Z"/>"##
-        }
-        // rectangle.portrait.on.rectangle.portrait.angled.fill
-        HigSymbol::StackedSheets => {
-            r##"<rect x="9.0" y="3.2" width="12.6" height="18.2" rx="2.6" fill="currentColor"/>
-<path fill="currentColor" d="M7.2 4.35 V20.95 L6.9 21.04 Q5.45 21.45 5.02 19.95 L1.48 7.6 Q1.05 6.1 2.55 5.68 Z"/>"##
-        }
-        // waveform.badge.magnifyingglass
-        HigSymbol::WaveformSearch => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M2.2 10.0 V14.0 M5.6 6.2 V17.8 M9.0 3.0 V20.2 M12.4 7.0 V13.8 M15.8 4.4 V10.0 M19.2 7.8 V10.6"/>
-<circle cx="16.4" cy="16.1" r="3.9" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M19.3 19.0 L22.1 21.8"/>"##
-        }
-        // circle.hexagongrid.fill
-        HigSymbol::HexagonGrid => {
-            r##"<circle cx="12.0" cy="12.0" r="2.75" fill="currentColor"/>
-<circle cx="18.8" cy="12.0" r="2.75" fill="currentColor"/>
-<circle cx="5.2" cy="12.0" r="2.75" fill="currentColor"/>
-<circle cx="15.4" cy="6.1" r="2.75" fill="currentColor"/>
-<circle cx="8.6" cy="6.1" r="2.75" fill="currentColor"/>
-<circle cx="15.4" cy="17.9" r="2.75" fill="currentColor"/>
-<circle cx="8.6" cy="17.9" r="2.75" fill="currentColor"/>"##
-        }
-        // square.3.layers.3d.top.filled
-        HigSymbol::Layers3D => {
-            r##"<path fill="currentColor" d="M11.2 2.4 Q12.0 2.0 12.8 2.4 L21.4 6.7 Q22.2 7.1 21.4 7.6 L12.8 11.9 Q12.0 12.3 11.2 11.9 L2.6 7.6 Q1.8 7.1 2.6 6.7 Z"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M2.6 12.2 L12.0 16.9 L21.4 12.2 M2.6 16.6 L12.0 21.3 L21.4 16.6"/>"##
-        }
-        // sun.max.trianglebadge.exclamationmark.fill
-        HigSymbol::SunBadge => {
-            r##"<circle cx="10.4" cy="10.6" r="4.0" fill="currentColor"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M10.4 2.0 V4.2 M4.3 4.5 L5.9 6.1 M1.8 10.6 H4.0 M4.3 16.7 L5.9 15.1 M10.4 17.0 V19.0 M16.5 4.5 L14.9 6.1"/>
-<path fill="currentColor" fill-rule="evenodd" d="M17.4 10.5 Q18.2 9.2 19.0 10.5 L23.0 18.8 Q23.6 20.1 22.1 20.1 H14.3 Q12.8 20.1 13.4 18.8 Z M17.5 13.1 H18.9 V16.4 H17.5 Z M17.3 17.9 A0.9 0.9 0 1 0 19.1 17.9 A0.9 0.9 0 1 0 17.3 17.9 Z"/>"##
-        }
+        // sparkles.rectangle.stack.fill — sb 23.0x24.0 @24, tab 23.7x23.7 @24.8
+        HigSymbol::SparklesStack => (
+            23.2,
+            23.6,
+            r##"<rect x="5.0" y="0.0" width="13.2" height="1.9" rx="0.95" fill="currentColor"/>
+<rect x="2.6" y="3.0" width="18.0" height="1.9" rx="0.95" fill="currentColor"/>
+<path fill="currentColor" fill-rule="evenodd" d="M3.8 5.9 H19.4 A3.8 3.8 0 0 1 23.2 9.7 V19.8 A3.8 3.8 0 0 1 19.4 23.6 H3.8 A3.8 3.8 0 0 1 0.0 19.8 V9.7 A3.8 3.8 0 0 1 3.8 5.9 Z M11.6 8.3 Q12.6 12.8 17.0 13.9 Q12.6 15.0 11.6 19.5 Q10.6 15.0 6.2 13.9 Q10.6 12.8 11.6 8.3 Z M7.0 15.6 Q7.4 17.4 9.2 17.9 Q7.4 18.4 7.0 20.2 Q6.6 18.4 4.8 17.9 Q6.6 17.4 7.0 15.6 Z"/>"##,
+        ),
+        // gearshape.fill — sb 22.5x22.5 @24, tab 24.0x23.0 @24.8 (flat-tipped 8 teeth)
+        HigSymbol::Gear => (
+            23.1,
+            22.6,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M19.71 9.13 L22.83 8.89 L22.83 13.71 L19.71 13.47 L18.88 15.41 L21.27 17.40 L17.79 20.81 L15.75 18.48 L13.76 19.28 L14.01 22.34 L9.09 22.34 L9.34 19.28 L7.35 18.48 L5.31 20.81 L1.83 17.40 L4.22 15.41 L3.39 13.47 L0.27 13.71 L0.27 8.89 L3.39 9.13 L4.22 7.19 L1.83 5.20 L5.31 1.79 L7.35 4.12 L9.34 3.32 L9.09 0.26 L14.01 0.26 L13.76 3.32 L15.75 4.12 L17.79 1.79 L21.27 5.20 L18.88 7.19 Z M11.55 7.55 A3.75 3.75 0 1 0 11.55 15.05 A3.75 3.75 0 1 0 11.55 7.55 Z"/>"##,
+        ),
+        // slider.horizontal.below.square.filled.and.square — sb 26.5x21.5 @24, tab 28.3x21.3 @24.8
+        HigSymbol::SliderGrid => (
+            27.0,
+            21.1,
+            r##"<rect x="0.0" y="0.0" width="12.4" height="12.6" rx="2.5" fill="currentColor"/>
+<rect x="15.2" y="1.0" width="10.8" height="10.6" rx="1.7" fill="none" stroke="currentColor" stroke-width="2.0"/>
+<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M0.95 19.2 H3.5 M9.3 19.2 H26.05"/>
+<rect x="3.5" y="17.6" width="5.8" height="3.1" rx="1.55" fill="none" stroke="currentColor" stroke-width="1.6"/>"##,
+        ),
+        // magnifyingglass.circle.fill — sb 22.0x22.0 @24, tab 23.0x22.3 @24.8
+        HigSymbol::SearchCircleFill => (
+            22.3,
+            22.1,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M11.15 0.0 A11.15 11.05 0 1 0 11.15 22.1 A11.15 11.05 0 1 0 11.15 0.0 Z M14.3 12.8 L17.0 15.5 A1.08 1.08 0 0 1 15.5 17.0 L12.8 14.3 A5.3 5.3 0 1 1 14.3 12.8 Z M9.8 6.2 A3.6 3.6 0 1 0 9.8 13.4 A3.6 3.6 0 1 0 9.8 6.2 Z"/>"##,
+        ),
+        // sparkle.magnifyingglass — 16.5x17.0 @20
+        HigSymbol::SparkleMagnifyingGlass => (
+            19.8,
+            20.4,
+            r##"<circle cx="8.6" cy="8.6" r="6.9" fill="none" stroke="currentColor" stroke-width="2.8"/>
+<path fill="none" stroke="currentColor" stroke-width="3.0" stroke-linecap="round" d="M13.5 13.7 L18.3 18.9"/>
+<path fill="currentColor" d="M8.6 4.2 Q9.5 7.6 13.0 8.6 Q9.5 9.6 8.6 13.0 Q7.7 9.6 4.2 8.6 Q7.7 7.6 8.6 4.2 Z"/>"##,
+        ),
+        // magnifyingglass — toolbar.search 16.5x16.5 @16.5
+        HigSymbol::MagnifyingGlass => (
+            24.0,
+            24.0,
+            r##"<circle cx="10.0" cy="10.0" r="8.5" fill="none" stroke="currentColor" stroke-width="3.0"/>
+<path fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" d="M16.1 16.1 L22.4 22.4"/>"##,
+        ),
+        // xmark.circle.fill — toolbar.xmark 17.5x17.5 @17.5
+        HigSymbol::XmarkCircleFill => (
+            24.0,
+            24.0,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 0.2 A11.8 11.8 0 1 0 12.0 23.8 A11.8 11.8 0 1 0 12.0 0.2 Z M7.9 6.3 L12.0 10.4 L16.1 6.3 L17.7 7.9 L13.6 12.0 L17.7 16.1 L16.1 17.7 L12.0 13.6 L7.9 17.7 L6.3 16.1 L10.4 12.0 L6.3 7.9 Z"/>"##,
+        ),
+        // sidebar.squares.left — sb 25.5x19.5 @24
+        HigSymbol::SidebarSquares => (
+            25.5,
+            19.5,
+            r##"<rect x="1.0" y="1.0" width="23.5" height="17.5" rx="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+<path fill="none" stroke="currentColor" stroke-width="1.8" d="M9.1 1.4 V18.1"/>
+<rect x="3.5" y="4.3" width="3.5" height="2.8" rx="0.7" fill="currentColor"/>
+<rect x="3.5" y="8.4" width="3.5" height="2.8" rx="0.7" fill="currentColor"/>
+<rect x="3.5" y="12.5" width="3.5" height="2.8" rx="0.7" fill="currentColor"/>"##,
+        ),
+        // square.grid.2x2.fill — tab 21.0x21.0 @24.8
+        HigSymbol::SquareGrid => (
+            20.3,
+            20.3,
+            r##"<rect x="0.0" y="0.0" width="9.1" height="9.1" rx="2.4" fill="currentColor"/>
+<rect x="11.2" y="0.0" width="9.1" height="9.1" rx="2.4" fill="currentColor"/>
+<rect x="0.0" y="11.2" width="9.1" height="9.1" rx="2.4" fill="currentColor"/>
+<rect x="11.2" y="11.2" width="9.1" height="9.1" rx="2.4" fill="currentColor"/>"##,
+        ),
+        // gauge.with.dots.needle.67percent — sb 22.0x22.0 @24
+        HigSymbol::GaugeDotsNeedle => (
+            22.0,
+            22.0,
+            r##"<circle cx="11.0" cy="11.0" r="10.0" fill="none" stroke="currentColor" stroke-width="1.9"/>
+<circle cx="5.9" cy="15.1" r="1.0" fill="currentColor"/>
+<circle cx="4.5" cy="11.0" r="1.0" fill="currentColor"/>
+<circle cx="6.2" cy="6.6" r="1.0" fill="currentColor"/>
+<circle cx="11.0" cy="4.6" r="1.0" fill="currentColor"/>
+<circle cx="15.8" cy="6.6" r="1.0" fill="currentColor"/>
+<circle cx="17.5" cy="11.0" r="1.0" fill="currentColor"/>
+<circle cx="16.1" cy="15.1" r="1.0" fill="currentColor"/>
+<path fill="currentColor" d="M9.6 10.6 L14.6 5.9 A0.75 0.75 0 0 1 15.6 7.0 L12.0 12.6 A2.1 2.1 0 1 1 9.6 10.6 Z"/>"##,
+        ),
+        // gauge.with.needle.fill — 17.5x17.5 @20
+        HigSymbol::GaugeNeedleFill => (
+            21.2,
+            21.2,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M10.6 0.3 A10.3 10.3 0 1 0 10.6 20.9 A10.3 10.3 0 1 0 10.6 0.3 Z M12.0 9.6 A2.3 2.3 0 1 1 9.0 12.7 L6.2 6.8 A0.75 0.75 0 0 1 7.4 6.0 Z"/>"##,
+        ),
+        // rectangle.portrait.on.rectangle.portrait.angled.fill — sb 23.0x27.5 @24
+        HigSymbol::StackedSheets => (
+            23.0,
+            27.5,
+            r##"<path fill="currentColor" d="M8.6 0.2 Q10.6 -0.3 11.2 1.7 L12.0 4.3 H7.7 A3.1 3.1 0 0 0 4.6 7.4 V23.1 L4.1 23.2 Q2.2 23.7 1.6 21.7 L0.1 4.2 Q-0.3 2.2 1.7 1.7 Z"/>
+<rect x="6.2" y="5.5" width="16.8" height="22.0" rx="3.1" fill="currentColor"/>"##,
+        ),
+        // waveform.badge.magnifyingglass — 35.5x31.5 @34
+        HigSymbol::WaveformSearch => (
+            25.1,
+            22.2,
+            r##"<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M1.2 9.4 V12.8 M4.8 5.2 V17.2 M8.4 1.0 V20.9 M12.0 5.5 V15.2 M15.6 3.5 V9.5 M19.2 7.2 V10.0"/>
+<circle cx="17.8" cy="15.7" r="3.7" fill="none" stroke="currentColor" stroke-width="2.0"/>
+<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M20.6 18.4 L23.9 21.1"/>"##,
+        ),
+        // circle.hexagongrid.fill — 18.5x17.5 @20
+        HigSymbol::HexagonGrid => (
+            22.2,
+            21.0,
+            r##"<circle cx="11.1" cy="10.5" r="3.4" fill="currentColor"/>
+<circle cx="18.7" cy="10.5" r="3.4" fill="currentColor"/>
+<circle cx="3.5" cy="10.5" r="3.4" fill="currentColor"/>
+<circle cx="14.9" cy="3.6" r="3.4" fill="currentColor"/>
+<circle cx="7.3" cy="3.6" r="3.4" fill="currentColor"/>
+<circle cx="14.9" cy="17.4" r="3.4" fill="currentColor"/>
+<circle cx="7.3" cy="17.4" r="3.4" fill="currentColor"/>"##,
+        ),
+        // square.3.layers.3d.top.filled — 17.5x18.5 @20
+        HigSymbol::Layers3D => (
+            21.0,
+            22.8,
+            r##"<path fill="currentColor" d="M9.3 0.2 Q10.5 -0.4 11.7 0.2 L20.4 5.1 Q21.2 5.6 20.4 6.1 L11.7 11.5 Q10.5 12.1 9.3 11.5 L0.6 6.1 Q-0.2 5.6 0.6 5.1 Z"/>
+<path fill="none" stroke="currentColor" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round" d="M1.6 11.2 L10.5 16.3 L19.4 11.2 M1.6 16.0 L10.5 21.1 L19.4 16.0"/>"##,
+        ),
+        // sun.max.trianglebadge.exclamationmark.fill — 19.0x17.5 @20
+        HigSymbol::SunBadge => (
+            22.8,
+            21.6,
+            r##"<path fill="currentColor" d="M12.30 15.60 A4.95 4.95 0 1 1 15.69 8.95 L12.30 15.60 Z"/>
+<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" d="M11.1 1.2 V3.6 M1.2 10.8 H3.6 M19.4 10.8 H21.6 M4.1 3.8 L5.7 5.4 M18.1 3.8 L16.5 5.4 M4.1 17.8 L5.7 16.2"/>
+<path fill="currentColor" fill-rule="evenodd" d="M15.6 11.4 Q16.5 9.8 17.4 11.4 L22.0 19.9 Q22.8 21.4 21.1 21.4 H11.9 Q10.2 21.4 11.0 19.9 Z M15.75 13.7 H17.25 V17.2 H15.75 Z M15.6 18.8 A0.9 0.9 0 1 0 17.4 18.8 A0.9 0.9 0 1 0 15.6 18.8 Z"/>"##,
+        ),
         // play.fill
-        HigSymbol::Play => {
-            r##"<path fill="currentColor" d="M6.4 4.0 Q6.4 2.3 7.9 3.2 L20.2 10.4 Q21.7 11.3 20.2 12.2 L7.9 19.4 Q6.4 20.3 6.4 18.6 Z"/>"##
-        }
-        // pause.fill
-        HigSymbol::Pause => {
-            r##"<rect x="5.2" y="3.0" width="5.2" height="18.0" rx="1.6" fill="currentColor"/>
-<rect x="13.6" y="3.0" width="5.2" height="18.0" rx="1.6" fill="currentColor"/>"##
-        }
-        // speaker.wave.2.fill
-        HigSymbol::SpeakerWave => {
-            r##"<path fill="currentColor" d="M2.2 8.7 H6.4 L11.6 4.1 Q12.8 3.1 12.8 4.7 V19.3 Q12.8 20.9 11.6 19.9 L6.4 15.3 H2.2 A1.2 1.2 0 0 1 1.0 14.1 V9.9 A1.2 1.2 0 0 1 2.2 8.7 Z"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M16.2 8.5 A5.2 5.2 0 0 1 16.2 15.5 M19.2 5.6 A9.3 9.3 0 0 1 19.2 18.4"/>"##
-        }
-        // airplayaudio
-        HigSymbol::AirPlay => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8.7 16.2 A4.3 4.3 0 1 1 15.3 16.2 M6.2 18.3 A7.6 7.6 0 1 1 17.8 18.3 M3.7 20.2 A10.9 10.9 0 1 1 20.3 20.2"/>
-<path fill="currentColor" d="M12.0 13.7 L17.3 21.0 Q17.8 21.8 16.8 21.8 H7.2 Q6.2 21.8 6.7 21.0 Z"/>"##
-        }
-        // bookmark
-        HigSymbol::Bookmark => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M7.6 2.2 H16.4 A2.2 2.2 0 0 1 18.6 4.4 V21.4 L12.0 16.2 L5.4 21.4 V4.4 A2.2 2.2 0 0 1 7.6 2.2 Z"/>"##
-        }
-        // sun.min
-        HigSymbol::SunMin => {
-            r##"<circle cx="12.0" cy="12.0" r="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M12.0 3.8 V5.6 M12.0 18.4 V20.2 M3.8 12.0 H5.6 M18.4 12.0 H20.2 M6.2 6.2 L7.5 7.5 M16.5 16.5 L17.8 17.8 M17.8 6.2 L16.5 7.5 M7.5 16.5 L6.2 17.8"/>"##
-        }
-        // sun.max.fill
-        HigSymbol::SunMax => {
-            r##"<circle cx="12.0" cy="12.0" r="4.8" fill="currentColor"/>
-<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M12.0 1.8 V4.2 M12.0 19.8 V22.2 M1.8 12.0 H4.2 M19.8 12.0 H22.2 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M19.2 4.8 L17.5 6.5 M6.5 17.5 L4.8 19.2"/>"##
-        }
-        // pencil.tip
-        HigSymbol::PencilTip => {
-            r##"<path fill="currentColor" d="M12.0 2.0 Q12.8 3.8 15.6 9.0 H8.4 Q11.2 3.8 12.0 2.0 Z"/>
-<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M7.6 10.7 H16.4 M8.1 10.7 L4.8 21.6 M15.9 10.7 L19.2 21.6"/>"##
-        }
-        // lasso
-        HigSymbol::Lasso => {
-            r##"<ellipse cx="12.0" cy="9.2" rx="9.4" ry="5.4" transform="rotate(-12 12 9.2)" fill="none" stroke="currentColor" stroke-width="2.0"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M16.2 13.7 C15.2 16.0 16.0 18.8 18.0 19.0 C19.8 19.2 20.6 17.3 19.2 16.1 C17.7 14.9 15.2 16.5 14.2 19.2 C13.5 20.9 12.3 21.8 10.6 21.6"/>"##
-        }
-        // paintbrush.pointed.fill
-        HigSymbol::Paintbrush => {
-            r##"<path fill="currentColor" d="M19.8 2.2 C21.2 1.8 22.3 3.0 21.6 4.4 L14.1 13.8 C13.3 12.2 11.9 10.8 10.3 10.0 Z"/>
-<path fill="currentColor" d="M9.0 11.6 C10.8 12.0 12.1 13.3 12.4 15.1 C12.8 17.6 11.0 20.2 8.2 20.8 C5.5 21.4 3.4 20.6 2.0 20.8 C3.6 18.7 4.2 16.2 5.2 14.1 C6.0 12.4 7.4 11.3 9.0 11.6 Z"/>"##
-        }
-        // paintbrush.fill
-        HigSymbol::PaintbrushFill => {
-            r##"<path fill="currentColor" d="M20.2 1.8 C21.8 1.4 22.8 2.8 21.8 4.4 L14.4 13.6 C13.5 11.8 12.1 10.4 10.4 9.6 Z"/>
-<path fill="currentColor" d="M8.8 11.2 C11.1 11.5 12.6 13.0 12.8 15.2 C13.1 18.2 10.8 21.2 7.4 21.6 C4.7 21.9 2.9 20.6 1.8 19.6 C3.4 18.4 4.1 16.5 4.8 14.3 C5.4 12.2 6.8 10.9 8.8 11.2 Z"/>"##
-        }
-        // square.and.arrow.up
-        HigSymbol::ShareUp => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M8.6 9.0 H6.8 A2.4 2.4 0 0 0 4.4 11.4 V19.2 A2.4 2.4 0 0 0 6.8 21.6 H17.2 A2.4 2.4 0 0 0 19.6 19.2 V11.4 A2.4 2.4 0 0 0 17.2 9.0 H15.4 M12.0 15.0 V2.4 M7.6 6.8 L12.0 2.4 L16.4 6.8"/>"##
-        }
-        // ellipsis
-        HigSymbol::Ellipsis => {
-            r##"<circle cx="4.8" cy="12.0" r="2.25" fill="currentColor"/>
-<circle cx="12.0" cy="12.0" r="2.25" fill="currentColor"/>
-<circle cx="19.2" cy="12.0" r="2.25" fill="currentColor"/>"##
-        }
-        // airplane
-        HigSymbol::Airplane => {
-            r##"<path fill="currentColor" d="M22.2 12.0 C22.2 13.0 21.1 13.6 19.6 13.6 H14.8 L9.8 21.5 H7.2 L10.3 13.6 H5.4 L3.5 16.4 H1.8 L2.9 12.0 L1.8 7.6 H3.5 L5.4 10.4 H10.3 L7.2 2.5 H9.8 L14.8 10.4 H19.6 C21.1 10.4 22.2 11.0 22.2 12.0 Z"/>"##
-        }
-        // wifi
-        HigSymbol::Wifi => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" d="M2.2 9.0 A13.8 13.8 0 0 1 21.8 9.0 M5.5 12.7 A9.2 9.2 0 0 1 18.5 12.7 M8.8 16.3 A4.8 4.8 0 0 1 15.2 16.3"/>
-<circle cx="12.0" cy="19.6" r="1.75" fill="currentColor"/>"##
-        }
-        // network
-        HigSymbol::Network => {
-            r##"<circle cx="12.0" cy="12.0" r="9.8" fill="none" stroke="currentColor" stroke-width="1.8"/>
-<ellipse cx="12.0" cy="12.0" rx="4.7" ry="9.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
-<path fill="none" stroke="currentColor" stroke-width="1.7" d="M12.0 2.2 V21.8 M3.3 7.8 Q12.0 10.4 20.7 7.8 M3.3 16.2 Q12.0 13.6 20.7 16.2"/>"##
-        }
-        // arrow.clockwise
-        HigSymbol::Clockwise => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M18.9 8.2 A7.8 7.8 0 1 0 19.6 14.2 M18.9 3.6 V8.6 H13.9"/>"##
-        }
-        // hand.tap.fill
-        HigSymbol::HandTap => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M5.4 8.2 A4.7 4.7 0 1 1 13.8 8.2"/>
-<path fill="currentColor" d="M8.0 6.8 A1.6 1.6 0 0 1 11.2 6.8 V12.4 H12.4 A1.4 1.4 0 0 1 13.8 13.8 V13.1 A1.4 1.4 0 0 1 16.6 13.1 V14.2 H17.2 A1.4 1.4 0 0 1 18.6 15.6 V18.1 C18.6 20.9 16.4 22.6 13.2 22.6 H10.8 C8.5 22.6 7.0 21.4 5.9 19.3 L3.9 15.4 A1.5 1.5 0 0 1 6.2 13.6 L8.0 15.3 Z"/>"##
-        }
-        // textformat.size (small A on LEFT, big A on RIGHT)
-        HigSymbol::TextSize => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" d="M2.2 19.6 L5.6 10.6 L9.0 19.6 M3.4 16.6 H7.8"/>
-<path fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" d="M10.8 19.6 L16.2 4.4 L21.6 19.6 M12.6 14.6 H19.8"/>"##
-        }
-        // filemenu.and.selection
-        HigSymbol::MenuSelection => {
-            r##"<rect x="1.8" y="4.4" width="20.4" height="15.2" rx="2.8" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<rect x="4.2" y="6.7" width="15.6" height="2.1" rx="1.0" fill="currentColor"/>
-<rect x="4.2" y="10.6" width="15.6" height="3.4" rx="1.2" fill="currentColor"/>
-<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M5.2 16.8 H15.8"/>"##
-        }
-        // checkmark.circle.fill
-        HigSymbol::CheckCircle => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.6 A10.4 10.4 0 1 0 12.0 22.4 A10.4 10.4 0 1 0 12.0 1.6 Z M7.0 12.6 L8.5 11.1 L10.7 13.3 L15.9 8.1 L17.4 9.6 L10.7 16.3 Z"/>"##
-        }
-        // chevron.backward
-        HigSymbol::ChevronLeft => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M15.8 4.4 L8.2 12.0 L15.8 19.6"/>"##
-        }
-        // chevron.forward
-        HigSymbol::ChevronRight => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M8.2 4.4 L15.8 12.0 L8.2 19.6"/>"##
-        }
-        // arrow.up.arrow.down.circle
-        HigSymbol::SortArrows => {
-            r##"<circle cx="12.0" cy="12.0" r="9.8" fill="none" stroke="currentColor" stroke-width="1.85"/>
-<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M8.8 16.2 V7.8 M6.4 10.2 L8.8 7.8 L11.2 10.2 M15.2 7.8 V16.2 M12.8 13.8 L15.2 16.2 L17.6 13.8"/>"##
-        }
+        HigSymbol::Play => (
+            20.0,
+            22.0,
+            r##"<path fill="currentColor" d="M1.8 2.4 Q1.8 0.4 3.6 1.4 L18.2 9.9 Q20.0 11.0 18.2 12.1 L3.6 20.6 Q1.8 21.6 1.8 19.6 Z"/>"##,
+        ),
+        // pause.fill — 10.0x13.0 @17
+        HigSymbol::Pause => (
+            14.2,
+            18.4,
+            r##"<rect x="0.0" y="0.0" width="5.8" height="18.4" rx="1.6" fill="currentColor"/>
+<rect x="8.4" y="0.0" width="5.8" height="18.4" rx="1.6" fill="currentColor"/>"##,
+        ),
+        // speaker.wave.2.fill — 16.5x13.0 @17
+        HigSymbol::SpeakerWave => (
+            23.3,
+            18.4,
+            r##"<path fill="currentColor" d="M1.4 5.0 H6.0 L11.4 0.3 Q12.6 -0.6 12.6 1.2 V17.2 Q12.6 19.0 11.4 18.1 L6.0 13.4 H1.4 A1.4 1.4 0 0 1 0.0 12.0 V6.4 A1.4 1.4 0 0 1 1.4 5.0 Z"/>
+<path fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" d="M16.4 5.2 A6.8 6.8 0 0 1 16.4 13.2 M20.7 2.4 A11.6 11.6 0 0 1 20.7 16.0"/>"##,
+        ),
+        // airplayaudio — 15.5x15.0 @20
+        HigSymbol::AirPlay => (
+            18.6,
+            18.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M7.11 12.00 A3.4 3.4 0 1 1 11.49 12.00 M5.51 13.92 A5.9 5.9 0 1 1 13.09 13.92 M3.90 15.83 A8.4 8.4 0 1 1 14.70 15.83"/>
+<path fill="currentColor" d="M9.3 9.4 L14.1 17.2 Q14.6 18.0 13.6 18.0 H5.0 Q4.0 18.0 4.5 17.2 Z"/>"##,
+        ),
+        // bookmark — 11.5x18.0 @17
+        HigSymbol::Bookmark => (
+            16.2,
+            25.4,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M4.2 1.2 H12.0 A3.0 3.0 0 0 1 15.0 4.2 V24.0 L8.1 18.2 L1.2 24.0 V4.2 A3.0 3.0 0 0 1 4.2 1.2 Z"/>"##,
+        ),
+        // sun.min — 16.5x16.5 @17 (center ring + 8 circular dots)
+        HigSymbol::SunMin => (
+            23.3,
+            23.3,
+            r##"<circle cx="11.65" cy="11.65" r="4.8" fill="none" stroke="currentColor" stroke-width="1.95"/>
+<circle cx="11.65" cy="1.6" r="1.45" fill="currentColor"/>
+<circle cx="11.65" cy="21.7" r="1.45" fill="currentColor"/>
+<circle cx="1.6" cy="11.65" r="1.45" fill="currentColor"/>
+<circle cx="21.7" cy="11.65" r="1.45" fill="currentColor"/>
+<circle cx="4.55" cy="4.55" r="1.45" fill="currentColor"/>
+<circle cx="18.75" cy="4.55" r="1.45" fill="currentColor"/>
+<circle cx="4.55" cy="18.75" r="1.45" fill="currentColor"/>
+<circle cx="18.75" cy="18.75" r="1.45" fill="currentColor"/>"##,
+        ),
+        // sun.max.fill — s1 18.0x18.0 @18, s2 badge 18.5x18.5 @18.5
+        HigSymbol::SunMax => (
+            24.0,
+            24.0,
+            r##"<circle cx="12.0" cy="12.0" r="5.5" fill="currentColor"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12.0 1.2 V3.9 M12.0 20.1 V22.8 M1.2 12.0 H3.9 M20.1 12.0 H22.8 M4.4 4.4 L6.3 6.3 M17.7 17.7 L19.6 19.6 M19.6 4.4 L17.7 6.3 M6.3 17.7 L4.4 19.6"/>"##,
+        ),
+        // pencil.tip — 11.5x16.0 @21
+        HigSymbol::PencilTip => (
+            13.2,
+            18.4,
+            r##"<path fill="currentColor" d="M6.6 0.0 Q7.5 2.4 9.7 7.8 H3.5 Q5.7 2.4 6.6 0.0 Z"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M3.5 8.2 H9.7 M3.5 8.4 L1.2 17.2 M9.7 8.4 L12.0 17.2"/>"##,
+        ),
+        // lasso — 18.0x17.5 @21
+        HigSymbol::Lasso => (
+            20.6,
+            20.0,
+            r##"<ellipse cx="10.3" cy="8.2" rx="9.1" ry="7.0" fill="none" stroke="currentColor" stroke-width="2.25"/>
+<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M12.5 15.0 C12.0 17.2 13.7 18.0 15.0 16.6 C16.3 15.1 15.2 12.4 13.1 12.8 C10.8 13.2 11.6 16.8 14.3 19.0"/>"##,
+        ),
+        // paintbrush.pointed.fill — 19.5x18.0 @21 (rotated +10deg clockwise to match Apple)
+        HigSymbol::Paintbrush => (
+            22.3,
+            20.6,
+            r##"<path fill="currentColor" d="M19.0 0.2 C21.2 -0.3 22.6 1.3 21.8 3.3 L15.4 10.2 C14.3 11.0 13.1 10.8 12.1 9.6 L10.1 7.2 C9.6 6.6 9.9 5.8 10.8 5.1 Z"/>
+<path fill="currentColor" d="M8.6 8.3 C9.5 7.7 11.0 8.6 12.3 10.2 C13.0 11.1 13.2 12.2 12.4 12.9 L10.3 14.7 C9.6 15.2 8.7 14.6 7.5 13.1 C6.5 11.8 6.2 10.5 6.9 9.7 Z"/>
+<path fill="currentColor" d="M5.6 12.5 C8.0 12.7 9.7 14.4 9.7 16.7 C9.7 19.0 7.6 20.6 5.0 20.6 C2.7 20.6 1.0 19.0 0.0 16.5 C1.5 15.8 2.4 14.6 3.3 13.3 C4.1 12.4 4.7 12.4 5.6 12.5 Z"/>"##,
+        ),
+        // paintbrush.fill — 12.0x13.5 @13 (rotated +22deg clockwise to match Apple diagonal brush)
+        HigSymbol::PaintbrushFill => (
+            22.2,
+            25.0,
+            r##"<path fill="currentColor" d="M9.4 0.5 Q11.0 -0.4 13.2 0.8 L18.2 4.4 Q19.6 5.6 18.4 7.4 L16.8 9.6 L18.8 8.8 Q20.4 8.3 21.6 9.6 Q22.6 11.0 21.3 13.0 L17.6 16.6 L8.0 8.6 Z"/>
+<path fill="currentColor" d="M7.0 9.6 L16.8 17.6 L14.4 20.0 Q13.2 21.0 11.6 19.8 L4.4 13.8 Q3.2 12.8 4.4 11.2 Z"/>
+<path fill="currentColor" fill-rule="evenodd" d="M4.4 14.8 L11.4 20.4 L7.6 24.4 Q5.6 25.8 3.0 24.2 L1.4 22.6 Q-0.5 20.6 1.2 18.2 Z M5.1 19.7 A1.35 1.35 0 1 0 5.1 22.4 A1.35 1.35 0 1 0 5.1 19.7 Z"/>"##,
+        ),
+        // square.and.arrow.up — 15.5x19.5 @21
+        HigSymbol::ShareUp => (
+            17.7,
+            22.3,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M5.4 8.2 H3.8 A2.5 2.5 0 0 0 1.3 10.7 V18.7 A2.5 2.5 0 0 0 3.8 21.2 H13.9 A2.5 2.5 0 0 0 16.4 18.7 V10.7 A2.5 2.5 0 0 0 13.9 8.2 H12.3 M8.85 14.4 V1.4 M4.6 5.6 L8.85 1.4 L13.1 5.6"/>"##,
+        ),
+        // ellipsis — 16.0x3.5 @21
+        HigSymbol::Ellipsis => (
+            19.2,
+            4.2,
+            r##"<circle cx="2.15" cy="2.1" r="2.15" fill="currentColor"/>
+<circle cx="9.6" cy="2.1" r="2.15" fill="currentColor"/>
+<circle cx="17.05" cy="2.1" r="2.15" fill="currentColor"/>"##,
+        ),
+        // airplane — badge 19.0x17.0 @18.5
+        HigSymbol::Airplane => (
+            24.6,
+            22.0,
+            r##"<path fill="currentColor" d="M24.6 11.0 C24.6 12.35 23.2 12.95 21.3 12.95 H15.3 L9.0 22.0 H6.0 L9.6 12.95 H4.7 L2.5 16.4 H0.0 L1.5 11.0 L0.0 5.6 H2.5 L4.7 9.05 H9.6 L6.0 0.0 H9.0 L15.3 9.05 H21.3 C23.2 9.05 24.6 9.65 24.6 11.0 Z"/>"##,
+        ),
+        // wifi — badge 19.0x13.5 @18.5
+        HigSymbol::Wifi => (
+            24.6,
+            17.5,
+            r##"<path fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" d="M1.65 5.6 A15.2 15.2 0 0 1 22.95 5.6 M6.5 10.4 A8.4 8.4 0 0 1 18.1 10.4"/>
+<circle cx="12.3" cy="14.9" r="2.95" fill="currentColor"/>"##,
+        ),
+        // network — badge 17.0x17.0 @18.5
+        HigSymbol::Network => (
+            22.0,
+            22.0,
+            r##"<g transform="rotate(6 11 11)">
+<circle cx="11.0" cy="11.0" r="9.85" fill="none" stroke="currentColor" stroke-width="2.35"/>
+<ellipse cx="11.0" cy="11.0" rx="4.4" ry="9.85" fill="none" stroke="currentColor" stroke-width="2.1"/>
+<path fill="none" stroke="currentColor" stroke-width="2.1" d="M11.0 1.15 V20.85 M1.5 8.4 Q11.0 9.4 20.5 8.4 M1.5 14.0 Q11.0 16.6 20.5 14.0"/>
+</g>"##,
+        ),
+        // arrow.clockwise — s3 15.0x18.0 @18, s2 badge 11.5x14.0 @14
+        HigSymbol::Clockwise => (
+            20.0,
+            24.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.48" stroke-linecap="round" stroke-linejoin="round" d="M13.4 5.6 A8.55 8.55 0 1 0 18.35 14.55 M9.1 1.2 L14.4 5.6 L9.1 10.1"/>"##,
+        ),
+        // hand.tap.fill — 17.0x19.5 @20
+        HigSymbol::HandTap => (
+            20.4,
+            23.4,
+            r##"<g transform="rotate(-2 10.2 11.7)">
+<path fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" d="M1.3 8.0 A5.0 5.0 0 1 1 10.8 4.4"/>
+<path fill="currentColor" d="M4.3 5.8 A1.8 1.8 0 0 1 7.5 4.4 L10.7 10.8 L12.2 10.2 A1.6 1.6 0 0 1 14.4 10.9 L15.4 10.5 A1.6 1.6 0 0 1 17.6 11.2 L18.6 11.0 A1.55 1.55 0 0 1 20.0 12.6 V16.2 C20.0 20.1 17.4 23.2 13.3 23.2 H9.8 C7.3 23.2 5.7 21.8 4.3 19.2 L1.6 15.0 A1.6 1.6 0 0 1 4.2 13.2 L6.4 15.2 L4.3 5.8 Z"/>
+</g>"##,
+        ),
+        // textformat.size — 20.5x12.5 @20 (filled small A + big A)
+        HigSymbol::TextSize => (
+            24.6,
+            15.0,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M3.6 4.4 H6.4 L10.2 15.0 H7.7 L6.9 12.5 H3.0 L2.2 15.0 H0.0 Z M5.0 7.1 L3.6 10.6 H6.3 Z"/>
+<path fill="currentColor" fill-rule="evenodd" d="M15.7 0.0 H18.9 L24.6 15.0 H21.7 L20.4 11.3 H14.1 L12.8 15.0 H10.0 Z M17.3 3.2 L14.9 9.1 H19.6 Z"/>"##,
+        ),
+        // filemenu.and.selection — 20.0x16.0 @20
+        HigSymbol::MenuSelection => (
+            24.0,
+            19.2,
+            r##"<rect x="1.2" y="1.2" width="21.6" height="16.8" rx="3.1" fill="none" stroke="currentColor" stroke-width="2.4"/>
+<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M4.6 5.2 H14.8 M4.6 14.0 H16.6"/>
+<path fill="currentColor" fill-rule="evenodd" d="M4.2 7.6 H19.8 A2.0 2.0 0 0 1 19.8 11.6 H4.2 A2.0 2.0 0 0 1 4.2 7.6 Z M4.9 9.0 H12.4 A0.65 0.65 0 0 1 12.4 10.3 H4.9 A0.65 0.65 0 0 1 4.9 9.0 Z"/>"##,
+        ),
+        // checkmark.circle.fill — 17.5x17.5 @20
+        HigSymbol::CheckCircle => (
+            21.2,
+            21.2,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M10.6 0.3 A10.3 10.3 0 1 0 10.6 20.9 A10.3 10.3 0 1 0 10.6 0.3 Z M5.6 11.2 L7.1 9.7 L9.3 11.9 L14.5 6.7 L16.0 8.2 L9.3 14.9 Z"/>"##,
+        ),
+        // chevron.backward — 8.5x14.5 @15
+        HigSymbol::ChevronLeft => (
+            13.6,
+            23.2,
+            r##"<path fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" d="M11.9 1.6 L1.7 11.6 L11.9 21.6"/>"##,
+        ),
+        // chevron.forward — 8.5x14.5 @15
+        HigSymbol::ChevronRight => (
+            13.6,
+            23.2,
+            r##"<path fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" d="M1.7 1.6 L11.9 11.6 L1.7 21.6"/>"##,
+        ),
+        // arrow.up.arrow.down.circle — 17.0x17.0 @17
+        HigSymbol::SortArrows => (
+            24.0,
+            24.0,
+            r##"<circle cx="12.0" cy="12.0" r="10.8" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M8.5 16.9 V7.1 M5.6 10.0 L8.5 7.1 L11.4 10.0 M15.5 7.1 V16.9 M12.6 14.0 L15.5 16.9 L18.4 14.0"/>"##,
+        ),
         // clock
-        HigSymbol::Clock => {
-            r##"<circle cx="12.0" cy="12.0" r="9.8" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M12.0 6.4 V12.4 L16.2 14.8"/>"##
-        }
+        HigSymbol::Clock => (
+            24.0,
+            24.0,
+            r##"<circle cx="12.0" cy="12.0" r="10.6" fill="none" stroke="currentColor" stroke-width="2.1"/>
+<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M12.0 5.6 V12.4 L16.6 15.0"/>"##,
+        ),
         // trash
-        HigSymbol::Trash => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M3.4 6.2 H20.6 M8.6 6.2 V4.2 A1.4 1.4 0 0 1 10.0 2.8 H14.0 A1.4 1.4 0 0 1 15.4 4.2 V6.2 M5.8 6.2 L6.8 19.6 A2.0 2.0 0 0 0 8.8 21.4 H15.2 A2.0 2.0 0 0 0 17.2 19.6 L18.2 6.2 M10.2 10.2 V17.4 M13.8 10.2 V17.4"/>"##
-        }
-        // bold
-        HigSymbol::Bold => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M5.4 2.8 H13.4 C16.9 2.8 19.0 4.6 19.0 7.5 C19.0 9.4 17.9 10.8 16.3 11.4 C18.4 12.0 19.8 13.6 19.8 16.0 C19.8 19.3 17.4 21.2 13.6 21.2 H5.4 Z M9.4 6.0 V10.0 H12.6 C14.1 10.0 15.0 9.2 15.0 8.0 C15.0 6.7 14.1 6.0 12.6 6.0 Z M9.4 13.2 V18.0 H13.0 C14.8 18.0 15.8 17.1 15.8 15.6 C15.8 14.1 14.8 13.2 13.0 13.2 Z"/>"##
-        }
-        // italic
-        HigSymbol::Italic => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M10.8 3.6 H18.2 M5.8 20.4 H13.2 M14.5 3.6 L9.5 20.4"/>"##
-        }
-        // sparkles
-        HigSymbol::Sparkles => {
-            r##"<path fill="currentColor" d="M9.6 2.2 Q10.9 8.7 17.2 10.0 Q10.9 11.3 9.6 17.8 Q8.3 11.3 2.0 10.0 Q8.3 8.7 9.6 2.2 Z"/>
-<path fill="currentColor" d="M18.6 1.8 Q19.2 4.6 22.0 5.2 Q19.2 5.8 18.6 8.6 Q18.0 5.8 15.2 5.2 Q18.0 4.6 18.6 1.8 Z"/>
-<path fill="currentColor" d="M17.2 14.0 Q17.8 16.9 20.6 17.5 Q17.8 18.1 17.2 21.0 Q16.6 18.1 13.8 17.5 Q16.6 16.9 17.2 14.0 Z"/>"##
-        }
-        // checkmark.seal.fill
-        HigSymbol::VerifiedSeal => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.4 Q14.2 1.4 15.2 3.2 Q17.3 2.6 18.7 4.2 Q20.8 4.8 20.8 7.0 Q22.6 8.0 22.0 10.2 Q23.2 12.0 22.0 13.8 Q22.6 16.0 20.8 17.0 Q20.8 19.2 18.7 19.8 Q17.3 21.4 15.2 20.8 Q14.2 22.6 12.0 22.6 Q9.8 22.6 8.8 20.8 Q6.7 21.4 5.3 19.8 Q3.2 19.2 3.2 17.0 Q1.4 16.0 2.0 13.8 Q0.8 12.0 2.0 10.2 Q1.4 8.0 3.2 7.0 Q3.2 4.8 5.3 4.2 Q6.7 2.6 8.8 3.2 Q9.8 1.4 12.0 1.4 Z M7.0 12.6 L8.5 11.1 L10.7 13.3 L15.9 8.1 L17.4 9.6 L10.7 16.3 Z"/>"##
-        }
-        // rectangle.on.rectangle.circle.fill
-        HigSymbol::GlassOverlap => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.4 A10.6 10.6 0 1 0 12.0 22.6 A10.6 10.6 0 1 0 12.0 1.4 Z M6.9 6.6 H13.5 A1.3 1.3 0 0 1 14.8 7.9 V9.2 H9.6 A1.6 1.6 0 0 0 8.0 10.8 V14.6 H6.9 A1.3 1.3 0 0 1 5.6 13.3 V7.9 A1.3 1.3 0 0 1 6.9 6.6 Z M10.6 10.6 H17.2 A1.3 1.3 0 0 1 18.5 11.9 V16.8 A1.3 1.3 0 0 1 17.2 18.1 H10.6 A1.3 1.3 0 0 1 9.3 16.8 V11.9 A1.3 1.3 0 0 1 10.6 10.6 Z"/>"##
-        }
-        // capsule.lefthalf.filled
-        HigSymbol::CapsuleHalf => {
-            r##"<path fill="currentColor" d="M12.0 6.2 H7.3 A5.8 5.8 0 0 0 7.3 17.8 H12.0 Z"/>
-<rect x="1.5" y="6.2" width="21.0" height="11.6" rx="5.8" fill="none" stroke="currentColor" stroke-width="2.0"/>"##
-        }
-        // capsule.fill
-        HigSymbol::CapsuleFill => {
-            r##"<rect x="1.5" y="6.2" width="21.0" height="11.6" rx="5.8" fill="currentColor"/>"##
-        }
-        // arrow.up.left
-        HigSymbol::ArrowUpLeft => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M18.4 18.4 L6.0 6.0 M15.6 6.0 H6.0 V15.6"/>"##
-        }
-        // character.cursor.ibeam
-        HigSymbol::CursorIBeam => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M2.2 18.8 L7.0 5.6 L11.8 18.8 M3.9 14.4 H10.1 M14.8 3.6 Q17.6 3.6 17.6 5.6 V18.4 Q17.6 20.4 14.8 20.4 M20.4 3.6 Q17.6 3.6 17.6 5.6 M20.4 20.4 Q17.6 20.4 17.6 18.4"/>"##
-        }
-        // doc.text.fill (dog-eared folded corner + 3 line cutouts)
-        HigSymbol::DocText => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M6.4 1.8 H13.4 V6.4 A1.8 1.8 0 0 0 15.2 8.2 H19.8 V19.8 A2.4 2.4 0 0 1 17.4 22.2 H6.4 A2.4 2.4 0 0 1 4.0 19.8 V4.2 A2.4 2.4 0 0 1 6.4 1.8 Z M7.5 11.4 H16.3 V13.0 H7.5 Z M7.5 14.6 H16.3 V16.2 H7.5 Z M7.5 17.8 H13.2 V19.4 H7.5 Z"/>
-<path fill="currentColor" d="M14.9 2.0 L19.6 6.7 H15.5 A0.6 0.6 0 0 1 14.9 6.1 Z"/>"##
-        }
-        // tablecells
-        HigSymbol::TableCells => {
-            r##"<rect x="1.8" y="3.8" width="20.4" height="16.4" rx="2.9" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<path fill="none" stroke="currentColor" stroke-width="1.7" d="M2.2 9.4 H21.8 M2.2 14.6 H21.8 M8.6 4.2 V19.8 M15.4 4.2 V19.8"/>"##
-        }
-        // tablecells.fill
-        HigSymbol::TableCellsFill => {
-            r##"<rect x="1.8" y="3.8" width="5.8" height="4.4" rx="1.2" fill="currentColor"/>
-<rect x="9.1" y="3.8" width="5.8" height="4.4" rx="0.9" fill="currentColor"/>
-<rect x="16.4" y="3.8" width="5.8" height="4.4" rx="1.2" fill="currentColor"/>
-<rect x="1.8" y="9.8" width="5.8" height="4.4" rx="0.9" fill="currentColor"/>
-<rect x="9.1" y="9.8" width="5.8" height="4.4" rx="0.9" fill="currentColor"/>
-<rect x="16.4" y="9.8" width="5.8" height="4.4" rx="0.9" fill="currentColor"/>
-<rect x="1.8" y="15.8" width="5.8" height="4.4" rx="1.2" fill="currentColor"/>
-<rect x="9.1" y="15.8" width="5.8" height="4.4" rx="0.9" fill="currentColor"/>
-<rect x="16.4" y="15.8" width="5.8" height="4.4" rx="1.2" fill="currentColor"/>"##
-        }
-        // list.bullet.indent
-        HigSymbol::ListIndent => {
-            r##"<circle cx="3.6" cy="5.0" r="1.5" fill="currentColor"/>
-<circle cx="7.4" cy="9.8" r="1.4" fill="currentColor"/>
-<circle cx="7.4" cy="14.4" r="1.4" fill="currentColor"/>
-<circle cx="3.6" cy="19.2" r="1.5" fill="currentColor"/>
-<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" d="M7.6 5.0 H21.6 M11.4 9.8 H21.6 M11.4 14.4 H21.6 M7.6 19.2 H21.6"/>"##
-        }
-        // folder.fill
-        HigSymbol::Folder => {
-            r##"<path fill="currentColor" d="M4.2 3.8 H9.4 Q10.4 3.8 11.1 4.6 L12.4 6.2 H19.8 A2.6 2.6 0 0 1 22.4 8.8 V17.6 A2.6 2.6 0 0 1 19.8 20.2 H4.2 A2.6 2.6 0 0 1 1.6 17.6 V6.4 A2.6 2.6 0 0 1 4.2 3.8 Z"/>"##
-        }
-        // function (italic f(x))
-        HigSymbol::FunctionFx => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M9.2 4.6 C8.1 2.8 6.4 3.2 5.8 5.8 L3.6 17.8 C3.1 20.4 2.0 20.8 1.3 19.6 M2.6 10.6 H8.2"/>
-<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M12.6 6.2 Q9.8 12.2 12.6 18.2 M19.8 6.2 Q22.6 12.2 19.8 18.2"/>
-<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M14.0 9.6 L18.4 16.4 M18.6 9.6 L13.8 16.4"/>"##
-        }
-        // chart.bar.doc.horizontal.fill (dog-eared document + 3 varying bars)
-        HigSymbol::ChartDoc => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M6.4 1.8 H13.4 V6.4 A1.8 1.8 0 0 0 15.2 8.2 H19.8 V19.8 A2.4 2.4 0 0 1 17.4 22.2 H6.4 A2.4 2.4 0 0 1 4.0 19.8 V4.2 A2.4 2.4 0 0 1 6.4 1.8 Z M7.5 11.2 H16.2 V13.0 H7.5 Z M7.5 14.5 H13.8 V16.3 H7.5 Z M7.5 17.8 H11.4 V19.6 H7.5 Z"/>
-<path fill="currentColor" d="M14.9 2.0 L19.6 6.7 H15.5 A0.6 0.6 0 0 1 14.9 6.1 Z"/>"##
-        }
-        // tray (inbox tray outline with closed top edge and front center dip)
-        HigSymbol::Tray => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M5.6 5.2 H18.4 L21.8 13.2 V18.0 A2.2 2.2 0 0 1 19.6 20.2 H4.4 A2.2 2.2 0 0 1 2.2 18.0 V13.2 Z M2.4 13.2 H7.8 L9.1 15.8 H14.9 L16.2 13.2 H21.6"/>"##
-        }
-        // waveform.path.ecg.rectangle
-        HigSymbol::WaveformEcg => {
-            r##"<rect x="1.8" y="3.8" width="20.4" height="16.4" rx="3.0" fill="none" stroke="currentColor" stroke-width="1.65"/>
-<path fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" d="M2.4 12.6 H6.8 L8.5 9.0 L11.4 16.4 L14.2 6.8 L16.3 14.2 L17.6 12.6 H21.6"/>"##
-        }
-        // macwindow.on.rectangle
-        HigSymbol::WindowOnRect => {
-            r##"<path fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" d="M6.4 15.6 H4.0 A2.2 2.2 0 0 1 1.8 13.4 V5.0 A2.2 2.2 0 0 1 4.0 2.8 H15.8 A2.2 2.2 0 0 1 18.0 5.0 V8.6 M2.0 7.0 H17.8"/>
-<circle cx="4.5" cy="4.9" r="0.85" fill="currentColor"/>
-<circle cx="6.9" cy="4.9" r="0.85" fill="currentColor"/>
-<circle cx="9.3" cy="4.9" r="0.85" fill="currentColor"/>
-<rect x="7.8" y="10.2" width="14.4" height="11.0" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.85"/>"##
-        }
-        // rectangle.bottomhalf.inset.filled
-        HigSymbol::BottomSheetInset => {
-            r##"<rect x="1.8" y="3.8" width="20.4" height="16.4" rx="3.0" fill="none" stroke="currentColor" stroke-width="1.9"/>
-<rect x="4.0" y="12.2" width="16.0" height="5.8" rx="1.6" fill="currentColor"/>"##
-        }
-        // exclamationmark.bubble.fill
-        HigSymbol::ExclamationBubble => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M6.0 2.4 H18.0 A4.0 4.0 0 0 1 22.0 6.4 V14.2 A4.0 4.0 0 0 1 18.0 18.2 H9.8 L5.6 22.0 V18.2 H6.0 A4.0 4.0 0 0 1 2.0 14.2 V6.4 A4.0 4.0 0 0 1 6.0 2.4 Z M10.9 5.6 H13.1 L12.7 11.8 H11.3 Z M10.8 14.3 A1.2 1.2 0 1 0 13.2 14.3 A1.2 1.2 0 1 0 10.8 14.3 Z"/>"##
-        }
-        // trash.circle.fill
-        HigSymbol::TrashCircle => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 1.2 A10.8 10.8 0 1 0 12.0 22.8 A10.8 10.8 0 1 0 12.0 1.2 Z M9.9 5.2 H14.1 A1.0 1.0 0 0 1 15.1 6.2 V7.0 H17.4 A0.7 0.7 0 0 1 17.4 8.4 H6.6 A0.7 0.7 0 0 1 6.6 7.0 H8.9 V6.2 A1.0 1.0 0 0 1 9.9 5.2 Z M10.2 6.4 V7.0 H13.8 V6.4 Z M7.5 9.6 H16.5 L15.7 17.6 A1.5 1.5 0 0 1 14.2 18.9 H9.8 A1.5 1.5 0 0 1 8.3 17.6 Z M9.6 11.0 L10.0 17.1 H11.1 L10.8 11.0 Z M13.2 11.0 L12.9 17.1 H14.0 L14.4 11.0 Z"/>"##
-        }
-        // exclamationmark.triangle.fill
-        HigSymbol::WarningTriangle => {
-            r##"<path fill="currentColor" fill-rule="evenodd" d="M10.5 3.1 Q12.0 0.7 13.5 3.1 L22.2 18.2 Q23.5 20.6 20.7 20.6 H3.3 Q0.5 20.6 1.8 18.2 Z M10.9 8.2 H13.1 L12.7 14.1 H11.3 Z M10.8 16.9 A1.2 1.2 0 1 0 13.2 16.9 A1.2 1.2 0 1 0 10.8 16.9 Z"/>"##
-        }
+        HigSymbol::Trash => (
+            22.0,
+            24.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" d="M2.0 5.2 H20.0 M7.4 5.2 V3.1 A1.5 1.5 0 0 1 8.9 1.6 H13.1 A1.5 1.5 0 0 1 14.6 3.1 V5.2 M4.5 5.2 L5.6 20.6 A2.1 2.1 0 0 0 7.7 22.5 H14.3 A2.1 2.1 0 0 0 16.4 20.6 L17.5 5.2 M9.2 9.6 V17.8 M12.8 9.6 V17.8"/>"##,
+        ),
+        // bold — 10.0x12.0 @15
+        HigSymbol::Bold => (
+            16.0,
+            19.2,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M0.4 0.3 H9.2 C12.8 0.3 15.0 2.2 15.0 5.2 C15.0 7.2 13.8 8.7 12.1 9.3 C14.3 9.9 15.7 11.6 15.7 14.0 C15.7 17.2 13.2 18.9 9.4 18.9 H0.4 Z M4.6 3.5 V7.8 H8.2 C9.8 7.8 10.8 7.0 10.8 5.65 C10.8 4.3 9.8 3.5 8.2 3.5 Z M4.6 11.0 V15.7 H8.6 C10.6 15.7 11.6 14.8 11.6 13.35 C11.6 11.9 10.6 11.0 8.6 11.0 Z"/>"##,
+        ),
+        // italic — 9.0x12.0 @15
+        HigSymbol::Italic => (
+            14.4,
+            19.2,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" d="M5.4 1.8 H12.8 M1.6 17.4 H9.0 M9.1 1.8 L5.3 17.4"/>"##,
+        ),
+        // sparkles — 10.5x12.5 @13 (big star bottom-right, medium top-left, tiny top-center)
+        HigSymbol::Sparkles => (
+            20.5,
+            24.2,
+            r##"<path fill="currentColor" d="M11.9 6.8 H12.5 Q13.5 14.0 20.4 15.2 V15.8 Q13.5 17.0 12.5 24.2 H11.9 Q10.9 17.0 4.0 15.8 V15.2 Q10.9 14.0 11.9 6.8 Z"/>
+<path fill="currentColor" d="M4.35 3.3 H4.85 Q5.5 7.1 9.2 7.85 V8.35 Q5.5 9.1 4.85 12.9 H4.35 Q3.7 9.1 0.0 8.35 V7.85 Q3.7 7.1 4.35 3.3 Z"/>
+<path fill="currentColor" d="M9.35 0.0 H9.85 Q10.3 2.3 12.7 2.75 V3.25 Q10.3 3.7 9.85 6.0 H9.35 Q8.9 3.7 6.5 3.25 V2.75 Q8.9 2.3 9.35 0.0 Z"/>"##,
+        ),
+        // checkmark.seal.fill — 12.5x12.5 @13
+        HigSymbol::VerifiedSeal => (
+            23.1,
+            23.1,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M11.55 0.3 Q13.9 0.3 15.0 2.3 Q17.3 1.7 18.8 3.5 Q21.1 4.1 21.1 6.5 Q23.1 7.6 22.4 9.9 Q23.5 11.55 22.4 13.2 Q23.1 15.5 21.1 16.6 Q21.1 19.0 18.8 19.6 Q17.3 21.4 15.0 20.8 Q13.9 22.8 11.55 22.8 Q9.2 22.8 8.1 20.8 Q5.8 21.4 4.3 19.6 Q2.0 19.0 2.0 16.6 Q0.0 15.5 0.7 13.2 Q-0.4 11.55 0.7 9.9 Q0.0 7.6 2.0 6.5 Q2.0 4.1 4.3 3.5 Q5.8 1.7 8.1 2.3 Q9.2 0.3 11.55 0.3 Z M6.5 12.1 L8.0 10.6 L10.2 12.8 L15.4 7.6 L16.9 9.1 L10.2 15.8 Z"/>"##,
+        ),
+        // rectangle.on.rectangle.circle.fill — 20.0x20.0 @26
+        HigSymbol::GlassOverlap => (
+            18.5,
+            18.5,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M9.25 0.0 A9.25 9.25 0 1 0 9.25 18.5 A9.25 9.25 0 1 0 9.25 0.0 Z M5.5 5.1 H10.1 A1.0 1.0 0 0 1 11.1 6.1 V7.3 H7.7 A1.35 1.35 0 0 0 6.35 8.65 V11.0 H5.5 A1.0 1.0 0 0 1 4.5 10.0 V6.1 A1.0 1.0 0 0 1 5.5 5.1 Z M8.5 8.4 H13.1 A1.0 1.0 0 0 1 14.1 9.4 V12.5 A1.0 1.0 0 0 1 13.1 13.5 H8.5 A1.0 1.0 0 0 1 7.5 12.5 V9.4 A1.0 1.0 0 0 1 8.5 8.4 Z"/>"##,
+        ),
+        // capsule.lefthalf.filled — 25.5x19.0 @26
+        HigSymbol::CapsuleHalf => (
+            23.5,
+            17.5,
+            r##"<path fill="currentColor" d="M11.75 1.1 H8.75 A7.65 7.65 0 0 0 8.75 16.4 H11.75 Z"/>
+<rect x="1.1" y="1.1" width="21.3" height="15.3" rx="7.65" fill="none" stroke="currentColor" stroke-width="2.1"/>"##,
+        ),
+        // capsule.fill — 27.3x20.3 @27
+        HigSymbol::CapsuleFill => (
+            24.3,
+            18.0,
+            r##"<rect x="0.2" y="0.2" width="23.9" height="17.6" rx="8.8" fill="currentColor"/>"##,
+        ),
+        // arrow.up.left — 8.5x8.5 @14
+        HigSymbol::ArrowUpLeft => (
+            14.6,
+            14.6,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M13.2 13.2 L1.4 1.4 M10.6 1.4 H1.4 V10.6"/>"##,
+        ),
+        // character.cursor.ibeam — 18.0x18.0 @20
+        HigSymbol::CursorIBeam => (
+            21.6,
+            21.6,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M4.8 3.2 H7.6 L12.4 18.0 H9.8 L8.7 14.5 H3.4 L2.3 18.0 H0.0 Z M6.1 6.4 L4.1 12.2 H8.1 Z"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M13.4 1.2 Q16.9 1.2 16.9 3.6 V18.0 Q16.9 20.4 13.4 20.4 M20.4 1.2 Q16.9 1.2 16.9 3.6 M20.4 20.4 Q16.9 20.4 16.9 18.0"/>"##,
+        ),
+        // doc.text.fill — 14.5x18.5 @20 (dog-eared page + 2 crisp lines)
+        HigSymbol::DocText => (
+            17.4,
+            22.2,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M2.6 0.0 H8.6 V6.8 A1.8 1.8 0 0 0 10.4 8.6 H17.4 V19.6 A2.6 2.6 0 0 1 14.8 22.2 H2.6 A2.6 2.6 0 0 1 0.0 19.6 V2.6 A2.6 2.6 0 0 1 2.6 0.0 Z M4.2 13.2 H13.2 V14.5 H4.2 Z M4.2 16.8 H13.2 V18.1 H4.2 Z"/>
+<path fill="currentColor" d="M10.1 0.2 L17.2 7.2 H10.9 A0.8 0.8 0 0 1 10.1 6.4 Z"/>"##,
+        ),
+        // tablecells — 20.0x16.0 @20 (2 cols x 3 rows)
+        HigSymbol::TableCells => (
+            24.0,
+            19.2,
+            r##"<rect x="1.25" y="1.25" width="21.5" height="16.7" rx="3.0" fill="none" stroke="currentColor" stroke-width="2.5"/>
+<path fill="none" stroke="currentColor" stroke-width="2.3" d="M1.6 6.8 H22.4 M1.6 12.4 H22.4 M12.0 1.6 V17.6"/>"##,
+        ),
+        // tablecells.fill — 25.3x19.7 @25 (2 cols x 3 rows)
+        HigSymbol::TableCellsFill => (
+            24.3,
+            18.9,
+            r##"<rect x="0.2" y="0.2" width="11.2" height="5.3" rx="1.6" fill="currentColor"/>
+<rect x="12.9" y="0.2" width="11.2" height="5.3" rx="1.6" fill="currentColor"/>
+<rect x="0.2" y="6.8" width="11.2" height="5.3" rx="1.1" fill="currentColor"/>
+<rect x="12.9" y="6.8" width="11.2" height="5.3" rx="1.1" fill="currentColor"/>
+<rect x="0.2" y="13.4" width="11.2" height="5.3" rx="1.6" fill="currentColor"/>
+<rect x="12.9" y="13.4" width="11.2" height="5.3" rx="1.6" fill="currentColor"/>"##,
+        ),
+        // list.bullet.indent — 22.0x13.0 @20 (3 staircase indented rows)
+        HigSymbol::ListIndent => (
+            26.4,
+            15.6,
+            r##"<circle cx="2.0" cy="2.0" r="1.95" fill="currentColor"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6.4 2.0 H25.1"/>
+<circle cx="4.8" cy="7.8" r="1.95" fill="currentColor"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M9.2 7.8 H25.1"/>
+<circle cx="7.6" cy="13.6" r="1.95" fill="currentColor"/>
+<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12.0 13.6 H25.1"/>"##,
+        ),
+        // folder.fill — 21.0x16.0 @20 (tab strip + clean cutout groove)
+        HigSymbol::Folder => (
+            25.2,
+            19.2,
+            r##"<path fill="currentColor" d="M2.6 0.0 H7.7 Q8.9 0.0 9.8 1.0 L11.5 2.8 H22.6 A2.6 2.6 0 0 1 25.2 5.4 V5.6 H0.0 V2.6 A2.6 2.6 0 0 1 2.6 0.0 Z"/>
+<rect x="0.0" y="6.8" width="25.2" height="12.4" rx="2.6" fill="currentColor"/>"##,
+        ),
+        // function — 28.0x16.0 @20 (wide slanted italic f(x))
+        HigSymbol::FunctionFx => (
+            33.6,
+            19.2,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="M11.4 1.6 C9.6 0.6 7.6 1.2 6.6 4.0 L3.6 15.8 C2.9 18.0 1.6 18.4 0.6 17.4 M2.8 6.8 H9.4"/>
+<path fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" d="M14.6 1.6 Q10.8 9.6 14.6 17.6 M30.0 1.6 Q33.6 9.6 30.0 17.6"/>
+<path fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" d="M18.4 4.8 L26.2 14.8 M26.2 4.8 L18.4 14.8"/>"##,
+        ),
+        // chart.bar.doc.horizontal.fill — 14.5x18.5 @20
+        HigSymbol::ChartDoc => (
+            17.4,
+            22.2,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M3.0 0.3 H14.4 A2.7 2.7 0 0 1 17.1 3.0 V19.2 A2.7 2.7 0 0 1 14.4 21.9 H3.0 A2.7 2.7 0 0 1 0.3 19.2 V3.0 A2.7 2.7 0 0 1 3.0 0.3 Z M3.6 3.9 H10.2 V6.1 H3.6 Z M3.6 8.0 H13.6 V10.2 H3.6 Z M3.6 12.1 H10.4 V14.3 H3.6 Z M3.6 16.2 H8.6 V18.4 H3.6 Z"/>"##,
+        ),
+        // tray — 20.0x15.0 @20
+        HigSymbol::Tray => (
+            24.0,
+            18.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" d="M4.2 1.2 H19.8 L22.8 9.0 V14.4 A2.4 2.4 0 0 1 20.4 16.8 H3.6 A2.4 2.4 0 0 1 1.2 14.4 V9.0 Z M1.4 8.9 H8.0 L8.8 11.7 H15.2 L16.0 8.9 H22.6"/>"##,
+        ),
+        // waveform.path.ecg.rectangle — 46.0x35.5 @46
+        HigSymbol::WaveformEcg => (
+            24.0,
+            18.5,
+            r##"<rect x="0.9" y="0.9" width="22.2" height="16.7" rx="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/>
+<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M1.4 9.6 H4.4 L6.4 5.2 L8.8 13.7 L10.6 9.6 H13.0 L15.2 5.2 L17.6 13.7 L19.4 9.6 H22.6"/>"##,
+        ),
+        // macwindow.on.rectangle — 21.5x17.5 @20
+        HigSymbol::WindowOnRect => (
+            25.8,
+            21.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round" d="M5.2 14.2 H3.5 A2.3 2.3 0 0 1 1.2 11.9 V3.5 A2.3 2.3 0 0 1 3.5 1.2 H16.5 A2.3 2.3 0 0 1 18.8 3.5 V5.2"/>
+<rect x="6.5" y="6.4" width="18.1" height="13.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="2.35"/>
+<circle cx="10.1" cy="10.0" r="1.2" fill="currentColor"/>
+<circle cx="13.4" cy="10.0" r="1.2" fill="currentColor"/>
+<circle cx="16.7" cy="10.0" r="1.2" fill="currentColor"/>"##,
+        ),
+        // rectangle.bottomhalf.inset.filled — 20.0x16.0 @20
+        HigSymbol::BottomSheetInset => (
+            24.0,
+            19.2,
+            r##"<rect x="1.2" y="1.2" width="21.6" height="16.8" rx="3.1" fill="none" stroke="currentColor" stroke-width="2.2"/>
+<rect x="3.5" y="10.1" width="17.0" height="5.8" rx="1.6" fill="currentColor"/>"##,
+        ),
+        // exclamationmark.bubble.fill — 19.0x18.0 @20
+        HigSymbol::ExclamationBubble => (
+            22.8,
+            21.6,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M4.2 0.3 H18.6 A3.9 3.9 0 0 1 22.5 4.2 V13.1 A3.9 3.9 0 0 1 18.6 17.0 H10.6 L6.2 21.3 V17.0 H4.2 A3.9 3.9 0 0 1 0.3 13.1 V4.2 A3.9 3.9 0 0 1 4.2 0.3 Z M10.2 3.8 H12.6 L12.2 10.2 H10.6 Z M10.1 13.1 A1.3 1.3 0 1 0 12.7 13.1 A1.3 1.3 0 1 0 10.1 13.1 Z"/>"##,
+        ),
+        // trash.circle.fill — 44.0x44.0 @44 (full r=12.0 circle + wider lid/bin + 3 slim vertical slots)
+        HigSymbol::TrashCircle => (
+            24.0,
+            24.0,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M12.0 0.0 A12.0 12.0 0 1 0 12.0 24.0 A12.0 12.0 0 1 0 12.0 0.0 Z M9.6 4.8 H14.4 A1.0 1.0 0 0 1 15.4 5.8 V6.8 H18.2 A0.72 0.72 0 0 1 18.2 8.2 H5.8 A0.72 0.72 0 0 1 5.8 6.8 H8.6 V5.8 A1.0 1.0 0 0 1 9.6 4.8 Z M10.0 6.1 V6.8 H14.0 V6.1 Z M7.0 9.4 H17.0 L16.2 18.5 A1.55 1.55 0 0 1 14.65 19.9 H9.35 A1.55 1.55 0 0 1 7.8 18.5 Z M8.9 10.8 L9.3 18.1 H10.35 L10.0 10.8 Z M11.48 10.8 V18.1 H12.52 V10.8 Z M14.0 10.8 L13.65 18.1 H14.7 L15.1 10.8 Z"/>"##,
+        ),
+        // exclamationmark.triangle.fill — 12.0x11.0 @14
+        HigSymbol::WarningTriangle => (
+            20.6,
+            18.9,
+            r##"<path fill="currentColor" fill-rule="evenodd" d="M8.7 1.3 Q10.3 -0.9 11.9 1.3 L20.1 16.3 Q21.5 18.9 18.5 18.9 H2.1 Q-0.9 18.9 0.5 16.3 Z M9.1 6.6 H11.5 L11.1 12.6 H9.5 Z M9.0 15.3 A1.3 1.3 0 1 0 11.6 15.3 A1.3 1.3 0 1 0 9.0 15.3 Z"/>"##,
+        ),
     }
 }
 
-/// Builds and caches an opaque `24×24` SVG document tinted with `rgb24` (sRGB `#rrggbb`).
+/// Builds and caches an opaque SVG document tinted with `rgb24` (sRGB `#rrggbb`).
 pub(crate) fn cached_symbol_svg(symbol: HigSymbol, rgb24: u32) -> Arc<[u8]> {
     static CACHE: OnceLock<Mutex<HashMap<(HigSymbol, u32), Arc<[u8]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -581,16 +723,17 @@ pub(crate) fn cached_symbol_svg(symbol: HigSymbol, rgb24: u32) -> Arc<[u8]> {
         .entry((symbol, rgb24))
         .or_insert_with(|| {
             let hex = format!("#{:06x}", rgb24 & 0x00FF_FFFF);
-            let body = symbol_svg_body(symbol).replace("currentColor", &hex);
+            let (vb_w, vb_h, raw_body) = symbol_svg_spec(symbol);
+            let body = raw_body.replace("currentColor", &hex);
             let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">{body}</svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vb_w}" height="{vb_h}" viewBox="0 0 {vb_w} {vb_h}">{body}</svg>"#
             );
             Arc::from(svg.into_bytes())
         })
         .clone()
 }
 
-/// Renders an anti-aliased SF-Symbols-inspired SVG vector icon at `size`.
+/// Renders an anti-aliased SF-Symbols-inspired SVG vector icon at optical baseline `size`.
 #[tessera]
 pub(crate) fn hig_symbol(
     symbol: HigSymbol,
@@ -618,13 +761,16 @@ pub(crate) fn hig_symbol(
     let [r, g, b, _] = color_to_srgba8(resolved_color);
     let rgb24 = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
     let alpha = resolved_color.a.clamp(0.0, 1.0);
+    let (vb_w, vb_h, _) = symbol_svg_spec(symbol);
+    let width = Dp(size.0 * f64::from(vb_w) / 24.0);
+    let height = Dp(size.0 * f64::from(vb_h) / 24.0);
     let painter: Painter = remember_with_key((symbol, rgb24), || {
         Painter::from(cached_symbol_svg(symbol, rgb24))
     })
     .get();
     let mut icon_mod = modifier
         .unwrap_or_default()
-        .size(size, size)
+        .size(width, height)
         .clear_and_set_semantics(SemanticsArgs {
             hidden: true,
             ..Default::default()
@@ -637,7 +783,8 @@ pub(crate) fn hig_symbol(
 
 /// Renders a `26×26 dp` rounded-square settings badge holding a white symbol.
 #[tessera]
-pub(crate) fn colored_badge(symbol: HigSymbol, badge_color: Color) {
+pub(crate) fn colored_badge(symbol: HigSymbol, badge_color: Color, icon_size: Option<Dp>) {
+    let resolved_size = icon_size.unwrap_or(Dp(18.5));
     boxed()
         .alignment(Alignment::Center)
         .modifier(
@@ -650,7 +797,7 @@ pub(crate) fn colored_badge(symbol: HigSymbol, badge_color: Color) {
                 }),
         )
         .children(move || {
-            hig_symbol(symbol, Dp(16.0)).color(Color::WHITE);
+            hig_symbol(symbol, resolved_size).color(Color::WHITE);
         });
 }
 
@@ -660,6 +807,7 @@ pub(crate) fn settings_badge_label(
     #[prop(into)] title: String,
     symbol: HigSymbol,
     badge_color: Color,
+    icon_size: Option<Dp>,
 ) {
     let theme = match use_context::<HigTheme>() {
         Some(theme) => theme.get(),
@@ -678,7 +826,10 @@ pub(crate) fn settings_badge_label(
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .children(move || {
-            colored_badge(symbol, badge_color);
+            let badge = colored_badge(symbol, badge_color);
+            if let Some(size) = icon_size {
+                badge.icon_size(size);
+            }
             spacer().modifier(Modifier::new().width(Dp(12.0)));
             text(title.clone())
                 .style(style)

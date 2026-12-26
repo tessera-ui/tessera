@@ -215,7 +215,7 @@ fn menus_and_groups_card(idiom: HigIdiom, sort_choice: State<usize>) {
                                     button("")
                                         .accessibility_label("Reload")
                                         .icon(|| {
-                                            hig_symbol(HigSymbol::Clockwise, Dp(15.0));
+                                            hig_symbol(HigSymbol::Clockwise, Dp(18.0));
                                         })
                                         .on_click(|| {});
                                 });

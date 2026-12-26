@@ -261,7 +261,7 @@ fn empty_state_card(theme: HigTheme, compile_progress: State<f64>) {
         .child(move || {
             content_unavailable_view("No Recorded Trace Snapshots")
                 .icon(move || {
-                    hig_symbol(HigSymbol::WaveformEcg, Dp(52.0)).color(secondary);
+                    hig_symbol(HigSymbol::WaveformEcg, Dp(46.0)).color(secondary);
                 })
                 .description("Capture a GPU frame trace or import a reference bundle to compare layout geometry and pixels.")
                 .actions(move || {

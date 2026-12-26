@@ -405,7 +405,7 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>, card_width_dp: f32) {
                 hig_symbol(HigSymbol::SunMin, Dp(17.0));
             })
             .maximum_value_label(|| {
-                hig_symbol(HigSymbol::SunMax, Dp(19.0));
+                hig_symbol(HigSymbol::SunMax, Dp(18.0));
             })
             .on_value_change(move |value| volume.set(value))
             .modifier(Modifier::new().fill_max_width());

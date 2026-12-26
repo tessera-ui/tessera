@@ -131,7 +131,7 @@ fn all_hig_symbols_are_well_formed_svgs() {
 #[ignore = "requires a native GPU adapter to verify all 65 SVG symbols render"]
 fn all_hig_symbols_render_visible_pixels() {
     const COLS: usize = 9;
-    const CELL: usize = 32;
+    const CELL: usize = 44;
     let rows = shared::HigSymbol::ALL.len().div_ceil(COLS);
     let width = (COLS * CELL) as u32;
     let height = (rows * CELL) as u32;
@@ -155,8 +155,11 @@ fn all_hig_symbols_render_visible_pixels() {
                 )
                 .children(move || {
                     for (idx, symbol) in shared::HigSymbol::ALL.into_iter().enumerate() {
-                        let x = ((idx % COLS) * CELL + 4) as f64;
-                        let y = ((idx / COLS) * CELL + 4) as f64;
+                        let (vb_w, vb_h, _) = shared::symbol_svg_spec(symbol);
+                        let icon_w = f64::from(vb_w);
+                        let icon_h = f64::from(vb_h);
+                        let x = ((idx % COLS) * CELL) as f64 + (CELL as f64 - icon_w) * 0.5;
+                        let y = ((idx / COLS) * CELL) as f64 + (CELL as f64 - icon_h) * 0.5;
                         shared::hig_symbol(symbol, Dp(24.0))
                             .color(tessera_ui::Color::BLACK)
                             .modifier(tessera_ui::Modifier::new().offset(Dp(x), Dp(y)));

@@ -393,7 +393,7 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
                                         .alignment(Alignment::Center)
                                         .modifier(Modifier::new().fill_max_size())
                                         .children(move || {
-                                            hig_symbol(HigSymbol::TrashCircle, Dp(46.0))
+                                            hig_symbol(HigSymbol::TrashCircle, Dp(44.0))
                                                 .color(red);
                                         });
                                     boxed()

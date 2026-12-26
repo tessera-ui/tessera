@@ -291,7 +291,12 @@ fn outline_file_row(title: String, theme: HigTheme, tint_override: Option<Color>
                 .padding_symmetric(Dp::ZERO, Dp(6.0)),
         )
         .children(move || {
-            hig_symbol(symbol, Dp(20.0)).color(tint);
+            let icon_size = match symbol {
+                HigSymbol::CapsuleFill => Dp(27.0),
+                HigSymbol::TableCellsFill => Dp(25.0),
+                _ => Dp(20.0),
+            };
+            hig_symbol(symbol, icon_size).color(tint);
             spacer().modifier(Modifier::new().width(Dp(10.0)));
             text(title.clone())
                 .style(TextStyle::body())

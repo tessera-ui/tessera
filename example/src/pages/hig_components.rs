@@ -459,12 +459,12 @@ fn sidebar_list(env: ShowcaseEnv, theme: HigTheme) {
                                     .children(move || {
                                         boxed()
                                             .alignment(Alignment::Center)
-                                            .modifier(Modifier::new().size(Dp(28.0), Dp(28.0)))
+                                            .modifier(Modifier::new().size(Dp(32.0), Dp(30.0)))
                                             .children(move || {
-                                                hig_symbol(item.symbol(), Dp(23.0))
+                                                hig_symbol(item.symbol(), Dp(24.0))
                                                     .color(icon_color);
                                             });
-                                        spacer().modifier(Modifier::new().width(Dp(12.0)));
+                                        spacer().modifier(Modifier::new().width(Dp(10.0)));
                                         column().modifier(Modifier::new().weight(1.0)).children(
                                             move || {
                                                 text(title.clone())
@@ -506,19 +506,19 @@ fn compact_tab_shell(
 
     let items = vec![
         TabItem::new(I18N.text("ui-hig-tab-glass")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SparklesStack, Dp(24.0));
+            hig_symbol(HigSymbol::SparklesStack, Dp(24.8));
         })),
         TabItem::new(I18N.text("ui-hig-tab-settings")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::Gear, Dp(24.0));
+            hig_symbol(HigSymbol::Gear, Dp(24.8));
         })),
         TabItem::new(I18N.text("ui-hig-tab-controls")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SliderGrid, Dp(24.0));
+            hig_symbol(HigSymbol::SliderGrid, Dp(24.8));
         })),
         TabItem::new(I18N.text("ui-hig-tab-inputs")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SearchCircleFill, Dp(24.0));
+            hig_symbol(HigSymbol::SearchCircleFill, Dp(24.8));
         })),
         TabItem::new(I18N.text("ui-hig-tab-catalog")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SquareGrid, Dp(24.0));
+            hig_symbol(HigSymbol::SquareGrid, Dp(24.8));
         })),
     ];
     let titles: Vec<String> = items.iter().map(|item| item.title.clone()).collect();
@@ -576,7 +576,7 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
                         .padding_symmetric(Dp(12.0), Dp::ZERO),
                 )
                 .children(move || {
-                    hig_symbol(HigSymbol::MagnifyingGlass, Dp(15.0)).color(ink.with_alpha(0.75));
+                    hig_symbol(HigSymbol::MagnifyingGlass, Dp(16.5)).color(ink.with_alpha(0.75));
                     spacer().modifier(Modifier::new().width(Dp(6.0)));
                     text_field()
                         .style(TextFieldStyle::Plain)
@@ -590,7 +590,7 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
                         .modifier(Modifier::new().weight(1.0));
                     if has_query {
                         spacer().modifier(Modifier::new().width(Dp(4.0)));
-                        hig_symbol(HigSymbol::XmarkCircleFill, Dp(16.0))
+                        hig_symbol(HigSymbol::XmarkCircleFill, Dp(17.5))
                             .color(ink.with_alpha(0.92))
                             .modifier(Modifier::new().clickable(ClickableArgs {
                                 on_click: Callback::new(move || search_query.set(String::new())),
