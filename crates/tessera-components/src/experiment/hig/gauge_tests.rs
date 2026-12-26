@@ -380,7 +380,7 @@ fn linear_capacity_arranges_header_and_footer_slots_touch_capsule_and_gradient_s
     let footer_min = frame.node("footer_min").bounds();
     let footer_max = frame.node("footer_max").bounds();
 
-    assert_eq!(bar.height.0, 14);
+    assert_eq!(bar.height.0, 16);
     assert!(
         bar.y.0 >= header_label.y.0 + header_label.height.0 + 6,
         "label sits above capacity bar: label={header_label:?}, bar={bar:?}"
@@ -507,4 +507,19 @@ fn circular_and_accessory_linear_gauges_size_to_hig_metrics_and_contain_center_l
     let acc_bar = frame.node("accessory_capacity_bar").bounds();
     assert!(acc_value.x.0 > acc_label.x.0 + acc_label.width.0);
     assert_eq!((acc_bar.width.0, acc_bar.height.0), (200, 6));
+
+    let mut touch_ui = UiTest::new()
+        .viewport(260, 80)
+        .scale_factor(1.0)
+        .content(|| {
+            hig_theme().idiom(HigIdiom::Touch).child(|| {
+                column().children(|| {
+                    gauge(0.5)
+                        .style(GaugeStyle::AccessoryLinearCapacity)
+                        .modifier(Modifier::new().width(Dp(200.0)));
+                });
+            });
+        });
+    let touch_bar = touch_ui.frame().node("accessory_capacity_bar").bounds();
+    assert_eq!((touch_bar.width.0, touch_bar.height.0), (200, 4));
 }

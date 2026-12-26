@@ -911,35 +911,42 @@ impl DrawModifierNode for VectorSymbolGlyph {
                 }
                 ToolbarSymbol::Share => {
                     fragment.push_draw_command(stroke_points(
-                        &[[3.6, 8.2], [3.6, 15.0], [14.4, 15.0], [14.4, 8.2]],
+                        &[
+                            [5.8, 7.6],
+                            [3.2, 7.6],
+                            [3.2, 15.8],
+                            [14.8, 15.8],
+                            [14.8, 7.6],
+                            [12.2, 7.6],
+                        ],
                         self.color,
-                        1.6,
+                        1.65,
                     ));
                     fragment.push_draw_command(stroke_points(
-                        &[[9.0, 11.2], [9.0, 2.6]],
+                        &[[9.0, 11.4], [9.0, 2.2]],
                         self.color,
-                        1.6,
+                        1.65,
                     ));
                     fragment.push_draw_command(stroke_points(
-                        &[[5.8, 5.8], [9.0, 2.6], [12.2, 5.8]],
+                        &[[5.6, 5.6], [9.0, 2.2], [12.4, 5.6]],
                         self.color,
-                        1.6,
+                        1.65,
                     ));
                 }
                 ToolbarSymbol::Filter => {
                     fragment.push_draw_command(fill_pill(
                         self.color,
-                        [Dp(4.15), Dp(2.0), Dp(12.15), Dp(2.0)],
+                        [Dp(3.6), Dp(1.5), Dp(12.7), Dp(1.5)],
                         Dp(0.85),
                     ));
                     fragment.push_draw_command(fill_pill(
                         self.color,
-                        [Dp(8.15), Dp(4.25), Dp(8.15), Dp(4.25)],
+                        [Dp(8.15), Dp(4.0), Dp(8.15), Dp(4.0)],
                         Dp(0.85),
                     ));
                     fragment.push_draw_command(fill_pill(
                         self.color,
-                        [Dp(12.15), Dp(6.5), Dp(4.15), Dp(6.5)],
+                        [Dp(12.7), Dp(6.5), Dp(3.6), Dp(6.5)],
                         Dp(0.85),
                     ));
                 }

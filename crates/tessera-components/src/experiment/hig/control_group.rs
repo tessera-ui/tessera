@@ -149,6 +149,28 @@ impl LayoutPolicy for ControlGroupLayout {
             x += size.width;
         }
         let final_width = parent.width.clamp(x);
+        if final_width > x && !children.is_empty() {
+            placed.clear();
+            button_data.clear();
+            x = Px::ZERO;
+            height = Px::from(Dp(self.min_height));
+            let count = children.len() as i32;
+            let base = final_width.0 / count;
+            let rem = final_width.0 % count;
+            for (index, child) in children.iter().enumerate() {
+                let slot_w = Px(base + i32::from((index as i32) < rem));
+                let size = child
+                    .measure(
+                        scope,
+                        &Constraint::new(AxisConstraint::exact(slot_w), child_height),
+                    )?
+                    .size();
+                height = height.max(size.height);
+                placed.push((*child, x, size));
+                button_data.push(child.parent_data::<ControlGroupButtonData>(scope));
+                x += slot_w;
+            }
+        }
         let final_height = parent.height.clamp(height);
         let mut dividers = self.dividers.0.borrow_mut();
         dividers.clear();

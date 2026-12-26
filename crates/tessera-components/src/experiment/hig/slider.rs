@@ -849,10 +849,12 @@ pub fn slider(
         .accessibility_label_optional(accessibility_label)
         .accessibility_description_optional(accessibility_description);
     } else {
-        let accessory_color = if enabled {
-            theme.secondary_label_color()
-        } else {
+        let accessory_color = if !enabled {
             theme.tertiary_label_color()
+        } else if idiom.is_touch() {
+            theme.label_color()
+        } else {
+            theme.secondary_label_color()
         };
         let gap = if idiom.is_touch() { Dp(12.0) } else { Dp(8.0) };
         layout(LabeledSliderRowLayout {

@@ -570,7 +570,7 @@ pub fn gauge(
                             });
                         spacer().modifier(Modifier::new().height(Dp(4.0)));
                     }
-                    accessory_capacity_bar(fraction, brush.clone(), track);
+                    accessory_capacity_bar(fraction, brush.clone(), track, touch);
                     if has_footer {
                         spacer().modifier(Modifier::new().height(Dp(4.0)));
                         row()
@@ -867,12 +867,12 @@ fn gauge_label(content: String, style: TextStyle, color: Color) {
 #[tessera]
 fn capacity_bar(fraction: f64, brush: FillBrush, theme: HigTheme, touch: bool) {
     if touch {
-        let track = theme.tertiary_system_fill();
-        layout(CapacityLayout(Dp(14.0)))
+        let track = theme.secondary_system_fill();
+        layout(CapacityLayout(Dp(16.0)))
             .modifier(Modifier::new().clip_to_bounds())
             .child(move || {
-                capacity_fill(FillBrush::Solid(track), Dp(7.0), false, false);
-                capacity_fill(brush.clone(), Dp(7.0), false, false).fraction(fraction);
+                capacity_fill(FillBrush::Solid(track), Dp(8.0), false, false);
+                capacity_fill(brush.clone(), Dp(8.0), false, false).fraction(fraction);
             });
         return;
     }
@@ -896,12 +896,17 @@ fn capacity_bar(fraction: f64, brush: FillBrush, theme: HigTheme, touch: bool) {
 }
 
 #[tessera]
-fn accessory_capacity_bar(fraction: f64, brush: FillBrush, track: Color) {
-    layout(CapacityLayout(Dp(6.0)))
+fn accessory_capacity_bar(fraction: f64, brush: FillBrush, track: Color, touch: bool) {
+    let (height, radius) = if touch {
+        (Dp(4.0), Dp(2.0))
+    } else {
+        (Dp(6.0), Dp(3.0))
+    };
+    layout(CapacityLayout(height))
         .modifier(Modifier::new().clip_to_bounds())
         .child(move || {
-            capacity_fill(FillBrush::Solid(track), Dp(3.0), false, false);
-            capacity_fill(brush.clone(), Dp(3.0), false, false).fraction(fraction);
+            capacity_fill(FillBrush::Solid(track), radius, false, false);
+            capacity_fill(brush.clone(), radius, false, false).fraction(fraction);
         });
 }
 

@@ -1,6 +1,6 @@
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Color, MOUSE_POINTER_ID, Modifier, PressKeyEventType, PxPosition, State,
+    Color, Dp, MOUSE_POINTER_ID, Modifier, PressKeyEventType, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
@@ -214,4 +214,30 @@ fn pressed_edge_buttons_clip_to_group_corners_and_hide_adjacent_dividers() {
         "experiment::hig::control_group::tests::pressed_edge_buttons_clip_to_group_corners_and_hide_adjacent_dividers",
         check_group_clip_and_dividers,
     );
+}
+
+#[test]
+fn fixed_width_control_group_distributes_width_evenly_across_children() {
+    let mut ui = UiTest::new()
+        .viewport(320, 100)
+        .scale_factor(1.0)
+        .content(|| {
+            boxed().alignment(Alignment::TopStart).children(|| {
+                control_group()
+                    .label("Navigation")
+                    .modifier(Modifier::new().width(Dp(240.0)))
+                    .content(|| {
+                        button("A").modifier(tagged("a"));
+                        button("B").modifier(tagged("b"));
+                        button("C").modifier(tagged("c"));
+                    });
+            });
+        });
+    let frame = ui.frame();
+    let a = frame.node("a").bounds();
+    let b = frame.node("b").bounds();
+    let c = frame.node("c").bounds();
+    assert_eq!((a.width.0, b.width.0, c.width.0), (80, 80, 80));
+    assert_eq!(a.x.0 + a.width.0, b.x.0);
+    assert_eq!(b.x.0 + b.width.0, c.x.0);
 }
