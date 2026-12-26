@@ -105,6 +105,7 @@ fn button_hierarchy_card(theme: HigTheme) {
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
                     flow_row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .item_spacing(Dp(12.0))
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
@@ -148,6 +149,7 @@ fn control_sizes_card(theme: HigTheme) {
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
                     flow_row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .item_spacing(Dp(12.0))
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
@@ -190,37 +192,39 @@ fn menus_and_groups_card(idiom: HigIdiom, sort_choice: State<usize>) {
         .child(move || {
             context_menu()
                 .child(move || {
-                    flow_row()
-                        .item_spacing(Dp(16.0))
-                        .line_spacing(Dp(10.0))
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
                             control_group()
                                 .accessibility_label("Navigation")
+                                .modifier(Modifier::new().weight(1.0))
                                 .content(|| {
                                     button("")
                                         .accessibility_label("Back")
                                         .icon(|| {
-                                            hig_symbol(HigSymbol::ChevronLeft, Dp(14.0));
+                                            hig_symbol(HigSymbol::ChevronLeft, Dp(15.0));
                                         })
                                         .on_click(|| {});
                                     button("")
                                         .accessibility_label("Forward")
                                         .icon(|| {
-                                            hig_symbol(HigSymbol::ChevronRight, Dp(14.0));
+                                            hig_symbol(HigSymbol::ChevronRight, Dp(15.0));
                                         })
                                         .on_click(|| {});
                                     button("")
                                         .accessibility_label("Reload")
                                         .icon(|| {
-                                            hig_symbol(HigSymbol::Clockwise, Dp(14.0));
+                                            hig_symbol(HigSymbol::Clockwise, Dp(15.0));
                                         })
                                         .on_click(|| {});
                                 });
 
+                            spacer().modifier(Modifier::new().width(Dp(16.0)));
+
                             menu(format!("Sort: {sort_label}"))
                                 .icon(|| {
-                                    hig_symbol(HigSymbol::SortArrows, Dp(16.0));
+                                    hig_symbol(HigSymbol::SortArrows, Dp(17.0));
                                 })
                                 .content(move || {
                                     menu_section().header("Sort By").content(move || {
@@ -247,6 +251,7 @@ fn menus_and_groups_card(idiom: HigIdiom, sort_choice: State<usize>) {
                                 });
 
                             if !idiom.is_touch() {
+                                spacer().modifier(Modifier::new().width(Dp(16.0)));
                                 help_link().destination(
                                     "https://developer.apple.com/design/human-interface-guidelines",
                                 );
@@ -287,6 +292,7 @@ fn choice_controls_card(
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
                     flow_row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .item_spacing(Dp(16.0))
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
@@ -299,14 +305,14 @@ fn choice_controls_card(
                                 .style(ToggleStyle::Button)
                                 .label("Bold")
                                 .icon(|| {
-                                    hig_symbol(HigSymbol::Bold, Dp(14.0));
+                                    hig_symbol(HigSymbol::Bold, Dp(15.0));
                                 })
                                 .on_value_change(move |value| bold_enabled.set(value));
                             toggle(italic_enabled.get())
                                 .style(ToggleStyle::Button)
                                 .label("Italic")
                                 .icon(|| {
-                                    hig_symbol(HigSymbol::Italic, Dp(14.0));
+                                    hig_symbol(HigSymbol::Italic, Dp(15.0));
                                 })
                                 .on_value_change(move |value| italic_enabled.set(value));
                         });

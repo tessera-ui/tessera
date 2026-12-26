@@ -129,7 +129,10 @@ fn tokens_and_matches_card(
     group_box()
         .title("Search Tokens & Matching Symbols")
         .label(|| {
-            group_header("Search Tokens & Matching Symbols", HigSymbol::SearchCircle);
+            group_header(
+                "Search Tokens & Matching Symbols",
+                HigSymbol::SparkleMagnifyingGlass,
+            );
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -137,12 +140,13 @@ fn tokens_and_matches_card(
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
                     flow_row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .item_spacing(Dp(8.0))
                         .line_spacing(Dp(8.0))
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
                             status_pill("Material: Glass", cyan).symbol(HigSymbol::Sparkles);
-                            status_pill("Platform: 27", indigo).symbol(HigSymbol::Paintbrush);
+                            status_pill("Platform: 27", indigo).symbol(HigSymbol::PaintbrushFill);
                             status_pill("Verified", green).symbol(HigSymbol::VerifiedSeal);
                         });
                     spacer().modifier(Modifier::new().height(Dp(12.0)));
@@ -199,7 +203,7 @@ fn suggestion_row(
                 }),
         )
         .children(move || {
-            hig_symbol(symbol, Dp(24.0)).color(accent);
+            hig_symbol(symbol, Dp(26.0)).color(accent);
             spacer().modifier(Modifier::new().width(Dp(12.0)));
             column()
                 .modifier(Modifier::new().weight(1.0))
@@ -210,7 +214,7 @@ fn suggestion_row(
                         .color(secondary);
                 });
             spacer().modifier(Modifier::new().width(Dp(8.0)));
-            hig_symbol(HigSymbol::ArrowUpLeft, Dp(13.0)).color(tertiary);
+            hig_symbol(HigSymbol::ArrowUpLeft, Dp(14.0)).color(tertiary);
         });
 }
 

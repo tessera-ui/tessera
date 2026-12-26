@@ -86,8 +86,8 @@ fn file_meta(title: &str, theme: HigTheme) -> (HigSymbol, Color, &'static str) {
     match title {
         "crates/tessera-components" => (HigSymbol::Folder, theme.system_blue(), "42 files"),
         "glass.rs" => (HigSymbol::Sparkles, theme.system_cyan(), "19.8 KB"),
-        "button.rs" => (HigSymbol::CapsuleHalf, theme.system_indigo(), "14.2 KB"),
-        "table.rs" => (HigSymbol::TableCells, theme.system_teal(), "18.6 KB"),
+        "button.rs" => (HigSymbol::CapsuleFill, theme.system_indigo(), "14.2 KB"),
+        "table.rs" => (HigSymbol::TableCellsFill, theme.system_teal(), "18.6 KB"),
         "pipelines/liquid_glass.wgsl" => (HigSymbol::FunctionFx, theme.system_purple(), "11.4 KB"),
         _ => (HigSymbol::DocText, theme.secondary_label_color(), ""),
     }
@@ -279,8 +279,9 @@ fn pipeline_table_cell(entry: PipelineRow, column: usize, theme: HigTheme) {
 }
 
 #[tessera]
-fn outline_file_row(title: String, theme: HigTheme) {
-    let (symbol, tint, size_text) = file_meta(&title, theme);
+fn outline_file_row(title: String, theme: HigTheme, tint_override: Option<Color>) {
+    let (symbol, default_tint, size_text) = file_meta(&title, theme);
+    let tint = tint_override.unwrap_or(default_tint);
     let secondary = theme.secondary_label_color();
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -290,7 +291,7 @@ fn outline_file_row(title: String, theme: HigTheme) {
                 .padding_symmetric(Dp::ZERO, Dp(6.0)),
         )
         .children(move || {
-            hig_symbol(symbol, Dp(18.0)).color(tint);
+            hig_symbol(symbol, Dp(20.0)).color(tint);
             spacer().modifier(Modifier::new().width(Dp(10.0)));
             text(title.clone())
                 .style(TextStyle::body())
@@ -330,7 +331,8 @@ fn compact_collections(theme: HigTheme, crates_expanded: State<bool>) {
                             });
                     });
                     list_row(1).content(move || {
-                        outline_file_row("pipelines/liquid_glass.wgsl".into(), theme);
+                        outline_file_row("pipelines/liquid_glass.wgsl".into(), theme)
+                            .tint_override(theme.tint_color());
                     });
                 });
 

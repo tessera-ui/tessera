@@ -21,11 +21,12 @@ use tessera_components::{
     row::row,
     spacer::spacer,
 };
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
 use tessera_shard::shard;
 use tessera_ui::{
     Callback, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot, State,
-    modifier::FocusModifierExt as _, provide_context, remember, tessera, use_context,
+    accesskit::Role, modifier::FocusModifierExt as _, provide_context, remember, tessera,
+    use_context,
 };
 
 use crate::res::I18N;
@@ -144,9 +145,9 @@ impl ShowcaseScreen {
             Self::LiquidGlass => HigSymbol::SparklesStack,
             Self::SystemSettings => HigSymbol::Gear,
             Self::ControlsAndMenus => HigSymbol::SliderGrid,
-            Self::SearchAndInputs => HigSymbol::SearchCircle,
+            Self::SearchAndInputs => HigSymbol::SearchCircleFill,
             Self::Collections => HigSymbol::SidebarSquares,
-            Self::IndicatorsAndEmpty => HigSymbol::GaugeNeedle,
+            Self::IndicatorsAndEmpty => HigSymbol::GaugeDotsNeedle,
             Self::Presentations => HigSymbol::StackedSheets,
         }
     }
@@ -458,9 +459,9 @@ fn sidebar_list(env: ShowcaseEnv, theme: HigTheme) {
                                     .children(move || {
                                         boxed()
                                             .alignment(Alignment::Center)
-                                            .modifier(Modifier::new().size(Dp(26.0), Dp(26.0)))
+                                            .modifier(Modifier::new().size(Dp(28.0), Dp(28.0)))
                                             .children(move || {
-                                                hig_symbol(item.symbol(), Dp(22.0))
+                                                hig_symbol(item.symbol(), Dp(23.0))
                                                     .color(icon_color);
                                             });
                                         spacer().modifier(Modifier::new().width(Dp(12.0)));
@@ -505,19 +506,19 @@ fn compact_tab_shell(
 
     let items = vec![
         TabItem::new(I18N.text("ui-hig-tab-glass")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SparklesStack, Dp(21.0));
+            hig_symbol(HigSymbol::SparklesStack, Dp(24.0));
         })),
         TabItem::new(I18N.text("ui-hig-tab-settings")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::Gear, Dp(21.0));
+            hig_symbol(HigSymbol::Gear, Dp(24.0));
         })),
         TabItem::new(I18N.text("ui-hig-tab-controls")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SliderGrid, Dp(21.0));
+            hig_symbol(HigSymbol::SliderGrid, Dp(24.0));
         })),
         TabItem::new(I18N.text("ui-hig-tab-inputs")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SearchCircle, Dp(21.0));
+            hig_symbol(HigSymbol::SearchCircleFill, Dp(24.0));
         })),
         TabItem::new(I18N.text("ui-hig-tab-catalog")).custom_icon(RenderSlot::new(|| {
-            hig_symbol(HigSymbol::SquareGrid, Dp(20.0));
+            hig_symbol(HigSymbol::SquareGrid, Dp(24.0));
         })),
     ];
     let titles: Vec<String> = items.iter().map(|item| item.title.clone()).collect();
@@ -562,6 +563,7 @@ fn compact_tab_shell(
 #[tessera]
 fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
     let ink = theme.glass_ink_color();
+    let has_query = !search_query.with(String::is_empty);
     glass()
         .material(GlassMaterial::Regular)
         .modifier(Modifier::new().width(Dp(200.0)).height(Dp(40.0)))
@@ -574,7 +576,7 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
                         .padding_symmetric(Dp(12.0), Dp::ZERO),
                 )
                 .children(move || {
-                    hig_symbol(HigSymbol::SearchCircle, Dp(15.0)).color(ink.with_alpha(0.75));
+                    hig_symbol(HigSymbol::MagnifyingGlass, Dp(15.0)).color(ink.with_alpha(0.75));
                     spacer().modifier(Modifier::new().width(Dp(6.0)));
                     text_field()
                         .style(TextFieldStyle::Plain)
@@ -586,6 +588,17 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
                             next
                         })
                         .modifier(Modifier::new().weight(1.0));
+                    if has_query {
+                        spacer().modifier(Modifier::new().width(Dp(4.0)));
+                        hig_symbol(HigSymbol::XmarkCircleFill, Dp(16.0))
+                            .color(ink.with_alpha(0.92))
+                            .modifier(Modifier::new().clickable(ClickableArgs {
+                                on_click: Callback::new(move || search_query.set(String::new())),
+                                role: Some(Role::Button),
+                                label: Some(String::from("Clear Search")),
+                                ..Default::default()
+                            }));
+                    }
                 });
         });
 }

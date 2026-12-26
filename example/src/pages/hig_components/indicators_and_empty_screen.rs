@@ -13,7 +13,6 @@ use tessera_components::{
         text::text,
         theme::{HigTheme, TextStyle},
     },
-    flow_row::flow_row,
     row::row,
     spacer::spacer,
 };
@@ -50,9 +49,9 @@ pub(crate) fn indicators_and_empty_screen() {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    progress_card(theme, compile_progress);
+                    progress_card(theme, compile_progress, compact);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    gauges_card(theme);
+                    gauges_card(theme, compact);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     empty_state_card(theme, compile_progress);
                     if compact {
@@ -63,7 +62,7 @@ pub(crate) fn indicators_and_empty_screen() {
 }
 
 #[tessera]
-fn progress_card(theme: HigTheme, compile_progress: State<f64>) {
+fn progress_card(theme: HigTheme, compile_progress: State<f64>, compact: bool) {
     let fraction = compile_progress.get();
     let pct = (fraction * 100.0).round() as i32;
     let warm = (fraction * 42.0).floor() as i32;
@@ -87,14 +86,27 @@ fn progress_card(theme: HigTheme, compile_progress: State<f64>) {
                         .accessibility_label("Precompiling Metal & WebGPU Pipelines")
                         .label(move || {
                             row()
+                                .cross_axis_alignment(CrossAxisAlignment::Center)
                                 .modifier(Modifier::new().fill_max_width())
                                 .children(move || {
                                     text("Precompiling Metal & WebGPU Pipelines")
-                                        .style(TextStyle::subheadline().with_weight(500))
+                                        .style(
+                                            if compact {
+                                                TextStyle::footnote()
+                                            } else {
+                                                TextStyle::subheadline()
+                                            }
+                                            .with_weight(500),
+                                        )
+                                        .single_line(true)
                                         .modifier(Modifier::new().weight(1.0));
-                                    spacer().modifier(Modifier::new().width(Dp(8.0)));
+                                    spacer().modifier(Modifier::new().width(Dp(6.0)));
                                     text(format!("{pct}%"))
-                                        .style(TextStyle::subheadline())
+                                        .style(if compact {
+                                            TextStyle::footnote()
+                                        } else {
+                                            TextStyle::subheadline()
+                                        })
                                         .color(secondary)
                                         .single_line(true);
                                 });
@@ -126,17 +138,18 @@ fn progress_card(theme: HigTheme, compile_progress: State<f64>) {
 }
 
 #[tessera]
-fn gauges_card(theme: HigTheme) {
+fn gauges_card(theme: HigTheme, compact: bool) {
     let green = theme.system_green();
     let mint = theme.system_mint();
     let cyan = theme.system_cyan();
     let indigo = theme.system_indigo();
     let secondary = theme.secondary_label_color();
+    let gauge_gap = if compact { Dp(16.0) } else { Dp(24.0) };
 
     group_box()
         .title("Capacity & Accessory Gauges")
         .label(|| {
-            group_header("Capacity & Accessory Gauges", HigSymbol::GaugeNeedle);
+            group_header("Capacity & Accessory Gauges", HigSymbol::GaugeNeedleFill);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -167,9 +180,8 @@ fn gauges_card(theme: HigTheme) {
 
                     spacer().modifier(Modifier::new().height(Dp(18.0)));
 
-                    flow_row()
-                        .item_spacing(Dp(24.0))
-                        .line_spacing(Dp(16.0))
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
                             column()
@@ -192,6 +204,8 @@ fn gauges_card(theme: HigTheme) {
                                         .single_line(true);
                                 });
 
+                            spacer().modifier(Modifier::new().width(gauge_gap));
+
                             column()
                                 .cross_axis_alignment(CrossAxisAlignment::Center)
                                 .children(move || {
@@ -212,8 +226,10 @@ fn gauges_card(theme: HigTheme) {
                                         .single_line(true);
                                 });
 
+                            spacer().modifier(Modifier::new().width(gauge_gap));
+
                             column()
-                                .modifier(Modifier::new().width(Dp(200.0)))
+                                .modifier(Modifier::new().weight(1.0))
                                 .children(move || {
                                     text("Thermal Headroom")
                                         .style(TextStyle::caption1().with_weight(500))
@@ -245,7 +261,7 @@ fn empty_state_card(theme: HigTheme, compile_progress: State<f64>) {
         .child(move || {
             content_unavailable_view("No Recorded Trace Snapshots")
                 .icon(move || {
-                    hig_symbol(HigSymbol::WaveformEcg, Dp(44.0)).color(secondary);
+                    hig_symbol(HigSymbol::WaveformEcg, Dp(52.0)).color(secondary);
                 })
                 .description("Capture a GPU frame trace or import a reference bundle to compare layout geometry and pixels.")
                 .actions(move || {

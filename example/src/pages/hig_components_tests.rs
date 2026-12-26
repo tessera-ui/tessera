@@ -99,6 +99,98 @@ fn sidebar_selects_all_seven_screens_and_settings_controls_update_theme() {
     assert_eq!(dark.toggled(), Some(tessera_ui::accesskit::Toggled::True));
 }
 
+#[test]
+fn all_hig_symbols_are_well_formed_svgs() {
+    for symbol in shared::HigSymbol::ALL {
+        let bytes = shared::cached_symbol_svg(symbol, 0x112233);
+        let text = std::str::from_utf8(&bytes).expect("utf-8 svg");
+        assert!(text.starts_with("<svg "), "{symbol:?} missing <svg header");
+        assert!(text.ends_with("</svg>"), "{symbol:?} missing </svg> footer");
+        assert!(
+            !text.contains("currentColor"),
+            "{symbol:?} left unsubstituted currentColor"
+        );
+        for forbidden in [
+            "<clipPath",
+            "<mask",
+            "<filter",
+            "stroke-dasharray",
+            "<text",
+            "<image",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{symbol:?} contains forbidden SVG feature {forbidden}"
+            );
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native GPU adapter to verify all 65 SVG symbols render"]
+fn all_hig_symbols_render_visible_pixels() {
+    const COLS: usize = 9;
+    const CELL: usize = 32;
+    let rows = shared::HigSymbol::ALL.len().div_ceil(COLS);
+    let width = (COLS * CELL) as u32;
+    let height = (rows * CELL) as u32;
+
+    let session = tessera_ui::RuntimeSession::new();
+    let _session = session.enter();
+    let mut registry = tessera_ui::EntryRegistry::new();
+    registry.register_package(tessera_components::ComponentsPackage);
+    let mut ui = UiTest::new()
+        .viewport(width, height)
+        .scale_factor(1.0)
+        .samples(4)
+        .rendered(registry.finish())
+        .content(move || {
+            tessera_components::boxed::boxed()
+                .alignment(tessera_components::alignment::Alignment::TopStart)
+                .modifier(
+                    tessera_ui::Modifier::new()
+                        .fill_max_size()
+                        .background(tessera_ui::Color::WHITE),
+                )
+                .children(move || {
+                    for (idx, symbol) in shared::HigSymbol::ALL.into_iter().enumerate() {
+                        let x = ((idx % COLS) * CELL + 4) as f64;
+                        let y = ((idx / COLS) * CELL + 4) as f64;
+                        shared::hig_symbol(symbol, Dp(24.0))
+                            .color(tessera_ui::Color::BLACK)
+                            .modifier(tessera_ui::Modifier::new().offset(Dp(x), Dp(y)));
+                    }
+                });
+        });
+    ui.frames(3);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    let pixels = ui.read_pixels();
+    let mut missing = Vec::new();
+    for (idx, symbol) in shared::HigSymbol::ALL.into_iter().enumerate() {
+        let cx0 = (idx % COLS) * CELL;
+        let cy0 = (idx / COLS) * CELL;
+        let mut dark_count = 0usize;
+        for dy in 0..CELL {
+            for dx in 0..CELL {
+                let offset = ((cy0 + dy) * width as usize + (cx0 + dx)) * 4;
+                if pixels[offset] < 200 {
+                    dark_count += 1;
+                }
+            }
+        }
+        if dark_count < 8 {
+            missing.push((symbol, dark_count));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "symbols failed to render visible SVG pixels: {missing:?}"
+    );
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native GPU adapter for headless showcase renders"]

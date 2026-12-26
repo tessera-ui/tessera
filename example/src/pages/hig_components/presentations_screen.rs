@@ -216,6 +216,7 @@ fn triggers_card(
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
                     flow_row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
                         .item_spacing(Dp(12.0))
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
@@ -377,7 +378,7 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .modifier(
                             Modifier::new()
-                                .size_in(None, Some(Dp(420.0)), None, None)
+                                .size_in(None, Some(Dp(360.0)), None, None)
                                 .fill_max_width()
                                 .background_with_shape(surface, shape)
                                 .border_with_shape(Dp(0.5), border, shape)
@@ -386,27 +387,27 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
                         .children(move || {
                             boxed()
                                 .alignment(Alignment::BottomEnd)
-                                .modifier(Modifier::new().size(Dp(48.0), Dp(48.0)))
+                                .modifier(Modifier::new().size(Dp(50.0), Dp(50.0)))
                                 .children(move || {
                                     boxed()
                                         .alignment(Alignment::Center)
                                         .modifier(Modifier::new().fill_max_size())
                                         .children(move || {
-                                            hig_symbol(HigSymbol::TrashCircle, Dp(44.0))
+                                            hig_symbol(HigSymbol::TrashCircle, Dp(46.0))
                                                 .color(red);
                                         });
                                     boxed()
                                         .alignment(Alignment::Center)
                                         .modifier(
                                             Modifier::new()
-                                                .size(Dp(18.0), Dp(18.0))
+                                                .size(Dp(20.0), Dp(20.0))
                                                 .background_with_shape(
-                                                    Color::BLACK.with_alpha(0.78),
+                                                    Color::BLACK.with_alpha(0.93),
                                                     Shape::Ellipse,
                                                 ),
                                         )
                                         .children(move || {
-                                            hig_symbol(HigSymbol::WarningTriangle, Dp(13.0))
+                                            hig_symbol(HigSymbol::WarningTriangle, Dp(14.0))
                                                 .color(yellow);
                                         });
                                 });
@@ -417,11 +418,19 @@ fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
                                 .style(TextStyle::footnote())
                                 .color(secondary);
                             spacer().modifier(Modifier::new().height(Dp(14.0)));
-                            toggle(suppress_alerts.get())
-                                .style(ToggleStyle::Switch)
-                                .label("Do not ask again for draft branches")
-                                .on_value_change(move |value| suppress_alerts.set(value))
-                                .modifier(Modifier::new().fill_max_width());
+                            row()
+                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                .modifier(Modifier::new().fill_max_width())
+                                .children(move || {
+                                    text("Do not ask again for draft branches")
+                                        .style(TextStyle::footnote())
+                                        .modifier(Modifier::new().weight(1.0));
+                                    spacer().modifier(Modifier::new().width(Dp(8.0)));
+                                    toggle(suppress_alerts.get())
+                                        .style(ToggleStyle::Switch)
+                                        .accessibility_label("Do not ask again for draft branches")
+                                        .on_value_change(move |value| suppress_alerts.set(value));
+                                });
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
                             row()
                                 .modifier(Modifier::new().fill_max_width())

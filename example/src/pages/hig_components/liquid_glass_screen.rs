@@ -198,7 +198,7 @@ fn hero_glass_stage(
                                         .color(Color::WHITE)
                                         .single_line(true);
                                 });
-                            hig_symbol(HigSymbol::WaveformSearch, Dp(30.0))
+                            hig_symbol(HigSymbol::WaveformSearch, Dp(34.0))
                                 .color(Color::WHITE.with_alpha(0.92));
                         });
 
@@ -259,7 +259,7 @@ fn hero_glass_stage(
                                                         } else {
                                                             HigSymbol::Play
                                                         },
-                                                        Dp(14.0),
+                                                        Dp(15.0),
                                                     )
                                                     .color(ink);
                                                     spacer()
@@ -280,7 +280,7 @@ fn hero_glass_stage(
                                                         .padding_symmetric(Dp(14.0), Dp(10.0)),
                                                 )
                                                 .children(move || {
-                                                    hig_symbol(HigSymbol::SpeakerWave, Dp(15.0))
+                                                    hig_symbol(HigSymbol::SpeakerWave, Dp(17.0))
                                                         .color(pill_ink);
                                                     spacer()
                                                         .modifier(Modifier::new().width(Dp(8.0)));
@@ -310,7 +310,7 @@ fn hero_glass_stage(
                                         .alignment(Alignment::Center)
                                         .modifier(Modifier::new().fill_max_size())
                                         .children(move || {
-                                            hig_symbol(HigSymbol::AirPlay, Dp(18.0))
+                                            hig_symbol(HigSymbol::AirPlay, Dp(20.0))
                                                 .color(pill_ink);
                                         });
                                 });
@@ -337,7 +337,7 @@ fn metric_tile(
                 .padding_all(if compact { Dp(10.0) } else { Dp(12.0) }),
         )
         .children(move || {
-            hig_symbol(symbol, Dp(18.0)).color(Color::WHITE);
+            hig_symbol(symbol, Dp(20.0)).color(Color::WHITE);
             spacer().modifier(Modifier::new().height(Dp(6.0)));
             text(value.clone())
                 .style(if compact {
@@ -382,6 +382,7 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>, card_width_dp: f32) {
             .color(secondary);
         spacer().modifier(Modifier::new().height(Dp(16.0)));
         flow_row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
             .item_spacing(Dp(12.0))
             .line_spacing(Dp(10.0))
             .modifier(Modifier::new().fill_max_width())
@@ -393,7 +394,7 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>, card_width_dp: f32) {
                 button("Bookmark")
                     .style(ButtonStyle::Glass)
                     .icon(|| {
-                        hig_symbol(HigSymbol::Bookmark, Dp(15.0));
+                        hig_symbol(HigSymbol::Bookmark, Dp(17.0));
                     })
                     .on_click(|| {});
             });
@@ -401,10 +402,10 @@ fn glass_buttons_card(theme: HigTheme, volume: State<f64>, card_width_dp: f32) {
         slider(volume.get())
             .accessibility_label("Ambient Intensity")
             .minimum_value_label(|| {
-                hig_symbol(HigSymbol::SunMin, Dp(16.0));
+                hig_symbol(HigSymbol::SunMin, Dp(17.0));
             })
             .maximum_value_label(|| {
-                hig_symbol(HigSymbol::SunMax, Dp(18.0));
+                hig_symbol(HigSymbol::SunMax, Dp(19.0));
             })
             .on_value_change(move |value| volume.set(value))
             .modifier(Modifier::new().fill_max_width());
@@ -438,6 +439,7 @@ fn fused_glass_card(theme: HigTheme, card_width_dp: f32) {
         .color(secondary);
         spacer().modifier(Modifier::new().height(Dp(16.0)));
         flow_row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
             .item_spacing(Dp(24.0))
             .line_spacing(Dp(12.0))
             .children(move || {
@@ -463,6 +465,6 @@ fn cluster_icon(symbol: HigSymbol, color: Color) {
         .alignment(Alignment::Center)
         .modifier(Modifier::new().size(Dp(44.0), Dp(44.0)))
         .children(move || {
-            hig_symbol(symbol, Dp(19.0)).color(color);
+            hig_symbol(symbol, Dp(21.0)).color(color);
         });
 }

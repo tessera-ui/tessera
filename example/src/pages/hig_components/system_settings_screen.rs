@@ -295,10 +295,10 @@ fn display_rows(
             slider(brightness.get())
                 .accessibility_label("Display Brightness")
                 .minimum_value_label(move || {
-                    hig_symbol(HigSymbol::SunMin, Dp(16.0)).color(secondary);
+                    hig_symbol(HigSymbol::SunMin, Dp(17.0)).color(secondary);
                 })
                 .maximum_value_label(move || {
-                    hig_symbol(HigSymbol::SunMax, Dp(18.0)).color(secondary);
+                    hig_symbol(HigSymbol::SunMax, Dp(19.0)).color(secondary);
                 })
                 .on_value_change(move |value| brightness.set(value))
                 .modifier(Modifier::new().fill_max_width());
