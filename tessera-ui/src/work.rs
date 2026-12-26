@@ -219,6 +219,12 @@ mod collector {
     feature = "testing",
     all(feature = "headless", not(target_family = "wasm"))
 ))]
+pub use collector::WorkExecution;
+#[cfg(any(
+    test,
+    feature = "testing",
+    all(feature = "headless", not(target_family = "wasm"))
+))]
 pub use collector::{FrameWork, WorkTotals};
 #[cfg(any(
     test,
@@ -227,12 +233,6 @@ pub use collector::{FrameWork, WorkTotals};
 ))]
 pub(crate) use collector::{begin, finish, record, record_in, record_policy};
 
-#[cfg(any(
-    test,
-    feature = "testing",
-    all(feature = "headless", not(target_family = "wasm"))
-))]
-pub use collector::WorkExecution;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use collector::recycle;
 

@@ -11,8 +11,9 @@ use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
 use parking_lot::{ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, GenericFamily, Layout,
-    LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, Brush, FontContext, FontFamily, FontVariation, FontVariations,
+    FontWeight, GenericFamily, Layout, LayoutContext, Line, LineHeight, OverflowWrap,
+    PositionedLayoutItem, RangedBuilder, StyleProperty, setting::Tag,
 };
 use tessera_ui::{
     Color, Dp, PxPosition,
@@ -66,6 +67,9 @@ impl TextEngine {
     }
 }
 
+#[path = "perceptual.rs"]
+pub(crate) mod perceptual;
+
 struct TextResources {
     engine: Arc<RwLock<TextEngine>>,
     font_revision: AtomicU32,
@@ -83,6 +87,9 @@ struct TextLayoutKey {
     text: Arc<str>,
     metrics: [u32; 3],
     weight: u16,
+    optical_size: Option<u32>,
+    point_size: Option<u32>,
+    native_grid: Option<u32>,
     family: Option<&'static str>,
     bounds: [Option<u32>; 2],
     single_line: bool,
@@ -94,11 +101,15 @@ impl TextLayoutKey {
             font_size,
             line_height,
             font,
+            native_grid,
         } = format;
         Self {
             text: Arc::clone(text),
             metrics: [font_size, line_height, font.tracking_px].map(f32::to_bits),
             weight: font.weight,
+            optical_size: font.optical_size.map(f32::to_bits),
+            point_size: font.point_size.map(f32::to_bits),
+            native_grid: native_grid.map(f32::to_bits),
             family: font.family,
             bounds: [constraint.max_width, constraint.max_height]
                 .map(|bound| bound.map(f32::to_bits)),
@@ -221,7 +232,8 @@ pub(crate) fn color_to_srgb_rgba(color: Color) -> [u8; 4] {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TextFont {
     weight: u16,
-    tracking_em: f32,
+    optical_size: Option<f32>,
+    point_size: Option<f32>,
     tracking_px: f32,
     family: Option<&'static str>,
 }
@@ -232,6 +244,7 @@ pub(crate) struct TextFormat {
     font_size: f32,
     line_height: f32,
     font: TextFont,
+    native_grid: Option<f32>,
 }
 
 impl TextFormat {
@@ -242,19 +255,15 @@ impl TextFormat {
         letter_spacing: Dp,
         family: Option<&'static str>,
     ) -> Self {
-        let font_size = font_size.to_pixels_f32();
-        let tracking_px = letter_spacing.to_pixels_f32();
         Self {
-            font_size,
+            font_size: font_size.to_pixels_f32(),
             line_height: line_height.to_pixels_f32(),
+            native_grid: None,
             font: TextFont {
                 weight: weight.clamp(1, 1000),
-                tracking_em: if font_size > 0.0 {
-                    tracking_px / font_size
-                } else {
-                    0.0
-                },
-                tracking_px,
+                optical_size: None,
+                point_size: None,
+                tracking_px: letter_spacing.to_pixels_f32(),
                 family,
             },
         }
@@ -272,12 +281,70 @@ impl TextFormat {
     pub(crate) fn family(&self) -> Option<&'static str> {
         self.font.family
     }
+
+    pub(crate) fn with_optical_size(mut self, points: Option<f32>) -> Self {
+        self.font.optical_size = points.filter(|points| points.is_finite() && *points > 0.0);
+        self
+    }
+
+    pub(crate) fn with_point_size(mut self, points: Option<f32>) -> Self {
+        self.font.point_size = points.filter(|points| points.is_finite() && *points > 0.0);
+        self
+    }
+
+    pub(crate) fn with_native_rasterization(mut self, enabled: bool) -> Self {
+        self.native_grid = enabled.then(|| Dp(1.0).to_pixels_f32());
+        self
+    }
 }
 
 fn family_for_name(name: Option<&str>) -> FontFamily<'_> {
     match name {
         Some(family) => FontFamily::named(family),
         None => FontFamily::from(GenericFamily::SansSerif),
+    }
+}
+
+fn builder_scale_and_font_size(format: TextFormat) -> (f32, f32) {
+    match format.font.point_size {
+        Some(point_size) if point_size > 0.0 && format.font_size > 0.0 => {
+            (format.font_size / point_size, point_size)
+        }
+        _ => (1.0, format.font_size),
+    }
+}
+
+fn push_format_defaults(
+    builder: &mut RangedBuilder<'_, TextBrush>,
+    format: TextFormat,
+    scale: f32,
+    logical_font_size: f32,
+    default_brush: TextBrush,
+    default_locale: Option<Language>,
+) {
+    builder.push_default(StyleProperty::FontFamily(family_for_name(
+        format.font.family,
+    )));
+    builder.push_default(StyleProperty::FontSize(logical_font_size));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        format.font.weight,
+    ))));
+    if let Some(optical_size) = format.font.optical_size {
+        let variations = [FontVariation::new(Tag::new(b"opsz"), optical_size)];
+        builder.push_default(StyleProperty::FontVariations(FontVariations::from(
+            &variations,
+        )));
+    }
+    builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(
+        format.line_height / scale,
+    )));
+    builder.push_default(StyleProperty::LetterSpacing(
+        format.font.tracking_px / scale,
+    ));
+    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+    builder.push_default(StyleProperty::Brush(default_brush));
+    if let Some(locale) = default_locale {
+        builder.push_default(StyleProperty::Locale(Some(locale)));
     }
 }
 
@@ -290,25 +357,19 @@ pub(crate) fn shape_parley_layout(
     default_brush: TextBrush,
     align_when_unbounded: bool,
 ) -> Layout<TextBrush> {
+    let default_locale = engine.default_locale;
+    let (scale, logical_font_size) = builder_scale_and_font_size(format);
     let mut builder = engine
         .layout_cx
-        .ranged_builder(&mut engine.font_cx, text, 1.0, false);
-    builder.push_default(StyleProperty::FontFamily(family_for_name(
-        format.font.family,
-    )));
-    builder.push_default(StyleProperty::FontSize(format.font_size));
-    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-        format.font.weight,
-    ))));
-    builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(
-        format.line_height,
-    )));
-    builder.push_default(StyleProperty::LetterSpacing(format.font.tracking_px));
-    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
-    builder.push_default(StyleProperty::Brush(default_brush));
-    if let Some(locale) = engine.default_locale {
-        builder.push_default(StyleProperty::Locale(Some(locale)));
-    }
+        .ranged_builder(&mut engine.font_cx, text, scale, false);
+    push_format_defaults(
+        &mut builder,
+        format,
+        scale,
+        logical_font_size,
+        default_brush,
+        default_locale,
+    );
     let mut layout = builder.build(text);
     if break_width.is_some() || align_when_unbounded {
         layout.set_alignment(alignment, AlignmentOptions::default());
@@ -478,6 +539,29 @@ pub struct TextMeasureInfo {
     pub line_count: u32,
 }
 
+fn line_baseline<B: Brush>(line: &Line<'_, B>, grid: Option<f32>) -> f32 {
+    let metrics = line.metrics();
+    let Some(grid) = grid.filter(|&grid| grid > 0.0) else {
+        return metrics.baseline;
+    };
+    let mut ascent = 0.0_f32;
+    let mut descent = 0.0_f32;
+    let mut has_runs = false;
+    for item in line.items() {
+        if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+            let font_metrics = glyph_run.run().font_metrics();
+            ascent = ascent.max(font_metrics.ascent);
+            descent = descent.max(font_metrics.descent);
+            has_runs = true;
+        }
+    }
+    if !has_runs {
+        return metrics.baseline;
+    }
+    let leading = metrics.line_height / grid - ((ascent + descent) / grid).ceil();
+    metrics.block_min_coord + ((ascent / grid).round() + leading * 0.5) * grid
+}
+
 fn measure_layout(
     layout: &Layout<TextBrush>,
     format: TextFormat,
@@ -492,15 +576,16 @@ fn measure_layout(
 
     for line in layout.lines() {
         let metrics = line.metrics();
+        let baseline = line_baseline(&line, format.native_grid);
         let mut line_w = metrics.advance;
         if trailing_spacing > 0.0 && line.items().next().is_some() {
             line_w = (line_w - trailing_spacing).max(0.0);
         }
         width = width.max(line_w);
         if line_count == 0 {
-            first_baseline = metrics.baseline;
+            first_baseline = baseline;
         }
-        last_baseline = metrics.baseline;
+        last_baseline = baseline;
         line_count += 1;
     }
     if matches!(alignment, TextAlign::Center | TextAlign::End)
@@ -624,27 +709,20 @@ impl TextData {
         let mut engine = shaping_engine();
         let revision = current_font_revision();
         let default_locale = engine.default_locale;
+        let (scale, logical_font_size) = builder_scale_and_font_size(format);
         let engine = &mut *engine;
         let mut builder =
             engine
                 .layout_cx
-                .ranged_builder(&mut engine.font_cx, &full_text, 1.0, false);
-        builder.push_default(StyleProperty::FontFamily(family_for_name(
-            format.font.family,
-        )));
-        builder.push_default(StyleProperty::FontSize(format.font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-            format.font.weight,
-        ))));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(
-            format.line_height,
-        )));
-        builder.push_default(StyleProperty::LetterSpacing(format.font.tracking_px));
-        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
-        builder.push_default(StyleProperty::Brush(TextBrush::default()));
-        if let Some(locale) = default_locale {
-            builder.push_default(StyleProperty::Locale(Some(locale)));
-        }
+                .ranged_builder(&mut engine.font_cx, &full_text, scale, false);
+        push_format_defaults(
+            &mut builder,
+            format,
+            scale,
+            logical_font_size,
+            TextBrush::default(),
+            default_locale,
+        );
         let mut offset = 0usize;
         for (segment, color_opt, metadata) in runs {
             let end = offset + segment.len();
@@ -662,6 +740,7 @@ impl TextData {
         let mut boxes = Vec::new();
         for line in layout.lines() {
             let m = line.metrics();
+            let baseline = line_baseline(&line, format.native_grid);
             let line_top = m.block_min_coord;
             let line_h = (m.block_max_coord - m.block_min_coord).max(m.line_height);
             for item in line.items() {
@@ -680,7 +759,7 @@ impl TextData {
                         line_top,
                         advance,
                         line_h.max(format.line_height),
-                        m.baseline,
+                        baseline,
                     ));
                 }
             }
@@ -869,17 +948,68 @@ mod tests {
     use parley::PositionedLayoutItem;
     use tessera_ui::{Color, Dp};
 
-    use crate::md3::theme::MaterialTypography;
-
     use super::{
         TextConstraint, TextData, TextFormat, TextScroll, register_font_bytes, shaping_engine,
     };
+
+    fn body_large_format() -> TextFormat {
+        TextFormat::new(Dp(16.0), Dp(24.0), 400, Dp(0.5), None)
+    }
+
+    fn body_medium_format() -> TextFormat {
+        TextFormat::new(Dp(14.0), Dp(20.0), 400, Dp(0.25), None)
+    }
+
+    #[test]
+    fn optical_size_and_point_size_have_independent_retained_layouts() {
+        let session = tessera_ui::RuntimeSession::new();
+        let _session = session.enter();
+        let format = TextFormat::new(Dp(16.0), Dp(24.0), 400, Dp(0.0), None);
+        let shape = |format| {
+            TextData::shape_prepared(
+                "Independent sizing".into(),
+                Color::BLACK,
+                format,
+                TextConstraint::default(),
+            )
+        };
+        let original = shape(format);
+        let native = shape(format.with_native_rasterization(true));
+        assert!(!Arc::ptr_eq(&original.layout, &native.layout));
+        assert!(Arc::ptr_eq(
+            &native.layout,
+            &shape(format.with_native_rasterization(true)).layout
+        ));
+        assert!(native.format.native_grid.is_some());
+        assert!(original.format.native_grid.is_none());
+        let optical = shape(format.with_optical_size(Some(17.0)));
+        let tracked = shape(format.with_point_size(Some(13.0)));
+        let combined = shape(
+            format
+                .with_optical_size(Some(17.0))
+                .with_point_size(Some(13.0)),
+        );
+        assert!(!Arc::ptr_eq(&original.layout, &optical.layout));
+        assert!(!Arc::ptr_eq(&original.layout, &tracked.layout));
+        assert!(!Arc::ptr_eq(&optical.layout, &combined.layout));
+        assert!(!Arc::ptr_eq(&tracked.layout, &combined.layout));
+        assert!(Arc::ptr_eq(&original.layout, &shape(format).layout));
+        assert!(Arc::ptr_eq(
+            &combined.layout,
+            &shape(
+                format
+                    .with_optical_size(Some(17.0))
+                    .with_point_size(Some(13.0))
+            )
+            .layout
+        ));
+    }
 
     #[test]
     fn independent_short_text_layouts_measure_consistently_across_constraints() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let style = MaterialTypography::default().body_large;
+        let style = body_large_format();
         let shape = |color, max_width| {
             TextData::shape(
                 "Shared label".into(),
@@ -917,7 +1047,7 @@ mod tests {
         let original = TextData::shape(
             "Shared shaped glyphs".into(),
             Color::BLACK,
-            MaterialTypography::default().body_large,
+            body_large_format(),
             TextConstraint::default(),
         );
         let origin = tessera_ui::PxPosition::from_f32_xy(20.0, 30.0);
@@ -942,7 +1072,7 @@ mod tests {
         let before = TextData::shape(
             "Scrollable editor text".into(),
             Color::BLACK,
-            MaterialTypography::default().body_large,
+            body_large_format(),
             TextConstraint {
                 max_width: Some(60.0),
                 max_height: Some(24.0),
@@ -967,7 +1097,7 @@ mod tests {
     fn wrapping_keeps_words_intact_relays_out_like_fresh_shaping_and_breaks_long_words() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let style = MaterialTypography::default().body_medium;
+        let style = body_medium_format();
         let alpha = TextData::shape(
             "alpha ".to_string(),
             Color::BLACK,
@@ -1015,10 +1145,8 @@ mod tests {
     fn measured_width_excludes_trailing_positive_letter_spacing() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let mut untracked = MaterialTypography::default().label_small;
-        untracked.letter_spacing = tessera_ui::Dp(0.0);
-        let mut tracked = untracked;
-        tracked.letter_spacing = tessera_ui::Dp(4.0);
+        let untracked = TextFormat::new(Dp(11.0), Dp(16.0), 500, Dp(0.0), None);
+        let tracked = TextFormat::new(Dp(11.0), Dp(16.0), 500, Dp(4.0), None);
 
         let single_untracked = TextData::shape(
             "1".into(),

@@ -80,10 +80,80 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
+fn continuous_corner_sdf(ap: vec2f, b: vec2f, radius: f32) -> f32 {
+    let c0 = 1.52866495;
+    let c1 = -0.528664947;
+    let r = clamp(radius, 0.0, max(min(b.x, b.y), 0.0));
+    if r <= 0.0 {
+        return max(ap.x - b.x, ap.y - b.y);
+    }
+    let len = r * c0;
+    let wx = select(clamp((len - b.x) / (len - r), 0.0, 1.0), 0.0, len == r);
+    let wy = select(clamp((len - b.y) / (len - r), 0.0, 1.0), 0.0, len == r);
+    let extent = len + (r - len) * max(wx, wy);
+    let qe = ap - b + extent;
+    let u = max(vec2f(0.0), (ap - b + len) / len);
+    let norm = length(u);
+    let hi = max(u.x, u.y);
+    let lo = min(u.x, u.y);
+    let t = select(clamp(lo / hi, 0.0, 1.0), 0.0, hi == 0.0);
+    let poly = (((-0.926054 * t + 3.15601) * t - 3.64122) * t + 1.26803) * t + 0.268531;
+    let denom = 1.0 - t * t * clamp(norm, 0.0, 1.0) * poly;
+    let continuous = norm + 1.0 - 1.0 / denom;
+    let circle = length(max(vec2f(0.0), u * c0 + c1)) * 0.654166 + 0.345834;
+    let fx = continuous + (circle - continuous) * wx;
+    let fy = continuous + (circle - continuous) * wy;
+    let s = select(-1.0, 1.0, u.y > u.x);
+    let w = clamp(0.5 - s + s * t, 0.0, 1.0);
+    let f = fx + (fy - fx) * w - 1.0;
+    return min(max(qe.x, qe.y), 0.0) + len * f;
+}
+
+fn sample_continuous_corner(p: vec2f, b: vec2f, radius: f32) -> vec3f {
+    let ap = abs(p);
+    let r = clamp(radius, 0.0, max(min(b.x, b.y), 0.0));
+    if r <= 0.0 {
+        let q = ap - b;
+        let outside = max(q, vec2f(0.0));
+        let len_out = length(outside);
+        var grad: vec2f;
+        if len_out > 0.0 {
+            grad = outside / len_out;
+        } else if q.x > q.y {
+            grad = vec2f(1.0, 0.0);
+        } else {
+            grad = vec2f(0.0, 1.0);
+        }
+        return vec3f(len_out + min(max(q.x, q.y), 0.0), grad * sign(p));
+    }
+    let dist = continuous_corner_sdf(ap, b, r);
+    let len = r * 1.52866495;
+    let in_x_flat = ap.x <= b.x - len;
+    let in_y_flat = ap.y <= b.y - len;
+    var grad: vec2f;
+    if in_x_flat && in_y_flat {
+        grad = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), (ap.x - b.x) > (ap.y - b.y));
+    } else if in_x_flat {
+        grad = vec2f(0.0, 1.0);
+    } else if in_y_flat {
+        grad = vec2f(1.0, 0.0);
+    } else {
+        let eps = max(1e-3 * r, 1e-3);
+        let gx = (continuous_corner_sdf(ap + vec2f(eps, 0.0), b, r)
+            - continuous_corner_sdf(ap - vec2f(eps, 0.0), b, r))
+            / (2.0 * eps);
+        let gy = (continuous_corner_sdf(ap + vec2f(0.0, eps), b, r)
+            - continuous_corner_sdf(ap - vec2f(0.0, eps), b, r))
+            / (2.0 * eps);
+        grad = vec2f(gx, gy);
+    }
+    return vec3f(dist, grad * sign(p));
+}
+
 // p: point to sample (in object space, centered at 0,0)
 // b: half-size of the box
 // r: corner radii (tl, tr, br, bl) -> (x, y, z, w)
-// k: exponent for p-norm per corner
+// k: exponent for p-norm per corner (negative encodes continuous G2 curve)
 fn sample_g2_rounded_box(p: vec2f, b: vec2f, r: vec4f, k: vec4f) -> vec3f {
     // Select radius based on the quadrant p is in.
     // In our local coordinates, p.y is negative for the top half and positive for the bottom half.
@@ -105,6 +175,10 @@ fn sample_g2_rounded_box(p: vec2f, b: vec2f, r: vec4f, k: vec4f) -> vec3f {
             radius = r.z;
             corner_k = k.z;
         }
+    }
+
+    if corner_k < 0.0 {
+        return sample_continuous_corner(p, b, radius);
     }
 
     let q = abs(p) - b + radius;
@@ -179,6 +253,27 @@ fn corner_inset(dy: f32, r: f32, k: f32) -> f32 {
     return r - pow(max(pow(r, k) - pow(y, k), 0.0), 1.0 / k);
 }
 
+// Horizontal inset of a continuous G2 corner at distance `edge_dy` from the top/bottom edge.
+fn continuous_corner_inset_from_edge(edge_dy: f32, radius: f32, half_size: vec2f) -> f32 {
+    let r = clamp(radius, 0.0, max(min(half_size.x, half_size.y), 0.0));
+    let span_y = min(r * 1.52866495, half_size.y);
+    if r <= 0.0 || edge_dy >= span_y {
+        return 0.0;
+    }
+    let y = half_size.y - max(edge_dy, 0.0);
+    var lo = 0.0;
+    var hi = min(r * 1.52866495, half_size.x);
+    for (var i = 0; i < 12; i++) {
+        let mid = 0.5 * (lo + hi);
+        if continuous_corner_sdf(vec2f(half_size.x - mid, y), half_size, r) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
 // Horizontal span of the shape on row `y`.
 fn shape_row(y: f32, half_size: vec2f, corner_radii: vec4f, corner_g2: vec4f) -> vec2f {
     if is_ellipse(corner_radii) {
@@ -193,10 +288,20 @@ fn shape_row(y: f32, half_size: vec2f, corner_radii: vec4f, corner_g2: vec4f) ->
     let left_k = select(corner_g2.w, corner_g2.x, top);
     let right_k = select(corner_g2.z, corner_g2.y, top);
     let ay = abs(y);
-    return vec2f(
-        -half_size.x + corner_inset(ay - half_size.y + left_radius, left_radius, left_k),
-        half_size.x - corner_inset(ay - half_size.y + right_radius, right_radius, right_k),
-    );
+    let edge_dy = half_size.y - ay;
+    var left_inset: f32;
+    if left_k < 0.0 {
+        left_inset = continuous_corner_inset_from_edge(edge_dy, left_radius, half_size);
+    } else {
+        left_inset = corner_inset(ay - half_size.y + left_radius, left_radius, left_k);
+    }
+    var right_inset: f32;
+    if right_k < 0.0 {
+        right_inset = continuous_corner_inset_from_edge(edge_dy, right_radius, half_size);
+    } else {
+        right_inset = corner_inset(ay - half_size.y + right_radius, right_radius, right_k);
+    }
+    return vec2f(-half_size.x + left_inset, half_size.x - right_inset);
 }
 
 // Coverage of the shape convolved with a Gaussian: exact along x, integrated

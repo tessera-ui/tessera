@@ -1,6 +1,4 @@
 use std::rc::Rc;
-#[cfg(not(target_os = "android"))]
-use std::time::Duration;
 
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, ComputedData, Dp, LayoutPolicy, LayoutResult,
@@ -17,14 +15,17 @@ use tessera_ui::{
     time::Instant,
     use_context, visual_layer, with_frame_time,
 };
+
+use crate::{RouterController, RouterDestination};
+
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
 #[cfg(not(target_os = "android"))]
 use tessera_ui::{
     CursorEventContent, DownRequirement, PointerEventPass, PointerInputScope, PressKeyEventType,
     modifier::FocusModifierExt as _,
     system_back::{dispatch_interactive_back, has_active_back_handler},
 };
-
-use crate::{RouterController, RouterDestination};
 
 const MAX_BACK_SCALE: f32 = 0.80;
 const MIN_EDGE_GAP: Dp = Dp(8.0);
@@ -879,7 +880,7 @@ impl SemanticsModifierNode for HiddenRoute {
         _handler: &mut Option<AccessibilityActionHandler>,
     ) {
         node.hidden = true;
-        node.merge_descendants = false;
+        node.hide_descendants = true;
     }
 }
 

@@ -81,7 +81,6 @@ fn canvas(is_switch: bool) {
                             )],
                         ),
                     ),
-                    merge_descendants: true,
                     ..Default::default()
                 }),
         )
@@ -104,7 +103,6 @@ fn canvas(is_switch: bool) {
                         .semantics(SemanticsArgs {
                             role: Some(Role::Group),
                             label: Some(I18N.text("ui-adjacent-labels-app-viewport")),
-                            merge_descendants: true,
                             ..Default::default()
                         }),
                 )
@@ -156,7 +154,7 @@ fn label_modifier(modifier: Modifier, on_click: Callback) -> Modifier {
             on_click,
             ..Default::default()
         })
-        .semantics(SemanticsArgs {
+        .clear_and_set_semantics(SemanticsArgs {
             hidden: true,
             ..Default::default()
         })

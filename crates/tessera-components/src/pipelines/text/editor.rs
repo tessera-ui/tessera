@@ -1,16 +1,17 @@
 use std::{ops::Range, sync::Arc};
 
 use icu_segmenter::GraphemeClusterSegmenter;
-#[cfg(test)]
-use parley::PositionedLayoutItem;
 use parley::{Affinity, Alignment, Cursor, Layout, Selection};
 use tessera_ui::Color;
 
 use super::{
     atlas::TextBrush,
     command::TextConstraint,
-    pipeline::{TextData, TextFormat, color_to_srgb_rgba, shape_parley_layout, shaping_engine},
+    pipeline::{TextData, TextFormat, shape_parley_layout, shaping_engine},
 };
+
+#[cfg(test)]
+use parley::PositionedLayoutItem;
 
 /// Horizontal alignment for text layout and editing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -250,7 +251,7 @@ impl TextEditBuffer {
             self.format,
             break_width,
             self.alignment.to_parley(),
-            TextBrush::new(color_to_srgb_rgba(self.text_color), 0),
+            TextBrush::default(),
             false,
         ));
         self.layout = Some(Arc::clone(&layout));

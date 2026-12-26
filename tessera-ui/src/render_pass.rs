@@ -116,6 +116,7 @@ impl<'a> RenderPassGraph<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn passes(&self) -> &[RenderPassPlan] {
         &self.passes
     }

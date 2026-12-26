@@ -27,7 +27,9 @@ const RENDER_SLOTS_MANIFEST_ENV: &str = "TESSERA_RENDER_SLOTS_MANIFEST";
 /// crate does not run `tessera_build::build()`.
 const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     // tessera-ui
+    ("group", "into_slot", "child"),
     ("layout", "into_slot", "child"),
+    ("popup", "into_slot", "child"),
     ("scaled_box", "opt_slot", "child"),
     // tessera-components layout & containers
     ("column", "opt_slot", "children"),
@@ -35,14 +37,17 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     ("boxed", "opt_slot", "children"),
     ("flow_column", "opt_slot", "children"),
     ("flow_row", "opt_slot", "children"),
+    ("horizontal_pager", "opt_slot_with", "page_content"),
+    ("vertical_pager", "opt_slot_with", "page_content"),
     ("scrollable", "opt_slot", "child"),
     // tessera-components surfaces & glass
     ("surface", "opt_slot", "child"),
-    ("fluid_glass", "opt_slot", "child"),
-    ("glass_surface", "opt_slot", "child"),
+    ("glass", "opt_slot", "child"),
+    ("glass_group", "opt_slot", "child"),
     ("card", "opt_slot", "content"),
     ("card", "opt_slot", "child"),
     // tessera-components MD3
+    ("material_theme", "opt_slot", "child"),
     ("material_theme", "opt_slot", "content"),
     ("app_bar", "opt_slot", "content"),
     ("app_bar_scroll_provider", "opt_slot", "child"),
@@ -86,6 +91,80 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     ("split_button_layout", "opt_slot", "leading_button"),
     ("split_button_layout", "opt_slot", "trailing_button"),
     ("tabs", "opt_slot_with", "content"),
+    // tessera-components HIG
+    ("alert", "opt_slot", "icon"),
+    ("button", "opt_slot", "icon"),
+    ("button_scope", "opt_slot_with", "child"),
+    ("confirmation_dialog", "opt_slot", "icon"),
+    ("content_unavailable_view", "opt_slot", "actions"),
+    ("content_unavailable_view", "opt_slot", "icon"),
+    ("context_menu", "opt_slot", "child"),
+    ("context_menu", "opt_slot", "menu"),
+    ("control_group", "opt_slot", "content"),
+    ("disclosure_group", "opt_slot", "content"),
+    ("disclosure_group", "opt_slot", "header"),
+    ("form", "opt_slot", "content"),
+    ("form_section", "opt_slot", "content"),
+    ("form_section", "opt_slot", "footer_slot"),
+    ("gauge", "opt_slot", "current_value_label"),
+    ("gauge", "opt_slot", "label"),
+    ("gauge", "opt_slot", "maximum_value_label"),
+    ("gauge", "opt_slot", "minimum_value_label"),
+    ("grid", "opt_slot", "content"),
+    ("group_box", "opt_slot", "child"),
+    ("group_box", "opt_slot", "label"),
+    ("h_split_view", "opt_slot", "leading"),
+    ("h_split_view", "opt_slot", "trailing"),
+    ("help", "opt_slot", "child"),
+    ("hig_theme", "opt_slot", "child"),
+    ("inspector", "opt_slot", "child"),
+    ("inspector", "opt_slot", "content"),
+    ("label", "opt_slot", "icon"),
+    ("labeled_content", "opt_slot", "content"),
+    ("list", "opt_slot", "content"),
+    ("list_row", "opt_slot", "content"),
+    ("list_section", "opt_slot", "content"),
+    ("list_section", "opt_slot", "footer_slot"),
+    ("menu", "opt_slot", "content"),
+    ("menu", "opt_slot", "icon"),
+    ("menu_item", "opt_slot", "icon"),
+    ("menu_section", "opt_slot", "content"),
+    ("navigation_split_view", "opt_slot", "content"),
+    ("navigation_split_view", "opt_slot", "detail"),
+    ("navigation_split_view", "opt_slot", "sidebar"),
+    ("navigation_split_view", "opt_slot", "sidebar_leading"),
+    ("navigation_stack", "opt_slot", "actions"),
+    ("navigation_stack", "opt_slot", "bottom_accessory"),
+    ("navigation_stack", "opt_slot", "content"),
+    ("navigation_stack", "opt_slot", "leading"),
+    ("navigation_stack", "opt_slot", "search"),
+    ("outline_group", "opt_slot_with", "row"),
+    ("popover", "opt_slot", "child"),
+    ("popover", "opt_slot", "content"),
+    ("presentation_host", "opt_slot", "child"),
+    ("progress", "opt_slot", "current_value_label"),
+    ("progress", "opt_slot", "label"),
+    ("progress_view", "opt_slot", "current_value_label"),
+    ("progress_view", "opt_slot", "label"),
+    ("scroll_view", "opt_slot", "child"),
+    ("searchable", "opt_slot", "child"),
+    ("searchable", "opt_slot", "suggestions"),
+    ("sheet", "opt_slot", "content"),
+    ("sheet", "opt_slot", "header"),
+    ("slider", "opt_slot", "maximum_value_label"),
+    ("slider", "opt_slot", "minimum_value_label"),
+    ("stepper", "opt_slot", "label"),
+    ("tab_view", "opt_slot_with", "content"),
+    ("table", "opt_slot_with", "cell"),
+    ("toggle", "opt_slot", "icon"),
+    ("toolbar", "opt_slot", "actions"),
+    ("toolbar", "opt_slot", "navigation"),
+    ("toolbar", "opt_slot", "search"),
+    ("toolbar_button", "opt_slot", "icon"),
+    ("toolbar_group", "opt_slot", "child"),
+    ("toolbar_group", "opt_slot", "content"),
+    ("v_split_view", "opt_slot", "bottom"),
+    ("v_split_view", "opt_slot", "top"),
 ];
 
 #[derive(Default)]
@@ -1076,22 +1155,26 @@ impl VisitMut for SlotCaptureRewriter<'_> {
         for (idx, arg) in call.args.iter_mut().enumerate() {
             if let Some(ref name) = fn_name {
                 let key = (name.clone(), idx);
-                let is_req_slot = self.manifest.req_slots.contains(&key);
-                let is_req_slot_with = !is_req_slot && self.manifest.req_slot_withs.contains(&key);
-                if (is_req_slot || is_req_slot_with)
+                let has_req_slot = self.manifest.req_slots.contains(&key);
+                let has_req_slot_with = self.manifest.req_slot_withs.contains(&key);
+                if (has_req_slot || has_req_slot_with)
                     && let Expr::Closure(closure) = arg
                 {
-                    let ctor_path = if is_req_slot_with {
+                    let is_with = if has_req_slot && closure.inputs.is_empty() {
+                        false
+                    } else if has_req_slot_with && closure.inputs.len() == 1 {
+                        true
+                    } else {
+                        has_req_slot_with && !has_req_slot
+                    };
+                    let ctor_path = if is_with {
                         quote!(#crate_path::RenderSlotWith)
                     } else {
                         quote!(#crate_path::RenderSlot)
                     };
-                    if let Some(rewritten) = self.rewrite_slot_closure(
-                        closure,
-                        ctor_path,
-                        Span::call_site(),
-                        is_req_slot_with,
-                    ) {
+                    if let Some(rewritten) =
+                        self.rewrite_slot_closure(closure, ctor_path, Span::call_site(), is_with)
+                    {
                         *arg = rewritten;
                         continue;
                     }
@@ -1109,22 +1192,31 @@ impl VisitMut for SlotCaptureRewriter<'_> {
         {
             let method_name = mc.method.to_string();
             let key = (root_fn, method_name);
-            let is_opt_slot = self.manifest.opt_slots.contains(&key);
-            let is_opt_slot_with = !is_opt_slot && self.manifest.opt_slot_withs.contains(&key);
+            let has_opt_slot = self.manifest.opt_slots.contains(&key);
+            let has_opt_slot_with = self.manifest.opt_slot_withs.contains(&key);
             let is_into_slot =
-                !is_opt_slot && !is_opt_slot_with && self.manifest.into_slots.contains(&key);
+                !has_opt_slot && !has_opt_slot_with && self.manifest.into_slots.contains(&key);
 
-            if (is_opt_slot || is_opt_slot_with)
+            if (has_opt_slot || has_opt_slot_with)
                 && let Expr::Closure(closure) = &mc.args[0]
-                && let Some((captures_expr, closure_expr)) =
-                    self.prepare_slot_closure(closure, is_opt_slot_with)
             {
-                let span: Span = mc.method.span();
-                mc.method = format_ident!("__tessera_captured_{}", mc.method, span = span);
-                mc.args.clear();
-                mc.args.push(captures_expr);
-                mc.args.push(closure_expr);
-                return;
+                let is_with = if has_opt_slot && closure.inputs.is_empty() {
+                    false
+                } else if has_opt_slot_with && closure.inputs.len() == 1 {
+                    true
+                } else {
+                    has_opt_slot_with && !has_opt_slot
+                };
+                if let Some((captures_expr, closure_expr)) =
+                    self.prepare_slot_closure(closure, is_with)
+                {
+                    let span: Span = mc.method.span();
+                    mc.method = format_ident!("__tessera_captured_{}", mc.method, span = span);
+                    mc.args.clear();
+                    mc.args.push(captures_expr);
+                    mc.args.push(closure_expr);
+                    return;
+                }
             }
             if is_into_slot
                 && let Expr::Closure(closure) = &mc.args[0]

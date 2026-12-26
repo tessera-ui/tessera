@@ -636,7 +636,6 @@ fn fab_menu_panel(
     #[cfg(test)]
     let modifier = modifier.semantics(SemanticsArgs {
         test_tag: Some("fab-menu-panel".into()),
-        merge_descendants: true,
         ..Default::default()
     });
     layout(PanelLayout {
@@ -655,7 +654,6 @@ fn fab_menu_panel(
                     .semantics(SemanticsArgs {
                         role: Some(Role::Menu),
                         hidden: !data.with(|data| data.expanded),
-                        merge_descendants: true,
                         ..Default::default()
                     }),
             )
@@ -717,7 +715,7 @@ fn fab_menu_toggle(
             Modifier::new()
                 .size(Dp(56.0), Dp(56.0))
                 .alpha(if hidden { 0.0 } else { 1.0 })
-                .semantics(semantics),
+                .clear_and_set_semantics(semantics),
         )
         .style(
             snapshot.colors[0]
@@ -792,7 +790,6 @@ fn fab_menu_action(
             .semantics(SemanticsArgs {
                 hidden: !visible || !snapshot.expanded,
                 test_tag: cfg!(test).then(|| format!("fab-menu-item-{index}")),
-                merge_descendants: true,
                 ..Default::default()
             }),
     )

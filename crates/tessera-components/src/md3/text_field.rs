@@ -1646,7 +1646,7 @@ fn touch_magnifier_popup(
             .modifier(
                 Modifier::new()
                     .size(TOUCH_MAGNIFIER_WIDTH, TOUCH_MAGNIFIER_HEIGHT)
-                    .semantics(SemanticsArgs {
+                    .clear_and_set_semantics(SemanticsArgs {
                         hidden: true,
                         ..Default::default()
                     }),
@@ -2007,7 +2007,7 @@ fn touch_selection_handle_popup(
         let is_dragging_this = active_drag.is_some_and(|drag| drag.slot == kind);
         let base_modifier = Modifier::new()
             .size(TOUCH_HANDLE_BOX_SIZE, TOUCH_HANDLE_BOX_SIZE)
-            .semantics(SemanticsArgs {
+            .clear_and_set_semantics(SemanticsArgs {
                 hidden: true,
                 ..Default::default()
             });
@@ -5413,7 +5413,7 @@ mod native_field_behavior_tests {
                                 .accessibility_label("Text field")
                                 .leading_icon(|| {
                                     boxed()
-                                        .modifier(Modifier::new().semantics(
+                                        .modifier(Modifier::new().clear_and_set_semantics(
                                             tessera_foundation::modifier::SemanticsArgs {
                                                 role: Some(Role::Image),
                                                 label: Some("Leading search decoration".into()),

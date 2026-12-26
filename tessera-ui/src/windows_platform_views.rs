@@ -5,8 +5,6 @@ use std::{
     rc::Rc,
 };
 
-pub use windows::Win32::Graphics::DirectComposition::IDCompositionVisual as NativeVisual;
-
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -24,6 +22,8 @@ use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
+
+pub use windows::Win32::Graphics::DirectComposition::IDCompositionVisual as NativeVisual;
 
 use crate::{
     FloatRect, LayoutCoordinates, PlatformViewId, PxPosition,

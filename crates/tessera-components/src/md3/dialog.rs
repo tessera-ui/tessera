@@ -174,7 +174,6 @@ fn dialog_content_wrapper(
             description: accessibility_description,
             modal: true,
             focusable: true,
-            merge_descendants: true,
             ..Default::default()
         });
     let policy = DialogContentLayout { alpha };

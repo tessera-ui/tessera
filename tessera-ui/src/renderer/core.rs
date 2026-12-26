@@ -6,15 +6,6 @@
 
 use std::{any::TypeId, io, sync::Arc, time::Duration};
 
-#[cfg(any(
-    target_os = "ios",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm"
-))]
-use std::{cell::RefCell, rc::Rc};
-
 use rustc_hash::FxHashMap;
 use winit::window::Window;
 
@@ -25,6 +16,15 @@ use crate::{
         drawer::Drawer,
     },
 };
+
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm"
+))]
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(target_os = "android")]
 mod android_egl;

@@ -4,6 +4,8 @@
 //!
 //! Embed platform-native controls such as web views and maps.
 
+use crate::{Modifier, Stack, tessera};
+
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
@@ -42,10 +44,10 @@ use crate::remember;
     target_family = "wasm"
 ))]
 use crate::{DrawModifierContent, DrawModifierContext, DrawModifierNode};
-use crate::{Modifier, Stack, tessera};
 
 #[cfg(target_os = "android")]
 pub use crate::android::platform_views::PlatformViewFactory;
+
 #[cfg(target_os = "ios")]
 /// Factory callbacks for a UIKit view hosted in Tessera.
 pub trait PlatformViewFactory: crate::ios::platform_views::IosPlatformViewFactory + Clone {}

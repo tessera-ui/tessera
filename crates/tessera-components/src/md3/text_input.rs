@@ -2894,15 +2894,17 @@ mod clipboard_tests;
 mod tests {
     use std::time::Duration;
 
-    use crate::pipelines::text::editor::{TextEditAction, TextEditMotion};
     use tessera_ui::{
         CallbackWith, Color, ComputedData, Dp, Px, PxPosition, PxSize, accesskit::Role,
         time::Instant, winit,
     };
 
-    use crate::md3::text_edit_core::{
-        ClickType, ImeComposition, PlannedImeEdit, PlannedImeEvent, RectDef, TextEditorController,
-        TextSelection,
+    use crate::{
+        md3::text_edit_core::{
+            ClickType, ImeComposition, PlannedImeEdit, PlannedImeEvent, RectDef,
+            TextEditorController, TextSelection,
+        },
+        pipelines::text::editor::{TextEditAction, TextEditMotion},
     };
 
     use super::{
@@ -3756,8 +3758,6 @@ mod tests {
     }
 
     mod scroll_propagation {
-        use crate::md3::modifier::ModifierExt as _;
-
         use tessera_foundation::modifier::ModifierExt as _;
         use tessera_ui::{
             AxisConstraint, Dp, Modifier, Px, PxPosition, State, layout::layout, remember, tessera,
@@ -3767,6 +3767,7 @@ mod tests {
         use crate::{
             column::column,
             md3::{
+                modifier::ModifierExt as _,
                 scrollable::ScrollableController,
                 text_field::{TextFieldLineLimit, text_field},
                 text_input::{TextInputController, text_input},
@@ -4402,11 +4403,12 @@ mod tests {
 
         #[test]
         fn text_input_publishes_keyboard_options_and_handles_ime_action_navigation() {
+            use tessera_ui::winit;
+
             use crate::md3::{
                 text_input::{ImeAction, KeyboardCapitalization, KeyboardType},
                 theme::MaterialTheme,
             };
-            use tessera_ui::winit;
 
             #[derive(Clone, Default, PartialEq)]
             struct FormProbe {
