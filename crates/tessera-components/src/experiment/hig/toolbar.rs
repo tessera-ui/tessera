@@ -704,6 +704,7 @@ pub fn toolbar_button(
 
 #[tessera]
 pub(super) fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
+    let is_touch = use_context::<HigIdiom>().is_some_and(|idiom| idiom.get().is_touch());
     match symbol {
         ToolbarSymbol::Back => {
             layout(Stack).modifier(
@@ -713,10 +714,10 @@ pub(super) fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
             );
         }
         ToolbarSymbol::Sidebar => {
-            panel_frame_glyph(color, false);
+            panel_frame_glyph(color, false, is_touch);
         }
         ToolbarSymbol::Inspector => {
-            panel_frame_glyph(color, true);
+            panel_frame_glyph(color, true, is_touch);
         }
         ToolbarSymbol::Appearance => {
             layout(Stack).modifier(
@@ -725,44 +726,78 @@ pub(super) fn symbol_glyph(symbol: ToolbarSymbol, color: Color) {
                     .push_draw(AppearanceGlyph { color }),
             );
         }
-        ToolbarSymbol::Search
-        | ToolbarSymbol::Share
-        | ToolbarSymbol::Filter
-        | ToolbarSymbol::Add
-        | ToolbarSymbol::More => {
-            layout(Stack).modifier(
-                Modifier::new()
-                    .size(Dp(18.0), Dp(18.0))
-                    .push_draw(VectorSymbolGlyph { symbol, color }),
-            );
+        ToolbarSymbol::Filter => {
+            let (width, height) = if is_touch {
+                (Dp(22.0), Dp(13.0))
+            } else {
+                (Dp(18.0), Dp(11.0))
+            };
+            layout(Stack).modifier(Modifier::new().size(width, height).push_draw(
+                VectorSymbolGlyph {
+                    symbol,
+                    color,
+                    is_touch,
+                },
+            ));
+        }
+        ToolbarSymbol::Share => {
+            let (width, height) = if is_touch {
+                (Dp(19.5), Dp(24.5))
+            } else {
+                (Dp(16.0), Dp(20.0))
+            };
+            layout(Stack).modifier(Modifier::new().size(width, height).push_draw(
+                VectorSymbolGlyph {
+                    symbol,
+                    color,
+                    is_touch,
+                },
+            ));
+        }
+        ToolbarSymbol::Search | ToolbarSymbol::Add | ToolbarSymbol::More => {
+            layout(Stack).modifier(Modifier::new().size(Dp(18.0), Dp(18.0)).push_draw(
+                VectorSymbolGlyph {
+                    symbol,
+                    color,
+                    is_touch,
+                },
+            ));
         }
     }
 }
 
 #[tessera]
-fn panel_frame_glyph(color: Color, trailing: bool) {
-    let frame = Shape::continuous_rounded_rectangle(Dp(3.5));
-    let rule_x = if trailing { Dp(11.1) } else { Dp(6.5) };
-    let line_x = if trailing { Dp(13.8) } else { Dp(2.6) };
+fn panel_frame_glyph(color: Color, trailing: bool, is_touch: bool) {
+    let scale = if is_touch { 1.0 } else { 0.8 };
+    let frame_w = Dp(25.0 * scale);
+    let frame_h = Dp(20.0 * scale);
+    let border_w = Dp(2.0 * scale);
+    let frame = Shape::continuous_rounded_rectangle(Dp(4.5 * scale));
+    let rule_x = Dp((if trailing { 15.0 } else { 8.0 }) * scale);
+    let rule_y = Dp(1.3 * scale);
+    let rule_h = Dp(17.4 * scale);
+    let line_x = Dp((if trailing { 18.0 } else { 3.0 }) * scale);
+    let line_w = Dp(4.0 * scale);
+    let line_h = Dp(1.5 * scale);
     boxed()
         .modifier(
             Modifier::new()
-                .size(Dp(19.0), Dp(15.0))
-                .border_with_shape(Dp(1.4), color, frame),
+                .size(frame_w, frame_h)
+                .border_with_shape(border_w, color, frame),
         )
         .children(move || {
             spacer().modifier(
                 Modifier::new()
-                    .offset(rule_x, Dp::ZERO)
-                    .size(Dp(1.4), Dp(15.0))
+                    .offset(rule_x, rule_y)
+                    .size(border_w, rule_h)
                     .background(color),
             );
             for line in 0..3 {
                 spacer().modifier(
                     Modifier::new()
-                        .offset(line_x, Dp(3.4 + 2.4 * f64::from(line)))
-                        .size(Dp(2.6), Dp(1.2))
-                        .background(color),
+                        .offset(line_x, Dp((4.5 + 3.0 * f64::from(line)) * scale))
+                        .size(line_w, line_h)
+                        .background_with_shape(color, Shape::CAPSULE),
                 );
             }
         });
@@ -855,6 +890,7 @@ impl DrawModifierNode for AppearanceGlyph {
 struct VectorSymbolGlyph {
     symbol: ToolbarSymbol,
     color: Color,
+    is_touch: bool,
 }
 
 fn fill_pill(color: Color, insets: [Dp; 4], radius: Dp) -> PerceptualFillCommand {
@@ -887,6 +923,70 @@ fn stroke_points(points_dp: &[[f32; 2]], color: Color, width_dp: f64) -> PathStr
     }
 }
 
+fn push_quarter_arc(
+    points: &mut Vec<[f32; 2]>,
+    center: [f32; 2],
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    scale: f32,
+) {
+    const SEGMENTS: usize = 5;
+    for step in 0..=SEGMENTS {
+        let t = step as f32 / SEGMENTS as f32;
+        let angle = start_angle + (end_angle - start_angle) * t;
+        points.push([
+            (center[0] + radius * angle.cos()) * scale,
+            (center[1] + radius * angle.sin()) * scale,
+        ]);
+    }
+}
+
+fn rounded_share_tray_points(scale: f32) -> Vec<[f32; 2]> {
+    let radius = 2.8_f32;
+    let left = 1.0_f32;
+    let right = 18.5_f32;
+    let top = 8.0_f32;
+    let bottom = 23.5_f32;
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    let mut points = Vec::with_capacity(26);
+    points.push([5.5 * scale, top * scale]);
+    push_quarter_arc(
+        &mut points,
+        [left + radius, top + radius],
+        radius,
+        -half_pi,
+        -std::f32::consts::PI,
+        scale,
+    );
+    push_quarter_arc(
+        &mut points,
+        [left + radius, bottom - radius],
+        radius,
+        std::f32::consts::PI,
+        half_pi,
+        scale,
+    );
+    push_quarter_arc(
+        &mut points,
+        [right - radius, bottom - radius],
+        radius,
+        half_pi,
+        0.0,
+        scale,
+    );
+    push_quarter_arc(
+        &mut points,
+        [right - radius, top + radius],
+        radius,
+        0.0,
+        -half_pi,
+        scale,
+    );
+    points.push([13.5 * scale, top * scale]);
+    points
+}
+
 impl DrawModifierNode for VectorSymbolGlyph {
     fn draw(
         &self,
@@ -910,45 +1010,62 @@ impl DrawModifierNode for VectorSymbolGlyph {
                     ));
                 }
                 ToolbarSymbol::Share => {
+                    let (scale, stroke_w) = if self.is_touch {
+                        (1.0_f32, 2.0_f64)
+                    } else {
+                        (0.82_f32, 1.65_f64)
+                    };
+                    let tray = rounded_share_tray_points(scale);
+                    fragment.push_draw_command(stroke_points(&tray, self.color, stroke_w));
+                    fragment.push_draw_command(stroke_points(
+                        &[[9.75 * scale, 14.5 * scale], [9.75 * scale, 1.4 * scale]],
+                        self.color,
+                        stroke_w,
+                    ));
                     fragment.push_draw_command(stroke_points(
                         &[
-                            [5.8, 7.6],
-                            [3.2, 7.6],
-                            [3.2, 15.8],
-                            [14.8, 15.8],
-                            [14.8, 7.6],
-                            [12.2, 7.6],
+                            [5.5 * scale, 5.1 * scale],
+                            [9.75 * scale, 1.4 * scale],
+                            [14.0 * scale, 5.1 * scale],
                         ],
                         self.color,
-                        1.65,
-                    ));
-                    fragment.push_draw_command(stroke_points(
-                        &[[9.0, 11.4], [9.0, 2.2]],
-                        self.color,
-                        1.65,
-                    ));
-                    fragment.push_draw_command(stroke_points(
-                        &[[5.6, 5.6], [9.0, 2.2], [12.4, 5.6]],
-                        self.color,
-                        1.65,
+                        stroke_w,
                     ));
                 }
                 ToolbarSymbol::Filter => {
-                    fragment.push_draw_command(fill_pill(
-                        self.color,
-                        [Dp(3.6), Dp(1.5), Dp(12.7), Dp(1.5)],
-                        Dp(0.85),
-                    ));
-                    fragment.push_draw_command(fill_pill(
-                        self.color,
-                        [Dp(8.15), Dp(4.0), Dp(8.15), Dp(4.0)],
-                        Dp(0.85),
-                    ));
-                    fragment.push_draw_command(fill_pill(
-                        self.color,
-                        [Dp(12.7), Dp(6.5), Dp(3.6), Dp(6.5)],
-                        Dp(0.85),
-                    ));
+                    if self.is_touch {
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(0.0), Dp(0.0), Dp(11.0), Dp(0.0)],
+                            Dp(1.0),
+                        ));
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(5.5), Dp(2.0), Dp(5.5), Dp(2.0)],
+                            Dp(1.0),
+                        ));
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(11.0), Dp(4.5), Dp(0.0), Dp(4.5)],
+                            Dp(1.0),
+                        ));
+                    } else {
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(0.0), Dp(0.0), Dp(9.3), Dp(0.0)],
+                            Dp(0.85),
+                        ));
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(4.65), Dp(1.65), Dp(4.65), Dp(1.65)],
+                            Dp(0.85),
+                        ));
+                        fragment.push_draw_command(fill_pill(
+                            self.color,
+                            [Dp(9.3), Dp(3.7), Dp(0.0), Dp(3.7)],
+                            Dp(0.85),
+                        ));
+                    }
                 }
                 ToolbarSymbol::Add => {
                     fragment.push_draw_command(fill_pill(
