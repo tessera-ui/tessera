@@ -25,6 +25,7 @@ struct Entry {
 /// DOM host and ordered canvas layers for a Web renderer.
 pub(crate) struct WebPlatformViews {
     root: HtmlElement,
+    canvas: HtmlCanvasElement,
     entries: FxHashMap<u64, Entry>,
     slices: Vec<HtmlCanvasElement>,
 }
@@ -45,6 +46,8 @@ impl WebPlatformViews {
         style
             .set_property("position", "relative")
             .map_err(js_error)?;
+        style.set_property("width", "100%").map_err(js_error)?;
+        style.set_property("height", "100%").map_err(js_error)?;
         style.set_property("overflow", "hidden").map_err(js_error)?;
         style
             .set_property("isolation", "isolate")
@@ -71,6 +74,7 @@ impl WebPlatformViews {
         canvas_style.set_property("margin", "0").map_err(js_error)?;
         Ok(Rc::new(RefCell::new(Self {
             root,
+            canvas,
             entries: FxHashMap::default(),
             slices: Vec::new(),
         })))
@@ -251,6 +255,9 @@ impl WebPlatformViews {
 
 impl Drop for WebPlatformViews {
     fn drop(&mut self) {
+        if let Some(parent) = self.root.parent_node() {
+            let _ = parent.insert_before(&self.canvas, Some(&self.root));
+        }
         self.root.remove();
     }
 }
