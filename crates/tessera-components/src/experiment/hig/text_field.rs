@@ -143,11 +143,20 @@ const SECURE_BULLET_DIAMETER_RATIO: f64 = 7.15 / 17.0;
 /// Apple HIG 27 secure-field center-to-center dot pitch relative to font size (`10.26 pt` at `17 pt` body).
 const SECURE_BULLET_PITCH_RATIO: f64 = 10.26 / 17.0;
 
-fn secure_bullet_letter_spacing(style: EditorTextStyle) -> Dp {
+fn secure_bullet_weight_factor(weight: u16) -> f64 {
+    let w = f64::from(weight.clamp(100, 900));
+    if w <= 400.0 {
+        1.0 + (w - 400.0) / 300.0 * 0.12
+    } else {
+        1.0 + (w - 400.0) / 500.0 * 0.16
+    }
+}
+
+fn resolve_secure_bullet_style(style: EditorTextStyle) -> SecureBulletStyle {
     let line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
     let line_height_px = line_height.to_px().to_f32();
     let points = style.font_size.0 as f32;
-    let format = TextFormat::new(
+    let probe_format = TextFormat::new(
         style.font_size,
         line_height,
         style.font_weight,
@@ -158,9 +167,28 @@ fn secure_bullet_letter_spacing(style: EditorTextStyle) -> Dp {
     .with_optical_size(Some(points.max(17.0)))
     .with_point_size(Some(points))
     .with_native_rasterization(true);
-    match TextData::single_glyph_advance_dp(BULLET, format) {
-        Some(raw_adv) => Dp(style.font_size.0 * SECURE_BULLET_PITCH_RATIO - raw_adv),
-        None => style.letter_spacing,
+    let monospace = TextData::is_monospace_format(probe_format);
+    let raw_adv = TextData::single_glyph_advance_dp(BULLET, probe_format);
+    let (tracking, effective_pitch) = if monospace {
+        (None, raw_adv.map(|adv| adv + style.letter_spacing.0))
+    } else {
+        let target_pitch = style.font_size.0 * SECURE_BULLET_PITCH_RATIO + style.letter_spacing.0;
+        (
+            raw_adv.map(|adv| Dp(target_pitch - adv)),
+            Some(target_pitch),
+        )
+    };
+    let base_diameter = style.font_size.0
+        * SECURE_BULLET_DIAMETER_RATIO
+        * secure_bullet_weight_factor(style.font_weight);
+    let max_diameter = effective_pitch
+        .map(|pitch| (pitch * 0.82).max(1.5))
+        .unwrap_or(f64::INFINITY);
+    let diameter = Dp(base_diameter.min(max_diameter).max(1.5));
+    SecureBulletStyle {
+        bullet: BULLET,
+        diameter,
+        tracking,
     }
 }
 
@@ -752,22 +780,14 @@ fn field(
         enabled,
         window_active,
     );
-    let mut editor_style = EditorTextStyle {
+    let editor_style = EditorTextStyle {
         font_size: text_style.font_size,
         line_height: Some(text_style.line_height),
         font_weight: text_style.font_weight,
         letter_spacing: text_style.letter_spacing,
         font_family: text_style.font_family,
     };
-    let secure_bullet = if secure {
-        editor_style.letter_spacing = secure_bullet_letter_spacing(editor_style);
-        Some(SecureBulletStyle {
-            bullet: BULLET,
-            diameter: Dp(text_style.font_size.0 * SECURE_BULLET_DIAMETER_RATIO),
-        })
-    } else {
-        None
-    };
+    let secure_bullet = secure.then(|| resolve_secure_bullet_style(editor_style));
 
     let initial_secret = if secure && controller.is_none() {
         initial_text.clone().unwrap_or_default()
@@ -789,14 +809,16 @@ fn field(
             } else if let Some(initial) = initial_text.as_deref() {
                 owned.set_text(initial);
             }
-            owned.set_secure_bullet_style(secure_bullet);
             owned.set_text_raster_style(editor_style, true);
+            owned.set_secure_bullet_style(secure_bullet);
             owned
         }),
     };
 
     if secure {
-        if controller.with(|editor| editor.text().chars().any(|c| c != BULLET)) {
+        if controller.with(|editor| {
+            editor.composition().is_none() && editor.text().chars().any(|c| c != BULLET)
+        }) {
             let raw = controller.with(|editor| editor.text().to_string());
             let masked = bullets(&raw);
             secret.set(raw);
@@ -811,13 +833,13 @@ fn field(
     if controller.with(TextFieldController::single_line) != single_line {
         controller.with_mut(|editor| editor.set_single_line(single_line));
     }
-    if controller.with(|editor| editor.secure_bullet_style()) != secure_bullet {
-        controller.with_mut(|editor| editor.set_secure_bullet_style(secure_bullet));
-    }
     if controller
         .with(|editor| editor.text_style() != editor_style || editor.native_ink().is_none())
     {
         controller.with_mut(|editor| editor.set_text_raster_style(editor_style, true));
+    }
+    if controller.with(|editor| editor.secure_bullet_style()) != secure_bullet {
+        controller.with_mut(|editor| editor.set_secure_bullet_style(secure_bullet));
     }
     if controller.with(|editor| editor.text_color()) != metrics.text_color {
         controller.with_mut(|editor| editor.set_text_color(metrics.text_color));
@@ -856,14 +878,17 @@ fn field(
     // A secure field edits bullets and keeps the real text beside them. The editor is being
     // written while it reports a change, so the shown text and selection are tracked here.
     let shown = remember(|| (String::new(), (0usize, 0usize)));
-    if secure {
+    if secure && controller.with(|editor| editor.composition().is_none()) {
         let current = controller.with(|editor| {
+            let text = editor.text();
             let selection = editor.selection();
-            let width = BULLET.len_utf8();
-            (
-                editor.text().to_string(),
-                (selection.start / width, selection.end / width),
-            )
+            let start = text[..text.floor_char_boundary(selection.start.min(text.len()))]
+                .chars()
+                .count();
+            let end = text[..text.floor_char_boundary(selection.end.min(text.len()))]
+                .chars()
+                .count();
+            (text.to_string(), (start, end))
         });
         if shown.get() != current {
             shown.set(current);

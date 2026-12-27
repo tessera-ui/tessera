@@ -21,7 +21,7 @@ use crate::pipelines::{
         editor::{
             TextAlign, TextEditAction, TextEditBuffer, TextEditMotion, TextScroll, TextWrapMode,
         },
-        pipeline::{TextData, TextFormat, perceptual::PerceptualTextCommand},
+        pipeline::{BulletMask, TextData, TextFormat, perceptual::PerceptualTextCommand},
     },
 };
 
@@ -107,6 +107,7 @@ fn push_cursor_rect(
 pub(crate) struct SecureBulletStyle {
     pub(crate) bullet: char,
     pub(crate) diameter: Dp,
+    pub(crate) tracking: Option<Dp>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,9 +121,10 @@ fn push_secure_bullets(
     selection_rects: &[RectDef],
     selected_text_color: Option<Color>,
 ) -> bool {
-    let Some(centers) = text_data.uniform_char_centers_px(bullet_style.bullet) else {
-        return false;
-    };
+    let (centers, has_visible_glyphs) = text_data.masked_bullet_centers_px();
+    if centers.is_empty() {
+        return !has_visible_glyphs;
+    }
     let diam_px = bullet_style.diameter.to_pixels_f32().max(1.0);
     let box_px = (diam_px + 4.0).ceil();
     let box_size = Px(box_px as i32);
@@ -179,7 +181,7 @@ fn push_secure_bullets(
             op.size_override = Some(tessera_ui::PxSize::new(box_size, box_size));
         }
     }
-    true
+    !has_visible_glyphs
 }
 
 fn push_highlight_rects(
@@ -2811,9 +2813,51 @@ impl TextEditorController {
         self.edit_state.secure_bullet
     }
 
+    fn build_editor_format(&self) -> TextFormat {
+        let style = self.edit_state.style;
+        let final_line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
+        let line_height_px = final_line_height.to_px().to_f32();
+        let mut format = TextFormat::new(
+            style.font_size,
+            final_line_height,
+            style.font_weight,
+            style.letter_spacing,
+            style.font_family,
+        )
+        .with_line_height_px(line_height_px)
+        .with_bullet_mask(self.edit_state.secure_bullet.map(|bullet| BulletMask {
+            bullet: bullet.bullet,
+            tracking_px: bullet.tracking.map(|dp| dp.to_pixels_f32()),
+        }));
+        if self.edit_state.native_raster {
+            let points = style.font_size.0 as f32;
+            format = format
+                .with_optical_size(Some(points.max(17.0)))
+                .with_point_size(Some(points))
+                .with_native_rasterization(true);
+        }
+        format
+    }
+
+    fn apply_editor_format(&mut self) {
+        let final_line_height =
+            self.edit_state
+                .style
+                .line_height
+                .unwrap_or(Dp(self.edit_state.style.font_size.0 * 1.2));
+        self.line_height = final_line_height.to_px();
+        let format = self.build_editor_format();
+        self.edit_state.editor.set_format(format);
+        self.intrinsic_size_cache = None;
+        let text = self.text();
+        let selection = self.selection();
+        self.set_text_and_selection(&text, selection);
+    }
+
     pub(crate) fn set_secure_bullet_style(&mut self, style: Option<SecureBulletStyle>) {
         if self.edit_state.secure_bullet != style {
             self.edit_state.secure_bullet = style;
+            self.apply_editor_format();
         }
     }
 
@@ -2823,27 +2867,7 @@ impl TextEditorController {
         }
         self.edit_state.style = style;
         self.edit_state.native_raster = native_raster;
-        let final_line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
-        self.line_height = final_line_height.to_px();
-        let mut format = TextFormat::new(
-            style.font_size,
-            final_line_height,
-            style.font_weight,
-            style.letter_spacing,
-            style.font_family,
-        )
-        .with_line_height_px(self.line_height.to_f32());
-        if native_raster {
-            let points = style.font_size.0 as f32;
-            format = format
-                .with_optical_size(Some(points.max(17.0)))
-                .with_point_size(Some(points))
-                .with_native_rasterization(true);
-        }
-        self.edit_state.editor.set_format(format);
-        let text = self.text();
-        let selection = self.selection();
-        self.set_text_and_selection(&text, selection);
+        self.apply_editor_format();
     }
 
     /// Returns the cursor color.
@@ -4976,7 +5000,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
         }
         if let Some(text_data) = text_data {
             let vp_size = viewport.map(|vp| tessera_ui::PxSize::new(vp.width, vp.height));
-            let drew_bullets = secure_bullet.is_some_and(|bullet_style| {
+            let skip_text_draw = secure_bullet.is_some_and(|bullet_style| {
                 push_secure_bullets(
                     fragment,
                     &text_data,
@@ -4988,7 +5012,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                     self.selected_text_color,
                 )
             });
-            if !drew_bullets {
+            if !skip_text_draw {
                 if native_raster {
                     let tint = self
                         .selected_text_color
@@ -5101,7 +5125,7 @@ impl tessera_ui::DrawModifierNode for TextMagnifierSliceDraw {
             push_cursor_rect(fragment, &caret, cursor_color);
         }
         if let Some(text_data) = text_data {
-            let drew_bullets = secure_bullet.is_some_and(|bullet_style| {
+            let skip_text_draw = secure_bullet.is_some_and(|bullet_style| {
                 push_secure_bullets(
                     fragment,
                     &text_data,
@@ -5113,7 +5137,7 @@ impl tessera_ui::DrawModifierNode for TextMagnifierSliceDraw {
                     None,
                 )
             });
-            if !drew_bullets {
+            if !skip_text_draw {
                 fragment.push_draw_command(TextCommand {
                     data: text_data,
                     offset: PxPosition::new(dx, dy),

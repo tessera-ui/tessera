@@ -2,17 +2,24 @@ use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     Color, Dp, KeyboardEvent, Modifier, PxPosition, State,
     accesskit::{Action, Role},
-    remember, tessera,
+    provide_context, remember, tessera,
     testing::{TestProbe, UiTest},
     winit::{event::ElementState, keyboard::NamedKey},
 };
 
-use crate::{boxed::boxed, column::column, modifier::ModifierExt as _, spacer::spacer};
+use crate::{
+    boxed::boxed,
+    column::column,
+    modifier::ModifierExt as _,
+    pipelines::text::{command::TextConstraint, pipeline::TextData},
+    spacer::spacer,
+    text_edit_core::{DisplayTransform, TextStyle as EditorTextStyle, TransformedText},
+};
 
 use super::{
-    super::theme::{HigIdiom, hig_theme},
-    BULLET, TextFieldController, apply_secure_edit, search_field, secure_field, text_editor,
-    text_field,
+    super::theme::{HigIdiom, TextStyle, hig_theme},
+    BULLET, TextFieldController, apply_secure_edit, resolve_secure_bullet_style, search_field,
+    secure_field, text_editor, text_field,
 };
 
 #[tessera]
@@ -532,5 +539,362 @@ fn secure_field_renders_circular_dots_matching_apple_diameter_and_pitch() {
     assert!(
         (9.8..=10.7).contains(&avg_pitch),
         "unexpected dot pitch: {avg_pitch:.2} pt"
+    );
+}
+
+#[tessera]
+fn rigorous_bullets_fixture(
+    probe: TestProbe<
+        Option<(
+            State<TextFieldController>,
+            State<TextFieldController>,
+            State<TextFieldController>,
+            State<TextFieldController>,
+            State<TextFieldController>,
+            State<TextFieldController>,
+        )>,
+    >,
+) {
+    let mono_secure = remember(|| {
+        let mut c = TextFieldController::new(Dp(15.0), Some(Dp(20.0)));
+        c.set_text("01234567");
+        c
+    });
+    let mono_plain = remember(|| {
+        let mut c = TextFieldController::new(Dp(15.0), Some(Dp(20.0)));
+        c.set_text("01234567");
+        c
+    });
+    let single_dot = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text("x");
+        c
+    });
+    let four_dots = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text("xxxx");
+        c
+    });
+    let reveal_w = DisplayTransform::new(|raw: String| {
+        let mut chars: Vec<char> = raw.chars().collect();
+        if let Some(last) = chars.last_mut() {
+            *last = 'W';
+        }
+        TransformedText::from_strings(&raw, chars.into_iter().collect())
+    });
+    let append_ab = DisplayTransform::new(|raw: String| {
+        let shown = format!("{raw}AB");
+        TransformedText::from_strings(&raw, shown)
+    });
+    let mixed_reveal = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text("0123");
+        c.set_display_transform(Some(reveal_w));
+        c
+    });
+    let mixed_pair = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text("012");
+        c.set_display_transform(Some(append_ab));
+        c
+    });
+    probe.set(Some((
+        mono_secure,
+        mono_plain,
+        single_dot,
+        four_dots,
+        mixed_reveal,
+        mixed_pair,
+    )));
+
+    let mono_style = TextStyle {
+        font_family: Some("monospace"),
+        font_size: Dp(15.0),
+        line_height: Dp(20.0),
+        ..TextStyle::body()
+    };
+    column().children(move || {
+        hig_theme().idiom(HigIdiom::Touch).child(move || {
+            provide_context(mono_style, move || {
+                secure_field()
+                    .initial_text("01234567")
+                    .controller(mono_secure)
+                    .accessibility_label("Mono secure");
+                text_field()
+                    .initial_text("01234567")
+                    .controller(mono_plain)
+                    .accessibility_label("Mono plain");
+            });
+            secure_field()
+                .initial_text("x")
+                .controller(single_dot)
+                .accessibility_label("Single dot");
+            secure_field()
+                .initial_text("xxxx")
+                .controller(four_dots)
+                .accessibility_label("Four dots");
+            secure_field()
+                .initial_text("0123")
+                .controller(mixed_reveal)
+                .accessibility_label("Mixed reveal");
+            secure_field()
+                .initial_text("012")
+                .controller(mixed_pair)
+                .accessibility_label("Mixed pair");
+        });
+    });
+}
+
+#[test]
+fn secure_bullets_preserve_monospace_pitch_scale_with_weight_and_keep_single_dot_stable() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(420, 320)
+        .content(|| rigorous_bullets_fixture(probe.clone()));
+    ui.frames(2);
+    let (mono_secure, mono_plain, single_dot, four_dots, mixed_reveal, mixed_pair) =
+        probe.get().expect("rigorous bullet controllers");
+
+    // Weight scaling and negative-tracking collision clamping.
+    let base_style = EditorTextStyle {
+        font_size: Dp(17.0),
+        line_height: Some(Dp(22.0)),
+        font_weight: 400,
+        letter_spacing: Dp::ZERO,
+        font_family: Some(".SF NS"),
+    };
+    let light = resolve_secure_bullet_style(EditorTextStyle {
+        font_weight: 300,
+        ..base_style
+    });
+    let regular = resolve_secure_bullet_style(base_style);
+    let bold = resolve_secure_bullet_style(EditorTextStyle {
+        font_weight: 700,
+        ..base_style
+    });
+    assert!(
+        light.diameter.0 < regular.diameter.0 && regular.diameter.0 < bold.diameter.0,
+        "expected bullet diameter to grow with weight: light={} regular={} bold={}",
+        light.diameter.0,
+        regular.diameter.0,
+        bold.diameter.0
+    );
+    assert!(
+        (regular.diameter.0 - 7.15).abs() < 0.05,
+        "unexpected regular bullet diameter: {}",
+        regular.diameter.0
+    );
+    let tight = resolve_secure_bullet_style(EditorTextStyle {
+        letter_spacing: Dp(-5.0),
+        ..base_style
+    });
+    let tight_pitch = 17.0 * (10.26 / 17.0) - 5.0;
+    assert!(
+        tight.diameter.0 <= tight_pitch * 0.82 + 1e-6,
+        "negative tracking must clamp bullet diameter: {} vs pitch {}",
+        tight.diameter.0,
+        tight_pitch
+    );
+
+    // Explicit monospace font preserves 1ch column alignment.
+    let mono_bullet = mono_secure
+        .with(|editor| editor.secure_bullet_style())
+        .expect("mono secure bullet style");
+    assert!(
+        mono_bullet.tracking.is_none(),
+        "monospace secure field must not override glyph tracking: {mono_bullet:?}"
+    );
+    let mono_secure_w = mono_secure
+        .with(|editor| editor.current_text_data())
+        .expect("mono secure text data")
+        .measure_info()
+        .size[0];
+    let mono_plain_w = mono_plain
+        .with(|editor| editor.current_text_data())
+        .expect("mono plain text data")
+        .measure_info()
+        .size[0];
+    assert!(mono_secure_w > 0, "mono secure text width must be positive");
+    assert_eq!(
+        mono_secure_w, mono_plain_w,
+        "8-char monospace secure field must match plain monospace width"
+    );
+
+    // Single-dot center stability and caret clearance.
+    let (single_centers, single_has_visible) = single_dot
+        .with(|editor| editor.current_text_data())
+        .expect("single dot text data")
+        .masked_bullet_centers_px();
+    let (four_centers, four_has_visible) = four_dots
+        .with(|editor| editor.current_text_data())
+        .expect("four dots text data")
+        .masked_bullet_centers_px();
+    assert!(!single_has_visible && !four_has_visible);
+    assert_eq!(single_centers.len(), 1);
+    assert_eq!(four_centers.len(), 4);
+    assert!(
+        (single_centers[0].0 - four_centers[0].0).abs() <= 0.01,
+        "single-dot center x must match multi-dot dot #0: {} vs {}",
+        single_centers[0].0,
+        four_centers[0].0
+    );
+    focus_center(&mut ui, "Single dot");
+    ui.press_key(NamedKey::End);
+    ui.frame();
+    let caret_x = single_dot
+        .with(|editor| editor.cursor_rect())
+        .expect("single dot caret rect")
+        .x
+        .to_f32();
+    assert!(
+        caret_x >= 9.5,
+        "caret after single dot must clear the 7.15pt dot, got x={caret_x}"
+    );
+
+    // Mixed bullet + revealed plaintext keeps geometric bullet centers and natural plaintext advance.
+    let (mixed_centers, mixed_has_visible) = mixed_reveal
+        .with(|editor| editor.current_text_data())
+        .expect("mixed reveal text data")
+        .masked_bullet_centers_px();
+    assert!(mixed_has_visible, "mixed reveal must keep visible glyphs");
+    assert_eq!(mixed_centers.len(), 3, "expected 3 masked bullet centers");
+    let mixed_pitch = mixed_centers[1].0 - mixed_centers[0].0;
+    assert!(
+        (mixed_pitch - 10.26).abs() <= 0.25,
+        "unexpected mixed bullet pitch: {mixed_pitch}"
+    );
+
+    let ab_natural_w = TextData::shape(
+        "AB".into(),
+        Color::BLACK,
+        mixed_pair.with(|editor| editor.buffer().format().with_bullet_mask(None)),
+        TextConstraint::default(),
+    )
+    .measure_info()
+    .size[0];
+    let mixed_pair_w = mixed_pair
+        .with(|editor| editor.current_text_data())
+        .expect("mixed pair text data")
+        .measure_info()
+        .size[0];
+    let (pair_centers, pair_has_visible) = mixed_pair
+        .with(|editor| editor.current_text_data())
+        .expect("mixed pair text data")
+        .masked_bullet_centers_px();
+    assert!(pair_has_visible);
+    assert_eq!(pair_centers.len(), 3);
+    let expected_bullets_end = pair_centers[2].0 + (pair_centers[1].0 - pair_centers[0].0) * 0.5;
+    let ab_span_w = mixed_pair_w as f32 - expected_bullets_end;
+    assert!(
+        (ab_span_w - ab_natural_w as f32).abs() <= 1.5,
+        "plaintext tail advance must stay unaffected by bullet tracking: got {ab_span_w:.2} vs natural {ab_natural_w}"
+    );
+}
+
+#[tessera]
+fn gpu_mixed_reveal_fixture() {
+    let reveal_h = DisplayTransform::new(|raw: String| {
+        let mut chars: Vec<char> = raw.chars().collect();
+        if let Some(last) = chars.last_mut() {
+            *last = 'H';
+        }
+        TransformedText::from_strings(&raw, chars.into_iter().collect())
+    });
+    let controller = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text("0123");
+        c.set_display_transform(Some(reveal_h));
+        c
+    });
+    boxed().children(move || {
+        spacer().modifier(
+            Modifier::new()
+                .size(Dp(260.0), Dp(80.0))
+                .background(Color::WHITE),
+        );
+        hig_theme().idiom(HigIdiom::Touch).child(move || {
+            secure_field()
+                .initial_text("0123")
+                .controller(controller)
+                .accessibility_label("Mixed token")
+                .modifier(Modifier::new().offset(Dp(20.0), Dp(20.0)).width(Dp(220.0)));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn secure_field_mixed_reveal_renders_geometric_dots_beside_visible_character() {
+    let mut ui = UiTest::new()
+        .viewport(520, 160)
+        .scale_factor(2.0)
+        .samples(4)
+        .rendered(crate::TesseraComponents)
+        .content(gpu_mixed_reveal_fixture);
+    ui.frames(3);
+    let (x0, x1) = (48_u32, 472_u32);
+    let (y0, y1) = (46_u32, 102_u32);
+    let col_dark: Vec<bool> = (x0..x1)
+        .map(|x| {
+            (y0..y1).any(|y| {
+                let p = ui.pixel(x, y);
+                let lum = (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+                lum < 140
+            })
+        })
+        .collect();
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (idx, active) in col_dark.iter().copied().enumerate() {
+        match (active, start) {
+            (true, None) => start = Some(x0 + idx as u32),
+            (false, Some(s)) => {
+                runs.push((s, x0 + idx as u32 - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, x1 - 1));
+    }
+    assert_eq!(runs.len(), 4, "expected 3 dots + 1 'H', found {runs:?}");
+    let mut dot_centers = Vec::with_capacity(3);
+    for (idx, (rx0, rx1)) in runs.into_iter().enumerate() {
+        let mut min_y = u32::MAX;
+        let mut max_y = 0_u32;
+        for y in y0..y1 {
+            for x in rx0..=rx1 {
+                let p = ui.pixel(x, y);
+                let lum = (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+                if lum < 140 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let w_pt = f64::from(rx1 - rx0 + 1) / 2.0;
+        let h_pt = f64::from(max_y - min_y + 1) / 2.0;
+        if idx < 3 {
+            assert!(
+                (6.6..=7.7).contains(&w_pt) && (6.6..=7.7).contains(&h_pt),
+                "bullet #{idx} bbox out of range: {w_pt:.2}x{h_pt:.2} pt"
+            );
+            assert!(
+                (w_pt - h_pt).abs() <= 0.5,
+                "bullet #{idx} must stay circular: {w_pt:.2}x{h_pt:.2} pt"
+            );
+            dot_centers.push(f64::from(rx0 + rx1) * 0.25);
+        } else {
+            assert!(
+                h_pt >= 10.5,
+                "revealed character 'H' must render at full glyph height, got {w_pt:.2}x{h_pt:.2} pt"
+            );
+        }
+    }
+    let avg_pitch = (dot_centers[2] - dot_centers[0]) * 0.5;
+    assert!(
+        (9.8..=10.7).contains(&avg_pitch),
+        "unexpected mixed dot pitch: {avg_pitch:.2} pt"
     );
 }

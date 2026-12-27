@@ -90,6 +90,7 @@ struct TextLayoutKey {
     optical_size: Option<u32>,
     point_size: Option<u32>,
     native_grid: Option<u32>,
+    bullet_mask: Option<(char, Option<u32>)>,
     family: Option<&'static str>,
     bounds: [Option<u32>; 2],
     single_line: bool,
@@ -102,6 +103,7 @@ impl TextLayoutKey {
             line_height,
             font,
             native_grid,
+            bullet_mask,
         } = format;
         Self {
             text: Arc::clone(text),
@@ -110,6 +112,7 @@ impl TextLayoutKey {
             optical_size: font.optical_size.map(f32::to_bits),
             point_size: font.point_size.map(f32::to_bits),
             native_grid: native_grid.map(f32::to_bits),
+            bullet_mask: bullet_mask.map(|m| (m.bullet, m.tracking_px.map(f32::to_bits))),
             family: font.family,
             bounds: [constraint.max_width, constraint.max_height]
                 .map(|bound| bound.map(f32::to_bits)),
@@ -238,6 +241,13 @@ struct TextFont {
     family: Option<&'static str>,
 }
 
+/// Per-character layout masking applied to password bullet spans.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BulletMask {
+    pub(crate) bullet: char,
+    pub(crate) tracking_px: Option<f32>,
+}
+
 /// Resolved pixel typography parameters used for shaping and caching.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextFormat {
@@ -245,6 +255,7 @@ pub(crate) struct TextFormat {
     line_height: f32,
     font: TextFont,
     native_grid: Option<f32>,
+    bullet_mask: Option<BulletMask>,
 }
 
 impl TextFormat {
@@ -259,6 +270,7 @@ impl TextFormat {
             font_size: font_size.to_pixels_f32(),
             line_height: line_height.to_pixels_f32(),
             native_grid: None,
+            bullet_mask: None,
             font: TextFont {
                 weight: weight.clamp(1, 1000),
                 optical_size: None,
@@ -296,10 +308,35 @@ impl TextFormat {
         self.native_grid = enabled.then(|| Dp(1.0).to_pixels_f32());
         self
     }
+
+    pub(crate) fn with_bullet_mask(mut self, mask: Option<BulletMask>) -> Self {
+        self.bullet_mask = mask;
+        self
+    }
 }
 
 fn family_for_name(name: Option<&str>) -> FontFamily<'_> {
     match name {
+        Some(family)
+            if family.eq_ignore_ascii_case("monospace")
+                || family.eq_ignore_ascii_case("ui-monospace") =>
+        {
+            FontFamily::from(GenericFamily::Monospace)
+        }
+        Some(family)
+            if family.eq_ignore_ascii_case("serif") || family.eq_ignore_ascii_case("ui-serif") =>
+        {
+            FontFamily::from(GenericFamily::Serif)
+        }
+        Some(family)
+            if family.eq_ignore_ascii_case("system-ui")
+                || family.eq_ignore_ascii_case("ui-sans-serif") =>
+        {
+            FontFamily::from(GenericFamily::SystemUi)
+        }
+        Some(family) if family.eq_ignore_ascii_case("sans-serif") => {
+            FontFamily::from(GenericFamily::SansSerif)
+        }
         Some(family) => FontFamily::named(family),
         None => FontFamily::from(GenericFamily::SansSerif),
     }
@@ -348,6 +385,40 @@ fn push_format_defaults(
     }
 }
 
+fn push_bullet_mask_spans(
+    builder: &mut RangedBuilder<'_, TextBrush>,
+    text: &str,
+    mask: BulletMask,
+    scale: f32,
+) {
+    let mut span_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == mask.bullet {
+            if span_start.is_none() {
+                span_start = Some(idx);
+            }
+        } else if let Some(start) = span_start.take() {
+            builder.push(StyleProperty::Brush(TextBrush::hidden()), start..idx);
+            if let Some(tracking_px) = mask.tracking_px {
+                builder.push(
+                    StyleProperty::LetterSpacing(tracking_px / scale),
+                    start..idx,
+                );
+            }
+        }
+    }
+    if let Some(start) = span_start {
+        let end = text.len();
+        builder.push(StyleProperty::Brush(TextBrush::hidden()), start..end);
+        if let Some(tracking_px) = mask.tracking_px {
+            builder.push(
+                StyleProperty::LetterSpacing(tracking_px / scale),
+                start..end,
+            );
+        }
+    }
+}
+
 pub(crate) fn shape_parley_layout(
     engine: &mut TextEngine,
     text: &str,
@@ -370,6 +441,9 @@ pub(crate) fn shape_parley_layout(
         default_brush,
         default_locale,
     );
+    if let Some(mask) = format.bullet_mask {
+        push_bullet_mask_spans(&mut builder, text, mask, scale);
+    }
     let mut layout = builder.build(text);
     if break_width.is_some() || align_when_unbounded {
         layout.set_alignment(alignment, AlignmentOptions::default());
@@ -945,14 +1019,24 @@ impl TextData {
         None
     }
 
-    pub(crate) fn uniform_char_centers_px(&self, target: char) -> Option<Vec<(f32, f32)>> {
+    pub(crate) fn is_monospace_format(mut format: TextFormat) -> bool {
+        format.font.tracking_px = 0.0;
+        format.bullet_mask = None;
+        let (Some(adv_i), Some(adv_w)) = (
+            Self::single_glyph_advance_dp('i', format),
+            Self::single_glyph_advance_dp('W', format),
+        ) else {
+            return false;
+        };
+        adv_i > 0.0 && (adv_w - adv_i).abs() <= (adv_w * 0.02).max(0.05)
+    }
+
+    pub(crate) fn masked_bullet_centers_px(&self) -> (Vec<(f32, f32)>, bool) {
         if self.text.is_empty() {
-            return Some(Vec::new());
+            return (Vec::new(), false);
         }
-        if !self.text.chars().all(|c| c == target) {
-            return None;
-        }
-        let mut centers = Vec::with_capacity(self.text.chars().count());
+        let mut centers = Vec::new();
+        let mut has_visible_glyphs = false;
         for line in self.layout.layout.lines() {
             let m = line.metrics();
             let line_h = (m.block_max_coord - m.block_min_coord).max(m.line_height);
@@ -961,23 +1045,22 @@ impl TextData {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
-                let glyphs: Vec<_> = glyph_run.positioned_glyphs().collect();
-                for (idx, glyph) in glyphs.iter().enumerate() {
-                    let cell = if idx + 1 < glyphs.len() {
-                        glyphs[idx + 1].x - glyph.x
-                    } else if glyphs.len() >= 2 {
-                        glyphs[1].x - glyphs[0].x
-                    } else {
-                        glyph.advance
-                    };
-                    centers.push((
-                        glyph.x + cell * 0.5 - self.layout.scroll.horizontal,
-                        center_y,
-                    ));
+                if glyph_run.style().brush.hidden {
+                    let mut cell_x = glyph_run.offset();
+                    for glyph in glyph_run.glyphs() {
+                        let cell = glyph.advance;
+                        centers.push((
+                            cell_x + cell * 0.5 - self.layout.scroll.horizontal,
+                            center_y,
+                        ));
+                        cell_x += cell;
+                    }
+                } else if glyph_run.glyphs().next().is_some() {
+                    has_visible_glyphs = true;
                 }
             }
         }
-        Some(centers)
+        (centers, has_visible_glyphs)
     }
 
     pub(crate) fn apply_opacity(&mut self, opacity: f32) {

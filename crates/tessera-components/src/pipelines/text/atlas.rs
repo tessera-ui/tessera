@@ -49,6 +49,7 @@ pub(crate) struct ClipBounds {
 pub(crate) struct TextBrush {
     pub(crate) rgba: [u8; 4],
     pub(crate) has_color: bool,
+    pub(crate) hidden: bool,
     pub(crate) metadata: usize,
 }
 
@@ -57,6 +58,7 @@ impl TextBrush {
         Self {
             rgba,
             has_color: true,
+            hidden: false,
             metadata,
         }
     }
@@ -66,7 +68,17 @@ impl TextBrush {
         Self {
             rgba: [0, 0, 0, 0],
             has_color: false,
+            hidden: false,
             metadata,
+        }
+    }
+
+    pub(crate) const fn hidden() -> Self {
+        Self {
+            rgba: [0, 0, 0, 0],
+            has_color: false,
+            hidden: true,
+            metadata: 0,
         }
     }
 }
@@ -648,6 +660,9 @@ impl TextBatchRenderer {
                     let skew_deg = synth.skew().unwrap_or(0.0);
                     let embolden = synth.embolden();
                     let brush = glyph_run.style().brush;
+                    if brush.hidden {
+                        continue;
+                    }
                     let base_rgba = if !brush.has_color {
                         area.default_color
                     } else {

@@ -415,6 +415,9 @@ impl PerceptualTextPipeline {
                 };
                 let embolden = synth.embolden();
                 let brush = glyph_run.style().brush;
+                if brush.hidden {
+                    continue;
+                }
                 let fg_rgba = if brush.has_color {
                     [
                         brush.rgba[0],
