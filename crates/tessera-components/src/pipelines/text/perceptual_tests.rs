@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Color, Dp, Modifier, State, key, remember, tessera,
@@ -10,8 +8,8 @@ use crate::{
     alignment::Alignment,
     boxed::boxed,
     experiment::cupertino::{text::text, theme::TextStyle},
+    fonts::register_font_bytes,
     modifier::ModifierExt as _,
-    pipelines::text::pipeline::register_font_bytes,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -39,8 +37,8 @@ impl Default for Presentation {
 fn fixture(probe: TestProbe<Option<State<Presentation>>>) {
     remember(|| {
         register_font_bytes(
-            "Roboto",
-            Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec()),
+            Some("Roboto"),
+            include_bytes!("../../../assets/Roboto-Regular.ttf"),
         );
     });
     let state = remember(Presentation::default);

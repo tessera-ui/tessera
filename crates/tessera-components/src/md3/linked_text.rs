@@ -173,6 +173,7 @@ struct ShapeKey {
     link_color: Color,
     constraint: TextConstraint,
     scale: f32,
+    fonts: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -287,20 +288,23 @@ impl PartialEq for ParagraphLayout {
 }
 
 impl ParagraphLayout {
-    fn paragraph(&self, constraint: TextConstraint) -> Arc<Paragraph> {
+    fn paragraph(&self, constraint: TextConstraint) -> (Option<u64>, Arc<Paragraph>) {
+        let full_text: String = self.runs.iter().map(|(text, _)| text.as_str()).collect();
+        let fonts = crate::fonts::prepare(&full_text, self.style.font_family);
         let key = ShapeKey {
             runs: self.runs.clone(),
             style: self.style,
             link_color: self.link_color,
             constraint,
             scale: Dp(1.0).to_pixels_f32(),
+            fonts,
         };
         let mut cache = self.cache.lock();
         if cache.as_ref().is_none_or(|cache| cache.key != key) {
             let paragraph = Arc::new(shape_paragraph(&key));
             *cache = Some(CachedParagraph { key, paragraph });
         }
-        Arc::clone(&cache.as_ref().unwrap().paragraph)
+        (fonts, Arc::clone(&cache.as_ref().unwrap().paragraph))
     }
 }
 
@@ -314,7 +318,7 @@ impl tessera_ui::LayoutPolicy for ParagraphLayout {
         self.measure_eq(other)
     }
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
-        let paragraph = self.paragraph(TextConstraint {
+        let (_, paragraph) = self.paragraph(TextConstraint {
             max_width: input
                 .parent_constraint()
                 .width()
@@ -366,16 +370,18 @@ impl tessera_ui::DrawModifierNode for ParagraphLayout {
             .as_ref()
             .map(|cache| cache.key.constraint.clone());
         if let Some(constraint) = constraint {
-            let paragraph = self.paragraph(constraint);
-            let mut data = paragraph.data.clone();
-            data.set_color(self.color);
-            ctx.render_input
-                .metadata_mut()
-                .fragment_mut()
-                .push_draw_command(TextCommand {
-                    data,
-                    offset: PxPosition::ZERO,
-                });
+            let (fonts, paragraph) = self.paragraph(constraint);
+            if fonts.is_some() {
+                let mut data = paragraph.data.clone();
+                data.set_color(self.color);
+                ctx.render_input
+                    .metadata_mut()
+                    .fragment_mut()
+                    .push_draw_command(TextCommand {
+                        data,
+                        offset: PxPosition::ZERO,
+                    });
+            }
         }
         content.draw(ctx.render_input);
     }
