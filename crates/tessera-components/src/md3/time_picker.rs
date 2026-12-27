@@ -13,16 +13,21 @@ use tessera_ui::{
     Modifier, PointerInput, PointerInputModifierNode, PressKeyEventType, Px, PxPosition,
     RenderSlot, State,
     accesskit::{Role, Toggled},
-    focus,
+    focus, launch,
     layout::MeasureScope,
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember, tessera,
-    time::{SystemTime, UNIX_EPOCH},
-    use_context, winit,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+    use_context, visual_layer, winit,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     column::column,
     image_vector::{ImageVectorData, TintMode},
     md3::{
@@ -338,6 +343,20 @@ fn time_picker_content(
 ) {
     let snapshot = state.with(TimePickerController::snapshot);
     let input = snapshot.display_mode == TimePickerDisplayMode::Input;
+    let last_input = remember(|| input);
+    let mode_rev = remember(|| 0u64);
+    let clock_fade = remember(|| TimeScalarMotion::new(1.0, Spec::FastEffects));
+    if last_input.get() != input {
+        last_input.set(input);
+        mode_rev.set(mode_rev.get().wrapping_add(1));
+        if !input {
+            clock_fade.with_mut(|m| m.snap(0.0));
+        }
+    }
+    if !input {
+        launch(mode_rev.get(), animate_to(clock_fade, 1.0));
+    }
+    let clock_opacity = clock_fade.with(TimeScalarMotion::value).clamp(0.0, 1.0);
     #[cfg(test)]
     let modifier = modifier.push_semantics(TimePickerTag("time-picker"));
     tessera_ui::layout::layout(TimePickerMeasure {
@@ -363,7 +382,9 @@ fn time_picker_content(
             time_period_selector(state, input);
         }
         if !input {
-            time_clock(state, hour_step, minute_step);
+            visual_layer().opacity(clock_opacity).child(move || {
+                time_clock(state, hour_step, minute_step);
+            });
         }
     });
 }
@@ -505,6 +526,101 @@ impl tessera_ui::LayoutPolicy for TimePickerMeasure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct TimeScalarMotion {
+    scalar: Scalar,
+    target: f64,
+    spec: Spec,
+}
+
+impl TimeScalarMotion {
+    fn new(value: f64, spec: Spec) -> Self {
+        Self {
+            scalar: Scalar::new(value),
+            target: value,
+            spec,
+        }
+    }
+
+    fn snap(&mut self, value: f64) {
+        self.scalar.snap(value);
+        self.target = value;
+    }
+
+    fn value(&self) -> f32 {
+        self.scalar.value as f32
+    }
+}
+
+impl Motion for TimeScalarMotion {
+    type Target = f64;
+
+    fn is_settled_at(&self, target: &f64) -> bool {
+        !self.scalar.is_animating() && self.target == *target && self.scalar.value == *target
+    }
+
+    fn retarget(&mut self, target: f64, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.scalar.retarget(target, self.spec, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scalar.advance(now);
+        self.scalar.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TimeColorPair {
+    background: Color,
+    foreground: Color,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TimeColorPairMotion {
+    background: ColorMotion,
+    foreground: ColorMotion,
+    target: TimeColorPair,
+}
+
+impl TimeColorPairMotion {
+    fn new(target: TimeColorPair) -> Self {
+        Self {
+            background: ColorMotion::new(target.background),
+            foreground: ColorMotion::new(target.foreground),
+            target,
+        }
+    }
+}
+
+impl Motion for TimeColorPairMotion {
+    type Target = TimeColorPair;
+
+    fn is_settled_at(&self, target: &TimeColorPair) -> bool {
+        !self.background.is_animating()
+            && !self.foreground.is_animating()
+            && self.target == *target
+            && self.background.value() == target.background
+            && self.foreground.value() == target.foreground
+    }
+
+    fn retarget(&mut self, target: TimeColorPair, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.background
+            .retarget(target.background, Spec::FastEffects, now, false);
+        self.foreground
+            .retarget(target.foreground, Spec::FastEffects, now, false);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.background.advance(now);
+        self.foreground.advance(now);
+        self.background.is_animating() || self.foreground.is_animating()
+    }
+}
+
 #[tessera]
 fn time_number(state: State<TimePickerController>, field: TimePickerSelection, input: bool) {
     let snapshot = state.with(TimePickerController::snapshot);
@@ -529,116 +645,137 @@ fn time_number(state: State<TimePickerController>, field: TimePickerSelection, i
     } else {
         I18N.text("md3-minute")
     };
-    let background = if selected && !input {
-        scheme.primary_container
-    } else {
-        scheme.surface_container_highest
+    let color_target = TimeColorPair {
+        background: if selected && !input {
+            scheme.primary_container
+        } else {
+            scheme.surface_container_highest
+        },
+        foreground: if selected && !input {
+            scheme.on_primary_container
+        } else {
+            scheme.on_surface
+        },
     };
-    let foreground = if selected && !input {
-        scheme.on_primary_container
-    } else {
-        scheme.on_surface
-    };
-    column().children(move || {
-        if input {
-            let controller = remember(|| {
-                let mut controller = TextInputController::new(Dp(45.0), Some(Dp(52.0)));
-                controller.set_text(&format_two_digit(value));
-                controller.set_alignment(crate::pipelines::text::editor::TextAlign::Center);
-                controller
-            });
-            let previous = remember(|| format_two_digit(value));
-            let was_focused = remember(|| false);
-            let focused = controller.with(|c| c.focus_handler().is_focused());
-            if focused != was_focused.get() {
-                was_focused.set(focused);
-                if focused {
-                    state.with_mut(|s| s.selection = field);
-                    controller.with_mut(|c| c.select_all());
-                }
-            }
-            if !focused && controller.with(|c| c.text()) != format_two_digit(value) {
-                controller.with_mut(|c| c.set_text(&format_two_digit(value)));
-                previous.set(format_two_digit(value));
-            }
-            text_input()
-                .modifier(Modifier::new().size(Dp(width), Dp(height)))
-                .controller(controller)
-                .min_width(Dp(width))
-                .min_height(Dp(height))
-                .padding(Dp(10.0))
-                .style(theme.typography.display_medium)
-                .font_size(Dp(45.0))
-                .line_height(Dp(52.0))
-                .background_color(background)
-                .focus_background_color(scheme.primary_container)
-                .border_width(Dp(0.0))
-                .focus_border_width(Dp(2.0))
-                .focus_border_color(scheme.primary)
-                .shape(theme.shapes.small)
-                .text_color(foreground)
-                .accessibility_label(label.clone())
-                .single_line(true)
-                .on_change(move |text| {
-                    if text.len() > 2 || !text.bytes().all(|ch| ch.is_ascii_digit()) {
-                        return previous.get();
+    let color_motion = remember(|| TimeColorPairMotion::new(color_target));
+    launch(color_target, animate_to(color_motion, color_target));
+    let (background, foreground) =
+        color_motion.with(|m| (m.background.value(), m.foreground.value()));
+
+    let last_input = remember(|| input);
+    let mode_rev = remember(|| 0u64);
+    let mode_fade = remember(|| TimeScalarMotion::new(1.0, Spec::FastEffects));
+    if last_input.get() != input {
+        last_input.set(input);
+        mode_rev.set(mode_rev.get().wrapping_add(1));
+        mode_fade.with_mut(|m| m.snap(0.0));
+    }
+    launch(mode_rev.get(), animate_to(mode_fade, 1.0));
+    let mode_opacity = mode_fade.with(TimeScalarMotion::value).clamp(0.0, 1.0);
+
+    visual_layer().opacity(mode_opacity).child(move || {
+        let label = label.clone();
+        column().children(move || {
+            if input {
+                let controller = remember(|| {
+                    let mut controller = TextInputController::new(Dp(45.0), Some(Dp(52.0)));
+                    controller.set_text(&format_two_digit(value));
+                    controller.set_alignment(crate::pipelines::text::editor::TextAlign::Center);
+                    controller
+                });
+                let previous = remember(|| format_two_digit(value));
+                let was_focused = remember(|| false);
+                let focused = controller.with(|c| c.focus_handler().is_focused());
+                if focused != was_focused.get() {
+                    was_focused.set(focused);
+                    if focused {
+                        state.with_mut(|s| s.selection = field);
+                        controller.with_mut(|c| c.select_all());
                     }
-                    if let Ok(number) = text.parse::<u8>() {
-                        let is_24_hour = state.with(TimePickerController::is_24_hour);
-                        let valid = match field {
-                            TimePickerSelection::Hour => {
-                                if is_24_hour {
-                                    number <= 23
-                                } else {
-                                    (1..=12).contains(&number)
-                                }
-                            }
-                            TimePickerSelection::Minute => number <= 59,
-                        };
-                        if !valid {
+                }
+                if !focused && controller.with(|c| c.text()) != format_two_digit(value) {
+                    controller.with_mut(|c| c.set_text(&format_two_digit(value)));
+                    previous.set(format_two_digit(value));
+                }
+                text_input()
+                    .modifier(Modifier::new().size(Dp(width), Dp(height)))
+                    .controller(controller)
+                    .min_width(Dp(width))
+                    .min_height(Dp(height))
+                    .padding(Dp(10.0))
+                    .style(theme.typography.display_medium)
+                    .font_size(Dp(45.0))
+                    .line_height(Dp(52.0))
+                    .background_color(background)
+                    .focus_background_color(scheme.primary_container)
+                    .border_width(Dp(0.0))
+                    .focus_border_width(Dp(2.0))
+                    .focus_border_color(scheme.primary)
+                    .shape(theme.shapes.small)
+                    .text_color(foreground)
+                    .accessibility_label(label.clone())
+                    .single_line(true)
+                    .on_change(move |text| {
+                        if text.len() > 2 || !text.bytes().all(|ch| ch.is_ascii_digit()) {
                             return previous.get();
                         }
-                        state.with_mut(|s| match field {
-                            TimePickerSelection::Hour => s.set_hour(if is_24_hour {
-                                number
-                            } else {
-                                number % 12 + if s.period() == DayPeriod::Pm { 12 } else { 0 }
+                        if let Ok(number) = text.parse::<u8>() {
+                            let is_24_hour = state.with(TimePickerController::is_24_hour);
+                            let valid = match field {
+                                TimePickerSelection::Hour => {
+                                    if is_24_hour {
+                                        number <= 23
+                                    } else {
+                                        (1..=12).contains(&number)
+                                    }
+                                }
+                                TimePickerSelection::Minute => number <= 59,
+                            };
+                            if !valid {
+                                return previous.get();
+                            }
+                            state.with_mut(|s| match field {
+                                TimePickerSelection::Hour => s.set_hour(if is_24_hour {
+                                    number
+                                } else {
+                                    number % 12 + if s.period() == DayPeriod::Pm { 12 } else { 0 }
+                                }),
+                                TimePickerSelection::Minute => s.set_minute(number),
+                            });
+                        }
+                        previous.set(text.clone());
+                        text
+                    });
+                spacer().modifier(Modifier::new().height(Dp(4.0)));
+                text(label.clone())
+                    .style(theme.typography.body_small)
+                    .color(scheme.on_surface_variant);
+            } else {
+                surface()
+                    .modifier(
+                        Modifier::new()
+                            .size(Dp(width), Dp(height))
+                            .clear_and_set_semantics(SemanticsArgs {
+                                value: Some(format_two_digit(value)),
+                                selected: Some(selected),
+                                ..Default::default()
                             }),
-                            TimePickerSelection::Minute => s.set_minute(number),
-                        });
-                    }
-                    previous.set(text.clone());
-                    text
-                });
-            spacer().modifier(Modifier::new().height(Dp(4.0)));
-            text(label.clone())
-                .style(theme.typography.body_small)
-                .color(scheme.on_surface_variant);
-        } else {
-            surface()
-                .modifier(
-                    Modifier::new()
-                        .size(Dp(width), Dp(height))
-                        .clear_and_set_semantics(SemanticsArgs {
-                            value: Some(format_two_digit(value)),
-                            selected: Some(selected),
-                            ..Default::default()
-                        }),
-                )
-                .style(background.into())
-                .shape(theme.shapes.small)
-                .content_alignment(Alignment::Center)
-                .accessibility_label(label.clone())
-                .on_click(move || {
-                    state.with_mut(|s| s.selection = field);
-                    focus::defer_keyboard_until_layout();
-                })
-                .child(move || {
-                    text(format_two_digit(value))
-                        .style(theme.typography.display_large)
-                        .color(foreground);
-                });
-        }
+                    )
+                    .style(background.into())
+                    .shape(theme.shapes.small)
+                    .content_alignment(Alignment::Center)
+                    .accessibility_label(label.clone())
+                    .on_click(move || {
+                        state.with_mut(|s| s.selection = field);
+                        focus::defer_keyboard_until_layout();
+                    })
+                    .child(move || {
+                        text(format_two_digit(value))
+                            .style(theme.typography.display_large)
+                            .color(foreground);
+                    });
+            }
+        });
     });
 }
 
@@ -654,55 +791,70 @@ fn period_visual_layer(
         .get();
     let scheme = theme.color_scheme;
     let period = state.with(TimePickerController::period);
-    tessera_ui::layout::layout(PeriodVisualMeasure { input })
-        .modifier(
-            Modifier::new()
-                .clip_shape(theme.shapes.small)
-                .clear_and_set_semantics(SemanticsArgs::default()),
-        )
-        .child(move || {
-            for (index, (label, value)) in [("md3-am", DayPeriod::Am), ("md3-pm", DayPeriod::Pm)]
-                .into_iter()
-                .enumerate()
-            {
-                let selected = value == period;
-                surface()
-                    .style(
-                        if selected {
-                            scheme.tertiary_container
-                        } else {
-                            Color::TRANSPARENT
-                        }
-                        .into(),
-                    )
-                    .shape(Shape::RECTANGLE)
-                    .focus_requester(requesters[index])
-                    .interaction_state(interactions[index])
-                    .show_ripple(false)
-                    .block_input(false)
-                    .content_alignment(Alignment::Center)
-                    .child(move || {
-                        text(I18N.text(label))
-                            .style(theme.typography.title_medium)
-                            .color(if selected {
-                                scheme.on_tertiary_container
-                            } else {
-                                scheme.on_surface_variant
-                            });
-                    });
-            }
+    let pill_target = if period == DayPeriod::Am { 0.0 } else { 1.0 };
+    let pill_motion = remember(|| TimeScalarMotion::new(pill_target, Spec::FastSpatial));
+    launch(pill_target.to_bits(), animate_to(pill_motion, pill_target));
+    let pill_progress = pill_motion.with(TimeScalarMotion::value);
+    let text_target = TimeColorPair {
+        background: if period == DayPeriod::Am {
+            scheme.on_tertiary_container
+        } else {
+            scheme.on_surface_variant
+        },
+        foreground: if period == DayPeriod::Pm {
+            scheme.on_tertiary_container
+        } else {
+            scheme.on_surface_variant
+        },
+    };
+    let text_motion = remember(|| TimeColorPairMotion::new(text_target));
+    launch(text_target, animate_to(text_motion, text_target));
+    let (am_color, pm_color) = text_motion.with(|m| (m.background.value(), m.foreground.value()));
+    tessera_ui::layout::layout(PeriodVisualMeasure {
+        input,
+        pill_progress,
+    })
+    .modifier(
+        Modifier::new()
+            .clip_shape(theme.shapes.small)
+            .clear_and_set_semantics(SemanticsArgs::default()),
+    )
+    .child(move || {
+        surface()
+            .style(scheme.tertiary_container.into())
+            .shape(Shape::RECTANGLE)
+            .block_input(false)
+            .child(|| {});
+        for (index, (label, text_color)) in [("md3-am", am_color), ("md3-pm", pm_color)]
+            .into_iter()
+            .enumerate()
+        {
             surface()
-                .shape(theme.shapes.small)
-                .block_input(false)
-                .style(SurfaceStyle::Outlined {
-                    color: scheme.outline,
-                    width: Dp(1.0),
-                });
-            surface()
+                .style(Color::TRANSPARENT.into())
                 .shape(Shape::RECTANGLE)
+                .focus_requester(requesters[index])
+                .interaction_state(interactions[index])
+                .show_ripple(false)
                 .block_input(false)
-                .style(scheme.outline.into());
-        });
+                .content_alignment(Alignment::Center)
+                .child(move || {
+                    text(I18N.text(label))
+                        .style(theme.typography.title_medium)
+                        .color(text_color);
+                });
+        }
+        surface()
+            .shape(theme.shapes.small)
+            .block_input(false)
+            .style(SurfaceStyle::Outlined {
+                color: scheme.outline,
+                width: Dp(1.0),
+            });
+        surface()
+            .shape(Shape::RECTANGLE)
+            .block_input(false)
+            .style(scheme.outline.into());
+    });
 }
 
 #[tessera]
@@ -815,6 +967,7 @@ impl tessera_ui::LayoutPolicy for PeriodMeasure {
 #[derive(Clone, PartialEq)]
 struct PeriodVisualMeasure {
     input: bool,
+    pill_progress: f32,
 }
 
 impl tessera_ui::LayoutPolicy for PeriodVisualMeasure {
@@ -828,7 +981,28 @@ impl tessera_ui::LayoutPolicy for PeriodVisualMeasure {
         let mut result = LayoutResult::new(ComputedData { width, height });
         let children = scope.children();
         let first = if horizontal { width / 2 } else { height / 2 };
-        for (index, child) in children.iter().copied().take(2).enumerate() {
+        let t = self.pill_progress.clamp(0.0, 1.0);
+        let (pill_w, pill_h, pill_pos) = if horizontal {
+            let w = first.to_f32() + (width - first - first).to_f32() * t;
+            (
+                Px(w.round().max(1.0) as i32),
+                height,
+                PxPosition::from_f32_xy(first.to_f32() * t, 0.0),
+            )
+        } else {
+            let h = first.to_f32() + (height - first - first).to_f32() * t;
+            (
+                width,
+                Px(h.round().max(1.0) as i32),
+                PxPosition::from_f32_xy(0.0, first.to_f32() * t),
+            )
+        };
+        children[0].measure(
+            scope,
+            &Constraint::new(AxisConstraint::exact(pill_w), AxisConstraint::exact(pill_h)),
+        )?;
+        result.place_child(children[0], pill_pos);
+        for (index, child) in children.iter().copied().skip(1).take(2).enumerate() {
             let (w, h, x, y) = if horizontal {
                 (
                     if index == 0 { first } else { width - first },
@@ -850,22 +1024,22 @@ impl tessera_ui::LayoutPolicy for PeriodVisualMeasure {
             )?;
             result.place_child(child, PxPosition::new(x, y));
         }
-        children[2].measure(
+        children[3].measure(
             scope,
             &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(height)),
         )?;
-        result.place_child(children[2], PxPosition::ZERO);
+        result.place_child(children[3], PxPosition::ZERO);
         let thickness = Dp(1.0).to_px();
         let (w, h, x, y) = if horizontal {
             (thickness, height, first, Px::ZERO)
         } else {
             (width, thickness, Px::ZERO, first)
         };
-        children[3].measure(
+        children[4].measure(
             scope,
             &Constraint::new(AxisConstraint::exact(w), AxisConstraint::exact(h)),
         )?;
-        result.place_child(children[3], PxPosition::new(x, y));
+        result.place_child(children[4], PxPosition::new(x, y));
         Ok(result)
     }
 }
@@ -916,12 +1090,7 @@ impl KeyboardInputModifierNode for PeriodNavigation {
     }
 }
 
-fn clock_track(inner: bool) -> ImageVectorData {
-    let radius = if inner {
-        CLOCK_INNER_RADIUS
-    } else {
-        CLOCK_OUTER_RADIUS
-    };
+fn clock_track(radius: f32) -> ImageVectorData {
     let vertices = [
         [127.0, 128.0 - radius],
         [129.0, 128.0 - radius],
@@ -940,27 +1109,94 @@ fn clock_track(inner: bool) -> ImageVectorData {
     )
 }
 
-#[derive(Clone, PartialEq)]
-struct ClockLayout {
+fn target_clock_hand(
     hour: u8,
     minute: u8,
     is_24_hour: bool,
     selection: TimePickerSelection,
+) -> (f64, f64) {
+    let inner = selection == TimePickerSelection::Hour && is_24_hour && (hour == 0 || hour > 12);
+    let radius = if inner {
+        f64::from(CLOCK_INNER_RADIUS)
+    } else {
+        f64::from(CLOCK_OUTER_RADIUS)
+    };
+    let angle = if selection == TimePickerSelection::Hour {
+        f64::from(hour % 12) * f64::from(TAU) / 12.0
+    } else {
+        f64::from(minute) * f64::from(TAU) / 60.0
+    };
+    (angle, radius)
 }
 
-impl ClockLayout {
-    fn inner(&self) -> bool {
-        self.selection == TimePickerSelection::Hour
-            && self.is_24_hour
-            && (self.hour == 0 || self.hour > 12)
+fn shortest_angle_delta(from: f64, to: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let delta = (to - from).rem_euclid(tau);
+    if delta > std::f64::consts::PI {
+        delta - tau
+    } else {
+        delta
     }
-    fn angle(&self) -> f32 {
-        if self.selection == TimePickerSelection::Hour {
-            (self.hour % 12) as f32 * TAU / 12.0
-        } else {
-            self.minute as f32 * TAU / 60.0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ClockHandTarget {
+    angle: f64,
+    radius: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ClockHandMotion {
+    angle: Scalar,
+    radius: Scalar,
+    target: ClockHandTarget,
+}
+
+impl ClockHandMotion {
+    fn new(target: ClockHandTarget) -> Self {
+        Self {
+            angle: Scalar::new(target.angle),
+            radius: Scalar::new(target.radius),
+            target,
         }
     }
+
+    fn snap(&mut self, target: ClockHandTarget) {
+        *self = Self::new(target);
+    }
+}
+
+impl Motion for ClockHandMotion {
+    type Target = ClockHandTarget;
+
+    fn is_settled_at(&self, target: &ClockHandTarget) -> bool {
+        let delta = shortest_angle_delta(self.angle.value, target.angle).abs();
+        !self.angle.is_animating()
+            && !self.radius.is_animating()
+            && self.target == *target
+            && delta <= 1e-6
+            && self.radius.value == target.radius
+    }
+
+    fn retarget(&mut self, target: ClockHandTarget, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        let angle_target = self.angle.value + shortest_angle_delta(self.angle.value, target.angle);
+        self.angle.retarget(angle_target, Spec::Spatial, now);
+        self.radius.retarget(target.radius, Spec::Spatial, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.angle.advance(now);
+        self.radius.advance(now);
+        self.angle.is_animating() || self.radius.is_animating()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ClockLayout {
+    hand_angle: f32,
+    hand_radius: f32,
 }
 
 impl tessera_ui::LayoutPolicy for ClockLayout {
@@ -976,17 +1212,10 @@ impl tessera_ui::LayoutPolicy for ClockLayout {
             let measured = child.measure(scope, &Constraint::NONE)?;
             let (x, y) = match index {
                 0 | 1 => (128.0, 128.0),
-                2 => {
-                    let radius = if self.inner() {
-                        CLOCK_INNER_RADIUS
-                    } else {
-                        CLOCK_OUTER_RADIUS
-                    };
-                    (
-                        128.0 + radius * self.angle().sin(),
-                        128.0 - radius * self.angle().cos(),
-                    )
-                }
+                2 => (
+                    128.0 + self.hand_radius * self.hand_angle.sin(),
+                    128.0 - self.hand_radius * self.hand_angle.cos(),
+                ),
                 3 => (128.0, 128.0),
                 _ => {
                     let slot = index - 4;
@@ -1237,11 +1466,41 @@ fn time_clock(state: State<TimePickerController>, hour_step: u8, minute_step: u8
             });
         }
     }
+    let (target_angle, target_radius) = target_clock_hand(
+        snapshot.hour,
+        snapshot.minute,
+        snapshot.is_24_hour,
+        snapshot.selection,
+    );
+    let hand_target = ClockHandTarget {
+        angle: target_angle,
+        radius: target_radius,
+    };
+    let hand_motion = remember(|| ClockHandMotion::new(hand_target));
+    if dragging.get() {
+        if !hand_motion.with(|m| m.is_settled_at(&hand_target)) {
+            hand_motion.with_mut(|m| m.snap(hand_target));
+        }
+    } else {
+        launch(hand_target, animate_to(hand_motion, hand_target));
+    }
+    let (hand_angle, hand_radius) =
+        hand_motion.with(|m| (m.angle.value as f32, m.radius.value as f32));
+
+    let last_selection = remember(|| snapshot.selection);
+    let digit_rev = remember(|| 0u64);
+    let digit_fade = remember(|| TimeScalarMotion::new(1.0, Spec::FastEffects));
+    if last_selection.get() != snapshot.selection {
+        last_selection.set(snapshot.selection);
+        digit_rev.set(digit_rev.get().wrapping_add(1));
+        digit_fade.with_mut(|m| m.snap(0.0));
+    }
+    launch(digit_rev.get(), animate_to(digit_fade, 1.0));
+    let digit_opacity = digit_fade.with(TimeScalarMotion::value).clamp(0.0, 1.0);
+
     let policy = ClockLayout {
-        hour: snapshot.hour,
-        minute: snapshot.minute,
-        is_24_hour: snapshot.is_24_hour,
-        selection: snapshot.selection,
+        hand_angle,
+        hand_radius,
     };
     let interaction = ClockInput {
         state,
@@ -1279,12 +1538,14 @@ fn time_clock(state: State<TimePickerController>, hour_step: u8, minute_step: u8
                 .style(scheme.surface_container_highest.into())
                 .shape(Shape::Ellipse)
                 .child(|| {});
-            let inner = policy.inner();
-            let track = tessera_ui::remember_with_key(inner, move || clock_track(inner)).get();
+            let track = tessera_ui::remember_with_key(hand_radius.to_bits(), move || {
+                clock_track(hand_radius)
+            })
+            .get();
             icon()
                 .painter(track)
                 .size(CLOCK_SIZE)
-                .rotation(policy.angle().to_degrees())
+                .rotation(hand_angle.to_degrees())
                 .tint(scheme.primary)
                 .tint_mode(TintMode::Solid);
             surface()
@@ -1309,7 +1570,7 @@ fn time_clock(state: State<TimePickerController>, hour_step: u8, minute_step: u8
                 .shape(Shape::Ellipse)
                 .child(|| {});
             for index in 0..count {
-                clock_value(state, focus, index, count);
+                clock_value(state, focus, index, count, digit_opacity);
             }
         });
 }
@@ -1320,6 +1581,7 @@ fn clock_value(
     focus: State<ClockFocus>,
     index: usize,
     count: usize,
+    digit_opacity: f32,
 ) {
     let snapshot = state.with(TimePickerController::snapshot);
     let theme = use_context::<MaterialTheme>().expect("theme").get();
@@ -1373,16 +1635,18 @@ fn clock_value(
         .on_click(move || select_clock_slot(state, index))
         .content_alignment(Alignment::Center)
         .child(move || {
-            text(if snapshot.selection == TimePickerSelection::Minute {
-                format_two_digit(number)
-            } else {
-                number.to_string()
-            })
-            .style(theme.typography.body_large)
-            .color(if selected {
-                theme.color_scheme.on_primary
-            } else {
-                theme.color_scheme.on_surface
+            visual_layer().opacity(digit_opacity).child(move || {
+                text(if snapshot.selection == TimePickerSelection::Minute {
+                    format_two_digit(number)
+                } else {
+                    number.to_string()
+                })
+                .style(theme.typography.body_large)
+                .color(if selected {
+                    theme.color_scheme.on_primary
+                } else {
+                    theme.color_scheme.on_surface
+                });
             });
         });
 }

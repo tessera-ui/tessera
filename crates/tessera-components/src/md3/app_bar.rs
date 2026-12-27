@@ -420,12 +420,11 @@ pub fn top_app_bar(
     let color_fraction = scroll_controller
         .map(|state| state.with(AppBarScrollController::color_fraction))
         .unwrap_or(0.0);
-    let container = container_color
-        .unwrap_or_else(|| AppBarDefaults::container_color(&scheme))
-        .lerp(
-            &scrolled_container_color.unwrap_or(scheme.surface_container),
-            color_fraction,
-        );
+    let container = lerp_oklab(
+        container_color.unwrap_or_else(|| AppBarDefaults::container_color(&scheme)),
+        scrolled_container_color.unwrap_or(scheme.surface_container),
+        color_fraction,
+    );
     let modifier = modifier.unwrap_or_default();
     let modifier = if let Some(state) = scroll_controller {
         let active = remember(|| state);
@@ -545,7 +544,7 @@ pub fn top_app_bar(
                     column()
                         .modifier(title_layer_modifier(
                             title_area_modifier.clone(),
-                            1.0 - fraction,
+                            (1.0 - fraction * 1.8).clamp(0.0, 1.0),
                             fraction < 0.5,
                         ))
                         .cross_axis_alignment(if alignment == AppBarTitleAlignment::Center {
@@ -739,16 +738,17 @@ impl tessera_ui::LayoutPolicy for TopAppBarLayout {
         {
             result.place_child(children[1], PxPosition::new(title_x, title_y));
         }
+        let large_y = top + toolbar_height + offset;
         if let Some(title) = large_title
-            && height > top + toolbar_height
             && fraction < 1.0
+            && large_y + title.height > top
         {
             let x = if self.alignment == AppBarTitleAlignment::Center {
                 (width - title.width) / 2
             } else {
                 inset
             };
-            result.place_child(children[3], PxPosition::new(x, top + toolbar_height));
+            result.place_child(children[3], PxPosition::new(x, large_y));
         }
         if toolbar_visible {
             result.place_child(
@@ -761,6 +761,44 @@ impl tessera_ui::LayoutPolicy for TopAppBarLayout {
         }
         Ok(result)
     }
+}
+
+fn lerp_oklab(from: Color, to: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let to_oklab = |color: Color| {
+        let (r, g, b) = (f64::from(color.r), f64::from(color.g), f64::from(color.b));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        [
+            f64::from(color.a),
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ]
+    };
+    let from = to_oklab(from);
+    let to = to_oklab(to);
+    let t = f64::from(t);
+    let alpha = from[0] + (to[0] - from[0]) * t;
+    let lightness = (from[1] + (to[1] - from[1]) * t).clamp(0.0, 1.0);
+    let a = (from[2] + (to[2] - from[2]) * t).clamp(-0.5, 0.5);
+    let b = (from[3] + (to[3] - from[3]) * t).clamp(-0.5, 0.5);
+    let l = (lightness + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m = (lightness - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s = (lightness - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    Color::new(
+        (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s).clamp(0.0, 1.0) as f32,
+        (-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s).clamp(0.0, 1.0) as f32,
+        (-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s).clamp(0.0, 1.0) as f32,
+        alpha.clamp(0.0, 1.0) as f32,
+    )
 }
 
 #[cfg(test)]

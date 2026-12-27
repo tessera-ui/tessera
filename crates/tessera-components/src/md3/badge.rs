@@ -6,12 +6,18 @@
 
 use tessera_ui::{
     AxisConstraint, Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier,
-    Px, PxPosition, PxSize, RenderSlot, layout::MeasureScope, provide_context, tessera,
-    use_context,
+    Px, PxPosition, PxSize, RenderSlot, State, launch, layout::MeasureScope, provide_context,
+    remember, tessera, time::Instant, use_context,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     boxed::boxed,
     md3::theme::{ContentColor, MaterialTheme, content_color_for},
     pipelines::shape::command::ShapeCommand,
@@ -122,14 +128,57 @@ impl tessera_ui::DrawModifierNode for BadgeLayout {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+struct BadgeColorsMotion([ColorMotion; 2]);
+
+impl BadgeColorsMotion {
+    fn new(colors: [Color; 2]) -> Self {
+        Self(colors.map(ColorMotion::new))
+    }
+
+    fn is_animating(self) -> bool {
+        self.0.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(self) -> [Color; 2] {
+        self.0.map(|motion| motion.value())
+    }
+}
+
+impl Motion for BadgeColorsMotion {
+    type Target = [Color; 2];
+
+    fn is_settled_at(&self, colors: &[Color; 2]) -> bool {
+        !self.is_animating() && self.value() == *colors
+    }
+
+    fn retarget(&mut self, colors: [Color; 2], now: Instant) {
+        self.advance(now);
+        for (motion, color) in self.0.iter_mut().zip(colors) {
+            motion.retarget(color, Spec::FastEffects, now, false);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for motion in &mut self.0 {
+            motion.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct BadgeWithContentLayout {
     container_color: Color,
     padding_px: Px,
+    width_target: State<Option<f64>>,
+    width_motion: State<Option<Scalar>>,
 }
 
 impl tessera_ui::LayoutPolicy for BadgeWithContentLayout {
     fn measure_eq(&self, other: &Self) -> bool {
         self.padding_px == other.padding_px
+            && self.width_target == other.width_target
+            && self.width_motion == other.width_motion
     }
 
     fn placement_eq(&self, other: &Self) -> bool {
@@ -172,9 +221,17 @@ impl tessera_ui::LayoutPolicy for BadgeWithContentLayout {
         let row_data = row.measure(input, &child_constraint)?;
 
         let measured_width = (row_data.width + self.padding_px * 2).max(min_size_px);
+        let target_f64 = f64::from(measured_width.to_f32());
+        if self.width_target.with(|value| *value) != Some(target_f64) {
+            self.width_target.set(Some(target_f64));
+        }
+        let animated_width = self.width_motion.with(|motion| match motion {
+            Some(scalar) => Px::new(scalar.value.max(0.0).round() as i32),
+            None => measured_width,
+        });
         let measured_height = row_data.height.max(min_size_px);
 
-        let width = effective.width.clamp(measured_width);
+        let width = effective.width.clamp(animated_width);
         let height = effective.height.clamp(measured_height);
 
         let x = (width - row_data.width) / 2;
@@ -400,21 +457,56 @@ pub fn badge_with_content(
     let scheme = theme.color_scheme;
     let typography = theme.typography;
 
-    let container_color = container_color.unwrap_or(scheme.error);
-    let content_color = if let Some(color) = content_color {
+    let target_container_color = container_color.unwrap_or(scheme.error);
+    let target_content_color = if let Some(color) = content_color {
         color
-    } else if let Some(color) = content_color_for(container_color, &scheme) {
+    } else if let Some(color) = content_color_for(target_container_color, &scheme) {
         color
     } else {
         use_context::<ContentColor>()
             .map(|color| color.get().current)
             .unwrap_or(ContentColor::default().current)
     };
+    let target_colors = [target_container_color, target_content_color];
+    let colors_motion = remember(|| BadgeColorsMotion::new(target_colors));
+    launch(target_colors, animate_to(colors_motion, target_colors));
+    let [container_color, content_color] = colors_motion.with(|motion| motion.value());
+
+    let width_target = remember(|| None::<f64>);
+    let width_motion = remember(|| None::<Scalar>);
+    if let Some(target_width) = width_target.get() {
+        let needs_init = width_motion.with(Option::is_none);
+        if needs_init {
+            width_motion.set(Some(Scalar::new(target_width)));
+        } else {
+            launch(target_width.to_bits(), async move {
+                if width_motion.with(|motion| {
+                    motion.is_some_and(|scalar| {
+                        scalar.value == target_width && !scalar.is_animating()
+                    })
+                }) {
+                    return;
+                }
+                let mut target = Some(target_width);
+                run_frames(width_motion, move |motion, now| {
+                    let scalar = motion.get_or_insert_with(|| Scalar::new(target_width));
+                    if let Some(target) = target.take() {
+                        scalar.retarget(target, Spec::FastSpatial, now);
+                    }
+                    scalar.advance(now);
+                    scalar.is_animating()
+                })
+                .await;
+            });
+        }
+    }
 
     let padding_px = badge_pixels(BadgeDefaults::WITH_CONTENT_HORIZONTAL_PADDING);
     let policy = BadgeWithContentLayout {
         container_color,
         padding_px,
+        width_target,
+        width_motion,
     };
     tessera_ui::layout::layout(policy)
         .modifier(modifier.unwrap_or_default())

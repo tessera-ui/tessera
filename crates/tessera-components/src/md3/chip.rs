@@ -5,16 +5,25 @@
 //! Present compact actions, filters, or input tokens in dense UIs.
 use tessera_foundation::modifier::{InteractionState, ModifierExt as _, Padding};
 use tessera_ui::{
-    Callback, Color, Dp, FocusRequester, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
+    Callback, Color, ComputedData, Constraint, Dp, FocusRequester, LayoutResult, MeasurementError,
+    Modifier, Px, PxPosition,
     accesskit::{Role, Toggled},
     launch,
     layout::{MeasureScope, Stack, layout},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::{Motion, animate_to, shape_motion::ShapeMotion},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+        run_frames,
+        shape_motion::ShapeMotion,
+    },
     boxed::boxed,
     image::image,
     md3::{
@@ -418,6 +427,183 @@ impl ChipBuilder {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ChipColorsTarget {
+    colors: [Color; 5],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ChipColorsMotion {
+    channels: [ColorMotion; 5],
+    target: ChipColorsTarget,
+}
+
+impl ChipColorsMotion {
+    fn new(target: ChipColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: ChipColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 5] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for ChipColorsMotion {
+    type Target = ChipColorsTarget;
+
+    fn is_settled_at(&self, target: &ChipColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: ChipColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LeadingRevealTarget {
+    visible: bool,
+    enabled: bool,
+    selected: bool,
+    selectable: bool,
+    has_avatar: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LeadingRevealMotion {
+    width: Scalar,
+    opacity: Scalar,
+    target: LeadingRevealTarget,
+}
+
+impl LeadingRevealMotion {
+    fn new(target: LeadingRevealTarget) -> Self {
+        let value = f64::from(target.visible);
+        Self {
+            width: Scalar::with_tolerance(value, 0.005),
+            opacity: Scalar::with_tolerance(value, 0.005),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: LeadingRevealTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.width.is_animating() || self.opacity.is_animating()
+    }
+
+    fn values(&self) -> (f32, f32, bool) {
+        (
+            self.width.value as f32,
+            (self.opacity.value as f32).clamp(0.0, 1.0),
+            self.is_animating(),
+        )
+    }
+}
+
+impl Motion for LeadingRevealMotion {
+    type Target = LeadingRevealTarget;
+
+    fn is_settled_at(&self, target: &LeadingRevealTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: LeadingRevealTarget, now: Instant) {
+        self.advance(now);
+        let should_animate = target.enabled
+            && self.target.enabled
+            && target.selectable
+            && self.target.selectable
+            && !target.has_avatar
+            && !self.target.has_avatar
+            && (target.selected != self.target.selected
+                || (target.visible == self.target.visible && self.is_animating()));
+        if !should_animate {
+            self.snap(target);
+            return;
+        }
+        let value = f64::from(target.visible);
+        self.width.retarget(value, Spec::FastSpatial, now);
+        self.opacity.retarget(value, Spec::FastEffects, now);
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.width.advance(now);
+        self.opacity.advance(now);
+        self.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LeadingRevealLayout {
+    width_px: Px,
+    icon_size_px: Px,
+}
+
+impl tessera_ui::LayoutPolicy for LeadingRevealLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let child = input.children()[0];
+        let constraint = Constraint::exact(self.icon_size_px, self.icon_size_px);
+        let child_size = child.measure(input, &constraint)?.size();
+        let width = input.parent_constraint().width().clamp(self.width_px);
+        let height = input.parent_constraint().height().clamp(child_size.height);
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        result.place_child(
+            child,
+            PxPosition::new(Px::ZERO, (height - child_size.height).max(Px::ZERO) / 2),
+        );
+        Ok(result)
+    }
+}
+
+#[tessera]
+fn chip_leading_reveal(
+    width_px: Px,
+    icon_size_px: Px,
+    opacity: f32,
+    painter: Painter,
+    tint: Color,
+) {
+    tessera_ui::layout::layout(LeadingRevealLayout {
+        width_px,
+        icon_size_px,
+    })
+    .modifier(Modifier::new().clip_to_bounds().alpha(opacity))
+    .child(move || {
+        icon()
+            .painter(painter.clone())
+            .size(Dp::from_pixels_f64(f64::from(icon_size_px.0)))
+            .tint(tint);
+    });
+}
+
 /// # chip
 ///
 /// Renders a compact chip for actions, filters, and input tokens with optional
@@ -596,20 +782,22 @@ pub fn chip(
     launch(elevation_target, animate_to(elevation, elevation_target));
     let shadow_elevation = elevation.get().value();
     let target_shape = args.shape.unwrap_or_else(|| {
-        if !selectable || args.shape_style == ChipShapeStyle::Standard {
+        if args.shape_style == ChipShapeStyle::Standard {
             theme.shapes.small
-        } else if interaction == Interaction::Press {
+        } else if interaction == Interaction::Press && args.on_click.is_some() {
             theme.shapes.small
-        } else if selected {
+        } else if selectable && selected {
             Shape::CAPSULE
-        } else {
+        } else if selectable || args.on_click.is_some() {
             theme.shapes.medium
+        } else {
+            theme.shapes.small
         }
     });
     let shape_motion = remember(|| ShapeMotion::new(target_shape));
     let animate_shape = args.enabled
         && args.shape.is_none()
-        && selectable
+        && (selectable || args.on_click.is_some())
         && args.shape_style == ChipShapeStyle::Expressive;
     if !animate_shape && !shape_motion.with(|motion| motion.is_settled_at(&target_shape)) {
         shape_motion.with_mut(|motion| motion.snap(target_shape));
@@ -621,16 +809,10 @@ pub fn chip(
     } else {
         None
     };
-    let padding = chip_padding(
-        variant,
-        avatar.is_some(),
-        args.leading_icon.is_some(),
-        args.trailing_icon.is_some(),
-    );
 
-    let container_color = colors.container_color(args.enabled, selected);
-    let label_color = colors.label_color(args.enabled, selected);
-    let leading_icon_color = if !custom_colors
+    let target_container_color = colors.container_color(args.enabled, selected);
+    let target_label_color = colors.label_color(args.enabled, selected);
+    let target_leading_icon_color = if !custom_colors
         && args.enabled
         && variant == ChipVariant::Input
         && matches!(
@@ -641,19 +823,137 @@ pub fn chip(
     } else {
         colors.leading_icon_color(args.enabled, selected)
     };
-    let trailing_icon_color = colors.trailing_icon_color(args.enabled, selected);
+    let target_trailing_icon_color = colors.trailing_icon_color(args.enabled, selected);
 
     let border_style = border.and_then(|border| border.resolve(args.enabled, selected));
-    let surface_style = match border_style {
-        Some((border_width, border_color)) => SurfaceStyle::FilledOutlined {
+    let (target_border_width, resolved_border_color) = border_style
+        .map(|(width, color)| (f64::from(width.0 as f32), Some(color)))
+        .unwrap_or((0.0, None));
+    let fallback_border_color = border
+        .map(|border| {
+            if args.enabled {
+                border.color
+            } else {
+                border.disabled_color
+            }
+        })
+        .unwrap_or(Color::TRANSPARENT);
+    let target_border_color = resolved_border_color.unwrap_or(fallback_border_color);
+    let colors_target = ChipColorsTarget {
+        colors: [
+            target_container_color,
+            target_label_color,
+            target_leading_icon_color,
+            target_trailing_icon_color,
+            target_border_color,
+        ],
+        enabled: args.enabled,
+    };
+    let colors_motion = remember(|| ChipColorsMotion::new(colors_target));
+    let snap_colors =
+        !args.enabled || colors_motion.with(|motion| motion.target.enabled != args.enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [
+        container_color,
+        label_color,
+        leading_icon_color,
+        trailing_icon_color,
+        border_color,
+    ] = colors_motion.with(ChipColorsMotion::value);
+
+    let border_width_motion = remember(|| Scalar::with_tolerance(target_border_width, 0.005));
+    if snap_colors {
+        if border_width_motion
+            .with(|scalar| scalar.value != target_border_width || scalar.is_animating())
+        {
+            border_width_motion.with_mut(|scalar| scalar.snap(target_border_width));
+        }
+    } else {
+        launch(target_border_width.to_bits(), async move {
+            if border_width_motion
+                .with(|scalar| scalar.value == target_border_width && !scalar.is_animating())
+            {
+                return;
+            }
+            let mut target = Some(target_border_width);
+            run_frames(border_width_motion, move |scalar, now| {
+                if let Some(target) = target.take() {
+                    scalar.retarget(target, Spec::FastSpatial, now);
+                }
+                scalar.advance(now);
+                scalar.is_animating()
+            })
+            .await;
+        });
+    }
+    let animated_border_width = Dp(border_width_motion.with(|scalar| scalar.value).max(0.0));
+    let surface_style = if animated_border_width.0 > 0.0 && border_color.a > 0.0 {
+        SurfaceStyle::FilledOutlined {
             fill_color: container_color,
             border_color,
-            border_width,
-        },
-        None => SurfaceStyle::Filled {
+            border_width: animated_border_width,
+        }
+    } else {
+        SurfaceStyle::Filled {
             color: container_color,
-        },
+        }
     };
+
+    let has_leading_icon = args.leading_icon.is_some() && avatar.is_none();
+    let last_leading_icon = remember(|| args.leading_icon.clone());
+    if let Some(icon) = &args.leading_icon {
+        let icon = icon.clone();
+        if last_leading_icon.with(|current| current.as_ref() != Some(&icon)) {
+            last_leading_icon.set(Some(icon));
+        }
+    }
+    let leading_target = LeadingRevealTarget {
+        visible: has_leading_icon,
+        enabled: args.enabled,
+        selected,
+        selectable,
+        has_avatar: avatar.is_some(),
+    };
+    let leading_motion = remember(|| LeadingRevealMotion::new(leading_target));
+    let snap_leading = leading_motion.with(|motion| {
+        let prev = motion.target;
+        !leading_target.enabled
+            || !prev.enabled
+            || !leading_target.selectable
+            || !prev.selectable
+            || leading_target.has_avatar
+            || prev.has_avatar
+            || (leading_target.visible != prev.visible && leading_target.selected == prev.selected)
+    });
+    if snap_leading {
+        if !leading_motion.with(|motion| motion.is_settled_at(&leading_target)) {
+            leading_motion.with_mut(|motion| motion.snap(leading_target));
+        }
+    } else {
+        launch(leading_target, animate_to(leading_motion, leading_target));
+    }
+    let (leading_width_progress, leading_opacity, leading_animating) =
+        leading_motion.with(LeadingRevealMotion::values);
+
+    let mut padding = chip_padding(
+        variant,
+        avatar.is_some(),
+        has_leading_icon,
+        args.trailing_icon.is_some(),
+    );
+    if avatar.is_none() {
+        let start_with_icon = chip_padding(variant, false, true, args.trailing_icon.is_some()).left;
+        let start_without_icon =
+            chip_padding(variant, false, false, args.trailing_icon.is_some()).left;
+        let t = f64::from(leading_width_progress.clamp(0.0, 1.0));
+        padding.left = Dp(start_without_icon.0 + (start_with_icon.0 - start_without_icon.0) * t);
+    }
 
     let label = args.label;
     let remove_label = args
@@ -676,13 +976,20 @@ pub fn chip(
         )
         .minimum_interactive_component_size();
     let has_on_click = args.on_click.is_some();
-    let leading_icon = args.leading_icon;
     let trailing_icon = args.trailing_icon;
     let has_label = !label.is_empty();
     let avatar_alpha = if args.enabled {
         1.0
     } else {
         MaterialAlpha::DISABLED_CONTENT
+    };
+    let show_leading_reveal = avatar.is_none()
+        && (has_leading_icon || leading_animating || leading_width_progress > 0.001)
+        && last_leading_icon.with(Option::is_some);
+    let leading_painter = if show_leading_reveal {
+        last_leading_icon.get()
+    } else {
+        None
     };
 
     tessera_ui::layout::layout(ChipRemovalLayout {
@@ -691,7 +998,7 @@ pub fn chip(
     })
     .child(move || {
         let avatar = avatar.clone();
-        let leading_icon = leading_icon.clone();
+        let leading_painter = leading_painter.clone();
         let trailing_icon = trailing_icon.clone();
         let label = label.clone();
         surface()
@@ -701,7 +1008,7 @@ pub fn chip(
             .content_alignment(Alignment::Center)
             .content_color(label_color)
             .enabled(args.enabled)
-            .ripple_color(label_color)
+            .ripple_color(target_label_color)
             .elevation(shadow_elevation)
             .interaction_state(interaction_state)
             .focus_requester(focus)
@@ -721,7 +1028,7 @@ pub fn chip(
             .accessibility_description_optional(args.accessibility_description.clone())
             .child(move || {
                 let avatar = avatar.clone();
-                let leading_icon = leading_icon.clone();
+                let leading_painter = leading_painter.clone();
                 let trailing_icon = trailing_icon.clone();
                 let label = label.clone();
                 provide_context(typography.label_large, move || {
@@ -729,7 +1036,7 @@ pub fn chip(
                         .modifier(Modifier::new().padding(padding))
                         .child(move || {
                             let avatar = avatar.clone();
-                            let leading_icon = leading_icon.clone();
+                            let leading_painter = leading_painter.clone();
                             let trailing_icon = trailing_icon.clone();
                             let label = label.clone();
                             row()
@@ -741,12 +1048,25 @@ pub fn chip(
                                     if let Some(avatar) = avatar.clone() {
                                         item_count += 1;
                                         chip_avatar().painter(avatar).alpha(avatar_alpha);
-                                    } else if let Some(icon_content) = leading_icon.clone() {
-                                        item_count += 1;
-                                        icon()
-                                            .painter(icon_content.clone())
-                                            .size(ChipDefaults::ICON_SIZE)
-                                            .tint(leading_icon_color);
+                                    } else if let Some(icon_content) = leading_painter.clone() {
+                                        let slot_px = ChipDefaults::ICON_SIZE.to_px().0
+                                            + if has_label || trailing_icon.is_some() {
+                                                spacing.to_px().0
+                                            } else {
+                                                0
+                                            };
+                                        let width_px = Px::new(
+                                            (slot_px as f32 * leading_width_progress.max(0.0))
+                                                .round()
+                                                as i32,
+                                        );
+                                        chip_leading_reveal(
+                                            width_px,
+                                            ChipDefaults::ICON_SIZE.to_px(),
+                                            leading_opacity,
+                                            icon_content.clone(),
+                                            leading_icon_color,
+                                        );
                                     }
 
                                     if has_label {

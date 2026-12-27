@@ -14,7 +14,7 @@ use tessera_ui::{
     FocusRequester, FocusState, LayoutResult, MeasurementError, Modifier, ParentDataMap,
     ParentDataModifierNode, Px, PxPosition, RenderSlot, RenderSlotWith, State,
     accesskit::Role,
-    focus, launch_once,
+    focus, launch, launch_once,
     layout::MeasureScope,
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera,
@@ -24,7 +24,10 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
-    animation::{Animatable, run_frames},
+    animation::{
+        Animatable, Motion, animate_to, color_motion::ColorMotion, material_motion::Spec,
+        run_frames,
+    },
     boxed::boxed,
     column::column,
     md3::{
@@ -39,6 +42,37 @@ use crate::{
 };
 
 use navigation::{TabFocusData, TabListSemantics, TabNavigation};
+
+#[derive(Clone, Copy, PartialEq)]
+struct TabColorMotion(ColorMotion);
+
+impl TabColorMotion {
+    fn new(color: Color) -> Self {
+        Self(ColorMotion::new(color))
+    }
+
+    fn value(&self) -> Color {
+        self.0.value()
+    }
+}
+
+impl Motion for TabColorMotion {
+    type Target = Color;
+
+    fn is_settled_at(&self, color: &Color) -> bool {
+        !self.0.is_animating() && self.0.value() == *color
+    }
+
+    fn retarget(&mut self, color: Color, now: Instant) {
+        self.0.advance(now);
+        self.0.retarget(color, Spec::FastEffects, now, false);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.0.advance(now);
+        self.0.is_animating()
+    }
+}
 
 const DEFAULT_SPATIAL_DAMPING_RATIO: f32 = 0.9;
 const DEFAULT_SPATIAL_STIFFNESS: f32 = 700.0;
@@ -331,10 +365,10 @@ impl TabsController {
     }
 
     fn advance(&mut self, now: Instant) {
-        let dt = self.last_frame.map_or(1.0 / 60.0, |last| {
-            now.saturating_duration_since(last).as_secs_f32()
-        });
+        let previous = self.last_frame.unwrap_or(now);
+        let now = now.max(previous);
         self.last_frame = Some(now);
+        let dt = now.saturating_duration_since(previous).as_secs_f32();
 
         self.indicator_x
             .update(dt, DEFAULT_SPATIAL_STIFFNESS, DEFAULT_SPATIAL_DAMPING_RATIO);
@@ -546,7 +580,7 @@ pub fn tab(
         TabTitle::Label { text, .. } if !text.trim().is_empty() => Some(text.clone()),
         _ => None,
     });
-    let label_color = if !enabled {
+    let target_label_color = if !enabled {
         composition.disabled_content_color
     } else if selected {
         composition.active_content_color
@@ -555,6 +589,15 @@ pub fn tab(
     } else {
         composition.inactive_content_color
     };
+    let color_motion = remember(|| TabColorMotion::new(target_label_color));
+    if !enabled && color_motion.with(|m| !m.is_settled_at(&target_label_color)) {
+        color_motion.set(TabColorMotion::new(target_label_color));
+    }
+    launch(
+        target_label_color,
+        animate_to(color_motion, target_label_color),
+    );
+    let label_color = color_motion.with(TabColorMotion::value);
     let tab_height = match &title {
         TabTitle::Label {
             text,
@@ -1539,6 +1582,7 @@ fn tab_trigger(args: Option<TabTriggerArgs>) {
         .enabled(args.enabled)
         .interaction_state(args.interaction)
         .focus_requester(focus_requester)
+        .show_focus_indicator(true)
         .accessibility_role(Role::Tab)
         .accessibility_focusable(args.enabled)
         .accessibility_label_optional(accessibility_label)

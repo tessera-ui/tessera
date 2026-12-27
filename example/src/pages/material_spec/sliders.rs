@@ -2335,6 +2335,7 @@ mod size_figure_tests {
                     Role::Slider,
                     Action::Increment,
                 );
+                renderer.frames(45);
             }
         }
         let value = node(&renderer, "Slider anatomy", Role::Slider)

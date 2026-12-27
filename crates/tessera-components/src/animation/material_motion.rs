@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use tessera_ui::time::Instant;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Spec {
     Spatial,
     FastSpatial,
     ButtonGroupPress,
+    StandardSpatial,
     Effects,
     FastEffects,
+    SlowEffects,
     Removal,
 }
 
@@ -24,8 +26,10 @@ impl Spec {
             Self::Spatial => (380.0, 0.8),
             Self::FastSpatial => (800.0, 0.6),
             Self::ButtonGroupPress => (1400.0, 0.9),
+            Self::StandardSpatial => (700.0, 0.9),
             Self::Effects => (1600.0, 1.0),
             Self::FastEffects => (3800.0, 1.0),
+            Self::SlowEffects => (800.0, 1.0),
             Self::Removal => unreachable!(),
         }
     }
@@ -33,7 +37,7 @@ impl Spec {
 
 const DEFAULT_SETTLING_TOLERANCE: f64 = 0.01;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Scalar {
     pub value: f64,
     pub velocity: f64,
@@ -49,7 +53,7 @@ pub(crate) struct Scalar {
     request: Option<Request>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Request {
     target: f64,
     spec: Spec,
@@ -251,5 +255,38 @@ impl Scalar {
     /// Returns whether the motion runs or has a pending request.
     pub fn is_animating(&self) -> bool {
         self.active || self.request.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::animation::test_instant as at;
+
+    use super::{Scalar, Spec};
+
+    #[test]
+    fn added_specs_preserve_damping_and_frame_partition_invariance() {
+        for spec in [Spec::StandardSpatial, Spec::SlowEffects] {
+            let mut direct = Scalar::new(0.0);
+            direct.retarget(1.0, spec, at(0));
+            let mut partitioned = direct;
+            direct.advance(at(120_000_000));
+            for frame in [11_000_000, 33_000_000, 79_000_000, 120_000_000] {
+                partitioned.advance(at(frame));
+            }
+            assert_eq!(direct.value, partitioned.value);
+            assert_eq!(direct.velocity, partitioned.velocity);
+            if spec == Spec::SlowEffects {
+                let mut probe = Scalar::new(0.0);
+                probe.retarget(1.0, spec, at(0));
+                for step in 1..=60 {
+                    probe.advance(at(step * 10_000_000));
+                    assert!((0.0..=1.0).contains(&probe.value));
+                }
+            }
+            direct.advance(at(2_000_000_000));
+            assert_eq!(direct.value, 1.0);
+            assert!(!direct.is_animating());
+        }
     }
 }

@@ -18,7 +18,11 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::{Motion as _, animate_to},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     boxed::boxed,
     md3::{
         icon::IconSize,
@@ -143,6 +147,93 @@ struct SwitchResolvedColors {
     track_outline_color: Color,
     thumb_color: Color,
     icon_color: Color,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SwitchColorsTarget {
+    track_color: Color,
+    track_outline_color: Color,
+    thumb_color: Color,
+    icon_color: Color,
+    outline_width: f64,
+    snap: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SwitchColorsMotion {
+    track_color: ColorMotion,
+    track_outline_color: ColorMotion,
+    thumb_color: ColorMotion,
+    icon_color: ColorMotion,
+    outline_width: Scalar,
+}
+
+impl SwitchColorsMotion {
+    fn new(target: SwitchColorsTarget) -> Self {
+        Self {
+            track_color: ColorMotion::new(target.track_color),
+            track_outline_color: ColorMotion::new(target.track_outline_color),
+            thumb_color: ColorMotion::new(target.thumb_color),
+            icon_color: ColorMotion::new(target.icon_color),
+            outline_width: Scalar::new(target.outline_width),
+        }
+    }
+
+    fn snap(&mut self, target: SwitchColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.track_color.is_animating()
+            || self.track_outline_color.is_animating()
+            || self.thumb_color.is_animating()
+            || self.icon_color.is_animating()
+            || self.outline_width.is_animating()
+    }
+}
+
+impl Motion for SwitchColorsMotion {
+    type Target = SwitchColorsTarget;
+
+    fn is_settled_at(&self, target: &SwitchColorsTarget) -> bool {
+        !self.is_animating()
+            && self.track_color.value() == target.track_color
+            && self.track_outline_color.value() == target.track_outline_color
+            && self.thumb_color.value() == target.thumb_color
+            && self.icon_color.value() == target.icon_color
+            && self.outline_width.value == target.outline_width
+    }
+
+    fn retarget(&mut self, target: SwitchColorsTarget, now: tessera_ui::time::Instant) {
+        self.advance(now);
+        self.track_color
+            .retarget(target.track_color, Spec::FastEffects, now, target.snap);
+        self.track_outline_color.retarget(
+            target.track_outline_color,
+            Spec::FastEffects,
+            now,
+            target.snap,
+        );
+        self.thumb_color
+            .retarget(target.thumb_color, Spec::FastEffects, now, target.snap);
+        self.icon_color
+            .retarget(target.icon_color, Spec::FastEffects, now, target.snap);
+        if target.snap {
+            self.outline_width.snap(target.outline_width);
+        } else {
+            self.outline_width
+                .retarget(target.outline_width, Spec::FastEffects, now);
+        }
+    }
+
+    fn advance(&mut self, now: tessera_ui::time::Instant) -> bool {
+        self.track_color.advance(now);
+        self.track_outline_color.advance(now);
+        self.thumb_color.advance(now);
+        self.icon_color.advance(now);
+        self.outline_width.advance(now);
+        self.is_animating()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -532,6 +623,39 @@ fn switch_content(
         SwitchStateFlags { checked, enabled },
     );
 
+    let snap_colors = !enabled || presentation_state.is_some();
+    let was_snap_colors = remember(|| snap_colors);
+    let target_outline_width = if checked { 0.0 } else { track_outline_width.0 };
+    let color_target = SwitchColorsTarget {
+        track_color: colors.track_color,
+        track_outline_color: colors.track_outline_color,
+        thumb_color: colors.thumb_color,
+        icon_color: colors.icon_color,
+        outline_width: target_outline_width,
+        snap: snap_colors,
+    };
+    let color_motion = remember(|| SwitchColorsMotion::new(color_target));
+    if snap_colors || was_snap_colors.get() {
+        if !color_motion.with(|motion| motion.is_settled_at(&color_target)) {
+            color_motion.with_mut(|motion| motion.snap(color_target));
+        }
+    } else {
+        launch(color_target, animate_to(color_motion, color_target));
+    }
+    if was_snap_colors.get() != snap_colors {
+        was_snap_colors.set(snap_colors);
+    }
+    let (track_color, track_outline_color, thumb_color, icon_color, outline_width) = color_motion
+        .with(|motion| {
+            (
+                motion.track_color.value(),
+                motion.track_outline_color.value(),
+                motion.thumb_color.value(),
+                motion.icon_color.value(),
+                motion.outline_width.value.max(0.0),
+            )
+        });
+
     let target_diameter = if is_pressed {
         SwitchDefaults::PRESSED_THUMB_DIAMETER
     } else if has_thumb_content || checked {
@@ -574,16 +698,14 @@ fn switch_content(
     })
     .modifier(modifier)
     .child(move || {
-        let track_style = if checked {
-            SurfaceStyle::Filled {
-                color: colors.track_color,
+        let track_style = if outline_width > 0.0 {
+            SurfaceStyle::FilledOutlined {
+                fill_color: track_color,
+                border_color: track_outline_color,
+                border_width: Dp(outline_width),
             }
         } else {
-            SurfaceStyle::FilledOutlined {
-                fill_color: colors.track_color,
-                border_color: colors.track_outline_color,
-                border_width: track_outline_width,
-            }
+            SurfaceStyle::Filled { color: track_color }
         };
 
         surface()
@@ -638,11 +760,9 @@ fn switch_content(
         .child(move || {
             surface()
                 .modifier(Modifier::new().fill_max_size())
-                .style(SurfaceStyle::Filled {
-                    color: colors.thumb_color,
-                })
+                .style(SurfaceStyle::Filled { color: thumb_color })
                 .shape(Shape::Ellipse)
-                .content_color(colors.icon_color)
+                .content_color(icon_color)
                 .child(move || {
                     if let Some(child) = child {
                         boxed()

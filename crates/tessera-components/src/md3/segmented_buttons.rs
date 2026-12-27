@@ -10,14 +10,20 @@ use tessera_ui::{
     Constraint, Dp, FocusDirection, FocusState, FocusTraversalPolicy, LayoutResult,
     MeasurementError, Modifier, Px, PxPosition, RenderSlotWith, SemanticsModifierNode,
     accesskit::{Orientation, Role, Toggled},
-    focus,
+    focus, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::{
+        Motion, SelectionAnimation, animate_to, color_motion::ColorMotion, material_motion::Spec,
+    },
+    boxed::boxed,
     layout_flex::cross_axis_child_constraint,
     md3::{
         icon::icon as icon_component,
@@ -211,6 +217,68 @@ impl SegmentedButtonDefaults {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SegmentColorsTarget {
+    container: Color,
+    content: Color,
+    border: Color,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SegmentColorsMotion {
+    container: ColorMotion,
+    content: ColorMotion,
+    border: ColorMotion,
+}
+
+impl SegmentColorsMotion {
+    fn new(target: SegmentColorsTarget) -> Self {
+        Self {
+            container: ColorMotion::new(target.container),
+            content: ColorMotion::new(target.content),
+            border: ColorMotion::new(target.border),
+        }
+    }
+
+    fn snap(&mut self, target: SegmentColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.container.is_animating() || self.content.is_animating() || self.border.is_animating()
+    }
+}
+
+impl Motion for SegmentColorsMotion {
+    type Target = SegmentColorsTarget;
+
+    fn is_settled_at(&self, target: &SegmentColorsTarget) -> bool {
+        !self.is_animating()
+            && self.container.value() == target.container
+            && self.content.value() == target.content
+            && self.border.value() == target.border
+    }
+
+    fn retarget(&mut self, target: SegmentColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled;
+        self.container
+            .retarget(target.container, Spec::FastEffects, now, snap);
+        self.content
+            .retarget(target.content, Spec::FastEffects, now, snap);
+        self.border
+            .retarget(target.border, Spec::FastEffects, now, snap);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.container.advance(now);
+        self.content.advance(now);
+        self.border.advance(now);
+        self.is_animating()
+    }
+}
+
 /// # segmented_button
 ///
 /// Render a segmented button item with optional icon and label.
@@ -264,11 +332,10 @@ pub fn segmented_button(
     let modifier = modifier.unwrap_or_default();
     let shape = shape.unwrap_or_else(SegmentedButtonDefaults::shape);
     let single_choice = selection_mode.unwrap_or_default() == SegmentedButtonSelectionMode::Single;
-    let icon = if selected && show_selected_icon.unwrap_or(true) {
-        Some(selected_icon.unwrap_or_else(|| filled::CHECK_SVG.into()))
-    } else {
-        icon
-    };
+    let show_selected_icon = show_selected_icon.unwrap_or(true);
+    let custom_icon = icon;
+    let checkmark_icon =
+        show_selected_icon.then(|| selected_icon.unwrap_or_else(|| filled::CHECK_SVG.into()));
     let interaction_state = remember(InteractionState::new);
     if (!enabled || on_click.is_none()) && interaction_state.get() != InteractionState::default() {
         interaction_state.set(InteractionState::default());
@@ -278,9 +345,37 @@ pub fn segmented_button(
         .get();
     let typography = theme.typography;
     let colors = colors.unwrap_or_else(|| SegmentedButtonDefaults::colors(&theme.color_scheme));
-    let container_color = colors.container_color(enabled, selected);
-    let content_color = colors.content_color(enabled, selected);
-    let border_color = colors.border_color(enabled, selected);
+    let color_target = SegmentColorsTarget {
+        container: colors.container_color(enabled, selected),
+        content: colors.content_color(enabled, selected),
+        border: colors.border_color(enabled, selected),
+        enabled,
+    };
+    let color_motion = remember(|| SegmentColorsMotion::new(color_target));
+    if !enabled {
+        if !color_motion.with(|motion| motion.is_settled_at(&color_target)) {
+            color_motion.with_mut(|motion| motion.snap(color_target));
+        }
+    } else {
+        launch(color_target, animate_to(color_motion, color_target));
+    }
+    let (container_color, content_color, border_color) = color_motion.with(|motion| {
+        (
+            motion.container.value(),
+            motion.content.value(),
+            motion.border.value(),
+        )
+    });
+    let selection_motion = remember(|| SelectionAnimation::new(selected));
+    if !enabled {
+        if !selection_motion.with(|motion| motion.is_settled_at(&selected)) {
+            selection_motion.set(SelectionAnimation::new(selected));
+        }
+    } else {
+        launch(selected, animate_to(selection_motion, selected));
+    }
+    let selection_progress = selection_motion.with(SelectionAnimation::progress);
+    let selection_alpha = selection_motion.with(SelectionAnimation::effects_progress);
     let border_width = border_width.unwrap_or(SegmentedButtonDefaults::BORDER_WIDTH);
     let content_padding = content_padding.unwrap_or(SegmentedButtonDefaults::CONTENT_PADDING);
 
@@ -336,6 +431,7 @@ pub fn segmented_button(
         .content_alignment(Alignment::Center)
         .content_color(content_color)
         .enabled(enabled)
+        .show_focus_indicator(true)
         .interaction_state(interaction_state)
         .ripple_color(content_color)
         .on_click_optional(on_click)
@@ -353,34 +449,95 @@ pub fn segmented_button(
         .accessibility_label_optional(accessibility_label)
         .accessibility_description_optional(accessibility_description)
         .child(move || {
-            let leading_icon = icon.clone();
+            let custom_icon = custom_icon.clone();
+            let checkmark_icon = checkmark_icon.clone();
             let padding = content_padding;
             let label_outer = label.clone();
             provide_context(typography.label_large, move || {
-                let leading_icon = leading_icon.clone();
+                let custom_icon = custom_icon.clone();
+                let checkmark_icon = checkmark_icon.clone();
                 let label_outer = label_outer.clone();
                 layout(Stack)
                     .modifier(Modifier::new().padding(padding))
                     .child(move || {
-                        let leading_icon = leading_icon.clone();
+                        let custom_icon = custom_icon.clone();
+                        let checkmark_icon = checkmark_icon.clone();
                         let label = label_outer.clone();
-                        let label_offset = if leading_icon.is_none() {
-                            Dp::from(
-                                Px::ZERO
-                                    - (Px::from(SegmentedButtonDefaults::ICON_SIZE)
-                                        + Px::from(SEGMENTED_ICON_SPACING))
-                                        / 2,
+                        let hidden_offset = Px::ZERO
+                            - (Px::from(SegmentedButtonDefaults::ICON_SIZE)
+                                + Px::from(SEGMENTED_ICON_SPACING))
+                                / 2;
+                        let label_offset = if custom_icon.is_some() {
+                            Dp(0.0)
+                        } else if show_selected_icon {
+                            Dp::from_pixels_f32(
+                                hidden_offset.to_f32() * (1.0 - selection_progress),
                             )
                         } else {
-                            Dp(0.0)
+                            Dp::from(hidden_offset)
                         };
                         row()
                             .cross_axis_alignment(CrossAxisAlignment::Center)
                             .children(move || {
-                                if let Some(icon_content) = leading_icon.clone() {
-                                    icon_component()
-                                        .painter(icon_content)
-                                        .size(SegmentedButtonDefaults::ICON_SIZE);
+                                if let Some(custom_icon) = custom_icon.clone() {
+                                    if let Some(checkmark_icon) = checkmark_icon.clone() {
+                                        let custom_alpha = 1.0 - selection_alpha;
+                                        let custom_scale =
+                                            (1.0 - selection_progress.clamp(0.0, 0.99)).max(0.01);
+                                        boxed()
+                                            .alignment(Alignment::Center)
+                                            .modifier(Modifier::new().size(
+                                                SegmentedButtonDefaults::ICON_SIZE,
+                                                SegmentedButtonDefaults::ICON_SIZE,
+                                            ))
+                                            .children(move || {
+                                                let custom_icon = custom_icon.clone();
+                                                let checkmark_icon = checkmark_icon.clone();
+                                                visual_layer()
+                                                    .scale(custom_scale)
+                                                    .opacity(custom_alpha)
+                                                    .child(move || {
+                                                        if custom_alpha > 0.0 {
+                                                            icon_component()
+                                                                .painter(custom_icon.clone())
+                                                                .size(SegmentedButtonDefaults::ICON_SIZE);
+                                                        }
+                                                    });
+                                                visual_layer()
+                                                    .scale(selection_progress.max(0.01))
+                                                    .opacity(selection_alpha)
+                                                    .child(move || {
+                                                        if selection_alpha > 0.0 {
+                                                            icon_component()
+                                                                .painter(checkmark_icon.clone())
+                                                                .size(SegmentedButtonDefaults::ICON_SIZE);
+                                                        }
+                                                    });
+                                            });
+                                    } else {
+                                        icon_component()
+                                            .painter(custom_icon)
+                                            .size(SegmentedButtonDefaults::ICON_SIZE);
+                                    }
+                                } else if let Some(checkmark_icon) = checkmark_icon.clone() {
+                                    boxed()
+                                        .alignment(Alignment::Center)
+                                        .modifier(Modifier::new().size(
+                                            SegmentedButtonDefaults::ICON_SIZE,
+                                            SegmentedButtonDefaults::ICON_SIZE,
+                                        ))
+                                        .children(move || {
+                                            visual_layer()
+                                                .scale(selection_progress.max(0.01))
+                                                .opacity(selection_alpha)
+                                                .child(move || {
+                                                    if selection_alpha > 0.0 {
+                                                        icon_component()
+                                                            .painter(checkmark_icon.clone())
+                                                            .size(SegmentedButtonDefaults::ICON_SIZE);
+                                                    }
+                                                });
+                                        });
                                 } else {
                                     spacer().modifier(
                                         Modifier::new().width(SegmentedButtonDefaults::ICON_SIZE),
@@ -390,11 +547,8 @@ pub fn segmented_button(
                                 if !label.is_empty() {
                                     spacer()
                                         .modifier(Modifier::new().width(SEGMENTED_ICON_SPACING));
-                                    {
-                                        text(label.clone()).modifier(
-                                            Modifier::new().offset(label_offset, Dp(0.0)),
-                                        );
-                                    };
+                                    text(label.clone())
+                                        .modifier(Modifier::new().offset(label_offset, Dp(0.0)));
                                 }
                             });
                     });

@@ -7,12 +7,16 @@
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError,
-    Modifier, Px, PxPosition, launch, layout::MeasureScope, remember, tessera, time::Instant,
-    use_context,
+    Modifier, Px, PxPosition, State, launch, layout::MeasureScope, remember, tessera,
+    time::Instant, use_context,
 };
 
 use crate::{
-    animation::{Animatable, FrameDelta, Motion, animate_to},
+    animation::{
+        Animatable, FrameDelta, Motion, animate_to,
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     md3::{
         floating_action_button::{
             FloatingActionButtonElevation, FloatingActionButtonSize, floating_action_button,
@@ -147,6 +151,8 @@ struct ExtendedFabLayout {
     size: ExtendedFloatingActionButtonSize,
     has_icon: bool,
     progress: f32,
+    width_target: Option<State<Option<(ExtendedFloatingActionButtonSize, f64)>>>,
+    width_motion: Option<State<Option<(ExtendedFloatingActionButtonSize, Scalar)>>>,
 }
 
 impl tessera_ui::LayoutPolicy for ExtendedFabLayout {
@@ -177,9 +183,23 @@ impl tessera_ui::LayoutPolicy for ExtendedFabLayout {
         );
         let label = children[usize::from(self.has_icon)];
         let label_size = label.measure(input, &label_constraint)?;
-        let expanded_width =
-            (padding * 2 + icon_width + gap + label_size.width).max(self.size.height().to_px());
         let collapsed_width = self.size.height().to_px();
+        let natural_expanded_width =
+            (padding * 2 + icon_width + gap + label_size.width).max(collapsed_width);
+        if let Some(width_target) = self.width_target {
+            let target_f64 = f64::from(natural_expanded_width.to_f32());
+            if width_target.with(|value| *value) != Some((self.size, target_f64)) {
+                width_target.set(Some((self.size, target_f64)));
+            }
+        }
+        let expanded_width = self.width_motion.map_or(natural_expanded_width, |motion| {
+            motion.with(|state| match state {
+                Some((motion_size, scalar)) if *motion_size == self.size => {
+                    Px::new(scalar.value.max(0.0).round() as i32).max(collapsed_width)
+                }
+                _ => natural_expanded_width,
+            })
+        });
         let width = input.parent_constraint().width().clamp(Px::new(
             (collapsed_width.to_f32()
                 + (expanded_width - collapsed_width).to_f32() * self.progress.max(0.0))
@@ -240,6 +260,8 @@ impl tessera_ui::LayoutPolicy for ExtendedFabLayout {
 /// - `container_color`, `content_color` — optional theme color overrides.
 /// - `shape`, `elevation` — optional shape and interaction elevation overrides.
 /// - `accessibility_label` — optional spoken name replacing the visible label.
+/// - `visible` — optional visibility flag that animates scale and opacity while
+///   keeping the button mounted; defaults to `true`.
 ///
 /// ## Examples
 ///
@@ -277,6 +299,7 @@ pub fn extended_floating_action_button(
     shape: Option<Shape>,
     elevation: Option<FloatingActionButtonElevation>,
     #[prop(into)] accessibility_label: Option<String>,
+    visible: Option<bool>,
 ) {
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
@@ -285,6 +308,51 @@ pub fn extended_floating_action_button(
     let expanded = icon.is_none() || expanded.unwrap_or(true);
     let motion = remember(|| ExpansionMotion::new(expanded));
     launch(expanded, animate_to(motion, expanded));
+    let width_target = remember(|| None::<(ExtendedFloatingActionButtonSize, f64)>);
+    let width_motion = remember(|| None::<(ExtendedFloatingActionButtonSize, Scalar)>);
+    if let Some((target_size, target_width)) = width_target.get() {
+        let snap = !expanded
+            || width_motion.with(|state| match state {
+                None => true,
+                Some((motion_size, _)) => *motion_size != target_size,
+            });
+        if snap {
+            let needs_update = width_motion.with(|state| match state {
+                Some((motion_size, scalar)) => {
+                    *motion_size != target_size
+                        || scalar.value != target_width
+                        || scalar.is_animating()
+                }
+                None => true,
+            });
+            if needs_update {
+                width_motion.set(Some((target_size, Scalar::new(target_width))));
+            }
+        } else {
+            launch((target_size, target_width.to_bits()), async move {
+                if width_motion.with(|state| {
+                    state.is_some_and(|(motion_size, scalar)| {
+                        motion_size == target_size
+                            && scalar.value == target_width
+                            && !scalar.is_animating()
+                    })
+                }) {
+                    return;
+                }
+                let mut target = Some(target_width);
+                run_frames(width_motion, move |state, now| {
+                    let (_, scalar) =
+                        state.get_or_insert_with(|| (target_size, Scalar::new(target_width)));
+                    if let Some(target) = target.take() {
+                        scalar.retarget(target, Spec::FastSpatial, now);
+                    }
+                    scalar.advance(now);
+                    scalar.is_animating()
+                })
+                .await;
+            });
+        }
+    }
     let current = ExtendedFabContent {
         label: label.clone(),
         icon,
@@ -305,6 +373,7 @@ pub fn extended_floating_action_button(
         .shape_optional(shape)
         .elevation_optional(elevation)
         .accessibility_label(accessibility_label.unwrap_or(label))
+        .visible_optional(visible)
         .content(move || {
             let snapshot = content.get();
             let progress = motion.with(|motion| motion.width.value());
@@ -312,6 +381,8 @@ pub fn extended_floating_action_button(
                 size: snapshot.size,
                 has_icon: snapshot.icon.is_some(),
                 progress,
+                width_target: Some(width_target),
+                width_motion: Some(width_motion),
             })
             .modifier(
                 Modifier::new()
@@ -414,6 +485,8 @@ mod tests {
                 size,
                 has_icon: true,
                 progress: 1.0,
+                width_target: None,
+                width_motion: None,
             })
             .modifier(tag("geometry"))
             .child(move || {

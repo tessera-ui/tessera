@@ -4,27 +4,29 @@
 //!
 //! Add single-choice selectors to forms, filters, and settings panes.
 
-use std::time::Duration;
-
 use tessera_foundation::modifier::{
     InteractionState, ModifierExt as _, PointerEventContext, SelectableArgs,
 };
 use tessera_ui::{
-    AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
-    Dp, FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy, Modifier, Px, PxSize,
-    RenderSlotWith, SemanticsModifierNode, State,
+    AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color, Dp,
+    FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy, Modifier, PxSize,
+    RenderSlotWith, SemanticsModifierNode,
     accesskit::{Orientation, Role, Toggled},
-    focus, launch_once,
+    focus, launch,
     layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::Alignment,
-    animation::{self, run_frames},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     boxed::boxed,
     md3::{
         ripple_state::{RippleSpec, RippleState},
@@ -33,8 +35,6 @@ use crate::{
     },
     shape_def::Shape,
 };
-
-const RADIO_ANIMATION_DURATION: Duration = Duration::from_millis(200);
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
@@ -103,75 +103,84 @@ impl RadioButtonDefaults {
     pub const STATE_LAYER_SIZE: Dp = Dp(40.0);
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
+struct RadioMotionTarget {
+    selected: bool,
+    ring_color: Color,
+    dot_color: Color,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct RadioButtonMotion {
     selected: bool,
-    progress: f32,
-    start_progress: f32,
-    animating: bool,
-    // The first frame that observes a selection change starts its animation.
-    animation_start: Option<Instant>,
+    dot_scale: Scalar,
+    dot_alpha: Scalar,
+    ring_color: ColorMotion,
+    dot_color: ColorMotion,
 }
 
 impl RadioButtonMotion {
-    fn new(selected: bool) -> Self {
-        let progress = if selected { 1.0 } else { 0.0 };
+    fn new(target: RadioMotionTarget) -> Self {
+        let dot = f64::from(target.selected);
         Self {
-            selected,
-            progress,
-            start_progress: progress,
-            animating: false,
-            animation_start: None,
+            selected: target.selected,
+            dot_scale: Scalar::new(dot),
+            dot_alpha: Scalar::new(dot),
+            ring_color: ColorMotion::new(target.ring_color),
+            dot_color: ColorMotion::new(target.dot_color),
         }
     }
 
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-
-    fn set_selected(&mut self, selected: bool) {
-        if self.selected != selected {
-            self.selected = selected;
-            self.start_progress = self.progress;
-            self.animating = true;
-            self.animation_start = None;
-        }
-    }
-
-    fn update_animation(&mut self, now: Instant) -> bool {
-        if self.animating {
-            let start = *self.animation_start.get_or_insert(now);
-            let fraction = (now.saturating_duration_since(start).as_secs_f32()
-                / RADIO_ANIMATION_DURATION.as_secs_f32())
-            .min(1.0);
-            let target = if self.selected { 1.0 } else { 0.0 };
-            self.progress = self.start_progress + (target - self.start_progress) * fraction;
-            if fraction >= 1.0 {
-                self.animating = false;
-                self.animation_start = None;
-                self.progress = target;
-                self.start_progress = target;
-            }
-        }
-        self.animating
-    }
-
-    fn animation_progress(&self) -> f32 {
-        self.progress
+    fn snap(&mut self, target: RadioMotionTarget) {
+        *self = Self::new(target);
     }
 
     fn is_animating(&self) -> bool {
-        self.animating
+        self.dot_scale.is_animating()
+            || self.dot_alpha.is_animating()
+            || self.ring_color.is_animating()
+            || self.dot_color.is_animating()
     }
 }
 
-fn interpolate_color(a: Color, b: Color, t: f32) -> Color {
-    let factor = t.clamp(0.0, 1.0);
-    Color {
-        r: a.r + (b.r - a.r) * factor,
-        g: a.g + (b.g - a.g) * factor,
-        b: a.b + (b.b - a.b) * factor,
-        a: a.a + (b.a - a.a) * factor,
+impl Motion for RadioButtonMotion {
+    type Target = RadioMotionTarget;
+
+    fn is_settled_at(&self, target: &RadioMotionTarget) -> bool {
+        let dot = f64::from(target.selected);
+        !self.is_animating()
+            && self.selected == target.selected
+            && self.dot_scale.value == dot
+            && self.dot_alpha.value == dot
+            && self.ring_color.value() == target.ring_color
+            && self.dot_color.value() == target.dot_color
+    }
+
+    fn retarget(&mut self, target: RadioMotionTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled;
+        let dot = f64::from(target.selected);
+        if snap {
+            self.dot_scale.snap(dot);
+            self.dot_alpha.snap(dot);
+        } else {
+            self.dot_scale.retarget(dot, Spec::FastSpatial, now);
+            self.dot_alpha.retarget(dot, Spec::FastEffects, now);
+        }
+        self.ring_color
+            .retarget(target.ring_color, Spec::FastEffects, now, snap);
+        self.dot_color
+            .retarget(target.dot_color, Spec::FastEffects, now, snap);
+        self.selected = target.selected;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.dot_scale.advance(now);
+        self.dot_alpha.advance(now);
+        self.ring_color.advance(now);
+        self.dot_color.advance(now);
+        self.is_animating()
     }
 }
 
@@ -328,11 +337,6 @@ pub fn radio_button(
     );
     let on_select = on_select.unwrap_or_else(CallbackWith::default_value);
 
-    let controller = remember(|| RadioButtonMotion::new(selected));
-    if controller.with(|c| c.is_selected()) != selected {
-        controller.with_mut(|c| c.set_selected(selected));
-    }
-
     radio_button_inner()
         .focus_requester_optional(focus_requester)
         .modifier(modifier)
@@ -348,7 +352,7 @@ pub fn radio_button(
         .disabled_selected_color(disabled_selected_color)
         .disabled_unselected_color(disabled_unselected_color)
         .enabled(enabled)
-        .controller(controller)
+        .selected(selected)
         .accessibility_label_optional(accessibility_label)
         .accessibility_description_optional(accessibility_description);
 }
@@ -369,9 +373,9 @@ fn radio_button_inner(
     disabled_selected_color: Option<Color>,
     disabled_unselected_color: Option<Color>,
     enabled: Option<bool>,
+    selected: Option<bool>,
     accessibility_label: Option<String>,
     accessibility_description: Option<String>,
-    controller: Option<State<RadioButtonMotion>>,
 ) {
     let modifier = modifier.unwrap_or_default();
     let size = size.unwrap_or(Dp(20.0));
@@ -384,8 +388,8 @@ fn radio_button_inner(
     let disabled_selected_color = disabled_selected_color.unwrap_or(Color::TRANSPARENT);
     let disabled_unselected_color = disabled_unselected_color.unwrap_or(Color::TRANSPARENT);
     let enabled = enabled.unwrap_or(true);
+    let is_selected = selected.unwrap_or(false);
     let radio_group = group;
-    let controller = controller.expect("radio_button_inner requires controller to be set");
     let interaction_state = if enabled {
         Some(remember(InteractionState::new))
     } else {
@@ -396,12 +400,6 @@ fn radio_button_inner(
     } else {
         None
     };
-    if controller.with(|c| c.is_animating()) {
-        launch_once(run_frames(controller, RadioButtonMotion::update_animation));
-    }
-    let progress = controller.with(|c| c.animation_progress());
-    let eased_progress = animation::easing(progress);
-    let is_selected = controller.with(|c| c.is_selected());
     let on_select = on_select.unwrap_or_else(CallbackWith::default_value);
 
     let target_size = Dp(touch_target_size.0.max(size.0));
@@ -417,22 +415,45 @@ fn radio_button_inner(
     } else {
         unselected_color
     };
-    let ring_color = if enabled {
-        interpolate_color(unselected_color, selected_color, progress)
+    let target_ring_color = if enabled {
+        if is_selected {
+            selected_color
+        } else {
+            unselected_color
+        }
     } else if is_selected {
         disabled_selected_color
     } else {
         disabled_unselected_color
     };
-
-    let ripple_color = ring_color;
-
     let target_dot_color = if enabled {
         selected_color
     } else {
         disabled_selected_color
     };
-    let active_dot_color = interpolate_color(Color::TRANSPARENT, target_dot_color, eased_progress);
+    let motion_target = RadioMotionTarget {
+        selected: is_selected,
+        ring_color: target_ring_color,
+        dot_color: target_dot_color,
+        enabled,
+    };
+    let motion = remember(|| RadioButtonMotion::new(motion_target));
+    if !enabled {
+        if !motion.with(|m| m.is_settled_at(&motion_target)) {
+            motion.with_mut(|m| m.snap(motion_target));
+        }
+    } else {
+        launch(motion_target, animate_to(motion, motion_target));
+    }
+    let (dot_scale, dot_alpha, ring_color, dot_color) = motion.with(|m| {
+        (
+            (m.dot_scale.value as f32).max(0.01),
+            m.dot_alpha.value.clamp(0.0, 1.0) as f32,
+            m.ring_color.value(),
+            m.dot_color.value(),
+        )
+    });
+    let ripple_color = ring_color;
 
     let on_click = Callback::new(move || {
         if !is_selected {
@@ -523,6 +544,7 @@ fn radio_button_inner(
                 .ripple_radius(state_layer_radius)
                 .ripple_color(ripple_color)
                 .focus_requester(focus_requester)
+                .show_focus_indicator(true)
                 .interaction_state_optional(interaction_state)
                 .ripple_state_optional(ripple_state)
                 .child({
@@ -540,31 +562,29 @@ fn radio_button_inner(
                                     })
                                     .child({
                                         move || {
-                                            let animated_size = (dot_size.to_px().0 as f32
-                                                * eased_progress)
-                                                .round()
-                                                as i32;
-                                            if animated_size > 0 {
-                                                boxed()
-                                                    .alignment(Alignment::Center)
-                                                    .modifier(Modifier::new().size(size, size))
-                                                    .children(move || {
-                                                        surface()
-                                                            .modifier(Modifier::new().constrain(
-                                                                Some(AxisConstraint::exact(Px(
-                                                                    animated_size,
-                                                                ))),
-                                                                Some(AxisConstraint::exact(Px(
-                                                                    animated_size,
-                                                                ))),
-                                                            ))
-                                                            .shape(Shape::Ellipse)
-                                                            .style(SurfaceStyle::Filled {
-                                                                color: active_dot_color,
-                                                            })
-                                                            .child(|| {});
-                                                    });
-                                            }
+                                            boxed()
+                                                .alignment(Alignment::Center)
+                                                .modifier(Modifier::new().size(size, size))
+                                                .children(move || {
+                                                    visual_layer()
+                                                        .scale(dot_scale)
+                                                        .opacity(dot_alpha)
+                                                        .child(move || {
+                                                            if dot_alpha > 0.0 {
+                                                                surface()
+                                                                    .modifier(
+                                                                        Modifier::new().size(
+                                                                            dot_size, dot_size,
+                                                                        ),
+                                                                    )
+                                                                    .shape(Shape::Ellipse)
+                                                                    .style(SurfaceStyle::Filled {
+                                                                        color: dot_color,
+                                                                    })
+                                                                    .child(|| {});
+                                                            }
+                                                        });
+                                                });
                                         }
                                     });
                             });

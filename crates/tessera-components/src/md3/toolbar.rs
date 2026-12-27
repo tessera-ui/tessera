@@ -4,14 +4,19 @@
 //!
 //! Keep editing, formatting, and contextual actions close to the current task.
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier,
-    Px, PxPosition, RenderSlot, accesskit::Role, layout::MeasureScope,
-    modifier::FocusModifierExt as _, tessera, use_context,
+    PointerEventPass, Px, PxPosition, RenderSlot, accesskit::Role, launch, layout::MeasureScope,
+    modifier::FocusModifierExt as _, remember, tessera, time::Instant, use_context,
 };
 
 use crate::{
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     md3::{surface::surface, theme::MaterialTheme},
     shape_def::Shape,
 };
@@ -36,20 +41,148 @@ pub enum ToolbarColorStyle {
     Vibrant,
 }
 
-#[tessera]
-fn toolbar_actions(visible: bool, actions: Option<RenderSlot>) {
-    if visible && let Some(actions) = actions {
-        actions.render();
+#[derive(Clone, Copy, PartialEq)]
+struct ToolbarExpandMotion {
+    expanded: bool,
+    expand: Scalar,
+    alpha: Scalar,
+}
+
+impl ToolbarExpandMotion {
+    fn new(expanded: bool) -> Self {
+        let value = f64::from(expanded);
+        Self {
+            expanded,
+            expand: Scalar::new(value),
+            alpha: Scalar::new(value),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.expand.is_animating() || self.alpha.is_animating()
+    }
+
+    fn expand_progress(&self) -> f32 {
+        (self.expand.value as f32).max(0.0)
+    }
+
+    fn alpha(&self) -> f32 {
+        self.alpha.value.clamp(0.0, 1.0) as f32
+    }
+}
+
+impl Motion for ToolbarExpandMotion {
+    type Target = bool;
+
+    fn is_settled_at(&self, expanded: &bool) -> bool {
+        let target = f64::from(*expanded);
+        self.expanded == *expanded
+            && !self.is_animating()
+            && self.expand.value == target
+            && self.alpha.value == target
+    }
+
+    fn retarget(&mut self, expanded: bool, now: Instant) {
+        let target = f64::from(expanded);
+        self.expanded = expanded;
+        self.expand.retarget(target, Spec::Spatial, now);
+        self.alpha.retarget(target, Spec::FastEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.expand.advance(now);
+        self.alpha.advance(now);
+        self.is_animating()
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct FloatingToolbarLayout {
+struct ToolbarColorsMotion([ColorMotion; 2]);
+
+impl ToolbarColorsMotion {
+    fn new(colors: [Color; 2]) -> Self {
+        Self(colors.map(ColorMotion::new))
+    }
+
+    fn is_animating(&self) -> bool {
+        self.0.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 2] {
+        self.0.map(|motion| motion.value())
+    }
+}
+
+impl Motion for ToolbarColorsMotion {
+    type Target = [Color; 2];
+
+    fn is_settled_at(&self, colors: &[Color; 2]) -> bool {
+        !self.is_animating() && self.value() == *colors
+    }
+
+    fn retarget(&mut self, colors: [Color; 2], now: Instant) {
+        self.advance(now);
+        for (motion, color) in self.0.iter_mut().zip(colors) {
+            motion.retarget(color, Spec::FastEffects, now, false);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for motion in &mut self.0 {
+            motion.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
+#[tessera]
+fn toolbar_section(
+    visible: bool,
+    interactive: bool,
+    alpha: f32,
+    orientation: Option<ToolbarOrientation>,
+    actions: Option<RenderSlot>,
+) {
+    let orientation = orientation.unwrap_or_default();
+    let mut modifier = Modifier::new().alpha(alpha.clamp(0.0, 1.0));
+    if !interactive {
+        modifier = modifier
+            .clear_and_set_semantics(SemanticsArgs {
+                hidden: true,
+                ..Default::default()
+            })
+            .pointer_input((), |mut scope| async move {
+                loop {
+                    let mut event = scope.await_pointer_event(PointerEventPass::Initial).await;
+                    if event.is_cancelled() {
+                        return;
+                    }
+                    for change in &mut event.changes {
+                        change.consume();
+                    }
+                }
+            });
+    }
+    tessera_ui::layout::layout(ToolbarSectionLayout { orientation })
+        .modifier(modifier)
+        .child(move || {
+            if visible && let Some(actions) = actions {
+                actions.render();
+            }
+        });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ToolbarSectionLayout {
     orientation: ToolbarOrientation,
 }
 
-impl tessera_ui::LayoutPolicy for FloatingToolbarLayout {
+impl tessera_ui::LayoutPolicy for ToolbarSectionLayout {
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let children = input.children();
+        if children.is_empty() {
+            return Ok(LayoutResult::new(ComputedData::ZERO));
+        }
         let horizontal = self.orientation == ToolbarOrientation::Horizontal;
         let parent = *input.parent_constraint().as_ref();
         let (main, cross) = if horizontal {
@@ -57,7 +190,6 @@ impl tessera_ui::LayoutPolicy for FloatingToolbarLayout {
         } else {
             (parent.height, parent.width)
         };
-        let children = input.children();
         let gap = Dp(4.0).to_px();
         let gaps = gap * children.len().saturating_sub(1) as i32;
         let mut total = Px::ZERO;
@@ -109,6 +241,128 @@ impl tessera_ui::LayoutPolicy for FloatingToolbarLayout {
             };
             result.place_child(child, position);
             cursor += child_main + gap;
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FloatingToolbarLayout {
+    orientation: ToolbarOrientation,
+    expand_progress: f32,
+    show_side_actions: bool,
+}
+
+impl tessera_ui::LayoutPolicy for FloatingToolbarLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let horizontal = self.orientation == ToolbarOrientation::Horizontal;
+        let parent = *input.parent_constraint().as_ref();
+        let (main, cross) = if horizontal {
+            (parent.width, parent.height)
+        } else {
+            (parent.height, parent.width)
+        };
+        let children = input.children();
+        let leading = children[0];
+        let content = children[1];
+        let trailing = children[2];
+        let gap = Dp(4.0).to_px();
+        let cross_constraint = AxisConstraint::new(Px::ZERO, cross.resolve_max());
+        let make_constraint = |main_c: AxisConstraint| {
+            if horizontal {
+                Constraint::new(main_c, cross_constraint)
+            } else {
+                Constraint::new(cross_constraint, main_c)
+            }
+        };
+        let to_axes = |size: ComputedData| {
+            if horizontal {
+                (size.width, size.height)
+            } else {
+                (size.height, size.width)
+            }
+        };
+        let content_size = content.measure(
+            input,
+            &make_constraint(AxisConstraint::new(Px::ZERO, main.resolve_max())),
+        )?;
+        let (content_main, content_cross) = to_axes(content_size.size());
+        let side_max = main
+            .resolve_max()
+            .map(|max| (max - content_main).max(Px::ZERO));
+        let leading_size = leading.measure(
+            input,
+            &make_constraint(AxisConstraint::new(Px::ZERO, side_max)),
+        )?;
+        let (leading_main, leading_cross) = to_axes(leading_size.size());
+        let leading_gap = if leading_main > Px::ZERO {
+            gap
+        } else {
+            Px::ZERO
+        };
+        let trailing_max = side_max.map(|max| (max - leading_main - leading_gap).max(Px::ZERO));
+        let trailing_size = trailing.measure(
+            input,
+            &make_constraint(AxisConstraint::new(Px::ZERO, trailing_max)),
+        )?;
+        let (trailing_main, trailing_cross) = to_axes(trailing_size.size());
+        let trailing_gap = if trailing_main > Px::ZERO {
+            gap
+        } else {
+            Px::ZERO
+        };
+        let collapsed_main = content_main;
+        let expanded_main =
+            leading_main + leading_gap + content_main + trailing_gap + trailing_main;
+        let target_main = collapsed_main
+            + Px(((expanded_main - collapsed_main).to_f32() * self.expand_progress).round() as i32);
+        let main_size = main.clamp(target_main.max(Px::ZERO));
+        let cross_size = cross.clamp(content_cross.max(leading_cross).max(trailing_cross));
+        let size = if horizontal {
+            ComputedData {
+                width: main_size,
+                height: cross_size,
+            }
+        } else {
+            ComputedData {
+                width: cross_size,
+                height: main_size,
+            }
+        };
+        let mut result = LayoutResult::new(size);
+        let extra = main_size - collapsed_main;
+        let expanded_extra = expanded_main - collapsed_main;
+        let leading_share = if expanded_extra > Px::ZERO {
+            ((leading_main + leading_gap).to_f32() / expanded_extra.to_f32()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let content_cursor = Px((extra.to_f32() * leading_share).round() as i32);
+        let place = |result: &mut LayoutResult, child, cursor: Px, child_cross: Px| {
+            let cross_offset = (cross_size - child_cross) / 2;
+            let position = if horizontal {
+                PxPosition::new(cursor, cross_offset)
+            } else {
+                PxPosition::new(cross_offset, cursor)
+            };
+            result.place_child(child, position);
+        };
+        if self.show_side_actions && leading_main > Px::ZERO {
+            place(
+                &mut result,
+                leading,
+                content_cursor - leading_gap - leading_main,
+                leading_cross,
+            );
+        }
+        place(&mut result, content, content_cursor, content_cross);
+        if self.show_side_actions && trailing_main > Px::ZERO {
+            place(
+                &mut result,
+                trailing,
+                content_cursor + content_main + trailing_gap,
+                trailing_cross,
+            );
         }
         Ok(result)
     }
@@ -172,18 +426,30 @@ pub fn floating_toolbar(
         .get()
         .color_scheme;
     let vibrant = color_style.unwrap_or_default() == ToolbarColorStyle::Vibrant;
-    let background = container_color.unwrap_or(if vibrant {
-        scheme.primary_container
-    } else {
-        scheme.surface_container
-    });
-    let foreground = content_color.unwrap_or(if vibrant {
-        scheme.on_primary_container
-    } else {
-        scheme.on_surface_variant
-    });
+    let target_colors = [
+        container_color.unwrap_or(if vibrant {
+            scheme.primary_container
+        } else {
+            scheme.surface_container
+        }),
+        content_color.unwrap_or(if vibrant {
+            scheme.on_primary_container
+        } else {
+            scheme.on_surface_variant
+        }),
+    ];
+    let color_motion = remember(|| ToolbarColorsMotion::new(target_colors));
+    launch(target_colors, animate_to(color_motion, target_colors));
+    let [background, foreground] = color_motion.with(ToolbarColorsMotion::value);
     let orientation = orientation.unwrap_or_default();
     let expanded = expanded.unwrap_or(true);
+    let expand_motion = remember(|| ToolbarExpandMotion::new(expanded));
+    launch(expanded, animate_to(expand_motion, expanded));
+    let expand_progress = expand_motion.with(ToolbarExpandMotion::expand_progress);
+    let side_alpha = expand_motion.with(ToolbarExpandMotion::alpha);
+    // Keep side actions mounted across the first frame after `expanded` flips
+    // false so they remain visible throughout the collapse transition.
+    let show_side_actions = expanded || expand_motion.with(|m| !m.is_settled_at(&expanded));
     surface()
         .modifier(modifier.unwrap_or_default().focus_group(None))
         .style(background.into())
@@ -195,17 +461,27 @@ pub fn floating_toolbar(
         .accessibility_label_optional(accessibility_label)
         .child(move || {
             let actions = RenderSlot::new(move || {
-                toolbar_actions(expanded).actions_optional(leading);
-                toolbar_actions(true).actions_optional(content);
-                toolbar_actions(expanded).actions_optional(trailing);
+                toolbar_section(show_side_actions, expanded, side_alpha)
+                    .orientation(orientation)
+                    .actions_optional(leading);
+                toolbar_section(true, true, 1.0)
+                    .orientation(orientation)
+                    .actions_optional(content);
+                toolbar_section(show_side_actions, expanded, side_alpha)
+                    .orientation(orientation)
+                    .actions_optional(trailing);
             });
             let modifier = match orientation {
                 ToolbarOrientation::Horizontal => Modifier::new().height(Dp(64.0)),
                 ToolbarOrientation::Vertical => Modifier::new().width(Dp(64.0)),
             };
-            tessera_ui::layout::layout(FloatingToolbarLayout { orientation })
-                .modifier(modifier.padding_all(Dp(8.0)))
-                .child(actions);
+            tessera_ui::layout::layout(FloatingToolbarLayout {
+                orientation,
+                expand_progress,
+                show_side_actions,
+            })
+            .modifier(modifier.padding_all(Dp(8.0)).clip_to_bounds())
+            .child(actions);
         });
 }
 
@@ -457,6 +733,13 @@ mod tests {
     fn floating_toolbar_collapse_and_reexpand_preserve_live_content_state() {
         for orientation in [ToolbarOrientation::Horizontal, ToolbarOrientation::Vertical] {
             let horizontal = orientation == ToolbarOrientation::Horizontal;
+            let main_of = |bounds: tessera_ui::PxRect| {
+                if horizontal {
+                    bounds.width.0
+                } else {
+                    bounds.height.0
+                }
+            };
             let output = tessera_ui::testing::TestProbe::default();
             let content_output = tessera_ui::testing::TestProbe::default();
             let content_probe = content_output.clone();
@@ -469,9 +752,15 @@ mod tests {
                 if horizontal { 64 } else { 168 },
             );
             output.get().expect("fixture state").set(false);
-            let collapsed = session.frames(1);
-            collapsed.node("toolbar").size(64, 64);
-            collapsed.node("content-action").rect(8, 8, 48, 48);
+            let mid_collapse = session.frames(4);
+            let mid_collapse_main = main_of(mid_collapse.node("toolbar").bounds());
+            assert!(
+                mid_collapse_main > 64 && mid_collapse_main < 168,
+                "expected intermediate collapsing main size, got {mid_collapse_main}"
+            );
+            session.settle();
+            session.node("toolbar").size(64, 64);
+            session.node("content-action").rect(8, 8, 48, 48);
 
             content_output
                 .get()
@@ -488,17 +777,23 @@ mod tests {
             );
 
             output.get().expect("fixture state").set(true);
-            let expanded = session.frames(1);
-            expanded.node("toolbar").size(
+            let mid_expand = session.frames(4);
+            let mid_expand_main = main_of(mid_expand.node("toolbar").bounds());
+            assert!(
+                mid_expand_main > 56 && mid_expand_main < 160,
+                "expected intermediate expanding main size, got {mid_expand_main}"
+            );
+            session.settle();
+            session.node("toolbar").size(
                 if horizontal { 160 } else { 64 },
                 if horizontal { 64 } else { 160 },
             );
-            expanded.node("leading-action").rect(8, 8, 48, 48);
-            expanded.node("content-action").size(40, 40).position(
+            session.node("leading-action").rect(8, 8, 48, 48);
+            session.node("content-action").size(40, 40).position(
                 if horizontal { 60 } else { 12 },
                 if horizontal { 12 } else { 60 },
             );
-            expanded.node("trailing-action").size(48, 48).position(
+            session.node("trailing-action").size(48, 48).position(
                 if horizontal { 104 } else { 8 },
                 if horizontal { 8 } else { 104 },
             );

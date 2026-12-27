@@ -15,7 +15,7 @@ use tessera_ui::{
     PointerEventPass, PointerInputScope, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
     State,
     accesskit::Role,
-    launch, launch_once,
+    launch,
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
@@ -29,14 +29,17 @@ use tessera_ui::{
 use crate::{
     alignment::{CrossAxisAlignment, MainAxisAlignment},
     animation::{
-        self, Motion, SelectionAnimation, animate_to, run_frames, sheet_drag::SheetDrag,
-        visibility_motion::BackPreviewMotion,
+        Motion, SelectionAnimation, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+        run_frames,
+        sheet_drag::SheetDrag,
+        visibility_motion::{BackPreviewMotion, VisibilityMotion, back_scrim_alpha},
     },
     column::column,
     md3::{
         badge::BadgeDefaults,
         modal_scrim::modal_scrim,
-        navigation_bar::interpolate_color,
         ripple_state::{RippleSpec, RippleState},
         surface::{SurfaceStyle, surface},
         text::text,
@@ -52,7 +55,6 @@ use crate::{
 #[path = "navigation_destination_tests.rs"]
 mod destination_tests;
 
-const ANIMATION_DURATION: Duration = Duration::from_millis(300);
 const COLLAPSED_WIDTH: Dp = Dp(96.0);
 const EXPANDED_MIN_WIDTH: Dp = Dp(220.0);
 const TOP_PADDING: Dp = Dp(36.0);
@@ -75,6 +77,45 @@ fn lerp_dp(from: Dp, to: Dp, progress: f32) -> Dp {
     Dp(from.0 + (to.0 - from.0) * t)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct RailColorsMotion([ColorMotion; 2]);
+
+impl RailColorsMotion {
+    fn new(colors: [Color; 2]) -> Self {
+        Self(colors.map(ColorMotion::new))
+    }
+
+    fn is_animating(&self) -> bool {
+        self.0.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 2] {
+        self.0.map(|motion| motion.value())
+    }
+}
+
+impl Motion for RailColorsMotion {
+    type Target = [Color; 2];
+
+    fn is_settled_at(&self, colors: &[Color; 2]) -> bool {
+        !self.is_animating() && self.value() == *colors
+    }
+
+    fn retarget(&mut self, colors: [Color; 2], now: Instant) {
+        self.advance(now);
+        for (motion, color) in self.0.iter_mut().zip(colors) {
+            motion.retarget(color, Spec::FastEffects, now, false);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for motion in &mut self.0 {
+            motion.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum NavigationRailIconPosition {
     #[default]
@@ -89,13 +130,17 @@ pub struct NavigationRailScope {
     indicator_start_width: Dp,
     item_min_height: Dp,
     item_spacing: Dp,
+    label_alpha: f32,
 }
 
 #[tessera]
 fn navigation_rail_item_view_content(
     item: Option<NavigationRailItemDefinition>,
     icon_position: Option<NavigationRailIconPosition>,
+    selected: Option<bool>,
     selection_fraction: Option<f32>,
+    effects_fraction: Option<f32>,
+    label_alpha: Option<f32>,
     item_min_height: Option<Dp>,
     interaction_state: Option<State<InteractionState>>,
     ripple_state: Option<State<RippleState>>,
@@ -104,7 +149,10 @@ fn navigation_rail_item_view_content(
 ) {
     let item = item.unwrap_or_default();
     let icon_position = icon_position.unwrap_or_default();
+    let selected = selected.unwrap_or(false);
     let selection_fraction = selection_fraction.unwrap_or(0.0);
+    let effects_fraction = effects_fraction.unwrap_or(0.0);
+    let label_alpha = label_alpha.unwrap_or(1.0);
     let item_min_height = item_min_height.unwrap_or(Dp(0.0));
     let interaction_state = interaction_state.expect("interaction_state must be set");
     let ripple_state = ripple_state.expect("ripple_state must be set");
@@ -119,22 +167,28 @@ fn navigation_rail_item_view_content(
     let has_icon = item.icon.is_some();
     let has_badge = item.badge.is_some();
 
-    let icon_color = interpolate_color(
-        scheme.on_surface_variant,
-        scheme.on_secondary_container,
-        selection_fraction,
-    );
-    let label_color = interpolate_color(
-        scheme.on_surface_variant,
-        if icon_position == NavigationRailIconPosition::Start {
+    let target_colors = [
+        if selected {
             scheme.on_secondary_container
         } else {
-            scheme.secondary
+            scheme.on_surface_variant
         },
-        selection_fraction,
-    );
+        if selected {
+            if icon_position == NavigationRailIconPosition::Start {
+                scheme.on_secondary_container
+            } else {
+                scheme.secondary
+            }
+        } else {
+            scheme.on_surface_variant
+        },
+    ];
+    let color_motion = remember(|| RailColorsMotion::new(target_colors));
+    launch(target_colors, animate_to(color_motion, target_colors));
+    let [icon_color, label_color] = color_motion.with(RailColorsMotion::value);
+    let label_color = label_color.with_alpha(label_color.a * label_alpha);
     let ripple_color = icon_color;
-    let indicator_color = scheme.secondary_container.with_alpha(selection_fraction);
+    let indicator_color = scheme.secondary_container.with_alpha(effects_fraction);
 
     tessera_ui::layout::layout(NavigationRailItemLayout {
         icon_position,
@@ -184,6 +238,7 @@ fn navigation_rail_item_view_content(
                     .enabled(true)
                     .ripple_color(ripple_color)
                     .show_state_layer(false)
+                    .interaction_state(interaction_state)
                     .ripple_state(ripple_state)
                     .child(|| {});
             });
@@ -533,6 +588,8 @@ fn navigation_rail_item_view(
     item: Option<NavigationRailItemDefinition>,
     selected: Option<bool>,
     selection_fraction: Option<f32>,
+    effects_fraction: Option<f32>,
+    label_alpha: Option<f32>,
     icon_position: Option<NavigationRailIconPosition>,
     indicator_start_width: Option<Dp>,
     item_min_height: Option<Dp>,
@@ -540,6 +597,8 @@ fn navigation_rail_item_view(
     let item = item.unwrap_or_default();
     let selected = selected.unwrap_or(false);
     let selection_fraction = selection_fraction.unwrap_or(0.0);
+    let effects_fraction = effects_fraction.unwrap_or(0.0);
+    let label_alpha = label_alpha.unwrap_or(1.0);
     let icon_position = icon_position.unwrap_or_default();
     let indicator_start_width = indicator_start_width.unwrap_or(Dp(0.0));
     let item_min_height = item_min_height.unwrap_or(Dp(0.0));
@@ -623,7 +682,10 @@ fn navigation_rail_item_view(
             navigation_rail_item_view_content()
                 .item(item.clone())
                 .icon_position(icon_position)
+                .selected(selected)
                 .selection_fraction(selection_fraction)
+                .effects_fraction(effects_fraction)
+                .label_alpha(label_alpha)
                 .item_min_height(item_min_height)
                 .interaction_state(interaction_state)
                 .ripple_state(ripple_state)
@@ -687,6 +749,7 @@ pub fn navigation_rail_item(
     let animation = remember(|| SelectionAnimation::new(selected));
     launch(selected, animate_to(animation, selected));
     let selection_fraction = animation.with(SelectionAnimation::progress);
+    let effects_fraction = animation.with(SelectionAnimation::effects_progress);
 
     let item_spacing = composition.item_spacing;
     layout(Stack)
@@ -703,6 +766,8 @@ pub fn navigation_rail_item(
                 .item(item)
                 .selected(selected)
                 .selection_fraction(selection_fraction)
+                .effects_fraction(effects_fraction)
+                .label_alpha(composition.label_alpha)
                 .icon_position(composition.icon_position)
                 .indicator_start_width(composition.indicator_start_width)
                 .item_min_height(composition.item_min_height);
@@ -756,7 +821,7 @@ pub fn navigation_rail(
         .expect("MaterialTheme must be provided")
         .get()
         .color_scheme;
-    let controller = remember(NavigationRailExpansion::default);
+    let controller = remember(|| NavigationRailExpansion::new(expanded));
     launch(expanded, animate_to(controller, expanded));
     let expand_fraction = controller.with(NavigationRailExpansion::expand_fraction);
 
@@ -767,14 +832,17 @@ pub fn navigation_rail(
     };
 
     let container_width = lerp_dp(COLLAPSED_WIDTH, EXPANDED_MIN_WIDTH, expand_fraction);
-    let item_min_height = match icon_position {
-        NavigationRailIconPosition::Top => TOP_ICON_ITEM_MIN_HEIGHT,
-        NavigationRailIconPosition::Start => START_ICON_ITEM_MIN_HEIGHT,
-    };
-    let item_spacing = match icon_position {
-        NavigationRailIconPosition::Top => ITEM_VERTICAL_SPACING_COLLAPSED,
-        NavigationRailIconPosition::Start => ITEM_VERTICAL_SPACING_EXPANDED,
-    };
+    let item_min_height = lerp_dp(
+        TOP_ICON_ITEM_MIN_HEIGHT,
+        START_ICON_ITEM_MIN_HEIGHT,
+        expand_fraction,
+    );
+    let item_spacing = lerp_dp(
+        ITEM_VERTICAL_SPACING_COLLAPSED,
+        ITEM_VERTICAL_SPACING_EXPANDED,
+        expand_fraction,
+    );
+    let label_alpha = ((expand_fraction - 0.5).abs() / 0.15).clamp(0.0, 1.0);
     let indicator_start_width =
         Dp((container_width.0 - ITEM_HORIZONTAL_PADDING.0 * 2.0).max(INDICATOR_TOP_WIDTH.0));
     let composition = NavigationRailScope {
@@ -782,6 +850,7 @@ pub fn navigation_rail(
         indicator_start_width,
         item_min_height,
         item_spacing,
+        label_alpha,
     };
 
     let modifier = Modifier::new()
@@ -841,6 +910,9 @@ fn navigation_rail_content(
 async fn modal_rail_drag_detector(
     mut scope: PointerInputScope,
     drag: State<SheetDrag>,
+    visibility: State<VisibilityMotion>,
+    open: State<bool>,
+    requests: State<u64>,
     on_close: Callback,
 ) {
     struct DragLease {
@@ -865,6 +937,9 @@ async fn modal_rail_drag_detector(
         else {
             return;
         };
+        if !open.get() {
+            continue;
+        }
         let Some(start) = down.position else { continue };
         let mut previous = start;
         let mut lease = DragLease {
@@ -902,16 +977,18 @@ async fn modal_rail_drag_detector(
                                     .x
                             })
                             .unwrap_or(0.0);
+                        let open_fraction = visibility.with(VisibilityMotion::position_fraction);
                         let should_close = drag.with_mut(|d| {
                             d.release(
                                 -vx,
                                 EXPANDED_MIN_WIDTH.0 * 0.5,
                                 400.0,
-                                1.0,
+                                open_fraction,
                                 EXPANDED_MIN_WIDTH.0,
                                 Some(change.timestamp),
                             )
                         });
+                        requests.set(requests.get().wrapping_add(1));
                         if should_close {
                             on_close.call();
                         }
@@ -1020,35 +1097,65 @@ pub fn modal_navigation_rail(
     header: Option<RenderSlot>,
     content: Option<tessera_ui::RenderSlotWith<NavigationRailScope>>,
 ) {
-    let was_open = remember(|| false);
+    let was_open = remember(|| is_open);
+    let visibility = remember(|| VisibilityMotion::new(is_open, true));
     let back_motion = remember(BackPreviewMotion::new);
     let drag_motion = remember(SheetDrag::new);
+    let requests = remember(|| 0_u64);
     let rail_height_dp = remember(|| 480.0_f64);
     if was_open.get() != is_open {
         was_open.set(is_open);
-        back_motion.set(BackPreviewMotion::new());
-        drag_motion.with_mut(SheetDrag::reset);
+        requests.set(requests.get().wrapping_add(1));
+        if is_open {
+            visibility.with_mut(|motion| motion.request(true));
+            back_motion.with_mut(BackPreviewMotion::on_open);
+            drag_motion.with_mut(SheetDrag::settle);
+        } else {
+            if let Some((open_fraction, norm_velocity, released_at)) =
+                drag_motion.with_mut(SheetDrag::take_dismiss_handoff)
+            {
+                visibility.with_mut(|motion| {
+                    motion.request_close_from_drag(open_fraction, norm_velocity, released_at)
+                });
+                drag_motion.with_mut(SheetDrag::reset);
+            } else {
+                visibility.with_mut(|motion| motion.request(false));
+                drag_motion.with_mut(SheetDrag::settle);
+            }
+            back_motion.with_mut(BackPreviewMotion::on_close);
+        }
     }
-    if !is_open {
-        return;
-    }
+    let sample = visibility.with(VisibilityMotion::sample);
     let back = back_motion.with(BackPreviewMotion::sample);
-    if back.active {
-        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
-    }
-    if drag_motion.with(SheetDrag::is_animating) {
+    let drag_animating = drag_motion.with(SheetDrag::is_animating);
+    if (is_open && back.active) || drag_animating || sample.active {
         launch(
-            "modal_rail_drag_settle",
-            run_frames(drag_motion, SheetDrag::advance),
+            requests.get(),
+            run_frames(visibility, move |visibility, now| {
+                let vis_active = visibility.advance(now);
+                let back_active = back_motion.with_mut(|motion| motion.advance(now));
+                let drag_active = drag_motion.with_mut(|motion| motion.advance(now));
+                if !is_open && !vis_active {
+                    back_motion.with_mut(BackPreviewMotion::reset);
+                }
+                (is_open && back_active) || drag_active || vis_active
+            }),
         );
     }
-    let drag_dx = -drag_motion.with(SheetDrag::offset);
-    let back_scale_x = 1.0 - (24.0 / EXPANDED_MIN_WIDTH.0) as f32 * back.progress;
+    if !is_open && !sample.active {
+        return;
+    }
+    let drag_offset = drag_motion.with(SheetDrag::offset);
+    let rail_width_px = EXPANDED_MIN_WIDTH.to_pixels_f32().max(1.0);
+    let slide_dx = -rail_width_px * (1.0 - sample.position) - drag_offset;
+    let drag_dim = (1.0 - drag_offset / rail_width_px).clamp(0.0, 1.0);
+    let scrim_alpha = back_scrim_alpha(sample.opacity * drag_dim * 0.32, back.progress);
+    let back_scale_x = (1.0 - (24.0 / EXPANDED_MIN_WIDTH.0) as f32 * back.progress).max(0.01);
     let back_scale_y = if back.edge == BackSwipeEdge::Left {
         1.0
     } else {
         let h = rail_height_dp.get().max(48.0);
-        1.0 - ((48.0 / h).min(0.15) as f32) * back.progress
+        (1.0 - ((48.0 / h).min(0.15) as f32) * back.progress).max(0.01)
     };
     let close_cb = on_close_request.unwrap_or_default();
     let scheme = use_context::<MaterialTheme>()
@@ -1058,15 +1165,26 @@ pub fn modal_navigation_rail(
     popup(WindowOrigin)
         .modal(true)
         .dismiss_on_outside_press(false)
+        .dismiss_on_back(is_open)
+        .dismiss_on_escape(is_open)
         .on_back_preview(move |event| {
             back_motion.with_mut(|motion| motion.preview_back(event));
+            requests.set(requests.get().wrapping_add(1));
         })
         .on_dismiss_request(close_cb)
         .child(move || {
-            modal_scrim(scheme.scrim.with_alpha(0.32)).on_dismiss_optional(on_close_request);
+            modal_scrim(scheme.scrim.with_alpha(scrim_alpha))
+                .on_dismiss_optional(is_open.then_some(on_close_request).flatten());
             let modifier = dialog_semantics(Modifier::new(), accessibility_label.clone(), true)
                 .pointer_input((drag_motion, close_cb), move |scope| {
-                    modal_rail_drag_detector(scope, drag_motion, close_cb)
+                    modal_rail_drag_detector(
+                        scope,
+                        drag_motion,
+                        visibility,
+                        was_open,
+                        requests,
+                        close_cb,
+                    )
                 })
                 .on_layout_coordinates(move |coords: tessera_ui::LayoutCoordinates| {
                     if back_motion.with(|m| m.sample().progress > 0.0) {
@@ -1082,7 +1200,7 @@ pub fn modal_navigation_rail(
             visual_layer()
                 .scale_x(back_scale_x)
                 .scale_y(back_scale_y)
-                .translation(PxPosition::from_f32_xy(drag_dx, 0.0))
+                .translation(PxPosition::from_f32_xy(slide_dx, 0.0))
                 .pivot([0.0, 0.5])
                 .child(move || {
                     let modifier = modifier.clone();
@@ -1108,6 +1226,7 @@ pub fn modal_navigation_rail(
                                     ),
                                     item_min_height: START_ICON_ITEM_MIN_HEIGHT,
                                     item_spacing: ITEM_VERTICAL_SPACING_EXPANDED,
+                                    label_alpha: 1.0,
                                 })
                                 .header_optional(header)
                                 .content_optional(content);
@@ -1117,27 +1236,22 @@ pub fn modal_navigation_rail(
 }
 
 /// Expansion animation state for the navigation rail container.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct NavigationRailExpansion {
     expanded: bool,
-    started: Option<Instant>,
-    progress: f32,
-}
-
-impl Default for NavigationRailExpansion {
-    fn default() -> Self {
-        Self {
-            expanded: false,
-            started: None,
-            progress: 1.0,
-        }
-    }
+    scalar: Scalar,
 }
 
 impl NavigationRailExpansion {
+    fn new(expanded: bool) -> Self {
+        Self {
+            expanded,
+            scalar: Scalar::new(f64::from(expanded)),
+        }
+    }
+
     fn expand_fraction(&self) -> f32 {
-        let eased = animation::easing(self.progress);
-        if self.expanded { eased } else { 1.0 - eased }
+        self.scalar.value as f32
     }
 }
 
@@ -1145,27 +1259,19 @@ impl Motion for NavigationRailExpansion {
     type Target = bool;
 
     fn is_settled_at(&self, expanded: &bool) -> bool {
-        self.expanded == *expanded && self.started.is_none()
+        let target = f64::from(*expanded);
+        self.expanded == *expanded && !self.scalar.is_animating() && self.scalar.value == target
     }
 
     fn retarget(&mut self, expanded: bool, now: Instant) {
-        if self.expanded != expanded {
-            self.expanded = expanded;
-            self.started = Some(now);
-            self.progress = 0.0;
-        }
+        self.expanded = expanded;
+        self.scalar
+            .retarget(f64::from(expanded), Spec::StandardSpatial, now);
     }
 
     fn advance(&mut self, now: Instant) -> bool {
-        if let Some(started) = self.started {
-            self.progress = (now.saturating_duration_since(started).as_secs_f32()
-                / ANIMATION_DURATION.as_secs_f32())
-            .min(1.0);
-            if self.progress >= 1.0 {
-                self.started = None;
-            }
-        }
-        self.started.is_some()
+        self.scalar.advance(now);
+        self.scalar.is_animating()
     }
 }
 #[cfg(test)]
@@ -1327,6 +1433,7 @@ mod modal_tests {
                     let origin = node(&renderer, Role::Button, "Open rail").0;
                     action(&mut renderer, origin, Action::Focus);
                     action(&mut renderer, origin, Action::Click);
+                    renderer.settle();
                     assert!(output.get().expect("mounted modal rail").0.get());
                     let snapshot = renderer.accessibility_snapshot().unwrap();
                     assert!(!snapshot.nodes.iter().any(|(id, _)| *id == origin));
@@ -1364,7 +1471,7 @@ mod modal_tests {
                             renderer.press_key(tessera_ui::winit::keyboard::NamedKey::Escape);
                         }
                     }
-                    renderer.frames(6);
+                    renderer.settle();
                     assert!(!output.get().expect("mounted modal rail").0.get());
                     assert_eq!(renderer.accessibility_snapshot().unwrap().focus, origin);
                     assert_eq!(
@@ -1372,6 +1479,128 @@ mod modal_tests {
                         if dismiss == 0 { 0 } else { 1 }
                     );
                 }
+            },
+        );
+    }
+
+    #[test]
+    fn expansion_mid_flight_reversal_preserves_position_and_velocity() {
+        let mut expansion = NavigationRailExpansion::new(false);
+        expansion.retarget(true, crate::animation::test_instant(0));
+        expansion.advance(crate::animation::test_instant(60_000_000));
+        let mid_value = expansion.expand_fraction();
+        let mid_velocity = expansion.scalar.velocity;
+        assert!(mid_value > 0.1 && mid_value < 0.9);
+        assert!(mid_velocity > 0.0);
+
+        expansion.retarget(false, crate::animation::test_instant(60_000_000));
+        assert_eq!(expansion.expand_fraction(), mid_value);
+        assert_eq!(expansion.scalar.velocity, mid_velocity);
+
+        expansion.advance(crate::animation::test_instant(70_000_000));
+        assert!(expansion.expand_fraction() > mid_value);
+        expansion.advance(crate::animation::test_instant(600_000_000));
+        assert_eq!(expansion.expand_fraction(), 0.0);
+        assert!(!expansion.scalar.is_animating());
+    }
+
+    #[tessera]
+    fn non_dismissible_fixture(open_probe: tessera_ui::testing::TestProbe<Option<State<bool>>>) {
+        let open = remember(|| false);
+        open_probe.set(Some(open));
+        material_theme().child(move || {
+            modal_navigation_rail(open.get())
+                .accessibility_label("Pinned destinations")
+                .content(|rail| {
+                    navigation_rail_item(rail).label("Inbox").selected(true);
+                });
+        });
+    }
+
+    #[test]
+    fn modal_rail_slides_in_out_and_rebounds_when_back_is_not_dismissible() {
+        crate::test_utils::run_isolated_test(
+            "md3::navigation_rail::modal_tests::modal_rail_slides_in_out_and_rebounds_when_back_is_not_dismissible",
+            || {
+                let open_probe = tessera_ui::testing::TestProbe::default();
+                let mut renderer = UiTest::new()
+                    .viewport(600, 480)
+                    .content(|| non_dismissible_fixture(open_probe.clone()));
+                renderer.frame();
+                let open = open_probe.get().expect("mounted open state");
+                open.set(true);
+                renderer.frames(4);
+                let entering = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert!(
+                    entering.x0 < 0.0 && entering.x0 > -220.0,
+                    "expected entering slide translation, got {entering:?}"
+                );
+                renderer.settle();
+                let open_bounds = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert_eq!(open_bounds.x0, 0.0);
+                assert_eq!(open_bounds.width(), 220.0);
+
+                renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Started(
+                    BackSwipeEdge::Left,
+                ));
+                renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Progress {
+                    progress: 0.7,
+                    edge: BackSwipeEdge::Left,
+                });
+                renderer.frames(1);
+                let preview_bounds = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert!(
+                    preview_bounds.width() < 220.0,
+                    "expected predictive-back shrink, got {preview_bounds:?}"
+                );
+
+                renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+                renderer.frames(4);
+                let springing_bounds = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert!(
+                    springing_bounds.width() > preview_bounds.width()
+                        && springing_bounds.width() < 220.0,
+                    "expected intermediate rebound width, preview={preview_bounds:?}, springing={springing_bounds:?}"
+                );
+                renderer.settle();
+                let rebound_bounds = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert_eq!(rebound_bounds.x0, 0.0);
+                assert_eq!(rebound_bounds.width(), 220.0);
+
+                open.set(false);
+                renderer.frames(4);
+                let exiting = node(&renderer, Role::Dialog, "Pinned destinations")
+                    .1
+                    .bounds()
+                    .unwrap();
+                assert!(
+                    exiting.x0 < 0.0 && exiting.x0 > -220.0,
+                    "expected exiting slide translation, got {exiting:?}"
+                );
+                renderer.settle();
+                assert!(
+                    !renderer
+                        .accessibility_snapshot()
+                        .unwrap()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some("Pinned destinations"))
+                );
             },
         );
     }

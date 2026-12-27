@@ -4,21 +4,25 @@ use std::ops::RangeInclusive;
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, CallbackWith, Color, ComputedData, Constraint, Dp, LayoutResult,
-    MeasurementError, Modifier, Px, PxPosition, RenderSlot, State, key,
+    MeasurementError, Modifier, Px, PxPosition, RenderSlot, State, key, launch,
     layout::MeasureScope,
     modifier::FocusModifierExt as _,
     provide_context, remember, tessera,
-    time::{SystemTime, UNIX_EPOCH},
-    use_context,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::{
+        Motion, animate_to,
+        material_motion::{Scalar, Spec},
+    },
     boxed::boxed,
     column::column,
     md3::{
         divider::horizontal_divider,
-        icon::icon,
+        icon::{IconRotation, icon},
         icon_button::icon_button,
         material_icons::filled,
         scrollable::{ScrollBarBehavior, ScrollableController, scrollable},
@@ -563,6 +567,51 @@ pub fn date_picker(
     });
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PickerScalarMotion {
+    scalar: Scalar,
+    target: f64,
+    spec: Spec,
+}
+
+impl PickerScalarMotion {
+    pub(super) fn new(value: f64, spec: Spec) -> Self {
+        Self {
+            scalar: Scalar::new(value),
+            target: value,
+            spec,
+        }
+    }
+
+    pub(super) fn snap(&mut self, value: f64) {
+        self.scalar.snap(value);
+        self.target = value;
+    }
+
+    pub(super) fn value(&self) -> f32 {
+        self.scalar.value as f32
+    }
+}
+
+impl Motion for PickerScalarMotion {
+    type Target = f64;
+
+    fn is_settled_at(&self, target: &f64) -> bool {
+        !self.scalar.is_animating() && self.target == *target && self.scalar.value == *target
+    }
+
+    fn retarget(&mut self, target: f64, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.scalar.retarget(target, self.spec, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scalar.advance(now);
+        self.scalar.is_animating()
+    }
+}
+
 #[tessera]
 fn date_picker_content(args: DatePickerConfig) {
     let state = args.controller.expect("date_picker_content requires state");
@@ -582,6 +631,16 @@ fn date_picker_content(args: DatePickerConfig) {
             default_headline(snapshot.selected_date)
         }
     });
+    let last_mode = remember(|| snapshot.display_mode);
+    let mode_rev = remember(|| 0u64);
+    let mode_fade = remember(|| PickerScalarMotion::new(1.0, Spec::FastEffects));
+    if last_mode.get() != snapshot.display_mode {
+        last_mode.set(snapshot.display_mode);
+        mode_rev.set(mode_rev.get().wrapping_add(1));
+        mode_fade.with_mut(|m| m.snap(0.0));
+    }
+    launch(mode_rev.get(), animate_to(mode_fade, 1.0));
+    let mode_opacity = mode_fade.with(PickerScalarMotion::value).clamp(0.0, 1.0);
     column()
         .modifier(
             args.modifier
@@ -632,21 +691,23 @@ fn date_picker_content(args: DatePickerConfig) {
                         horizontal_divider().color(scheme.outline_variant);
                     });
             });
-            match snapshot.display_mode {
-                DatePickerDisplayMode::Picker => {
-                    calendar_view(
-                        state,
-                        args.first_day_of_week,
-                        args.show_weekday_labels,
-                        args.today,
-                    )
-                    .view_optional(args.view)
-                    .focus_requester_optional(args.focus_requester);
-                }
-                DatePickerDisplayMode::Input => {
-                    date_input_view(state);
-                }
-            }
+            visual_layer()
+                .opacity(mode_opacity)
+                .child(move || match snapshot.display_mode {
+                    DatePickerDisplayMode::Picker => {
+                        calendar_view(
+                            state,
+                            args.first_day_of_week,
+                            args.show_weekday_labels,
+                            args.today,
+                        )
+                        .view_optional(args.view)
+                        .focus_requester_optional(args.focus_requester);
+                    }
+                    DatePickerDisplayMode::Input => {
+                        date_input_view(state);
+                    }
+                });
         });
 }
 
@@ -816,6 +877,52 @@ fn calendar_view(
     } else {
         remember(DatePickerView::default)
     };
+    let current_view = view.get();
+    let chevron_target = if current_view == DatePickerView::Year {
+        180.0
+    } else {
+        0.0
+    };
+    let chevron_motion = remember(|| PickerScalarMotion::new(chevron_target, Spec::FastSpatial));
+    launch(
+        chevron_target.to_bits(),
+        animate_to(chevron_motion, chevron_target),
+    );
+    let chevron_deg = chevron_motion.with(PickerScalarMotion::value);
+
+    let last_view = remember(|| current_view);
+    let view_rev = remember(|| 0u64);
+    let view_fade = remember(|| PickerScalarMotion::new(1.0, Spec::FastEffects));
+    if last_view.get() != current_view {
+        last_view.set(current_view);
+        view_rev.set(view_rev.get().wrapping_add(1));
+        view_fade.with_mut(|m| m.snap(0.0));
+    }
+    launch(view_rev.get(), animate_to(view_fade, 1.0));
+    let view_opacity = view_fade.with(PickerScalarMotion::value).clamp(0.0, 1.0);
+
+    let displayed_month = snapshot.displayed_month;
+    let month_index = displayed_month.year() * 12 + i32::from(displayed_month.month());
+    let last_month = remember(|| month_index);
+    let month_rev = remember(|| 0u64);
+    let month_slide = remember(|| PickerScalarMotion::new(0.0, Spec::Spatial));
+    let month_fade = remember(|| PickerScalarMotion::new(1.0, Spec::FastEffects));
+    if last_month.get() != month_index {
+        let dir = if month_index > last_month.get() {
+            24.0
+        } else {
+            -24.0
+        };
+        last_month.set(month_index);
+        month_rev.set(month_rev.get().wrapping_add(1));
+        month_slide.with_mut(|m| m.snap(dir));
+        month_fade.with_mut(|m| m.snap(0.25));
+    }
+    launch(month_rev.get(), animate_to(month_slide, 0.0));
+    launch(month_rev.get(), animate_to(month_fade, 1.0));
+    let month_slide_px = Dp(f64::from(month_slide.with(PickerScalarMotion::value))).to_pixels_f32();
+    let month_opacity = month_fade.with(PickerScalarMotion::value).clamp(0.0, 1.0);
+
     let can_prev = can_navigate_prev(snapshot.displayed_month, &snapshot.year_range);
     let can_next = can_navigate_next(snapshot.displayed_month, &snapshot.year_range);
     let theme = use_context::<MaterialTheme>()
@@ -861,13 +968,11 @@ fn calendar_view(
                                         .style(theme.typography.label_large)
                                         .color(scheme.on_surface_variant);
                                     spacer().modifier(Modifier::new().width(Dp(8.0)));
-                                    icon()
-                                        .painter(if view.get() == DatePickerView::Year {
-                                            filled::ARROW_DROP_UP_SVG
-                                        } else {
-                                            filled::ARROW_DROP_DOWN_SVG
-                                        })
-                                        .tint(scheme.on_surface_variant);
+                                    provide_context(IconRotation(chevron_deg), move || {
+                                        icon()
+                                            .painter(filled::ARROW_DROP_DOWN_SVG)
+                                            .tint(scheme.on_surface_variant);
+                                    });
                                 });
                         });
                     if view.get() != DatePickerView::Year {
@@ -903,19 +1008,31 @@ fn calendar_view(
                         spacer().modifier(Modifier::new().size(Dp(96.0), Dp(48.0)));
                     }
                 });
-            if view.get() == DatePickerView::Year {
-                date_year_grid(state, view, today);
-            } else {
-                if show_weekday_labels {
-                    weekday_label_row(
-                        first_day_of_week,
-                        theme.typography.body_large,
-                        scheme.on_surface,
-                    );
-                }
-                date_grid(state, first_day_of_week, today)
-                    .focus_requester_optional(focus_requester);
-            }
+            visual_layer().opacity(view_opacity).child(move || {
+                column()
+                    .modifier(Modifier::new().fill_max_width())
+                    .children(move || {
+                        if view.get() == DatePickerView::Year {
+                            date_year_grid(state, view, today);
+                        } else {
+                            if show_weekday_labels {
+                                weekday_label_row(
+                                    first_day_of_week,
+                                    theme.typography.body_large,
+                                    scheme.on_surface,
+                                );
+                            }
+                            visual_layer()
+                                .scale(1.0)
+                                .translation(PxPosition::from_f32_xy(month_slide_px, 0.0))
+                                .opacity(month_opacity)
+                                .child(move || {
+                                    date_grid(state, first_day_of_week, today)
+                                        .focus_requester_optional(focus_requester);
+                                });
+                        }
+                    });
+            });
         });
 }
 
@@ -1636,7 +1753,7 @@ mod tests {
             .get()
             .unwrap()
             .set(CalendarDate::new(2026, 7, 17).unwrap());
-        renderer.frames(4);
+        renderer.frames(20);
         assert_today_outline(&renderer, "July 16, 2026", 20.0, false);
         assert_today_outline(&renderer, "July 17, 2026", 20.0, true);
         if !range {
@@ -1646,7 +1763,7 @@ mod tests {
                 .get()
                 .unwrap()
                 .set(CalendarDate::new(2027, 7, 17).unwrap());
-            renderer.frames(4);
+            renderer.frames(20);
             assert_today_outline(&renderer, "2027", 18.0, true);
             assert_today_outline(&renderer, "2028", 18.0, false);
             observed
@@ -1654,7 +1771,7 @@ mod tests {
                 .get()
                 .unwrap()
                 .set(CalendarDate::new(2028, 7, 17).unwrap());
-            renderer.frames(4);
+            renderer.frames(20);
             assert_today_outline(&renderer, "2027", 18.0, false);
             assert_today_outline(&renderer, "2028", 18.0, true);
             observed.view.get().unwrap().set(DatePickerView::Calendar);

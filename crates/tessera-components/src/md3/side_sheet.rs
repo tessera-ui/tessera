@@ -27,6 +27,7 @@ use crate::{
         sheet_drag::SheetDrag,
         visibility_motion::{
             BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+            back_scrim_alpha,
         },
     },
     md3::{modal_scrim::modal_scrim, surface::surface, theme::MaterialTheme},
@@ -188,13 +189,37 @@ impl SideSheetController {
         (scale_x, scale_y)
     }
 
-    fn snapshot(&self, position: SideSheetPosition) -> (bool, VisibilitySample, f32, (f32, f32)) {
+    fn snapshot(
+        &self,
+        position: SideSheetPosition,
+    ) -> (
+        bool,
+        VisibilitySample,
+        f32,
+        (f32, f32),
+        BackPreviewSample,
+        f32,
+    ) {
         let back = self.back.sample();
+        let drag_offset = self.drag_offset();
+        let extent_px = Dp(if self.drag.extent() > 0.0 {
+            self.drag.extent()
+        } else {
+            MAX_SHEET_WIDTH.0
+        })
+        .to_pixels_f32();
+        let drag_dim = if extent_px > 1.0 {
+            (1.0 - (drag_offset.abs() / extent_px)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         (
             self.is_open,
             self.motion.sample(),
-            self.drag_offset(),
+            drag_offset,
             self.back_scales(position, back),
+            back,
+            drag_dim,
         )
     }
 
@@ -590,7 +615,7 @@ fn side_sheet_container(
         }))
         .with_parent(parent_nested_scroll)
         .with_coordinate_scale(coordinate_scale);
-    let (is_open, visibility, drag_offset, (back_scale_x, back_scale_y)) =
+    let (is_open, visibility, drag_offset, (back_scale_x, back_scale_y), back, drag_dim) =
         controller.with(|controller| controller.snapshot(position));
     let is_animating = controller.with(SideSheetController::is_animating);
     if is_animating {
@@ -624,13 +649,15 @@ fn side_sheet_container(
         return;
     }
     let scrim = if is_modal {
+        let scrim_alpha =
+            back_scrim_alpha(visibility.opacity * drag_dim * SCRIM_ALPHA, back.progress);
         Some(
             use_context::<MaterialTheme>()
                 .expect("MaterialTheme must be provided")
                 .get()
                 .color_scheme
                 .scrim
-                .with_alpha(visibility.opacity * SCRIM_ALPHA),
+                .with_alpha(scrim_alpha),
         )
     } else {
         None
@@ -758,8 +785,8 @@ fn side_sheet_content_wrapper(
     content: Option<RenderSlot>,
 ) {
     let content_padding = side_sheet_dimension(content_padding, Dp(24.0));
-    let back_scale_x = back_scale_x.unwrap_or(1.0);
-    let back_scale_y = back_scale_y.unwrap_or(1.0);
+    let back_scale_x = back_scale_x.unwrap_or(1.0).max(0.01);
+    let back_scale_y = back_scale_y.unwrap_or(1.0).max(0.01);
     let sheet_type = sheet_type.unwrap_or(SideSheetType::Modal);
     let position = position.expect("sheet wrapper requires its edge state");
     let controller = controller.expect("side_sheet_content_wrapper requires controller");

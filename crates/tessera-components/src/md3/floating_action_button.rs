@@ -3,15 +3,19 @@
 //! ## Usage
 //!
 //! Emphasize a primary action with a prominent floating button.
-use tessera_foundation::modifier::{InteractionState, ModifierExt as _};
+use tessera_foundation::modifier::{InteractionState, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Callback, Color, Dp, FocusRequester, Modifier, RenderSlot, State, accesskit::Role, launch,
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera, time::Instant, use_context, visual_layer,
 };
 
 use crate::{
     alignment::Alignment,
-    animation::{Animatable, SpringMotion, animate_to},
+    animation::{
+        Animatable, Motion, SpringMotion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     md3::{
         surface::{SurfaceStyle, surface},
         theme::{
@@ -121,6 +125,117 @@ fn elevation_motion(elevation: Dp) -> SpringMotion {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FabVisibilityMotion {
+    scale: Scalar,
+    opacity: Scalar,
+    visible: bool,
+}
+
+impl FabVisibilityMotion {
+    fn new(visible: bool) -> Self {
+        let value = f64::from(visible);
+        Self {
+            scale: Scalar::with_tolerance(value, 0.001),
+            opacity: Scalar::with_tolerance(value, 0.001),
+            visible,
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.scale.is_animating() || self.opacity.is_animating()
+    }
+
+    fn values(&self) -> (f32, f32) {
+        (
+            (self.scale.value as f32).max(0.01),
+            (self.opacity.value as f32).clamp(0.0, 1.0),
+        )
+    }
+}
+
+impl Motion for FabVisibilityMotion {
+    type Target = bool;
+
+    fn is_settled_at(&self, visible: &bool) -> bool {
+        let target = f64::from(*visible);
+        self.visible == *visible
+            && !self.is_animating()
+            && self.scale.value == target
+            && self.opacity.value == target
+    }
+
+    fn retarget(&mut self, visible: bool, now: Instant) {
+        let target = f64::from(visible);
+        self.visible = visible;
+        self.scale.retarget(target, Spec::FastSpatial, now);
+        self.opacity.retarget(target, Spec::FastEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scale.advance(now);
+        self.opacity.advance(now);
+        self.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FabColorsTarget {
+    colors: [Color; 2],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FabColorsMotion {
+    channels: [ColorMotion; 2],
+    target: FabColorsTarget,
+}
+
+impl FabColorsMotion {
+    fn new(target: FabColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: FabColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 2] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for FabColorsMotion {
+    type Target = FabColorsTarget;
+
+    fn is_settled_at(&self, target: &FabColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: FabColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
 /// Material Design defaults for [`floating_action_button`].
 pub struct FloatingActionButtonDefaults;
 
@@ -226,6 +341,8 @@ impl FloatingActionButtonDefaults {
 /// - `accessibility_label` - optional accessibility label.
 /// - `accessibility_description` - optional accessibility description.
 /// - `content` - optional content render slot, typically an icon.
+/// - `visible` - optional visibility flag that animates scale and opacity while
+///   keeping the button mounted; defaults to `true`.
 ///
 /// ## Examples
 ///
@@ -265,6 +382,7 @@ pub fn floating_action_button(
     #[prop(into)] accessibility_label: Option<String>,
     #[prop(into)] accessibility_description: Option<String>,
     content: Option<RenderSlot>,
+    visible: Option<bool>,
 ) {
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
@@ -272,6 +390,7 @@ pub fn floating_action_button(
     let size = size.unwrap_or_default();
     let modifier = modifier.unwrap_or_default();
     let enabled = enabled.unwrap_or(true);
+    let visible = visible.unwrap_or(true);
     let container_color = container_color
         .unwrap_or_else(|| FloatingActionButtonDefaults::container_color(&theme.color_scheme));
     let elevation = elevation.unwrap_or_else(FloatingActionButtonDefaults::elevation);
@@ -289,22 +408,37 @@ pub fn floating_action_button(
         .unwrap_or_else(|| ContentColor::default().current);
     let size = FloatingActionButtonDefaults::container_size(size);
 
-    let container_color = if enabled {
+    let target_container_color = if enabled {
         container_color
     } else {
         disabled_container_color
     };
 
-    let content_color = if enabled {
+    let target_content_color = if enabled {
         content_color.unwrap_or_else(|| {
-            content_color_for(container_color, &scheme).unwrap_or(inherited_content_color)
+            content_color_for(target_container_color, &scheme).unwrap_or(inherited_content_color)
         })
     } else {
         disabled_content_color
     };
 
-    let ripple_color = ripple_color.unwrap_or(content_color);
-    let interactive = enabled && on_click.is_some();
+    let colors_target = FabColorsTarget {
+        colors: [target_container_color, target_content_color],
+        enabled,
+    };
+    let colors_motion = remember(|| FabColorsMotion::new(colors_target));
+    let snap_colors = !enabled || colors_motion.with(|motion| motion.target.enabled != enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [container_color, content_color] = colors_motion.with(FabColorsMotion::value);
+
+    let ripple_color = ripple_color.unwrap_or(target_content_color);
+    let interactive = enabled && visible && on_click.is_some();
     let interaction_state = if interactive {
         Some(match interaction_state {
             Some(value) => value,
@@ -313,43 +447,69 @@ pub fn floating_action_button(
     } else {
         interaction_state
     };
+    if !visible
+        && let Some(state) = interaction_state
+        && state.with(|state| *state != InteractionState::new())
+    {
+        state.set(InteractionState::new());
+    }
+
+    let visibility_motion = remember(|| FabVisibilityMotion::new(visible));
+    launch(visible, animate_to(visibility_motion, visible));
+    let (layer_scale, layer_opacity) = visibility_motion.with(FabVisibilityMotion::values);
 
     let focus = remember(FocusRequester::new).get();
-    let target_elevation =
-        elevation.shadow_elevation(enabled, interaction_state, focus.is_focus_visible());
+    let target_elevation = elevation.shadow_elevation(
+        enabled && visible,
+        interaction_state,
+        focus.is_focus_visible(),
+    );
     let motion = remember(|| elevation_motion(target_elevation));
     let target = target_elevation.0 as f32;
     launch(target, animate_to(motion, target));
     let shadow_elevation = Dp(motion.with(SpringMotion::value) as f64);
     let tonal_elevation = elevation.tonal_elevation();
+    let mut surface_modifier = modifier.default_min_size(size, size);
+    if !visible {
+        surface_modifier = surface_modifier.semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    let on_click = visible.then_some(on_click).flatten();
 
-    surface()
-        .modifier(modifier.default_min_size(size, size))
-        .style(SurfaceStyle::Filled {
-            color: container_color,
-        })
-        .shape(shape)
-        .content_alignment(Alignment::Center)
-        .content_color(content_color)
-        .enabled(enabled)
-        .ripple_color(ripple_color)
-        .elevation(shadow_elevation)
-        .tonal_elevation(tonal_elevation)
-        .accessibility_role(Role::Button)
-        .accessibility_focusable(enabled)
-        .interaction_state_optional(interaction_state)
-        .focus_requester(focus)
-        .on_click_optional(on_click)
-        .accessibility_label_optional(accessibility_label)
-        .accessibility_description_optional(accessibility_description)
-        .child({
-            move || {
-                provide_context(typography.label_large, move || {
-                    if let Some(content) = content.as_ref() {
-                        content.render();
+    visual_layer()
+        .scale(layer_scale)
+        .opacity(layer_opacity)
+        .child(move || {
+            surface()
+                .modifier(surface_modifier.clone())
+                .style(SurfaceStyle::Filled {
+                    color: container_color,
+                })
+                .shape(shape)
+                .content_alignment(Alignment::Center)
+                .content_color(content_color)
+                .enabled(enabled && visible)
+                .ripple_color(ripple_color)
+                .elevation(shadow_elevation)
+                .tonal_elevation(tonal_elevation)
+                .accessibility_role(Role::Button)
+                .accessibility_focusable(enabled && visible)
+                .interaction_state_optional(interaction_state)
+                .focus_requester(focus)
+                .on_click_optional(on_click)
+                .accessibility_label_optional(accessibility_label.clone())
+                .accessibility_description_optional(accessibility_description.clone())
+                .child({
+                    move || {
+                        provide_context(typography.label_large, move || {
+                            if let Some(content) = content.as_ref() {
+                                content.render();
+                            }
+                        });
                     }
                 });
-            }
         });
 }
 

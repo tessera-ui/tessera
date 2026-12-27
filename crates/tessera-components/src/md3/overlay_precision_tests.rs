@@ -205,7 +205,7 @@ fn scaled_tooltip_keeps_fractional_anchor_reflows_and_accepts_real_action_click(
                     .tooltip
                     .expect("Tooltip controller")
                     .with_mut(TooltipController::show);
-                renderer.frames(8);
+                renderer.frames(15);
                 let (anchor, popup) = (
                     window_bounds(&renderer, "Precise anchor", Role::Button),
                     window_bounds(&renderer, "Precise tooltip", Role::Dialog),

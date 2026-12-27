@@ -349,26 +349,26 @@ fn check_geometry(scale: f64) {
             settings.variant = variant;
             settings.selected = selected;
         });
-        renderer.frames(3);
+        renderer.frames(10);
         assert_icon_color(&renderer, content);
     }
     settings.with_mut(|settings| {
         settings.selected = None;
         settings.color_style = IconButtonColorStyle::Inherited;
     });
-    renderer.frames(3);
+    renderer.frames(10);
     assert_icon_color(&renderer, Color::RED);
     settings.with_mut(|settings| settings.inherited = Color::BLUE);
-    renderer.frames(3);
+    renderer.frames(10);
     assert_icon_color(&renderer, Color::BLUE);
     settings.with_mut(|settings| {
         settings.variant = IconButtonVariant::Filled;
         settings.color = Some(scheme.secondary_container);
     });
-    renderer.frames(3);
+    renderer.frames(10);
     assert_icon_color(&renderer, scheme.on_secondary_container);
     settings.with_mut(|settings| settings.content = Some(Color::GREEN));
-    renderer.frames(3);
+    renderer.frames(10);
     assert_icon_color(&renderer, Color::GREEN);
     settings.set(Settings::default());
     renderer.frames(90);

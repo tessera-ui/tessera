@@ -232,10 +232,10 @@ fn check_appearance() {
     renderer.frames(30);
     assert!(count_icon(&renderer, [0, 255, 0]) > 20);
     renderer.pointer_move(MOUSE_POINTER_ID, point);
-    renderer.frames(5);
+    renderer.frames(25);
     assert!(count_icon(&renderer, [246, 80, 0]) > 20);
     settings.with_mut(|s| s.custom = true);
-    renderer.frames(5);
+    renderer.frames(25);
     assert!(count_icon(&renderer, [0, 80, 246]) > 20);
     settings.with_mut(|s| s.custom = false);
     renderer.pointer_move(MOUSE_POINTER_ID, outside);
@@ -248,7 +248,7 @@ fn check_appearance() {
         .unwrap()
         .0;
     assert!(renderer.accessibility_action(id, Action::Focus));
-    renderer.frames(10);
+    renderer.frames(25);
     assert!(count_icon(&renderer, [243, 89, 0]) > 20);
     let [x, y, _, _] = rect(&renderer, "chip");
     let pixels = renderer.read_pixels();

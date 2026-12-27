@@ -34,7 +34,7 @@ fn exists(renderer: &UiTest, label: &str, role: Role) -> bool {
 
 fn action(renderer: &mut UiTest, label: &str, role: Role, action: Action) {
     assert!(renderer.accessibility_action(node(renderer, label, role).0, action));
-    renderer.frames(20);
+    renderer.frames(60);
 }
 
 fn edit(renderer: &mut UiTest, label: &str, value: &str) {

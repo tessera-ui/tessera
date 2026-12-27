@@ -399,3 +399,116 @@ fn configured_modal_dimensions_keep_nonfinite_and_negative_inputs_out_of_constra
         },
     );
 }
+
+#[tessera]
+fn non_dismissible_fixture(
+    modal: bool,
+    output: tessera_ui::testing::TestProbe<(Option<State<SideSheetController>>, usize)>,
+) {
+    let open = remember(|| SideSheetController::new(true));
+    output.with_mut(|state| state.0 = Some(open));
+    material_theme().child(move || {
+        let output = output.clone();
+        column()
+            .modifier(Modifier::new().width(Dp(700.0)))
+            .children(move || {
+                let close_probe = output.clone();
+                let main = RenderSlot::new(|| {
+                    boxed()
+                        .modifier(tag("host").size(Dp(600.0), Dp(480.0)))
+                        .children(|| {});
+                });
+                let sheet = RenderSlot::new(|| {
+                    boxed()
+                        .modifier(tag("sheet").fill_max_size())
+                        .children(|| {});
+                });
+                let on_close = move || {
+                    close_probe.with_mut(|state| state.1 += 1);
+                };
+                if modal {
+                    main.render();
+                    modal_side_sheet(open)
+                        .position(SideSheetPosition::Start)
+                        .on_close_request(on_close)
+                        .side_sheet_content_shared(sheet);
+                } else {
+                    standard_side_sheet()
+                        .controller(open)
+                        .position(SideSheetPosition::Start)
+                        .on_close_request(on_close)
+                        .main_content_shared(main)
+                        .side_sheet_content_shared(sheet);
+                }
+            });
+    });
+}
+
+#[test]
+fn non_dismissible_side_sheets_spring_back_after_committed_system_back() {
+    for modal in [true, false] {
+        let output = tessera_ui::testing::TestProbe::default();
+        let mut session = UiTest::new()
+            .viewport(800, 600)
+            .content(|| non_dismissible_fixture(modal, output.clone()));
+        session.frame();
+        session.advance(Duration::from_millis(1_000));
+        let open = output.get().0.expect("mounted side sheet");
+        let initial = session
+            .inspect_components()
+            .tagged("sheet")
+            .bounds()
+            .expect("initial bounds");
+
+        session.dispatch_system_back(SystemBackEvent::Started(BackSwipeEdge::Right));
+        session.dispatch_system_back(SystemBackEvent::Progress {
+            progress: 0.8,
+            edge: BackSwipeEdge::Right,
+        });
+        session.advance(Duration::from_millis(16));
+        let preview = session
+            .inspect_components()
+            .tagged("sheet")
+            .bounds()
+            .expect("preview bounds");
+        assert!(
+            preview.width < initial.width - 10.0 && preview.height < initial.height - 10.0,
+            "modal={modal}: preview must shrink: initial={initial:?}, preview={preview:?}"
+        );
+
+        session.dispatch_system_back(SystemBackEvent::Committed);
+        assert_eq!(output.get().1, 1, "modal={modal}");
+        assert!(session.run(|| open.with(SideSheetController::is_open)));
+        session.frames(4);
+        let springing = session
+            .inspect_components()
+            .tagged("sheet")
+            .bounds()
+            .expect("springing bounds");
+        assert!(
+            springing.width > preview.width && springing.width < initial.width,
+            "modal={modal}: width must spring back: preview={preview:?}, springing={springing:?}, initial={initial:?}"
+        );
+        assert!(
+            springing.height > preview.height && springing.height < initial.height,
+            "modal={modal}: height must spring back: preview={preview:?}, springing={springing:?}, initial={initial:?}"
+        );
+
+        session.frames(40);
+        let restored = session
+            .inspect_components()
+            .tagged("sheet")
+            .bounds()
+            .expect("restored bounds");
+        assert!((restored.x - initial.x).abs() < 0.5, "modal={modal}");
+        assert!((restored.y - initial.y).abs() < 0.5, "modal={modal}");
+        assert!(
+            (restored.width - initial.width).abs() < 0.5,
+            "modal={modal}"
+        );
+        assert!(
+            (restored.height - initial.height).abs() < 0.5,
+            "modal={modal}"
+        );
+    }
+}

@@ -11,12 +11,14 @@ use tessera_ui::{
     launch,
     layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
     alignment::CrossAxisAlignment,
-    animation::animate_to,
+    animation::{Motion, animate_to, color_motion::ColorMotion, material_motion::Spec},
     column::column,
     md3::{
         surface::{SurfaceStyle, surface},
@@ -127,6 +129,26 @@ fn corners(top: f64, bottom: f64) -> Shape {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GroupColorMotion(ColorMotion);
+
+impl Motion for GroupColorMotion {
+    type Target = Color;
+
+    fn is_settled_at(&self, target: &Color) -> bool {
+        !self.0.is_animating() && self.0.value() == *target
+    }
+
+    fn retarget(&mut self, target: Color, now: Instant) {
+        self.0.retarget(target, Spec::FastEffects, now, false);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.0.advance(now);
+        self.0.is_animating()
+    }
+}
+
 /// # menu_group
 ///
 /// Surface a group of related vertical-menu actions.
@@ -205,6 +227,10 @@ pub fn menu_group(
     let modifier = modifier.unwrap_or_default();
     let focus_scope = remember(FocusScopeNode::new).get();
     let motion = remember(|| MenuShapeMotion::new(position));
+    let target_container = container_color.unwrap_or_else(|| color_style.container(&scheme));
+    let color_motion = remember(|| GroupColorMotion(ColorMotion::new(target_container)));
+    launch(target_container, animate_to(color_motion, target_container));
+    let animated_container = color_motion.with(|motion| motion.0.value());
     let focused = focus_scope.has_focus();
     if shape.is_none() {
         let hovered = motion.with(MenuShapeMotion::hovered);
@@ -234,7 +260,7 @@ pub fn menu_group(
                 .modifier(modifier.clone().fill_max_width())
                 .shape(shape.unwrap_or_else(|| motion.with(MenuShapeMotion::shape)))
                 .style(SurfaceStyle::Filled {
-                    color: container_color.unwrap_or_else(|| color_style.container(&scheme)),
+                    color: animated_container,
                 })
                 .accessibility_role(Role::Group)
                 .accessibility_label_optional(accessibility_label.clone())

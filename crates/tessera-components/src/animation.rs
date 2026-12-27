@@ -314,31 +314,29 @@ mod tests {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct SelectionAnimation {
     selected: bool,
-    progress: f32,
-    start_progress: f32,
-    started: Option<Instant>,
+    spatial: material_motion::Scalar,
+    effects: material_motion::Scalar,
 }
 
 impl SelectionAnimation {
     pub(crate) fn new(selected: bool) -> Self {
-        let progress = if selected { 1.0 } else { 0.0 };
+        let value = f64::from(selected);
         Self {
             selected,
-            progress,
-            start_progress: progress,
-            started: None,
+            spatial: material_motion::Scalar::new(value),
+            effects: material_motion::Scalar::new(value),
         }
     }
 
-    fn target(&self) -> f32 {
-        if self.selected { 1.0 } else { 0.0 }
+    pub(crate) fn progress(&self) -> f32 {
+        (self.spatial.value as f32).max(0.0)
     }
 
-    pub(crate) fn progress(&self) -> f32 {
-        self.progress
+    pub(crate) fn effects_progress(&self) -> f32 {
+        self.effects.value.clamp(0.0, 1.0) as f32
     }
 }
 
@@ -346,33 +344,26 @@ impl Motion for SelectionAnimation {
     type Target = bool;
 
     fn is_settled_at(&self, selected: &bool) -> bool {
-        self.selected == *selected && self.started.is_none()
+        let target = f64::from(*selected);
+        self.selected == *selected
+            && !self.spatial.is_animating()
+            && !self.effects.is_animating()
+            && self.spatial.value == target
+            && self.effects.value == target
     }
 
     fn retarget(&mut self, selected: bool, now: Instant) {
-        if self.selected != selected {
-            self.selected = selected;
-            self.start_progress = self.progress;
-            self.started = Some(now);
-        }
+        self.selected = selected;
+        let target = f64::from(selected);
+        self.spatial
+            .retarget(target, material_motion::Spec::FastSpatial, now);
+        self.effects
+            .retarget(target, material_motion::Spec::FastEffects, now);
     }
 
     fn advance(&mut self, now: Instant) -> bool {
-        let Some(started) = self.started else {
-            return false;
-        };
-        let fraction = (now.saturating_duration_since(started).as_secs_f32()
-            / SELECTION_DURATION.as_secs_f32())
-        .min(1.0);
-        let target = self.target();
-        self.progress = self.start_progress + (target - self.start_progress) * easing(fraction);
-        if fraction >= 1.0 {
-            self.started = None;
-            self.progress = target;
-            self.start_progress = target;
-        }
-        self.started.is_some()
+        self.spatial.advance(now);
+        self.effects.advance(now);
+        self.spatial.is_animating() || self.effects.is_animating()
     }
 }
-
-const SELECTION_DURATION: Duration = Duration::from_millis(300);

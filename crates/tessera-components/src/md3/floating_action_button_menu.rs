@@ -14,7 +14,7 @@ use tessera_ui::{
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
     popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
-    remember, tessera,
+    provide_context, remember, tessera,
     time::Instant,
     use_context, visual_layer,
 };
@@ -23,12 +23,17 @@ use crate::{
     alignment::{Alignment, CrossAxisAlignment},
     animation::{
         Animatable, FrameDelta, Motion, animate_to, run_frames,
-        visibility_motion::BackPreviewMotion,
+        visibility_motion::{BackPreviewMotion, back_scrim_alpha},
     },
     column::column,
     md3::{
-        icon::icon, material_icons::filled, modifier::ModifierExt as _,
-        scrollable::ScrollableController, surface::surface, text::text, theme::MaterialTheme,
+        icon::{IconRotation, icon},
+        material_icons::filled,
+        modifier::ModifierExt as _,
+        scrollable::ScrollableController,
+        surface::surface,
+        text::text,
+        theme::MaterialTheme,
     },
     modifier::ModifierExt as _,
     painter::Painter,
@@ -336,9 +341,14 @@ impl tessera_ui::LayoutPolicy for RevealLayout {
         let width = input.parent_constraint().width().clamp(Px::new(
             (size.width.to_f32() * self.progress.max(0.0)).round() as i32,
         ));
-        let gap = if self.gap { Dp(4.0).to_px() } else { Px::ZERO };
+        let vertical = self.progress.clamp(0.0, 1.0);
+        let gap = if self.gap {
+            Px::new((Dp(4.0).to_pixels_f32() * vertical).round() as i32)
+        } else {
+            Px::ZERO
+        };
         let height = if self.visible {
-            size.height + gap
+            Px::new((size.height.to_f32() * vertical).round() as i32) + gap
         } else {
             Px::ZERO
         };
@@ -348,9 +358,48 @@ impl tessera_ui::LayoutPolicy for RevealLayout {
         } else {
             Px::ZERO
         };
-        result.place_child(child, PxPosition::new(x, gap));
+        let y = height - size.height;
+        result.place_child(child, PxPosition::new(x, y));
         Ok(result)
     }
+}
+
+fn lerp_oklab(from: Color, to: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let to_oklab = |color: Color| {
+        let (r, g, b) = (f64::from(color.r), f64::from(color.g), f64::from(color.b));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        [
+            f64::from(color.a),
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ]
+    };
+    let a = to_oklab(from);
+    let b = to_oklab(to);
+    let t = f64::from(t);
+    let alpha = a[0] + (b[0] - a[0]) * t;
+    let lightness = (a[1] + (b[1] - a[1]) * t).clamp(0.0, 1.0);
+    let lab_a = (a[2] + (b[2] - a[2]) * t).clamp(-0.5, 0.5);
+    let lab_b = (a[3] + (b[3] - a[3]) * t).clamp(-0.5, 0.5);
+    let l = (lightness + 0.3963377774 * lab_a + 0.2158037573 * lab_b).powi(3);
+    let m = (lightness - 0.1055613458 * lab_a - 0.0638541728 * lab_b).powi(3);
+    let s = (lightness - 0.0894841775 * lab_a - 1.2914855480 * lab_b).powi(3);
+    Color::new(
+        (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s).clamp(0.0, 1.0) as f32,
+        (-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s).clamp(0.0, 1.0) as f32,
+        (-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s).clamp(0.0, 1.0) as f32,
+        alpha.clamp(0.0, 1.0) as f32,
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -536,6 +585,21 @@ fn fab_menu_anchor(
     let popup_trigger = remember(FocusRequester::new).get();
     let visible = remember(|| false);
     let max_height = remember(|| Px::MAX);
+    let expanded = data.with(|data| data.expanded);
+    let was_expanded = remember(|| expanded);
+    let back_motion = remember(BackPreviewMotion::new);
+    if was_expanded.get() != expanded {
+        was_expanded.set(expanded);
+        if expanded {
+            back_motion.with_mut(BackPreviewMotion::on_open);
+        } else {
+            back_motion.with_mut(BackPreviewMotion::on_close);
+        }
+    }
+    let back = back_motion.with(BackPreviewMotion::sample);
+    if expanded && back.active {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
     layout(Stack)
         .modifier(
             Modifier::new()
@@ -556,11 +620,22 @@ fn fab_menu_anchor(
                     || motion.with(|motion| motion.is_visible() || motion.toggle.value() > 0.001));
             fab_menu_toggle(data, state, trigger, 0.0, false, popup_visible);
             if popup_visible {
-                let color = data.with(|data| data.scrim_color);
-                if color != Color::TRANSPARENT {
-                    fab_menu_scrim(color);
+                let base_scrim = data.with(|data| data.scrim_color);
+                let toggle = motion.with(|motion| motion.toggle.value().clamp(0.0, 1.0));
+                let back_progress = back_motion.with(|motion| motion.sample().progress);
+                let scrim_alpha = back_scrim_alpha(base_scrim.a * toggle, back_progress);
+                if base_scrim.a > 0.0 && scrim_alpha > 0.0 {
+                    fab_menu_scrim(base_scrim.with_alpha(scrim_alpha));
                 }
-                fab_menu_popup(data, state, motion, popup_trigger, max_height.get(), modal);
+                fab_menu_popup(
+                    data,
+                    state,
+                    motion,
+                    back_motion,
+                    popup_trigger,
+                    max_height.get(),
+                    modal,
+                );
             }
         });
 }
@@ -575,27 +650,15 @@ fn fab_menu_popup(
     data: State<MenuData>,
     state: State<FloatingActionButtonMenuController>,
     motion: State<MenuMotion>,
+    back_motion: State<BackPreviewMotion>,
     trigger: FocusRequester,
     max_height: Px,
     modal: bool,
 ) {
     let alignment = data.with(|data| data.alignment);
     let expanded = data.with(|data| data.expanded);
-    let was_expanded = remember(|| expanded);
-    let back_motion = remember(BackPreviewMotion::new);
-    if was_expanded.get() != expanded {
-        was_expanded.set(expanded);
-        if expanded {
-            back_motion.with_mut(BackPreviewMotion::on_open);
-        } else {
-            back_motion.with_mut(BackPreviewMotion::on_close);
-        }
-    }
     let back = back_motion.with(BackPreviewMotion::sample);
-    if expanded && back.active {
-        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
-    }
-    let back_scale = 1.0 - 0.10 * back.progress;
+    let back_scale = (1.0 - 0.10 * back.progress).max(0.01);
     let back_pivot = match alignment {
         FloatingActionButtonMenuAlignment::Start => [0.0, 1.0],
         FloatingActionButtonMenuAlignment::End => [1.0, 1.0],
@@ -611,14 +674,10 @@ fn fab_menu_popup(
             let panel = tessera_ui::RenderSlot::new(move || {
                 fab_menu_panel(data, state, motion, trigger, max_height);
             });
-            if back.progress > 0.0 {
-                visual_layer()
-                    .scale(back_scale)
-                    .pivot(back_pivot)
-                    .child_shared(panel);
-            } else {
-                panel.render();
-            }
+            visual_layer()
+                .scale(back_scale)
+                .pivot(back_pivot)
+                .child_shared(panel);
         });
 }
 
@@ -717,12 +776,8 @@ fn fab_menu_toggle(
                 .alpha(if hidden { 0.0 } else { 1.0 })
                 .clear_and_set_semantics(semantics),
         )
-        .style(
-            snapshot.colors[0]
-                .lerp(&snapshot.colors[2], progress)
-                .into(),
-        )
-        .content_color(snapshot.colors[1].lerp(&snapshot.colors[3], progress))
+        .style(lerp_oklab(snapshot.colors[0], snapshot.colors[2], progress).into())
+        .content_color(lerp_oklab(snapshot.colors[1], snapshot.colors[3], progress))
         .shape(Shape::RoundedRectangle {
             top_left: corner,
             top_right: corner,
@@ -750,13 +805,11 @@ fn fab_menu_toggle(
             defer_keyboard_until_layout();
         })
         .child(move || {
-            icon()
-                .painter(if popup_toggle && data.with(|data| data.expanded) {
-                    filled::CLOSE_SVG
-                } else {
-                    filled::ADD_SVG
-                })
-                .size(Dp(24.0 - f64::from(progress) * 4.0));
+            provide_context(IconRotation(45.0 * progress), move || {
+                icon()
+                    .painter(filled::ADD_SVG)
+                    .size(Dp(24.0 - f64::from(progress) * 4.0));
+            });
         });
 }
 

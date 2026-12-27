@@ -2,18 +2,19 @@
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, Modifier, Px, PxPosition, State, accesskit::Role,
-    modifier::FocusModifierExt as _, remember, tessera, use_context,
+    Callback, CallbackWith, Color, Dp, Modifier, Px, PxPosition, State, accesskit::Role, launch,
+    modifier::FocusModifierExt as _, remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::{animate_to, material_motion::Spec},
     boxed::boxed,
     column::column,
     md3::{
         button::button,
         divider::horizontal_divider,
-        icon::icon,
+        icon::{IconRotation, icon},
         icon_button::icon_button,
         material_icons::filled,
         modifier::ModifierExt as _,
@@ -30,9 +31,10 @@ use crate::{
 
 use super::{
     CalendarDate, CalendarFocus, CalendarKeyboard, CalendarOwner, DATE_CELL_SIZE, DATE_COLUMNS,
-    DATE_PICKER_MAX_WIDTH, DateGridLayout, DatePickerController, Weekday, YearMonth, calendar_day,
-    civil_from_days, days_from_civil, days_in_month, format_month_name, format_month_short_name,
-    is_date_selectable, weekday_for_date, weekday_narrow_label, weekday_sequence,
+    DATE_PICKER_MAX_WIDTH, DateGridLayout, DatePickerController, PickerScalarMotion, Weekday,
+    YearMonth, calendar_day, civil_from_days, days_from_civil, days_in_month, format_month_name,
+    format_month_short_name, is_date_selectable, weekday_for_date, weekday_narrow_label,
+    weekday_sequence,
 };
 
 /// The content displayed beneath a docked calendar's navigation header.
@@ -92,6 +94,17 @@ pub fn docked_date_picker(
     };
     let internal_view = remember(DockedDatePickerView::default);
     let menu = view.unwrap_or(internal_view);
+    let current_view = menu.get();
+    let last_view = remember(|| current_view);
+    let view_rev = remember(|| 0u64);
+    let view_fade = remember(|| PickerScalarMotion::new(1.0, Spec::FastEffects));
+    if last_view.get() != current_view {
+        last_view.set(current_view);
+        view_rev.set(view_rev.get().wrapping_add(1));
+        view_fade.with_mut(|m| m.snap(0.0));
+    }
+    launch(view_rev.get(), animate_to(view_fade, 1.0));
+    let view_opacity = view_fade.with(PickerScalarMotion::value).clamp(0.0, 1.0);
     let first_day = first_day_of_week.unwrap_or_default();
     let today = today.unwrap_or_else(CalendarDate::today);
     let scheme = use_context::<MaterialTheme>()
@@ -113,37 +126,39 @@ pub fn docked_date_picker(
         .accessibility_label(I18N.text("md3-docked-calendar"))
         .block_input(false)
         .child(move || {
-            if menu.get() != DockedDatePickerView::Calendar {
-                column()
-                    .modifier(Modifier::new().fill_max_width())
-                    .children(move || {
-                        menu_header(state, menu);
-                        match menu.get() {
-                            DockedDatePickerView::Month => {
-                                month_menu(state, menu);
+            visual_layer().opacity(view_opacity).child(move || {
+                if menu.get() != DockedDatePickerView::Calendar {
+                    column()
+                        .modifier(Modifier::new().fill_max_width())
+                        .children(move || {
+                            menu_header(state, menu);
+                            match menu.get() {
+                                DockedDatePickerView::Month => {
+                                    month_menu(state, menu);
+                                }
+                                DockedDatePickerView::Year => {
+                                    year_menu(state, menu);
+                                }
+                                DockedDatePickerView::Calendar => unreachable!(),
                             }
-                            DockedDatePickerView::Year => {
-                                year_menu(state, menu);
-                            }
-                            DockedDatePickerView::Calendar => unreachable!(),
-                        }
-                        spacer().modifier(Modifier::new().height(Dp(28.0)));
-                    });
-            } else {
-                calendar_content(
-                    state,
-                    menu,
-                    first_day,
-                    today,
-                    change,
-                    show_actions.unwrap_or(true),
-                    (
-                        on_cancel.unwrap_or_default(),
-                        on_confirm.unwrap_or_default(),
-                    ),
-                )
-                .focus_requester_optional(focus_requester);
-            }
+                            spacer().modifier(Modifier::new().height(Dp(28.0)));
+                        });
+                } else {
+                    calendar_content(
+                        state,
+                        menu,
+                        first_day,
+                        today,
+                        change,
+                        show_actions.unwrap_or(true),
+                        (
+                            on_cancel.unwrap_or_default(),
+                            on_confirm.unwrap_or_default(),
+                        ),
+                    )
+                    .focus_requester_optional(focus_requester);
+                }
+            });
         });
 }
 
@@ -357,6 +372,13 @@ fn menu_button(label: String, description: String, width: Dp, expanded: bool, ac
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get();
+    let chevron_target = if expanded { 180.0 } else { 0.0 };
+    let chevron_motion = remember(|| PickerScalarMotion::new(chevron_target, Spec::FastSpatial));
+    launch(
+        chevron_target.to_bits(),
+        animate_to(chevron_motion, chevron_target),
+    );
+    let chevron_deg = chevron_motion.with(PickerScalarMotion::value);
     surface()
         .modifier(
             Modifier::new()
@@ -382,10 +404,12 @@ fn menu_button(label: String, description: String, width: Dp, expanded: bool, ac
                         .style(theme.typography.label_large)
                         .color(theme.color_scheme.on_surface);
                     spacer().modifier(Modifier::new().width(Dp(4.0)));
-                    icon()
-                        .painter(filled::ARROW_DROP_DOWN_SVG)
-                        .size(Dp(18.0))
-                        .tint(theme.color_scheme.on_surface_variant);
+                    tessera_ui::provide_context(IconRotation(chevron_deg), move || {
+                        icon()
+                            .painter(filled::ARROW_DROP_DOWN_SVG)
+                            .size(Dp(18.0))
+                            .tint(theme.color_scheme.on_surface_variant);
+                    });
                 });
         });
 }
@@ -461,6 +485,27 @@ fn calendar(
     let theme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get();
+    let displayed_month = state.with(DatePickerController::displayed_month);
+    let month_index = displayed_month.year() * 12 + i32::from(displayed_month.month());
+    let last_month = remember(|| month_index);
+    let month_rev = remember(|| 0u64);
+    let month_slide = remember(|| PickerScalarMotion::new(0.0, Spec::Spatial));
+    let month_fade = remember(|| PickerScalarMotion::new(1.0, Spec::FastEffects));
+    if last_month.get() != month_index {
+        let dir = if month_index > last_month.get() {
+            24.0
+        } else {
+            -24.0
+        };
+        last_month.set(month_index);
+        month_rev.set(month_rev.get().wrapping_add(1));
+        month_slide.with_mut(|m| m.snap(dir));
+        month_fade.with_mut(|m| m.snap(0.25));
+    }
+    launch(month_rev.get(), animate_to(month_slide, 0.0));
+    launch(month_rev.get(), animate_to(month_fade, 1.0));
+    let month_slide_px = Dp(f64::from(month_slide.with(PickerScalarMotion::value))).to_pixels_f32();
+    let month_opacity = month_fade.with(PickerScalarMotion::value).clamp(0.0, 1.0);
     let owner = CalendarOwner::Single(state);
     let initial_date = owner.initial_date(today);
     let focus = remember(move || CalendarFocus::new(initial_date, focus_requester));
@@ -478,7 +523,13 @@ fn calendar(
                 theme.typography.body_large,
                 theme.color_scheme.on_surface,
             );
-            date_cells_grid_docked(state, today, keyboard, change, first);
+            visual_layer()
+                .scale(1.0)
+                .translation(PxPosition::from_f32_xy(month_slide_px, 0.0))
+                .opacity(month_opacity)
+                .child(move || {
+                    date_cells_grid_docked(state, today, keyboard, change, first);
+                });
         });
 }
 

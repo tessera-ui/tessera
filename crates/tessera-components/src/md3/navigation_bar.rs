@@ -8,17 +8,21 @@ use tessera_foundation::modifier::{
 };
 use tessera_ui::{
     AxisConstraint, Callback, Color, ComputedData, Constraint, Dp, FocusRequester,
-    FocusTraversalPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, PxSize,
-    RenderSlot, State,
+    FocusTraversalPolicy, LayoutCoordinates, LayoutResult, MeasurementError, Modifier, Px,
+    PxPosition, PxSize, RenderSlot, State,
     accesskit::Role,
     launch,
     layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
-    animation::{SelectionAnimation, animate_to},
+    animation::{
+        Motion, SelectionAnimation, animate_to, color_motion::ColorMotion, material_motion::Spec,
+    },
     md3::{
         ripple_state::{RippleSpec, RippleState},
         surface::{SurfaceStyle, surface},
@@ -34,12 +38,48 @@ const INDICATOR_HEIGHT: Dp = Dp(32.0);
 const INDICATOR_TO_LABEL_PADDING: Dp = Dp(4.0);
 const INDICATOR_VERTICAL_PADDING: Dp = Dp(4.0);
 
-pub(crate) fn interpolate_color(from: Color, to: Color, progress: f32) -> Color {
-    Color {
-        r: from.r + (to.r - from.r) * progress,
-        g: from.g + (to.g - from.g) * progress,
-        b: from.b + (to.b - from.b) * progress,
-        a: from.a + (to.a - from.a) * progress,
+#[derive(Clone, Copy, Default, PartialEq)]
+struct BarRippleGeometry {
+    target: Option<LayoutCoordinates>,
+    indicator: Option<LayoutCoordinates>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct NavColorsMotion([ColorMotion; 2]);
+
+impl NavColorsMotion {
+    fn new(colors: [Color; 2]) -> Self {
+        Self(colors.map(ColorMotion::new))
+    }
+
+    fn is_animating(&self) -> bool {
+        self.0.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 2] {
+        self.0.map(|motion| motion.value())
+    }
+}
+
+impl Motion for NavColorsMotion {
+    type Target = [Color; 2];
+
+    fn is_settled_at(&self, colors: &[Color; 2]) -> bool {
+        !self.is_animating() && self.value() == *colors
+    }
+
+    fn retarget(&mut self, colors: [Color; 2], now: Instant) {
+        self.advance(now);
+        for (motion, color) in self.0.iter_mut().zip(colors) {
+            motion.retarget(color, Spec::FastEffects, now, false);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for motion in &mut self.0 {
+            motion.advance(now);
+        }
+        self.is_animating()
     }
 }
 
@@ -68,13 +108,18 @@ pub enum NavigationBarLabelBehavior {
 #[tessera]
 fn navigation_bar_item_view_content(
     item: Option<NavigationBarItemDefinition>,
+    selected: Option<bool>,
     selection_fraction: Option<f32>,
+    effects_fraction: Option<f32>,
     interaction_state: Option<State<InteractionState>>,
     ripple_state: Option<State<RippleState>>,
+    indicator_geometry: Option<State<BarRippleGeometry>>,
     focus_requester: Option<FocusRequester>,
 ) {
     let item = item.unwrap_or_default();
+    let selected = selected.unwrap_or(false);
     let selection_fraction = selection_fraction.unwrap_or(0.0);
+    let effects_fraction = effects_fraction.unwrap_or(0.0);
     let interaction_state = interaction_state.expect("interaction_state must be set");
     let ripple_state = ripple_state.expect("ripple_state must be set");
     let focus_requester = focus_requester.expect("focus_requester must be set");
@@ -88,34 +133,40 @@ fn navigation_bar_item_view_content(
     let has_label = !item.label.is_empty();
     let has_icon = item.icon.is_some();
 
-    let indicator_alpha = selection_fraction;
-    let icon_color = interpolate_color(
-        scheme.on_surface_variant,
-        scheme.on_secondary_container,
-        selection_fraction,
-    );
+    let indicator_alpha = effects_fraction;
+    let target_colors = [
+        if selected {
+            scheme.on_secondary_container
+        } else {
+            scheme.on_surface_variant
+        },
+        if selected {
+            if item.icon_position == NavigationBarIconPosition::Start {
+                scheme.on_secondary_container
+            } else {
+                scheme.secondary
+            }
+        } else {
+            scheme.on_surface_variant
+        },
+    ];
+    let color_motion = remember(|| NavColorsMotion::new(target_colors));
+    launch(target_colors, animate_to(color_motion, target_colors));
+    let [icon_color, label_color_base] = color_motion.with(NavColorsMotion::value);
     let ripple_color = icon_color;
 
     let label_alpha = if always_show_label {
         1.0
     } else {
-        selection_fraction
+        effects_fraction
     };
-    let label_color_base = interpolate_color(
-        scheme.on_surface_variant,
-        if item.icon_position == NavigationBarIconPosition::Start {
-            scheme.on_secondary_container
-        } else {
-            scheme.secondary
-        },
-        selection_fraction,
-    );
     let label_color = label_color_base.with_alpha(label_color_base.a * label_alpha);
 
     let indicator_color = scheme.secondary_container.with_alpha(indicator_alpha);
 
     tessera_ui::layout::layout(NavigationBarItemLayout {
         selection_fraction,
+        effects_fraction,
         always_show_label,
         has_label,
         has_icon,
@@ -136,6 +187,15 @@ fn navigation_bar_item_view_content(
                 color: Color::TRANSPARENT,
             })
             .shape(Shape::CAPSULE)
+            .modifier(
+                Modifier::new().on_layout_coordinates(move |bounds: LayoutCoordinates| {
+                    if let Some(indicator_geometry) = indicator_geometry
+                        && indicator_geometry.with(|geometry| geometry.indicator) != Some(bounds)
+                    {
+                        indicator_geometry.with_mut(|geometry| geometry.indicator = Some(bounds));
+                    }
+                }),
+            )
             .enabled(true)
             .interaction_state(interaction_state)
             .focus_requester(focus_requester)
@@ -151,6 +211,7 @@ fn navigation_bar_item_view_content(
                     .enabled(true)
                     .ripple_color(ripple_color)
                     .show_state_layer(false)
+                    .interaction_state(interaction_state)
                     .ripple_state(ripple_state)
                     .child(|| {});
             });
@@ -180,6 +241,7 @@ fn navigation_bar_item_view_content(
 #[derive(Clone, PartialEq)]
 struct NavigationBarItemLayout {
     selection_fraction: f32,
+    effects_fraction: f32,
     always_show_label: bool,
     has_label: bool,
     has_icon: bool,
@@ -261,10 +323,17 @@ impl tessera_ui::LayoutPolicy for NavigationBarItemLayout {
             .parent_constraint()
             .height()
             .clamp(min_height.max(natural_height));
+        let label_visible_fraction = if self.always_show_label {
+            1.0
+        } else {
+            self.effects_fraction
+        };
         let indicator_width = if horizontal {
-            icon_size.map_or(Px::ZERO, |size| size.width)
-                + label_size.map_or(Px::ZERO, |size| size.width)
-                + Dp(36.0).to_px()
+            let raw_label_width = label_size.map_or(Px::ZERO, |size| size.width);
+            let label_slot_width = Px(((raw_label_width.0 as f32 + Dp(4.0).to_px().0 as f32)
+                * label_visible_fraction)
+                .round() as i32);
+            icon_size.map_or(Px::ZERO, |size| size.width) + label_slot_width + Dp(32.0).to_px()
         } else {
             INDICATOR_WIDTH.to_px()
         };
@@ -304,7 +373,9 @@ impl tessera_ui::LayoutPolicy for NavigationBarItemLayout {
                     PxPosition::new(x + Dp(16.0).to_px(), (height - size.height) / 2),
                 );
             }
-            if let (Some(id), Some(size)) = (label_id, label_size) {
+            if (self.always_show_label || self.effects_fraction > 0.0)
+                && let (Some(id), Some(size)) = (label_id, label_size)
+            {
                 result.place_child(
                     id,
                     PxPosition::new(
@@ -361,8 +432,7 @@ impl tessera_ui::LayoutPolicy for NavigationBarItemLayout {
         };
 
         let icon_distance = unselected_icon_y - selected_icon_y;
-        let offset =
-            Px(((icon_distance.0 as f32) * (1.0 - self.selection_fraction)).round() as i32);
+        let offset = Px(((icon_distance.0 as f32) * (1.0 - self.effects_fraction)).round() as i32);
 
         let icon_x = (width - icon_size.width) / 2;
         let label_x = (width - label_size.width) / 2;
@@ -390,7 +460,7 @@ impl tessera_ui::LayoutPolicy for NavigationBarItemLayout {
             result.place_child(icon_id, PxPosition::new(icon_x, Px(icon_y.0 + offset.0)));
         }
 
-        if (self.always_show_label || self.selection_fraction != 0.0)
+        if (self.always_show_label || self.effects_fraction > 0.0)
             && let Some(label_id) = label_id
         {
             result.place_child(label_id, PxPosition::new(label_x, Px(label_y.0 + offset.0)));
@@ -405,14 +475,17 @@ fn navigation_bar_item_view(
     item: Option<NavigationBarItemDefinition>,
     selected: Option<bool>,
     selection_fraction: Option<f32>,
+    effects_fraction: Option<f32>,
     on_click: Option<Callback>,
 ) {
     let item = item.unwrap_or_default();
     let selected = selected.unwrap_or(false);
     let selection_fraction = selection_fraction.unwrap_or(0.0);
+    let effects_fraction = effects_fraction.unwrap_or(0.0);
     let on_click = on_click.unwrap_or_default();
     let interaction_state = remember(InteractionState::new);
     let ripple_state = remember(RippleState::new);
+    let indicator_geometry = remember(BarRippleGeometry::default);
     let focus = remember(FocusRequester::new).get();
 
     let label = item.label.clone();
@@ -423,12 +496,28 @@ fn navigation_bar_item_view(
             radius: None,
         };
         ripple_state.with_mut(|state| {
-            state.start_animation_with_spec(
-                ctx.normalized_pos,
-                PxSize::new(INDICATOR_WIDTH.to_px(), INDICATOR_HEIGHT.to_px()),
-                spec,
-                ctx.timestamp,
-            );
+            let geometry = indicator_geometry.get();
+            let (position, size) =
+                if let (Some(target), Some(indicator)) = (geometry.target, geometry.indicator) {
+                    let point = target.local_to_window.map_point(PxPosition::from_f32_xy(
+                        ctx.normalized_pos[0] * ctx.size.width.to_f32(),
+                        ctx.normalized_pos[1] * ctx.size.height.to_f32(),
+                    ));
+                    let point = indicator.local_to_window.inverse_point(point);
+                    (
+                        [
+                            point.x / indicator.local_size.width.to_f32().max(1.0),
+                            point.y / indicator.local_size.height.to_f32().max(1.0),
+                        ],
+                        indicator.local_size,
+                    )
+                } else {
+                    (
+                        ctx.normalized_pos,
+                        PxSize::new(INDICATOR_WIDTH.to_px(), INDICATOR_HEIGHT.to_px()),
+                    )
+                };
+            state.start_animation_with_spec(position, size, spec, ctx.timestamp);
         });
     };
     let on_release = move |_ctx: PointerEventContext| {
@@ -448,15 +537,24 @@ fn navigation_bar_item_view(
         on_release: Some(on_release.into()),
     };
 
-    let modifier = Modifier::new().selectable(selectable_args);
+    let modifier = Modifier::new()
+        .selectable(selectable_args)
+        .on_layout_coordinates(move |bounds: LayoutCoordinates| {
+            if indicator_geometry.with(|geometry| geometry.target) != Some(bounds) {
+                indicator_geometry.with_mut(|geometry| geometry.target = Some(bounds));
+            }
+        });
     layout(Stack).modifier(modifier).child({
         let item = item.clone();
         move || {
             navigation_bar_item_view_content()
                 .item(item.clone())
+                .selected(selected)
                 .selection_fraction(selection_fraction)
+                .effects_fraction(effects_fraction)
                 .interaction_state(interaction_state)
                 .ripple_state(ripple_state)
+                .indicator_geometry(indicator_geometry)
                 .focus_requester(focus);
         }
     });
@@ -514,6 +612,7 @@ pub fn navigation_bar_item(
     let animation = remember(|| SelectionAnimation::new(selected));
     launch(selected, animate_to(animation, selected));
     let selection_fraction = animation.with(SelectionAnimation::progress);
+    let effects_fraction = animation.with(SelectionAnimation::effects_progress);
 
     layout(Stack)
         .modifier(Modifier::new().weight(1.0))
@@ -529,6 +628,7 @@ pub fn navigation_bar_item(
                 .item(item)
                 .selected(selected)
                 .selection_fraction(selection_fraction)
+                .effects_fraction(effects_fraction)
                 .on_click_shared(on_click);
         });
 }

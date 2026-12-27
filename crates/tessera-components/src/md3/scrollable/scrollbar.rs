@@ -27,7 +27,7 @@ use tessera_ui::{
 };
 
 use crate::{
-    animation::FrameDelta,
+    animation::material_motion::{Scalar, Spec},
     md3::{
         scrollable::{ScrollBarBehavior, ScrollableController, ScrollbarWheelModifierNode},
         surface::surface,
@@ -120,6 +120,7 @@ impl tessera_ui::LayoutPolicy for ZeroLayout {
     }
 }
 
+#[cfg(test)]
 const HOVER_FADE_DURATION_SECS: f32 = 0.2;
 const AUTO_HIDE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -366,7 +367,11 @@ fn compute_thumb_color(
 }
 
 fn hover_target(state: &ScrollBarInteractionState) -> f32 {
-    if state.is_hovered { 1.0 } else { 0.0 }
+    if state.is_hovered || state.is_dragging {
+        1.0
+    } else {
+        0.0
+    }
 }
 #[allow(dead_code)]
 fn should_show_scrollbar(args: &ScrollBarConfig, state: &ScrollBarController) -> bool {
@@ -381,55 +386,109 @@ fn should_show_scrollbar(args: &ScrollBarConfig, state: &ScrollBarController) ->
 }
 
 fn needs_scrollbar_frame_tick(state: &ScrollBarInteractionState, auto_hide: bool) -> bool {
-    state.hover_progress != hover_target(state) || (auto_hide && state.should_be_visible)
+    state.hover_progress != hover_target(state)
+        || (auto_hide && (state.should_be_visible || state.is_dragging || state.is_hovered))
 }
 
 /// Frame-driven hover fades and AutoHide timeouts of one scrollbar.
-#[derive(Default)]
 struct ScrollBarFrames {
-    delta: FrameDelta,
     activity: Option<(u64, Instant)>,
+    hover: Scalar,
+    visibility: Scalar,
+}
+
+impl Default for ScrollBarFrames {
+    fn default() -> Self {
+        Self {
+            activity: None,
+            hover: Scalar::new(0.0),
+            visibility: Scalar::new(0.0),
+        }
+    }
 }
 
 impl ScrollBarFrames {
+    fn from_state(state: &ScrollBarInteractionState, auto_hide: bool, opacity: f32) -> Self {
+        let initial_visibility = if auto_hide {
+            f64::from(opacity.clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
+        Self {
+            activity: None,
+            hover: Scalar::new(f64::from(state.hover_progress.clamp(0.0, 1.0))),
+            visibility: Scalar::new(initial_visibility),
+        }
+    }
+
     fn advance(
         &mut self,
         state: &mut ScrollBarInteractionState,
         auto_hide: bool,
         now: Instant,
     ) -> bool {
-        let dt = self.delta.step(now);
-        let target = hover_target(state);
-        let step = dt / HOVER_FADE_DURATION_SECS;
-        state.hover_progress = if state.hover_progress < target {
-            (state.hover_progress + step).min(target)
-        } else {
-            (state.hover_progress - step).max(target)
-        };
-        if auto_hide && state.should_be_visible {
-            let since = match self.activity {
-                Some((activity, since)) if activity == state.scroll_activity => since,
-                _ => {
-                    self.activity = Some((state.scroll_activity, now));
-                    now
+        let hover = f64::from(hover_target(state));
+        self.hover.retarget(hover, Spec::FastEffects, now);
+        self.hover.advance(now);
+        state.hover_progress = self.hover.value.clamp(0.0, 1.0) as f32;
+        if auto_hide {
+            if state.should_be_visible && !state.is_dragging && !state.is_hovered {
+                let since = match self.activity {
+                    Some((activity, since)) if activity == state.scroll_activity => since,
+                    _ => {
+                        self.activity = Some((state.scroll_activity, now));
+                        now
+                    }
+                };
+                if now.saturating_duration_since(since) > AUTO_HIDE_TIMEOUT {
+                    state.should_be_visible = false;
                 }
-            };
-            if now.saturating_duration_since(since) > AUTO_HIDE_TIMEOUT {
-                state.should_be_visible = false;
+            } else if state.is_dragging || state.is_hovered {
+                self.activity = Some((state.scroll_activity, now));
             }
+            let visible = if state.should_be_visible || state.is_dragging || state.is_hovered {
+                1.0
+            } else {
+                0.0
+            };
+            let spec = if visible > 0.5 {
+                Spec::FastEffects
+            } else {
+                Spec::Effects
+            };
+            self.visibility.retarget(visible, spec, now);
+            self.visibility.advance(now);
+        } else {
+            self.visibility.snap(1.0);
         }
-        needs_scrollbar_frame_tick(state, auto_hide)
+        self.hover.is_animating()
+            || state.hover_progress != hover_target(state)
+            || (auto_hide
+                && (state.should_be_visible
+                    || state.is_dragging
+                    || state.is_hovered
+                    || self.visibility.is_animating()
+                    || self.visibility.value > 0.01))
     }
 }
 
-async fn run_scrollbar_frames(state: ScrollBarController, auto_hide: bool) {
-    let mut frames = ScrollBarFrames::default();
+async fn run_scrollbar_frames(
+    state: ScrollBarController,
+    auto_hide: bool,
+    visibility_opacity: State<f32>,
+) {
+    let mut frames =
+        ScrollBarFrames::from_state(&state.read(), auto_hide, visibility_opacity.get());
     loop {
         let running = with_frame_time(|now| {
             let mut next = state.read();
             let running = frames.advance(&mut next, auto_hide, now);
             if next != state.read() {
                 state.with_mut(|state| *state = next);
+            }
+            let opacity = frames.visibility.value.clamp(0.0, 1.0) as f32;
+            if (visibility_opacity.get() - opacity).abs() > f32::EPSILON {
+                visibility_opacity.set(opacity);
             }
             running
         })
@@ -926,15 +985,33 @@ fn scrollbar_rendered(
     }
     let nested_scroll_connection = NestedScrollConnection::nearest();
     let auto_hide = matches!(args.scrollbar_behavior, ScrollBarBehavior::AutoHide);
-    if needs_scrollbar_frame_tick(&interaction, auto_hide) {
-        launch_once(run_scrollbar_frames(state, auto_hide));
+    let initial_visibility = if auto_hide
+        && !interaction.should_be_visible
+        && !interaction.is_dragging
+        && !interaction.is_hovered
+    {
+        0.0_f32
+    } else {
+        1.0_f32
+    };
+    let visibility_opacity = remember(|| initial_visibility);
+    let alpha = if auto_hide {
+        visibility_opacity.get().clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if needs_scrollbar_frame_tick(&interaction, auto_hide) || (auto_hide && alpha > 0.01) {
+        launch_once(run_scrollbar_frames(state, auto_hide, visibility_opacity));
     }
 
-    let should_show = match args.scrollbar_behavior {
+    let visible_target = match args.scrollbar_behavior {
         ScrollBarBehavior::AlwaysVisible => true,
-        ScrollBarBehavior::AutoHide => interaction.should_be_visible,
+        ScrollBarBehavior::AutoHide => {
+            interaction.should_be_visible || interaction.is_dragging || interaction.is_hovered
+        }
         ScrollBarBehavior::Hidden => false,
     };
+    let should_show = visible_target || (auto_hide && alpha > 0.01);
 
     if !should_show {
         tessera_ui::layout::layout(ZeroLayout);
@@ -951,7 +1028,7 @@ fn scrollbar_rendered(
     let thumb_extent = compute_thumb_size(args.visible, args.total);
     let has_overflow = args.total > args.visible;
     let track_color = if has_overflow {
-        args.track_color
+        args.track_color.with_alpha(args.track_color.a * alpha)
     } else {
         args.track_color.with_alpha(0.0)
     };
@@ -1110,7 +1187,8 @@ fn scrollbar_rendered(
     });
 
     let thumb_color = if has_overflow {
-        compute_thumb_color(&interaction, args.thumb_color, args.thumb_hover_color)
+        let color = compute_thumb_color(&interaction, args.thumb_color, args.thumb_hover_color);
+        color.with_alpha(color.a * alpha)
     } else {
         args.thumb_color.with_alpha(0.0)
     };
@@ -1194,8 +1272,20 @@ mod tests {
         assert!(frames.advance(&mut state, true, test_instant(timeout / 2)));
         assert!(frames.advance(&mut state, true, test_instant(timeout + 1)));
         assert!(state.should_be_visible);
-        assert!(!frames.advance(&mut state, true, test_instant(timeout / 2 + timeout + 1)));
+        assert!(frames.advance(&mut state, true, test_instant(timeout / 2 + timeout + 1)));
         assert!(!state.should_be_visible);
+        assert!(frames.advance(
+            &mut state,
+            true,
+            test_instant(timeout / 2 + timeout + 50_000_001),
+        ));
+        assert!(frames.visibility.value > 0.0 && frames.visibility.value < 1.0);
+        assert!(!frames.advance(
+            &mut state,
+            true,
+            test_instant(timeout / 2 + timeout + 300_000_001),
+        ));
+        assert_eq!(frames.visibility.value, 0.0);
     }
 }
 

@@ -685,7 +685,7 @@ fn carousel_collection_page_keeps_return_visible_and_restores_article_position()
         renderer.pointer_press(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
         renderer.frames(1);
         renderer.pointer_release(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
-        renderer.frames(8);
+        renderer.frames(60);
         for frame in 0..16 {
             renderer.frames(1);
             let after = find(&renderer, "Back to carousel", Some(Role::Button))
@@ -1398,10 +1398,10 @@ fn live_rail_route_exit_clears_modal_focus_and_preserves_selection_on_return() {
         } else {
             navigation.router.with_mut(|router| router.pop());
         }
-        renderer.frames(1);
+        renderer.frames(60);
         assert!(
             find(&renderer, "Mail rail navigation", Some(Role::Dialog)).is_none(),
-            "the native modal rail closes immediately rather than running a side-sheet exit animation"
+            "the native modal rail finishes its exit animation after leaving the route"
         );
         renderer.frames(4);
         let tree = renderer.accessibility_snapshot().unwrap();
@@ -1437,7 +1437,7 @@ fn live_rail_route_exit_clears_modal_focus_and_preserves_selection_on_return() {
             .unwrap()
             .0;
         assert!(renderer.accessibility_action(close, Action::Click));
-        renderer.frames(8);
+        renderer.frames(60);
         assert_app_rail_closed(&renderer, opener);
     }
 }
