@@ -18,6 +18,7 @@ use crate::{
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
+    res::I18N,
     row::row,
     shape_def::Shape,
     spacer::spacer,
@@ -234,7 +235,7 @@ pub fn searchable(
                 spacer().modifier(Modifier::new().height(Dp(8.0)));
                 let bar = picker(scope.unwrap_or(0), scopes.clone())
                     .style(PickerStyle::Segmented)
-                    .accessibility_label("Search scope");
+                    .accessibility_label(I18N.text("cupertino-search-scope"));
                 if let Some(on_scope_change) = on_scope_change {
                     bar.on_select_shared(on_scope_change);
                 }

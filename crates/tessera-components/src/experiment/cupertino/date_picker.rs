@@ -28,6 +28,7 @@ use crate::{
     column::column,
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    res::I18N,
     row::row,
     shape_def::Shape,
     spacer::spacer,
@@ -161,41 +162,66 @@ fn current_utc_date() -> CalendarDate {
     .adding_days(seconds / 86_400)
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
+fn month_name(month: u8) -> String {
+    let key = match month {
+        1 => "cupertino-month-1",
+        2 => "cupertino-month-2",
+        3 => "cupertino-month-3",
+        4 => "cupertino-month-4",
+        5 => "cupertino-month-5",
+        6 => "cupertino-month-6",
+        7 => "cupertino-month-7",
+        8 => "cupertino-month-8",
+        9 => "cupertino-month-9",
+        10 => "cupertino-month-10",
+        11 => "cupertino-month-11",
+        _ => "cupertino-month-12",
+    };
+    I18N.text(key)
+}
 
-const SHORT_MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+fn short_month_name(month: u8) -> String {
+    let key = match month {
+        1 => "cupertino-month-short-1",
+        2 => "cupertino-month-short-2",
+        3 => "cupertino-month-short-3",
+        4 => "cupertino-month-short-4",
+        5 => "cupertino-month-short-5",
+        6 => "cupertino-month-short-6",
+        7 => "cupertino-month-short-7",
+        8 => "cupertino-month-short-8",
+        9 => "cupertino-month-short-9",
+        10 => "cupertino-month-short-10",
+        11 => "cupertino-month-short-11",
+        _ => "cupertino-month-short-12",
+    };
+    I18N.text(key)
+}
+
+fn strip_isolates(value: String) -> String {
+    value.replace(['\u{2068}', '\u{2069}'], "")
+}
 
 fn format_spoken_date(date: CalendarDate) -> String {
-    format!(
-        "{} {}, {}",
-        MONTHS[usize::from(date.month) - 1],
-        date.day,
-        date.year
-    )
+    strip_isolates(I18N.format(
+        "cupertino-date-medium",
+        [
+            ("month", month_name(date.month).into()),
+            ("day", date.day.into()),
+            ("year", date.year.into()),
+        ],
+    ))
 }
 
 fn format_compact_date(date: CalendarDate) -> String {
-    format!(
-        "{} {}, {}",
-        SHORT_MONTHS[usize::from(date.month) - 1],
-        date.day,
-        date.year
-    )
+    strip_isolates(I18N.format(
+        "cupertino-date-medium",
+        [
+            ("month", short_month_name(date.month).into()),
+            ("day", date.day.into()),
+            ("year", date.year.into()),
+        ],
+    ))
 }
 
 /// A wall-clock time with 24-hour `hour` (`0..=23`) and `minute` (`0..=59`).
@@ -731,26 +757,26 @@ fn time_panel(time: ClockTime, change_time: CallbackWith<ClockTime>, dismiss: Ca
                 .children(move || {
                     button("-1h")
                         .style(ButtonStyle::Bordered)
-                        .accessibility_label("Previous Hour")
+                        .accessibility_label(I18N.text("cupertino-previous-hour"))
                         .on_click(move || change_time.call(time.adding_hours(-1)));
                     spacer().modifier(Modifier::new().width(Dp(6.0)));
                     button("+1h")
                         .style(ButtonStyle::Bordered)
-                        .accessibility_label("Next Hour")
+                        .accessibility_label(I18N.text("cupertino-next-hour"))
                         .on_click(move || change_time.call(time.adding_hours(1)));
                     spacer().modifier(Modifier::new().width(Dp(10.0)));
                     button("-15m")
                         .style(ButtonStyle::Bordered)
-                        .accessibility_label("Previous 15 Minutes")
+                        .accessibility_label(I18N.text("cupertino-previous-15-minutes"))
                         .on_click(move || change_time.call(time.adding_minutes(-15)));
                     spacer().modifier(Modifier::new().width(Dp(6.0)));
                     button("+15m")
                         .style(ButtonStyle::Bordered)
-                        .accessibility_label("Next 15 Minutes")
+                        .accessibility_label(I18N.text("cupertino-next-15-minutes"))
                         .on_click(move || change_time.call(time.adding_minutes(15)));
                 });
             spacer().modifier(Modifier::new().height(Dp(10.0)));
-            button("Done")
+            button(I18N.text("cupertino-done"))
                 .style(ButtonStyle::BorderedProminent)
                 .on_click_shared(dismiss);
         });
@@ -887,10 +913,10 @@ fn date_segment(
     if focused && last.get() != segment {
         last.set(segment);
     }
-    let (value, name) = match segment {
-        Segment::Month => (selection.month.to_string(), "Month"),
-        Segment::Day => (selection.day.to_string(), "Day"),
-        Segment::Year => (selection.year.to_string(), "Year"),
+    let (value, name_key) = match segment {
+        Segment::Month => (selection.month.to_string(), "cupertino-month"),
+        Segment::Day => (selection.day.to_string(), "cupertino-day"),
+        Segment::Year => (selection.year.to_string(), "cupertino-year"),
     };
     let ink = if focused { Color::WHITE } else { label_ink };
     let mut modifier = Modifier::new().padding_symmetric(Dp(3.0), Dp(1.0));
@@ -902,7 +928,7 @@ fn date_segment(
         on_click: Callback::noop(),
         enabled,
         role: Some(Role::SpinButton),
-        label: Some(name.into()),
+        label: Some(I18N.text(name_key)),
         focus_requester: Some(requester),
         ..Default::default()
     });
@@ -927,12 +953,12 @@ fn date_stepper(
     last: State<Segment>,
 ) {
     column().children(move || {
-        for (label, by) in [("Increment", 1), ("Decrement", -1)] {
+        for (key, by) in [("cupertino-increment", 1), ("cupertino-decrement", -1)] {
             button(if by > 0 { "▲" } else { "▼" })
                 .style(ButtonStyle::Borderless)
                 .control_size(ControlSize::Mini)
                 .enabled(enabled)
-                .accessibility_label(label)
+                .accessibility_label(I18N.text(key))
                 .on_click(move || change.call(last.get().step(selection, by)));
         }
     });
@@ -1037,21 +1063,43 @@ fn calendar(
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(Modifier::new().fill_max_width().height(Dp(32.0)))
                 .children(move || {
-                    text(format!("{} {}", MONTHS[usize::from(month) - 1], year))
-                        .style(TextStyle::subheadline_emphasized())
-                        .color(primary_ink);
+                    text(strip_isolates(I18N.format(
+                        "cupertino-month-year",
+                        [("month", month_name(month).into()), ("year", year.into())],
+                    )))
+                    .style(TextStyle::subheadline_emphasized())
+                    .color(primary_ink);
                     spacer().modifier(Modifier::new().weight(1.0));
-                    month_chevron_button("Previous Month", false, accent, prev_month);
+                    month_chevron_button(
+                        I18N.text("cupertino-previous-month"),
+                        false,
+                        accent,
+                        prev_month,
+                    );
                     spacer().modifier(Modifier::new().width(Dp(4.0)));
-                    month_chevron_button("Next Month", true, accent, next_month);
+                    month_chevron_button(
+                        I18N.text("cupertino-next-month"),
+                        true,
+                        accent,
+                        next_month,
+                    );
                 });
             row().children(move || {
-                for initial in ["S", "M", "T", "W", "T", "F", "S"] {
+                for key in [
+                    "cupertino-weekday-sun-narrow",
+                    "cupertino-weekday-mon-narrow",
+                    "cupertino-weekday-tue-narrow",
+                    "cupertino-weekday-wed-narrow",
+                    "cupertino-weekday-thu-narrow",
+                    "cupertino-weekday-fri-narrow",
+                    "cupertino-weekday-sat-narrow",
+                ] {
+                    let initial = I18N.text(key);
                     boxed()
                         .alignment(Alignment::Center)
                         .modifier(Modifier::new().size(CELL_SIZE, Dp(24.0)))
                         .children(move || {
-                            text(initial)
+                            text(initial.clone())
                                 .style(TextStyle::caption1().with_weight(600))
                                 .color(muted_ink)
                                 .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {

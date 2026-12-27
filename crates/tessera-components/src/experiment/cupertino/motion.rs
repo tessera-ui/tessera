@@ -109,11 +109,6 @@ pub(super) fn focus_ring_color_for(appearance: Appearance, fade: f32) -> Color {
     base.with_alpha(base.a * fade)
 }
 
-/// Color of a focus ring at `fade` of its full opacity.
-pub(super) fn focus_ring_color(fade: f32) -> Color {
-    focus_ring_color_for(Appearance::Light, fade)
-}
-
 /// A rounded rectangle with continuous corners of `radius`.
 pub(super) fn ring_shape(radius: Dp) -> Shape {
     let corner = RoundedCorner::manual(radius, 2.0);

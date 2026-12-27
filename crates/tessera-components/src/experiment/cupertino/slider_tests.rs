@@ -433,3 +433,107 @@ fn touch_stadium_thumb_editing_callbacks_and_accessory_labels_layout_cleanly() {
     assert_eq!(edits.get(), [true, false]);
     assert_eq!(current.get(), 1.0);
 }
+
+#[test]
+fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
+    use crate::animation::{Motion as _, test_instant};
+
+    use super::{SliderMotion, SliderTarget};
+
+    let ms = |value: u64| test_instant(value * 1_000_000);
+    let mut motion = SliderMotion::new(0.25);
+    assert!(motion.is_settled_at(&SliderTarget {
+        lifted: false,
+        fraction: 0.25,
+        snap: false,
+    }));
+
+    // Press-hold lifts from 0.0 -> 1.0 over 200 ms.
+    motion.retarget(
+        SliderTarget {
+            lifted: true,
+            fraction: 0.25,
+            snap: true,
+        },
+        ms(0),
+    );
+    assert!(motion.advance(ms(100)));
+    let mid_lift = motion.lift();
+    assert!(
+        mid_lift > 0.3 && mid_lift < 0.7,
+        "midpoint lift should be mid-flight: {mid_lift}"
+    );
+    motion.advance(ms(200));
+    assert!((motion.lift() - 1.0).abs() < 1e-3);
+
+    // Release springs back to resting capsule and settles cleanly.
+    motion.retarget(
+        SliderTarget {
+            lifted: false,
+            fraction: 0.25,
+            snap: false,
+        },
+        ms(200),
+    );
+    let mut t = 216u64;
+    let mut running = true;
+    while running && t < 1500 {
+        running = motion.advance(ms(t));
+        t += 16;
+    }
+    assert!(!running, "slider lift release must settle");
+    assert_eq!(motion.lift(), 0.0);
+
+    // Non-drag jump animates fraction through intermediate positions and settles.
+    motion.retarget(
+        SliderTarget {
+            lifted: false,
+            fraction: 0.75,
+            snap: false,
+        },
+        ms(t),
+    );
+    motion.advance(ms(t + 64));
+    let mid_frac = motion.fraction();
+    assert!(
+        mid_frac > 0.30 && mid_frac < 0.70,
+        "non-drag fraction should spring smoothly: {mid_frac}"
+    );
+
+    // UI-level check on touch slider thumb bounds during press, hold, and release.
+    let editing = TestProbe::default();
+    let value = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(360, 100)
+        .scale_factor(1.0)
+        .content(|| touch_accessory_slider_fixture(value.clone(), editing.clone()));
+    ui.frame();
+    let track_bounds = ui
+        .accessibility_node("Brightness")
+        .1
+        .bounds()
+        .expect("track bounds");
+    let thumb_rest = ui.frame().node("slider_thumb").bounds();
+    assert_eq!((thumb_rest.width.0, thumb_rest.height.0), (37, 24));
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+
+    let center_pos =
+        PxPosition::from_f32_xy(((track_bounds.x0 + track_bounds.x1) * 0.5) as f32, 14.0);
+    ui.pointer_press(MOUSE_POINTER_ID, center_pos, PressKeyEventType::Left);
+    let thumb_mid = ui.frames(8).node("slider_thumb").bounds();
+    assert!(
+        thumb_mid.width.0 > 37 && thumb_mid.width.0 < 58 && thumb_mid.height.0 > 24,
+        "slider thumb should expand mid-lift: {thumb_mid:?}"
+    );
+    let thumb_lifted = ui.frames(12).node("slider_thumb").bounds();
+    assert_eq!(
+        (thumb_lifted.width.0, thumb_lifted.height.0),
+        (58, 37),
+        "fully lifted touch slider matches switch lens dimensions"
+    );
+
+    ui.pointer_release(MOUSE_POINTER_ID, center_pos, PressKeyEventType::Left);
+    let thumb_settled = ui.frames(90).node("slider_thumb").bounds();
+    assert_eq!((thumb_settled.width.0, thumb_settled.height.0), (37, 24));
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}

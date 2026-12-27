@@ -197,9 +197,59 @@ fn all_cupertino_symbols_are_well_formed_svgs() {
     }
 }
 
+#[test]
+fn cupertino_language_switcher_translates_all_seven_screens() {
+    let mut ui = UiTest::new()
+        .viewport(1280, 960)
+        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
+    setup(&ui);
+    ui.frames(3);
+    assert!(has_heading(&ui, "Liquid Glass"));
+
+    // Click the Cupertino toolbar globe button to switch to Simplified Chinese.
+    let (switch_id, _) = find_node(&ui, "Switch to Simplified Chinese", Role::Button);
+    assert!(ui.accessibility_action(switch_id, Action::Click));
+    ui.frames(3);
+    assert_eq!(ui.run(|| I18n::current().locale()), langid!("zh-CN"));
+
+    for screen in ShowcaseScreen::ALL {
+        let zh_title = ui.run(|| screen.title());
+        let (row_id, _) = find_node(&ui, &zh_title, Role::ListBoxOption);
+        assert!(ui.accessibility_action(row_id, Action::Click));
+        ui.frames(3);
+        assert!(
+            has_heading(&ui, &zh_title),
+            "missing zh-CN heading for {zh_title}"
+        );
+        let snapshot = ui.inspect_accessibility().unwrap();
+        for (_, node) in snapshot.nodes() {
+            for candidate in [node.label(), node.value(), node.description()]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    !candidate.contains("ui-cupertino-") && !candidate.contains("cupertino-"),
+                    "raw localization key leaked on {}: {candidate}",
+                    screen.id()
+                );
+            }
+        }
+    }
+
+    // Switch back to English via the System Settings Language segmented picker.
+    let (settings_id, _) = find_node(&ui, "系统设置", Role::ListBoxOption);
+    assert!(ui.accessibility_action(settings_id, Action::Click));
+    ui.frames(3);
+    let (en_id, _) = find_node(&ui, "English", Role::RadioButton);
+    assert!(ui.accessibility_action(en_id, Action::Click));
+    ui.frames(3);
+    assert_eq!(ui.run(|| I18n::current().locale()), langid!("en"));
+    assert!(has_heading(&ui, "System Settings"));
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
-#[ignore = "requires a native GPU adapter to verify all 65 SVG symbols render"]
+#[ignore = "requires a native GPU adapter to verify all 66 SVG symbols render"]
 fn all_cupertino_symbols_render_visible_pixels() {
     const COLS: usize = 9;
     const CELL: usize = 44;

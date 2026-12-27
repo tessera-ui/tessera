@@ -6,7 +6,9 @@
 
 use std::{sync::OnceLock, time::Duration};
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
     ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
@@ -23,7 +25,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
-    animation::{Delay, animate_to, run_frames},
+    animation::{Animatable, Delay, SpringMotion, animate_to, run_frames},
     boxed::boxed,
     column::column,
     image_vector::decode_vector,
@@ -33,6 +35,7 @@ use crate::{
         perceptual_fill::{PerceptualFillCommand, PerceptualLine},
         shape::command::ShapeCommand,
     },
+    res::I18N,
     row::row,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape, Shape},
     spacer::spacer,
@@ -57,7 +60,8 @@ mod tests;
 
 const TOOLTIP_DELAY: Duration = Duration::from_millis(1000);
 const POPUP_FADE: Duration = Duration::from_millis(180);
-const SHEET_SLIDE: f64 = 12.0;
+const TOUCH_SHEET_SLIDE: f64 = 48.0;
+const ROW_PRESS_FADE: Duration = Duration::from_millis(110);
 const INSPECTOR_MOTION: Duration = Duration::from_millis(250);
 const INSPECTOR_DEFAULT_WIDTH: f64 = 260.0;
 const INSPECTOR_MIN_WIDTH: f64 = 240.0;
@@ -691,7 +695,8 @@ pub fn alert(
     on_suppressed_change: Option<CallbackWith<bool>>,
     #[prop(into)] suppression_title: Option<String>,
 ) {
-    let suppression_label = suppression_title.unwrap_or_else(|| "Don’t ask again".to_owned());
+    let suppression_label =
+        suppression_title.unwrap_or_else(|| I18N.text("cupertino-dont-ask-again"));
     let extras = AlertExtras {
         icon,
         critical: severity == Some(DialogSeverity::Critical),
@@ -704,7 +709,10 @@ pub fn alert(
     let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
     let actions = match actions {
         Some(list) => list,
-        None => vec![AlertAction::new("OK", Callback::noop())],
+        None => vec![AlertAction::new(
+            I18N.text("cupertino-ok"),
+            Callback::noop(),
+        )],
     };
     let cancel = actions
         .iter()
@@ -1086,7 +1094,10 @@ pub fn confirmation_dialog(
         .iter()
         .any(|action| action.role == Some(ButtonRole::Cancel))
     {
-        actions.push(AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel));
+        actions.push(
+            AlertAction::new(I18N.text("cupertino-cancel"), Callback::noop())
+                .role(ButtonRole::Cancel),
+        );
     }
 
     if !idiom.is_touch() {
@@ -1106,7 +1117,8 @@ pub fn confirmation_dialog(
         return;
     }
 
-    let suppression_label = suppression_title.unwrap_or_else(|| "Don’t ask again".to_owned());
+    let suppression_label =
+        suppression_title.unwrap_or_else(|| I18N.text("cupertino-dont-ask-again"));
     let extras = AlertExtras {
         icon,
         critical: severity == Some(DialogSeverity::Critical),
@@ -1147,7 +1159,7 @@ fn presented_touch_action_sheet(
         }
     });
     let visibility = shown.with(Eased::value);
-    let slide = Dp(SHEET_SLIDE * f64::from(1.0 - visibility));
+    let slide = Dp(TOUCH_SHEET_SLIDE * f64::from(1.0 - visibility));
     let scope = remember(FocusScopeNode::new).get();
     let entered = remember(|| false);
     if !open {
@@ -1164,7 +1176,10 @@ fn presented_touch_action_sheet(
         .iter()
         .find(|action| action.role == Some(ButtonRole::Cancel))
         .cloned()
-        .unwrap_or_else(|| AlertAction::new("Cancel", Callback::noop()).role(ButtonRole::Cancel));
+        .unwrap_or_else(|| {
+            AlertAction::new(I18N.text("cupertino-cancel"), Callback::noop())
+                .role(ButtonRole::Cancel)
+        });
     let cancel_callback = cancel_action.action;
     let escape = Callback::new(move || {
         cancel_callback.call();
@@ -1330,6 +1345,17 @@ fn action_sheet_row(
     surface: Option<CardSurfaceDraw>,
 ) {
     let focus_requester = remember(FocusRequester::new).get();
+    let interaction = remember(InteractionState::new);
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, ROW_PRESS_FADE));
+    launch(
+        pressed,
+        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_motion.with(Eased::value);
+    let dark = use_context::<CupertinoTheme>()
+        .map(|theme| theme.get().appearance == Appearance::Dark)
+        .unwrap_or(false);
     let click = Callback::new(move || {
         action.call();
         dismiss.call();
@@ -1340,11 +1366,23 @@ fn action_sheet_row(
     if let Some(surface) = surface {
         modifier = modifier.push_draw(surface);
     }
+    if press_t > 0.0 {
+        let overlay = if dark {
+            Color::WHITE.with_alpha(0.10 * press_t)
+        } else {
+            Color::BLACK.with_alpha(0.06 * press_t)
+        };
+        modifier = modifier.background_with_shape(
+            overlay,
+            Shape::continuous_rounded_rectangle(if emphasized { Dp(26.0) } else { Dp::ZERO }),
+        );
+    }
     modifier = modifier.clickable(ClickableArgs {
         on_click: click,
         role: Some(Role::Button),
         label: Some(label.clone()),
         focus_requester: Some(focus_requester),
+        interaction_state: Some(interaction),
         ..Default::default()
     });
     boxed()
@@ -1378,9 +1416,17 @@ pub enum SheetDetent {
     Large,
 }
 
+fn sheet_detent_ratio(detent: SheetDetent) -> f32 {
+    match detent {
+        SheetDetent::Automatic => 0.0,
+        SheetDetent::Medium => 0.50,
+        SheetDetent::Large => 0.88,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct SheetDetentLayout {
-    detent: SheetDetent,
+    detent_ratio: f32,
     touch: bool,
     padding: Dp,
 }
@@ -1403,22 +1449,24 @@ impl LayoutPolicy for SheetDetentLayout {
                 .unwrap_or(Px::from(Dp(400.0)))
         };
 
-        let target_min_h = match self.detent {
-            SheetDetent::Automatic => Px::ZERO,
-            SheetDetent::Medium => match parent.height.resolve_max() {
+        let ratio = self.detent_ratio.clamp(0.0, 1.0);
+        let target_min_h = if ratio <= 0.0 {
+            Px::ZERO
+        } else {
+            match parent.height.resolve_max() {
                 Some(avail) => {
                     let full = avail + pad_px;
-                    (Px((full.to_f32() * 0.50).round() as i32) - pad_px).clamp(Px::ZERO, avail)
+                    (Px((full.to_f32() * ratio).round() as i32) - pad_px).clamp(Px::ZERO, avail)
                 }
-                None => Px::from(Dp(220.0)),
-            },
-            SheetDetent::Large => match parent.height.resolve_max() {
-                Some(avail) => {
-                    let full = avail + pad_px;
-                    (Px((full.to_f32() * 0.88).round() as i32) - pad_px).clamp(Px::ZERO, avail)
+                None => {
+                    let height_dp = if ratio <= 0.50 {
+                        220.0 * (f64::from(ratio) / 0.50)
+                    } else {
+                        220.0 + (420.0 - 220.0) * (f64::from(ratio) - 0.50) / 0.38
+                    };
+                    Px::from(Dp(height_dp))
                 }
-                None => Px::from(Dp(420.0)),
-            },
+            }
         };
 
         let child_constraint = Constraint::new(
@@ -1555,10 +1603,17 @@ fn sheet_body(
         Some(idiom) => idiom.get(),
         None => CupertinoIdiom::default(),
     };
+    let target_ratio = sheet_detent_ratio(detent);
+    let ratio_motion = remember(|| SpringMotion::new(Animatable::spring(target_ratio, 22.0, 0.86)));
+    launch(
+        target_ratio.to_bits(),
+        animate_to(ratio_motion, target_ratio),
+    );
+    let detent_ratio = ratio_motion.with(SpringMotion::value);
     let grabber_color = theme.tertiary_label_color();
     let title_color = theme.primary_label_color(idiom);
     layout(SheetDetentLayout {
-        detent,
+        detent_ratio,
         touch,
         padding,
     })

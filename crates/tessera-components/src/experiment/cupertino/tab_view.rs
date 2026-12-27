@@ -5,12 +5,17 @@
 //! Divide settings, inspectors, or top-level app destinations into pages chosen from a tab bar,
 //! floating Liquid Glass capsule, or adaptive sidebar.
 
-use tessera_foundation::modifier::{ModifierExt as _, SelectableArgs, SemanticsArgs};
+use std::time::Duration;
+
+use tessera_foundation::modifier::{
+    InteractionState, ModifierExt as _, SelectableArgs, SemanticsArgs,
+};
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, RenderSlotWith,
     accesskit::Role,
+    launch,
     layout::{LayoutChild, MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
     provide_context, remember, tessera, use_context,
@@ -18,18 +23,23 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::{Animatable, SpringMotion, animate_to},
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
-    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualLine},
+    pipelines::{
+        liquid_glass::{LiquidGlassCommand, LiquidGlassElement},
+        perceptual_fill::{PerceptualFillCommand, PerceptualLine},
+    },
     row::row,
     shape_def::Shape,
     spacer::spacer,
 };
 
 use super::{
-    glass::{GlassAppearance, GlassMaterial, RecessedGlassPillDraw, glass},
+    glass::{GlassAppearance, GlassMaterial, glass, recessed_pill_material},
     list::{ListStyle, list, list_row},
+    motion::{Eased, mix},
     segmented_control::{Segment, segmented_control},
     text::text,
     theme::{
@@ -652,6 +662,48 @@ fn sidebar_tab_column(
         });
 }
 
+const TAB_PRESS_FADE: Duration = Duration::from_millis(110);
+
+#[derive(Clone, Copy, PartialEq)]
+struct SlidingRecessedGlassPillDraw {
+    dark: bool,
+    position: f32,
+    count: usize,
+}
+
+impl DrawModifierNode for SlidingRecessedGlassPillDraw {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let scale = Dp(1.0).to_pixels_f32();
+        if self.count > 0
+            && let Some(size) = ctx.render_input.metadata_mut().computed_data()
+        {
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            let slot_w = width / self.count as f32;
+            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+            let command = LiquidGlassCommand {
+                material: recessed_pill_material(self.dark),
+                elements: vec![LiquidGlassElement {
+                    x: slot_w * clamped,
+                    y: 0.0,
+                    width: slot_w,
+                    height,
+                    radius: slot_w.min(height) * 0.5,
+                    tint: [0.0; 4],
+                }],
+                smoothness: 0.0,
+                pixels_per_point: scale,
+                opacity: 1.0,
+                dark: self.dark,
+            };
+            ctx.render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(command);
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
 #[tessera]
 fn floating_tab_capsule(
     selection: usize,
@@ -666,6 +718,13 @@ fn floating_tab_capsule(
         Some(accent) => accent.get().0,
         None => theme.tint_color(),
     };
+    let max_index = items.len().saturating_sub(1);
+    let target_index = selection.min(max_index) as f32;
+    let pill_pos = remember(|| SpringMotion::new(Animatable::spring(target_index, 12.0, 0.76)));
+    launch(target_index.to_bits(), animate_to(pill_pos, target_index));
+    let animated_pos = pill_pos.with(SpringMotion::value);
+    let dark = theme.appearance == Appearance::Dark;
+    let count = items.len();
     glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))
@@ -677,7 +736,15 @@ fn floating_tab_capsule(
             let items = items.clone();
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
-                .modifier(Modifier::new().fill_max_size())
+                .modifier(
+                    Modifier::new()
+                        .fill_max_size()
+                        .push_draw(SlidingRecessedGlassPillDraw {
+                            dark,
+                            position: animated_pos,
+                            count,
+                        }),
+                )
                 .children(move || {
                     for (index, item) in items.iter().cloned().enumerate() {
                         let tab_item =
@@ -700,34 +767,40 @@ fn floating_tab_item(
     on_select: Option<CallbackWith<usize>>,
 ) {
     let focus_requester = remember(FocusRequester::new).get();
+    let interaction = remember(InteractionState::new);
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, TAB_PRESS_FADE));
+    launch(
+        pressed,
+        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_motion.with(Eased::value);
     let click = match on_select {
         Some(callback) => Callback::new(move || callback.call(index)),
         None => Callback::noop(),
     };
     let dark = theme.appearance == Appearance::Dark;
-    let ink = if is_selected {
+    let base_ink = if is_selected {
         tint_color
     } else {
         theme
             .glass_ink_color()
             .with_alpha(if dark { 0.94 } else { 0.82 })
     };
-    let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
-    if is_selected {
-        item_modifier = item_modifier.push_draw(RecessedGlassPillDraw {
-            dark,
-            corner_radius: None,
+    let ink = mix(base_ink, base_ink.with_alpha(base_ink.a * 0.65), press_t);
+    let item_modifier = Modifier::new()
+        .weight(1.0)
+        .fill_max_height()
+        .selectable(SelectableArgs {
+            selected: is_selected,
+            on_click: click,
+            role: Some(Role::Tab),
+            label: Some(item.title.clone()),
+            description: item.badge.clone(),
+            focus_requester: Some(focus_requester),
+            interaction_state: Some(interaction),
+            ..Default::default()
         });
-    }
-    item_modifier = item_modifier.selectable(SelectableArgs {
-        selected: is_selected,
-        on_click: click,
-        role: Some(Role::Tab),
-        label: Some(item.title.clone()),
-        description: item.badge.clone(),
-        focus_requester: Some(focus_requester),
-        ..Default::default()
-    });
 
     let title = item.title;
     let badge = item.badge;

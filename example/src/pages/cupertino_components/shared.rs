@@ -90,11 +90,12 @@ pub(crate) enum CupertinoSymbol {
     ExclamationBubble,
     TrashCircle,
     WarningTriangle,
+    Globe,
 }
 
 impl CupertinoSymbol {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 65] = [
+    pub(crate) const ALL: [Self; 66] = [
         Self::SparklesStack,
         Self::Gear,
         Self::SliderGrid,
@@ -160,6 +161,7 @@ impl CupertinoSymbol {
         Self::ExclamationBubble,
         Self::TrashCircle,
         Self::WarningTriangle,
+        Self::Globe,
     ];
 }
 
@@ -707,6 +709,14 @@ pub(crate) fn symbol_svg_spec(symbol: CupertinoSymbol) -> (f32, f32, &'static st
             20.6,
             18.9,
             r##"<path fill="currentColor" fill-rule="evenodd" d="M8.7 1.3 Q10.3 -0.9 11.9 1.3 L20.1 16.3 Q21.5 18.9 18.5 18.9 H2.1 Q-0.9 18.9 0.5 16.3 Z M9.1 6.6 H11.5 L11.1 12.6 H9.5 Z M9.0 15.3 A1.3 1.3 0 1 0 11.6 15.3 A1.3 1.3 0 1 0 9.0 15.3 Z"/>"##,
+        ),
+        // globe — 20.0x20.0 @20
+        CupertinoSymbol::Globe => (
+            22.0,
+            22.0,
+            r##"<circle cx="11.0" cy="11.0" r="9.8" fill="none" stroke="currentColor" stroke-width="1.9"/>
+<ellipse cx="11.0" cy="11.0" rx="4.3" ry="9.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
+<path fill="none" stroke="currentColor" stroke-width="1.7" d="M1.4 8.2 H20.6 M1.4 13.8 H20.6"/>"##,
         ),
     }
 }

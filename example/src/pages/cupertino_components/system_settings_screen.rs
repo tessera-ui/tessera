@@ -23,7 +23,10 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
+use tessera_i18n::{I18n, langid};
 use tessera_ui::{Color, Dp, Modifier, State, remember, tessera, use_context};
+
+use crate::res::I18N;
 
 use super::{
     ShowcaseEnv, ThemeMode,
@@ -94,12 +97,14 @@ pub(crate) fn system_settings_screen() {
                                 profile_header_row(theme);
                             });
 
-                            form_section().header("Connectivity").content(move || {
-                                connectivity_rows(theme, airplane_mode, wifi_enabled);
-                            });
+                            form_section()
+                                .header(I18N.text("ui-cupertino-settings-connectivity"))
+                                .content(move || {
+                                    connectivity_rows(theme, airplane_mode, wifi_enabled);
+                                });
 
                             form_section()
-                                .header("Display & Appearance")
+                                .header(I18N.text("ui-cupertino-settings-display"))
                                 .content(move || {
                                     display_rows(
                                         theme,
@@ -110,8 +115,9 @@ pub(crate) fn system_settings_screen() {
                                     );
                                 });
 
-                            form_section().header("Schedule & Personalization").content(
-                                move || {
+                            form_section()
+                                .header(I18N.text("ui-cupertino-settings-schedule"))
+                                .content(move || {
                                     let section = schedule_rows(
                                         theme,
                                         compact,
@@ -125,8 +131,7 @@ pub(crate) fn system_settings_screen() {
                                     if let Some(env) = env {
                                         section.env(env);
                                     }
-                                },
-                            );
+                                });
                         });
                     if compact {
                         spacer().modifier(Modifier::new().height(Dp(84.0)));
@@ -172,7 +177,7 @@ fn profile_header_row(theme: CupertinoTheme) {
                         .style(TextStyle::headline())
                         .single_line(true);
                     spacer().modifier(Modifier::new().height(Dp(2.0)));
-                    text("Apple Account, iCloud+, Media & Developer Settings")
+                    text(I18N.text("ui-cupertino-settings-account-subtitle"))
                         .style(TextStyle::subheadline())
                         .color(secondary);
                 });
@@ -188,7 +193,7 @@ fn connectivity_rows(theme: CupertinoTheme, airplane_mode: State<bool>, wifi_ena
 
     toggle(airplane_mode.get())
         .style(ToggleStyle::Switch)
-        .label("Airplane Mode")
+        .label(I18N.text("ui-cupertino-settings-airplane-mode"))
         .icon(move || {
             colored_badge(CupertinoSymbol::Airplane, orange);
         })
@@ -197,7 +202,7 @@ fn connectivity_rows(theme: CupertinoTheme, airplane_mode: State<bool>, wifi_ena
 
     toggle(wifi_enabled.get())
         .style(ToggleStyle::Switch)
-        .label("Wi-Fi")
+        .label(I18N.text("ui-cupertino-settings-wifi"))
         .icon(move || {
             colored_badge(CupertinoSymbol::Wifi, blue);
         })
@@ -213,7 +218,11 @@ fn connectivity_rows(theme: CupertinoTheme, airplane_mode: State<bool>, wifi_ena
                 .padding_symmetric(Dp::ZERO, Dp(8.0)),
         )
         .children(move || {
-            settings_badge_label("Current Network", CupertinoSymbol::Network, teal);
+            settings_badge_label(
+                I18N.text("ui-cupertino-settings-current-network"),
+                CupertinoSymbol::Network,
+                teal,
+            );
             spacer().modifier(Modifier::new().weight(1.0));
             text("Studio-5G")
                 .style(TextStyle::body())
@@ -249,10 +258,14 @@ fn display_rows(
         .children(move || {
             picker(
                 mode_idx,
-                vec!["Light".into(), "Dark".into(), "Automatic".into()],
+                vec![
+                    I18N.text("ui-cupertino-light"),
+                    I18N.text("ui-cupertino-dark"),
+                    I18N.text("ui-cupertino-settings-automatic"),
+                ],
             )
             .style(PickerStyle::Segmented)
-            .accessibility_label("Theme Mode")
+            .accessibility_label(I18N.text("ui-cupertino-settings-theme-mode"))
             .on_select(move |index| {
                 let next = match index {
                     0 => ThemeMode::Light,
@@ -264,9 +277,32 @@ fn display_rows(
             .modifier(Modifier::new().fill_max_width());
         });
 
+    if let Some(locale) = I18n::try_current() {
+        let lang_idx = usize::from(locale.locale() == langid!("zh-CN"));
+        labeled_content(I18N.text("ui-cupertino-language")).content(move || {
+            picker(
+                lang_idx,
+                vec![
+                    I18N.text("ui-cupertino-language-en"),
+                    I18N.text("ui-cupertino-language-zh"),
+                ],
+            )
+            .style(PickerStyle::Segmented)
+            .accessibility_label(I18N.text("ui-cupertino-language"))
+            .on_select(move |index| {
+                locale.set_locale(if index == 1 {
+                    langid!("zh-CN")
+                } else {
+                    langid!("en")
+                });
+            })
+            .modifier(Modifier::new().width(Dp(180.0)));
+        });
+    }
+
     toggle(true_tone.get())
         .style(ToggleStyle::Switch)
-        .label("True Tone Optics")
+        .label(I18N.text("ui-cupertino-settings-true-tone"))
         .icon(move || {
             colored_badge(CupertinoSymbol::SunMax, yellow);
         })
@@ -283,7 +319,7 @@ fn display_rows(
             row()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    text("Display Brightness")
+                    text(I18N.text("ui-cupertino-settings-brightness"))
                         .style(TextStyle::subheadline())
                         .single_line(true);
                     spacer().modifier(Modifier::new().weight(1.0));
@@ -294,7 +330,7 @@ fn display_rows(
                 });
             spacer().modifier(Modifier::new().height(Dp(8.0)));
             slider(brightness.get())
-                .accessibility_label("Display Brightness")
+                .accessibility_label(I18N.text("ui-cupertino-settings-brightness"))
                 .minimum_value_label(move || {
                     cupertino_symbol(CupertinoSymbol::SunMin, Dp(17.0)).color(secondary);
                 })
@@ -315,11 +351,11 @@ fn display_rows(
             row()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    text("Snapped Grid Columns")
+                    text(I18N.text("ui-cupertino-settings-grid-columns"))
                         .style(TextStyle::subheadline())
                         .single_line(true);
                     spacer().modifier(Modifier::new().weight(1.0));
-                    text(format!("{cols} cols"))
+                    text(I18N.format("ui-cupertino-settings-cols", [("count", cols.into())]))
                         .style(TextStyle::subheadline())
                         .color(secondary)
                         .single_line(true);
@@ -328,7 +364,7 @@ fn display_rows(
             slider(grid_columns.get())
                 .range(1.0..=6.0)
                 .step(1.0)
-                .accessibility_label("Snapped Grid Columns")
+                .accessibility_label(I18N.text("ui-cupertino-settings-grid-columns"))
                 .on_value_change(move |value| grid_columns.set(value))
                 .modifier(Modifier::new().fill_max_width());
         });
@@ -350,22 +386,22 @@ fn schedule_rows(
     let green = theme.system_green();
     let secondary = theme.secondary_label_color();
     let retries = retry_budget.get().round() as i32;
-    let retry_title = if compact {
-        "Retry Budget"
+    let retry_title = I18N.text(if compact {
+        "ui-cupertino-settings-retry-budget-compact"
     } else {
-        "Frame Retry Budget"
-    };
-    let quiet_title = if compact {
-        "Quiet Hours"
+        "ui-cupertino-settings-retry-budget"
+    });
+    let quiet_title = I18N.text(if compact {
+        "ui-cupertino-settings-quiet-hours-compact"
     } else {
-        "Quiet Hours Start"
-    };
+        "ui-cupertino-settings-quiet-hours"
+    });
 
     stepper(retry_budget.get())
         .range(1.0..=10.0)
         .increment(1.0)
         .wraps(false)
-        .accessibility_label("Frame Retry Budget")
+        .accessibility_label(I18N.text("ui-cupertino-settings-retry-budget"))
         .label(move || {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -374,8 +410,12 @@ fn schedule_rows(
                     boxed()
                         .modifier(Modifier::new().weight(1.0))
                         .children(move || {
-                            settings_badge_label(retry_title, CupertinoSymbol::Clockwise, green)
-                                .icon_size(Dp(14.0));
+                            settings_badge_label(
+                                retry_title.clone(),
+                                CupertinoSymbol::Clockwise,
+                                green,
+                            )
+                            .icon_size(Dp(14.0));
                         });
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(format!("{retries}×"))
@@ -389,7 +429,7 @@ fn schedule_rows(
 
     date_picker(scheduled_date.get())
         .label(quiet_title)
-        .accessibility_label("Quiet Hours Start")
+        .accessibility_label(I18N.text("ui-cupertino-settings-quiet-hours"))
         .style(DatePickerStyle::Compact)
         .time(scheduled_time.get())
         .on_change(move |date| scheduled_date.set(date))
@@ -397,29 +437,29 @@ fn schedule_rows(
         .modifier(Modifier::new().fill_max_width());
 
     color_picker(active_accent)
-        .label("Highlight Tint")
+        .label(I18N.text("ui-cupertino-settings-highlight-tint"))
         .on_change(move |color| match env {
             Some(env) => env.custom_accent.set(Some(color)),
             None => local_accent.set(color),
         })
         .modifier(Modifier::new().fill_max_width());
 
-    disclosure_group("Advanced Rendering Diagnostics")
+    disclosure_group(I18N.text("ui-cupertino-settings-diagnostics"))
         .expanded(advanced_expanded.get())
         .on_expanded_change(move |open| advanced_expanded.set(open))
         .modifier(Modifier::new().fill_max_width())
         .content(|| {
-            labeled_content("GPU Pipeline").content(|| {
+            labeled_content(I18N.text("ui-cupertino-settings-gpu-pipeline")).content(|| {
                 text("Metal / WebGPU").single_line(true);
             });
-            labeled_content("Stencil Nesting Limit").content(|| {
+            labeled_content(I18N.text("ui-cupertino-settings-stencil-limit")).content(|| {
                 text("255").single_line(true);
             });
             boxed()
                 .modifier(Modifier::new().padding_symmetric(Dp::ZERO, Dp(6.0)))
                 .children(|| {
                     link(
-                        "Apple Human Interface Guidelines",
+                        I18N.text("ui-cupertino-settings-hig-link"),
                         "https://developer.apple.com/design/human-interface-guidelines",
                     );
                 });

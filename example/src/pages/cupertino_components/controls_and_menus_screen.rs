@@ -23,6 +23,8 @@ use tessera_components::{
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{Dp, Modifier, State, remember, tessera, use_context};
 
+use crate::res::I18N;
+
 use super::{
     ShowcaseEnv,
     shared::{CupertinoSymbol, cupertino_symbol, group_header},
@@ -90,17 +92,19 @@ pub(crate) fn controls_and_menus_screen() {
 #[tessera]
 fn button_hierarchy_card(theme: CupertinoTheme) {
     let secondary = theme.secondary_label_color();
+    let title = I18N.text("ui-cupertino-controls-hierarchy-title");
+    let header_title = title.clone();
     group_box()
-        .title("Button Styles & Semantic Roles")
-        .label(|| {
-            group_header("Button Styles & Semantic Roles", CupertinoSymbol::HandTap);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::HandTap);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    text("Buttons communicate action prominence through fill, border, and semantic role.")
+                    text(I18N.text("ui-cupertino-controls-hierarchy-subtitle"))
                         .style(TextStyle::subheadline())
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
@@ -110,20 +114,20 @@ fn button_hierarchy_card(theme: CupertinoTheme) {
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
                         .children(|| {
-                            button("Publish Release")
+                            button(I18N.text("ui-cupertino-controls-publish"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .on_click(|| {});
-                            button("Save Draft")
+                            button(I18N.text("ui-cupertino-controls-save-draft"))
                                 .style(ButtonStyle::Bordered)
                                 .on_click(|| {});
-                            button("Revert")
+                            button(I18N.text("ui-cupertino-controls-revert"))
                                 .style(ButtonStyle::Borderless)
                                 .on_click(|| {});
-                            button("Delete Archive")
+                            button(I18N.text("ui-cupertino-controls-delete-archive"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .role(ButtonRole::Destructive)
                                 .on_click(|| {});
-                            button("Disabled")
+                            button(I18N.text("ui-cupertino-disabled"))
                                 .style(ButtonStyle::Bordered)
                                 .enabled(false);
                         });
@@ -134,17 +138,19 @@ fn button_hierarchy_card(theme: CupertinoTheme) {
 #[tessera]
 fn control_sizes_card(theme: CupertinoTheme) {
     let secondary = theme.secondary_label_color();
+    let title = I18N.text("ui-cupertino-controls-sizes-title");
+    let header_title = title.clone();
     group_box()
-        .title("Control Size Scale")
-        .label(|| {
-            group_header("Control Size Scale", CupertinoSymbol::TextSize);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::TextSize);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    text("Standard Cupertino control sizes scale padding, corner radius, and label typography harmoniously.")
+                    text(I18N.text("ui-cupertino-controls-sizes-subtitle"))
                         .style(TextStyle::subheadline())
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
@@ -154,19 +160,19 @@ fn control_sizes_card(theme: CupertinoTheme) {
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
                         .children(|| {
-                            button("Mini")
+                            button(I18N.text("ui-cupertino-size-mini"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .control_size(ControlSize::Mini)
                                 .on_click(|| {});
-                            button("Small")
+                            button(I18N.text("ui-cupertino-size-small"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .control_size(ControlSize::Small)
                                 .on_click(|| {});
-                            button("Regular")
+                            button(I18N.text("ui-cupertino-size-regular"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .control_size(ControlSize::Regular)
                                 .on_click(|| {});
-                            button("Large")
+                            button(I18N.text("ui-cupertino-size-large"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .control_size(ControlSize::Large)
                                 .on_click(|| {});
@@ -177,34 +183,35 @@ fn control_sizes_card(theme: CupertinoTheme) {
 
 #[tessera]
 fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
-    let sort_label = match sort_choice.get() {
-        1 => "Name",
-        2 => "Size",
-        _ => "Modified",
-    };
+    let sort_label = I18N.text(match sort_choice.get() {
+        1 => "ui-cupertino-name",
+        2 => "ui-cupertino-size",
+        _ => "ui-cupertino-controls-sort-modified",
+    });
+    let title = I18N.text("ui-cupertino-controls-groups-title");
+    let header_title = title.clone();
 
     group_box()
-        .title("Control Groups & Pull-Down Menus")
-        .label(|| {
-            group_header(
-                "Control Groups & Pull-Down Menus",
-                CupertinoSymbol::MenuSelection,
-            );
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::MenuSelection);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
+            let sort_label = sort_label.clone();
             context_menu()
                 .child(move || {
+                    let sort_label = sort_label.clone();
                     row()
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
                             control_group()
-                                .accessibility_label("Navigation")
+                                .accessibility_label(I18N.text("ui-cupertino-navigation"))
                                 .modifier(Modifier::new().weight(1.0))
                                 .content(|| {
                                     button("")
-                                        .accessibility_label("Back")
+                                        .accessibility_label(I18N.text("ui-cupertino-back"))
                                         .icon(|| {
                                             cupertino_symbol(
                                                 CupertinoSymbol::ChevronLeft,
@@ -213,7 +220,7 @@ fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
                                         })
                                         .on_click(|| {});
                                     button("")
-                                        .accessibility_label("Forward")
+                                        .accessibility_label(I18N.text("ui-cupertino-forward"))
                                         .icon(|| {
                                             cupertino_symbol(
                                                 CupertinoSymbol::ChevronRight,
@@ -222,7 +229,9 @@ fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
                                         })
                                         .on_click(|| {});
                                     button("")
-                                        .accessibility_label("Reload")
+                                        .accessibility_label(
+                                            I18N.text("ui-cupertino-controls-reload"),
+                                        )
                                         .icon(|| {
                                             cupertino_symbol(CupertinoSymbol::Clockwise, Dp(18.0));
                                         })
@@ -231,19 +240,26 @@ fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
 
                             spacer().modifier(Modifier::new().width(Dp(16.0)));
 
-                            menu(format!("Sort: {sort_label}"))
-                                .icon(|| {
-                                    cupertino_symbol(CupertinoSymbol::SortArrows, Dp(17.0));
-                                })
-                                .content(move || {
-                                    menu_section().header("Sort By").content(move || {
-                                        menu_item("Date Modified")
-                                            .checked(sort_choice.get() == 0)
-                                            .icon(|| {
-                                                cupertino_symbol(CupertinoSymbol::Clock, Dp(14.0));
-                                            })
-                                            .on_click(move || sort_choice.set(0));
-                                        menu_item("Name")
+                            menu(I18N.format(
+                                "ui-cupertino-controls-sort-label",
+                                [("label", sort_label.clone().into())],
+                            ))
+                            .icon(|| {
+                                cupertino_symbol(CupertinoSymbol::SortArrows, Dp(17.0));
+                            })
+                            .content(move || {
+                                menu_section()
+                                    .header(I18N.text("ui-cupertino-sort-by"))
+                                    .content(move || {
+                                        menu_item(
+                                            I18N.text("ui-cupertino-controls-sort-date-modified"),
+                                        )
+                                        .checked(sort_choice.get() == 0)
+                                        .icon(|| {
+                                            cupertino_symbol(CupertinoSymbol::Clock, Dp(14.0));
+                                        })
+                                        .on_click(move || sort_choice.set(0));
+                                        menu_item(I18N.text("ui-cupertino-name"))
                                             .checked(sort_choice.get() == 1)
                                             .icon(|| {
                                                 cupertino_symbol(
@@ -253,14 +269,14 @@ fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
                                             })
                                             .on_click(move || sort_choice.set(1));
                                     });
-                                    menu_divider();
-                                    menu_item("Clear Recents")
-                                        .role(ButtonRole::Destructive)
-                                        .icon(|| {
-                                            cupertino_symbol(CupertinoSymbol::Trash, Dp(14.0));
-                                        })
-                                        .on_click(|| {});
-                                });
+                                menu_divider();
+                                menu_item(I18N.text("ui-cupertino-controls-clear-recents"))
+                                    .role(ButtonRole::Destructive)
+                                    .icon(|| {
+                                        cupertino_symbol(CupertinoSymbol::Trash, Dp(14.0));
+                                    })
+                                    .on_click(|| {});
+                            });
 
                             if !idiom.is_touch() {
                                 spacer().modifier(Modifier::new().width(Dp(16.0)));
@@ -271,10 +287,12 @@ fn menus_and_groups_card(idiom: CupertinoIdiom, sort_choice: State<usize>) {
                         });
                 })
                 .menu(move || {
-                    menu_item("Sort by Date Modified").on_click(move || sort_choice.set(0));
-                    menu_item("Sort by Name").on_click(move || sort_choice.set(1));
+                    menu_item(I18N.text("ui-cupertino-controls-sort-by-date"))
+                        .on_click(move || sort_choice.set(0));
+                    menu_item(I18N.text("ui-cupertino-controls-sort-by-name"))
+                        .on_click(move || sort_choice.set(1));
                     menu_divider();
-                    menu_item("Clear Recents")
+                    menu_item(I18N.text("ui-cupertino-controls-clear-recents"))
                         .role(ButtonRole::Destructive)
                         .on_click(|| {});
                 });
@@ -293,10 +311,12 @@ fn choice_controls_card(
     sync_documents: State<bool>,
     sort_choice: State<usize>,
 ) {
+    let title = I18N.text("ui-cupertino-controls-toggles-title");
+    let header_title = title.clone();
     group_box()
-        .title("Toggles & Selection Pickers")
-        .label(|| {
-            group_header("Toggles & Selection Pickers", CupertinoSymbol::CheckCircle);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::CheckCircle);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -311,18 +331,18 @@ fn choice_controls_card(
                         .children(move || {
                             toggle(notifications_on.get())
                                 .style(ToggleStyle::Switch)
-                                .label("Live Notifications")
+                                .label(I18N.text("ui-cupertino-controls-live-notifications"))
                                 .on_value_change(move |value| notifications_on.set(value));
                             toggle(bold_enabled.get())
                                 .style(ToggleStyle::Button)
-                                .label("Bold")
+                                .label(I18N.text("ui-cupertino-controls-bold"))
                                 .icon(|| {
                                     cupertino_symbol(CupertinoSymbol::Bold, Dp(15.0));
                                 })
                                 .on_value_change(move |value| bold_enabled.set(value));
                             toggle(italic_enabled.get())
                                 .style(ToggleStyle::Button)
-                                .label("Italic")
+                                .label(I18N.text("ui-cupertino-controls-italic"))
                                 .icon(|| {
                                     cupertino_symbol(CupertinoSymbol::Italic, Dp(15.0));
                                 })
@@ -333,10 +353,14 @@ fn choice_controls_card(
 
                     picker(
                         alignment_choice.get(),
-                        vec!["Leading".into(), "Center".into(), "Trailing".into()],
+                        vec![
+                            I18N.text("ui-cupertino-controls-leading"),
+                            I18N.text("ui-cupertino-controls-center"),
+                            I18N.text("ui-cupertino-controls-trailing"),
+                        ],
                     )
                     .style(PickerStyle::Segmented)
-                    .accessibility_label("Alignment")
+                    .accessibility_label(I18N.text("ui-cupertino-controls-alignment"))
                     .on_select(move |index| alignment_choice.set(index))
                     .modifier(Modifier::new().fill_max_width());
 
@@ -348,30 +372,30 @@ fn choice_controls_card(
                             .cross_axis_alignment(CrossAxisAlignment::Start)
                             .children(move || {
                                 column().children(move || {
-                                    text("iCloud Folders (Checkbox)")
+                                    text(I18N.text("ui-cupertino-controls-icloud-folders"))
                                         .style(TextStyle::subheadline_emphasized());
                                     spacer().modifier(Modifier::new().height(Dp(8.0)));
                                     toggle(sync_desktop.get())
                                         .style(ToggleStyle::Checkbox)
-                                        .label("Desktop & Workspace")
+                                        .label(I18N.text("ui-cupertino-controls-desktop-workspace"))
                                         .on_value_change(move |value| sync_desktop.set(value));
                                     spacer().modifier(Modifier::new().height(Dp(6.0)));
                                     toggle(sync_documents.get())
                                         .style(ToggleStyle::Checkbox)
-                                        .label("Documents Archive")
+                                        .label(I18N.text("ui-cupertino-controls-documents-archive"))
                                         .on_value_change(move |value| sync_documents.set(value));
                                 });
                                 spacer().modifier(Modifier::new().width(Dp(32.0)));
                                 picker(
                                     sort_choice.get(),
                                     vec![
-                                        "Date Modified".into(),
-                                        "Alphabetical".into(),
-                                        "File Size".into(),
+                                        I18N.text("ui-cupertino-controls-sort-date-modified"),
+                                        I18N.text("ui-cupertino-controls-alphabetical"),
+                                        I18N.text("ui-cupertino-controls-file-size"),
                                     ],
                                 )
                                 .style(PickerStyle::RadioGroup)
-                                .label("Sort Direction")
+                                .label(I18N.text("ui-cupertino-controls-sort-direction"))
                                 .on_select(move |index| sort_choice.set(index));
                             });
                     }

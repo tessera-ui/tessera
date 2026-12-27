@@ -795,3 +795,97 @@ fn cancel_role_responds_to_escape_and_glass_and_inactive_toggles_render_distinct
         check_cancel_escape_glass_and_inactive_toggle,
     );
 }
+
+fn check_glass_prominent_edges(samples: u32) {
+    let mut ui = UiTest::new()
+        .viewport(240, 120)
+        .scale_factor(2.0)
+        .samples(samples)
+        .rendered(crate::TesseraComponents)
+        .content(|| {
+            boxed()
+                .alignment(Alignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .fill_max_size()
+                        .background(srgb(244, 244, 245)),
+                )
+                .children(|| {
+                    button("Done")
+                        .style(ButtonStyle::GlassProminent)
+                        .modifier(tagged("done"));
+                });
+        });
+    let frame = ui.frames(3);
+    let bounds = frame.node("done").bounds();
+    let x0 = bounds.x.0 as u32;
+    let y0 = bounds.y.0 as u32;
+    let x1 = (bounds.x.0 + bounds.width.0) as u32;
+    let y1 = (bounds.y.0 + bounds.height.0) as u32;
+    let mid_y = (y0 + y1) / 2;
+    let mid_x = (x0 + x1) / 2;
+
+    // Left and right capsule tips must transition monotonically from neutral backdrop to blue
+    // without a darkened navy rim pixel or a white inner seam.
+    for x in x0.saturating_sub(2)..=(x0 + 8) {
+        let p = ui.pixel(x, mid_y);
+        assert!(
+            p[2] >= p[1] && p[1] >= p[0],
+            "samples={samples} left tip pixel x={x} should stay neutral-to-blue: {p:?}"
+        );
+        assert!(
+            p[2] > p[0].saturating_add(30) || p[0] >= 235,
+            "samples={samples} left tip pixel x={x} must not show a gray outer halo: {p:?}"
+        );
+        if x >= x0 + 2 {
+            assert!(
+                p[2] >= 220,
+                "samples={samples} left tip interior pixel x={x} must not darken: {p:?}"
+            );
+        }
+    }
+    for x in x1.saturating_sub(8)..=(x1 + 2).min(239) {
+        let p = ui.pixel(x, mid_y);
+        assert!(
+            p[2] >= p[1] && p[1] >= p[0],
+            "samples={samples} right tip pixel x={x} should stay neutral-to-blue: {p:?}"
+        );
+        assert!(
+            p[2] > p[0].saturating_add(30) || p[0] >= 235,
+            "samples={samples} right tip pixel x={x} must not show a gray outer halo: {p:?}"
+        );
+        if x + 2 < x1 {
+            assert!(
+                p[2] >= 220,
+                "samples={samples} right tip interior pixel x={x} must not darken: {p:?}"
+            );
+        }
+    }
+    // Check top and bottom capsule edges have no white inner ring.
+    for y in (y0 + 2)..=(y0 + 6) {
+        let p = ui.pixel(mid_x, y);
+        assert!(
+            p[0] < 40 && p[2] >= 230,
+            "samples={samples} top edge y={y} must not show a white inner seam: {p:?}"
+        );
+    }
+    for y in y1.saturating_sub(6)..=y1.saturating_sub(2) {
+        let p = ui.pixel(mid_x, y);
+        assert!(
+            p[0] < 40 && p[2] >= 230,
+            "samples={samples} bottom edge y={y} must not show a white inner seam: {p:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for GlassProminent rim pixel checks"]
+fn glass_prominent_capsule_edges_are_smooth_at_1x_and_4x() {
+    crate::test_utils::run_isolated_test(
+        "experiment::cupertino::button::tests::glass_prominent_capsule_edges_are_smooth_at_1x_and_4x",
+        || {
+            check_glass_prominent_edges(4);
+            check_glass_prominent_edges(1);
+        },
+    );
+}

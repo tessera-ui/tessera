@@ -23,6 +23,7 @@ use tessera_ui::{
 use crate::{
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualPath},
+    res::I18N,
     shape_def::Shape,
 };
 
@@ -277,7 +278,7 @@ pub fn help_link(
             enabled,
             on_click: activate,
             role: Some(Role::Button),
-            label: Some(accessibility_label.unwrap_or_else(|| "Help".into())),
+            label: Some(accessibility_label.unwrap_or_else(|| I18N.text("cupertino-help"))),
             description: accessibility_description,
             focus_requester: Some(requester),
             interaction_state: Some(interaction),

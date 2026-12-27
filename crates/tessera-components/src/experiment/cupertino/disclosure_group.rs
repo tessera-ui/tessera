@@ -4,6 +4,8 @@
 //!
 //! Hide advanced settings, details, or hierarchical branches until people ask to see them.
 
+use std::time::Duration;
+
 use tessera_foundation::modifier::{
     ClickableArgs, InteractionState, ModifierExt as _, Padding, SemanticsArgs,
 };
@@ -36,7 +38,7 @@ use crate::{
 };
 
 use super::{
-    motion::{DISCLOSURE, Eased, FOCUS_RING, focus_ring, focus_ring_color, ring_shape},
+    motion::{DISCLOSURE, Eased, FOCUS_RING, focus_ring, focus_ring_color_for, mix, ring_shape},
     text::text,
     theme::{CupertinoIdiom, CupertinoTheme, TextStyle},
 };
@@ -44,6 +46,8 @@ use super::{
 #[cfg(test)]
 #[path = "disclosure_group_tests.rs"]
 mod tests;
+
+const HEADER_PRESS_FADE: Duration = Duration::from_millis(110);
 
 const DESKTOP_INDENT: f64 = 19.0;
 const TOUCH_INDENT: f64 = 16.0;
@@ -349,13 +353,15 @@ fn group_header(
     } else {
         0.0
     };
+    let press_state = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, HEADER_PRESS_FADE));
+    launch(
+        pressed,
+        animate_to(press_state, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_state.with(Eased::value);
 
     let ink = theme.primary_label_color(idiom);
-    let chevron_color = if pressed {
-        ink
-    } else {
-        theme.secondary_label_color()
-    };
+    let chevron_color = mix(theme.secondary_label_color(), ink, press_t);
     let label_style = if touch {
         TextStyle::body()
     } else {
@@ -366,13 +372,17 @@ fn group_header(
     let mut row_modifier = Modifier::new()
         .fill_max_width()
         .default_min_size(Dp::ZERO, min_height);
-    if pressed {
-        row_modifier =
-            row_modifier.background_with_shape(theme.quaternary_system_fill(), ring_shape(Dp(6.0)));
+    if press_t > 0.0 {
+        let base = theme.quaternary_system_fill();
+        row_modifier = row_modifier
+            .background_with_shape(base.with_alpha(base.a * press_t), ring_shape(Dp(6.0)));
     }
     if ring > 0.0 {
-        row_modifier =
-            row_modifier.border_with_shape(Dp(2.0), focus_ring_color(ring), ring_shape(Dp(6.0)));
+        row_modifier = row_modifier.border_with_shape(
+            Dp(2.0),
+            focus_ring_color_for(theme.appearance, ring),
+            ring_shape(Dp(6.0)),
+        );
     }
     row_modifier = row_modifier
         .clickable(ClickableArgs {
@@ -421,8 +431,12 @@ fn header_content(label: String, style: TextStyle, color: Color, header: Option<
 
 #[tessera]
 fn group_content(fraction: f32, indent: Dp, content: RenderSlot) {
+    let mut modifier = Modifier::new();
+    if fraction < 1.0 {
+        modifier = modifier.clip_to_bounds();
+    }
     layout(Reveal(fraction))
-        .modifier(Modifier::new().clip_to_bounds().semantics(SemanticsArgs {
+        .modifier(modifier.semantics(SemanticsArgs {
             role: Some(Role::Group),
             ..Default::default()
         }))

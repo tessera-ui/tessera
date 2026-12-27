@@ -436,8 +436,8 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
         let bias = params.highlight_tone.z * highlight;
         var rgb2 = (bias * (3.0 - 2.0 * rgb) + 1.0) * rgb;
         if light_tint_rim && !full {
-            let tf = ft.tint.rgb * (0.84 + 0.14 * dot(rgb2, LUMA)) * (1.0 + bias * 0.65);
-            let rim_tinted = ub + (tf - ub) * rim_mask;
+            let tf = ft.tint.rgb * (0.84 + 0.14 * dot(ub, LUMA)) * (1.0 + bias * 0.42);
+            let rim_tinted = ub * (1.0 - a) + (tf - ub) * rim_mask + out.rgb;
             rgb2 = mix(rgb2, rim_tinted, ft.tint.a);
         }
         if limit > 0.0 {

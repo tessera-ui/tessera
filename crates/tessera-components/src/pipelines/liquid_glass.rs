@@ -92,7 +92,13 @@ pub(crate) struct LiquidGlassElement {
 impl LiquidGlassElement {
     /// Blend toward a circular arc per axis when the continuous corner does not fit the side.
     fn corner(self) -> Vec4 {
-        let radius = self.radius.abs();
+        let half_w = self.width * 0.5;
+        let half_h = self.height * 0.5;
+        let min_half = half_w.min(half_h);
+        let radius = self.radius.abs().min(min_half);
+        if radius >= min_half - 1e-3 {
+            return Vec4::new(radius, 1.0, 1.0, 0.0);
+        }
         let length = 1.528_665 * radius;
         let weight = |half: f32| {
             if length == radius {
@@ -101,12 +107,7 @@ impl LiquidGlassElement {
                 ((length - half) / (length - radius)).clamp(0.0, 1.0)
             }
         };
-        Vec4::new(
-            radius,
-            weight(self.width * 0.5),
-            weight(self.height * 0.5),
-            0.0,
-        )
+        Vec4::new(radius, weight(half_w), weight(half_h), 0.0)
     }
 }
 

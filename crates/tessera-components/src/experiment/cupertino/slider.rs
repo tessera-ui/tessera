@@ -4,7 +4,7 @@
 //!
 //! Adjust volume, brightness, or another bounded numeric setting.
 
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, time::Duration};
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
@@ -18,7 +18,9 @@ use tessera_ui::{
     launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -27,8 +29,13 @@ use tessera_ui::{
 };
 
 use crate::{
+    animation::{Animatable, FrameDelta, Motion, animate_to, cubic_bezier_easing},
     modifier::ModifierExt as _,
-    pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    pipelines::{
+        liquid_glass::{LiquidGlassElement, lens::LiquidLensCommand},
+        perceptual_fill::PerceptualFillCommand,
+        shape::command::ShapeCommand,
+    },
     shape_def::ResolvedShape,
 };
 
@@ -46,6 +53,8 @@ struct SliderMetrics {
     row_height: f64,
     thumb_w: f64,
     thumb_h: f64,
+    lift_w: f64,
+    lift_h: f64,
     track_h: f64,
     tick_room: f64,
 }
@@ -57,6 +66,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 20.0,
                 thumb_w: 26.0,
                 thumb_h: 16.0,
+                lift_w: 14.0,
+                lift_h: 8.0,
                 track_h: 4.0,
                 tick_room: 0.0,
             },
@@ -64,6 +75,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 24.0,
                 thumb_w: 31.0,
                 thumb_h: 20.0,
+                lift_w: 17.0,
+                lift_h: 10.0,
                 track_h: 5.0,
                 tick_room: 0.0,
             },
@@ -71,6 +84,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 28.0,
                 thumb_w: 37.0,
                 thumb_h: 24.0,
+                lift_w: 21.0,
+                lift_h: 13.0,
                 track_h: 6.0,
                 tick_room: 0.0,
             },
@@ -78,6 +93,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 32.0,
                 thumb_w: 42.0,
                 thumb_h: 28.0,
+                lift_w: 24.0,
+                lift_h: 15.0,
                 track_h: 6.0,
                 tick_room: 0.0,
             },
@@ -88,6 +105,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 12.0,
                 thumb_w: 14.0,
                 thumb_h: 12.0,
+                lift_w: 8.0,
+                lift_h: 6.0,
                 track_h: 4.0,
                 tick_room: 5.0,
             },
@@ -95,6 +114,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 14.0,
                 thumb_w: 17.0,
                 thumb_h: 14.0,
+                lift_w: 10.0,
+                lift_h: 7.0,
                 track_h: 5.0,
                 tick_room: 5.0,
             },
@@ -102,6 +123,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 16.0,
                 thumb_w: 20.0,
                 thumb_h: 16.0,
+                lift_w: 12.0,
+                lift_h: 9.0,
                 track_h: 6.0,
                 tick_room: 6.0,
             },
@@ -109,6 +132,8 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 row_height: 20.0,
                 thumb_w: 24.0,
                 thumb_h: 20.0,
+                lift_w: 14.0,
+                lift_h: 11.0,
                 track_h: 6.0,
                 tick_room: 6.0,
             },
@@ -362,10 +387,135 @@ impl DrawModifierNode for Fill {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct Shadow(Dp);
+/// Time for a pressed thumb to lift into a refractive lens.
+const LIFT: Duration = Duration::from_millis(200);
+/// Angular frequency and damping ratio of the thumb's lift release.
+const RELEASE: (f32, f32) = (13.49, 0.71);
+/// Angular frequency and damping ratio of non-drag slider value transitions.
+const VALUE_SPRING: (f32, f32) = (28.0, 0.88);
 
-impl DrawModifierNode for Shadow {
+fn release_spring(value: f32) -> Animatable {
+    Animatable::spring(value, RELEASE.0, RELEASE.1)
+}
+
+fn value_spring(value: f32) -> Animatable {
+    Animatable::spring(value, VALUE_SPRING.0, VALUE_SPRING.1)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Lifting {
+    start: Instant,
+    from: f32,
+}
+
+impl Lifting {
+    fn at(self, now: Instant) -> f32 {
+        let progress = now.saturating_duration_since(self.start).as_secs_f32() / LIFT.as_secs_f32();
+        self.from + (1.0 - self.from) * cubic_bezier_easing(progress, 0.42, 0.0, 0.58, 1.0)
+    }
+
+    fn done(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= LIFT
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliderTarget {
+    lifted: bool,
+    fraction: f32,
+    snap: bool,
+}
+
+/// Thumb lift (`0.0` resting capsule, `1.0` refractive lens) and animated track fraction.
+#[derive(Clone, Copy, PartialEq)]
+struct SliderMotion {
+    lift: Animatable,
+    lifting: Option<Lifting>,
+    fraction: Animatable,
+    delta: FrameDelta,
+}
+
+impl SliderMotion {
+    fn new(fraction: f32) -> Self {
+        Self {
+            lift: release_spring(0.0),
+            lifting: None,
+            fraction: value_spring(fraction),
+            delta: FrameDelta::default(),
+        }
+    }
+
+    fn lift(&self) -> f32 {
+        self.lift.value().clamp(0.0, 1.0)
+    }
+
+    fn fraction(&self) -> f32 {
+        self.fraction.value().clamp(0.0, 1.0)
+    }
+}
+
+impl Motion for SliderMotion {
+    type Target = SliderTarget;
+
+    fn is_settled_at(&self, target: &SliderTarget) -> bool {
+        self.lifting.is_none()
+            && self.lift.target() == if target.lifted { 1.0 } else { 0.0 }
+            && self.lift.is_idle()
+            && self.fraction.target() == target.fraction
+            && self.fraction.is_idle()
+    }
+
+    fn retarget(&mut self, target: SliderTarget, now: Instant) {
+        self.advance(now);
+        if target.lifted {
+            if self.lifting.is_none() && self.lift.target() != 1.0 {
+                self.lifting = Some(Lifting {
+                    start: now,
+                    from: self.lift(),
+                });
+            }
+        } else if let Some(lifting) = self.lifting.take() {
+            // An interrupted lift releases from its current height and speed.
+            let value = lifting.at(now);
+            let velocity = (lifting.at(now + Duration::from_millis(1)) - value) * 1000.0;
+            self.lift = release_spring(value).with_velocity(velocity);
+            self.lift.set_target(0.0);
+        } else {
+            self.lift.set_target(0.0);
+        }
+        if target.snap {
+            self.fraction = value_spring(target.fraction);
+        } else {
+            self.fraction.set_target(target.fraction);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let dt = self.delta.step(now);
+        if let Some(lifting) = self.lifting {
+            if lifting.done(now) {
+                self.lifting = None;
+                self.lift = release_spring(1.0);
+            } else {
+                self.lift = release_spring(lifting.at(now));
+                self.lift.set_target(1.0);
+            }
+        } else {
+            self.lift.tick(dt);
+        }
+        self.fraction.tick(dt);
+        self.lifting.is_some() || !self.lift.is_idle() || !self.fraction.is_idle()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ThumbLens {
+    width: f32,
+    height: f32,
+    opacity: f32,
+}
+
+impl DrawModifierNode for ThumbLens {
     fn draw(
         &self,
         context: &mut DrawModifierContext<'_, '_>,
@@ -375,14 +525,45 @@ impl DrawModifierNode for Shadow {
             .render_input
             .metadata_mut()
             .fragment_mut()
-            .push_draw_command(ShapeCommand::Shadow {
-                color: Color::BLACK.with_alpha(0.28),
-                shape: ResolvedShape::Rounded {
-                    corner_radii: [self.0.to_pixels_f32(); 4],
-                    corner_g2: [2.0; 4],
+            .push_draw_command(LiquidLensCommand {
+                element: LiquidGlassElement {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.width,
+                    height: self.height,
+                    radius: self.height * 0.5,
+                    tint: [0.0; 4],
                 },
-                smoothness: Dp(23.25).to_pixels_f32(),
+                pixels_per_point: Dp(1.0).to_pixels_f32(),
+                opacity: self.opacity,
             });
+        content.draw(context.render_input);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Shadow(Dp, f32);
+
+impl DrawModifierNode for Shadow {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        if self.1 > 0.0 {
+            context
+                .render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(ShapeCommand::Shadow {
+                    color: Color::BLACK.with_alpha(0.28 * self.1),
+                    shape: ResolvedShape::Rounded {
+                        corner_radii: [self.0.to_pixels_f32(); 4],
+                        corner_g2: [2.0; 4],
+                    },
+                    smoothness: Dp(23.25).to_pixels_f32(),
+                });
+        }
         content.draw(context.render_input);
     }
 }
@@ -391,6 +572,7 @@ impl DrawModifierNode for Shadow {
 #[derive(Clone, Copy, PartialEq)]
 struct SliderLayout {
     fraction: f64,
+    lift: f32,
     metrics: SliderMetrics,
     has_ticks: bool,
 }
@@ -420,9 +602,15 @@ impl LayoutPolicy for SliderLayout {
             full_height
         };
         let thumb = Px::from(Dp(self.metrics.thumb_w)).min(width);
-        let thumb_height = Px::from(Dp(self.metrics.thumb_h)).min(row_height);
+        let lifted_w = Px::from(Dp(
+            self.metrics.thumb_w + self.metrics.lift_w * f64::from(self.lift)
+        ));
+        let lifted_h = Px::from(Dp(
+            self.metrics.thumb_h + self.metrics.lift_h * f64::from(self.lift)
+        ));
         let track = Px::from(Dp(self.metrics.track_h)).min(row_height);
         let x = (width - thumb).to_f32() * self.fraction as f32;
+        let center_x = x + thumb.to_f32() * 0.5;
         let mut result = LayoutResult::new(ComputedData {
             width,
             height: full_height,
@@ -431,16 +619,16 @@ impl LayoutPolicy for SliderLayout {
             let (w, h, left, top) = match index {
                 0 => (width, track, 0.0, (row_height - track).to_f32() * 0.5),
                 1 => (
-                    Px((x + thumb.to_f32() * 0.5).round() as i32),
+                    Px(center_x.round() as i32),
                     track,
                     0.0,
                     (row_height - track).to_f32() * 0.5,
                 ),
                 _ => (
-                    thumb,
-                    thumb_height,
-                    x,
-                    (row_height - thumb_height).to_f32() * 0.5
+                    lifted_w,
+                    lifted_h,
+                    center_x - lifted_w.to_f32() * 0.5,
+                    (row_height - lifted_h).to_f32() * 0.5
                         + if index == 2 {
                             Dp(2.0).to_pixels_f32()
                         } else {
@@ -608,21 +796,24 @@ fn slider_fill(color: Color, radius: Dp) {
 }
 
 #[tessera]
-fn slider_shadow(radius: Dp) {
-    layout(Stack).modifier(Modifier::new().push_draw(Shadow(radius)));
+fn slider_shadow(radius: Dp, lift: f32) {
+    layout(Stack).modifier(Modifier::new().push_draw(Shadow(radius, lift)));
 }
 
 #[tessera]
-fn slider_thumb(pressed: bool, radius: Dp, appearance: Appearance, ring: f32) {
-    let mut modifier = Modifier::new().push_draw(Fill(
-        if pressed {
-            Color::from_rgb(0.90, 0.90, 0.90)
-        } else {
-            Color::WHITE
-        },
-        radius,
-        1.3,
-    ));
+fn slider_thumb(width: f32, height: f32, lift: f32, appearance: Appearance, ring: f32) {
+    let radius = Dp(f64::from(height * 0.5));
+    let mut modifier = Modifier::new();
+    if lift > 0.0 {
+        modifier = modifier.push_draw(ThumbLens {
+            width,
+            height,
+            opacity: lift,
+        });
+    }
+    if lift < 1.0 {
+        modifier = modifier.push_draw(Fill(Color::WHITE.with_alpha(1.0 - lift), radius, 1.3));
+    }
     if ring > 0.0 {
         modifier = modifier.border_with_shape(
             Dp(2.0),
@@ -697,10 +888,27 @@ fn slider_track_core(
         0.0
     };
     let pressed = enabled && active && drag.get().is_some();
+    let target_fraction = current.fraction() as f32;
+    let motion = remember(|| SliderMotion::new(target_fraction));
+    launch(
+        (pressed, target_fraction.to_bits()),
+        animate_to(
+            motion,
+            SliderTarget {
+                lifted: pressed,
+                fraction: target_fraction,
+                snap: pressed,
+            },
+        ),
+    );
+    let (animated_fraction, lift) = motion.with(|motion| (motion.fraction(), motion.lift()));
     let track_radius = Dp(metrics.track_h * 0.5);
     let thumb_radius = Dp(metrics.thumb_h * 0.5);
+    let lifted_w = (metrics.thumb_w + metrics.lift_w * f64::from(lift)) as f32;
+    let lifted_h = (metrics.thumb_h + metrics.lift_h * f64::from(lift)) as f32;
     layout(SliderLayout {
-        fraction: current.fraction(),
+        fraction: f64::from(animated_fraction),
+        lift,
         metrics,
         has_ticks: tick_dots.is_some(),
     })
@@ -708,8 +916,8 @@ fn slider_track_core(
     .child(move || {
         slider_fill(inactive_track, track_radius);
         slider_fill(active_track, track_radius);
-        slider_shadow(thumb_radius);
-        slider_thumb(pressed, thumb_radius, appearance, ring);
+        slider_shadow(thumb_radius, lift);
+        slider_thumb(lifted_w, lifted_h, lift, appearance, ring);
     });
 }
 

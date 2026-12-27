@@ -21,7 +21,7 @@ use tessera_ui::{
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera, use_context, visual_layer,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -379,12 +379,18 @@ fn presented_menu(
         .on_dismiss_request(on_dismiss)
         .modifier(modifier)
         .child(move || {
-            provide_context(MenuClosing(closing), move || {
-                let builder = menu_panel(content, on_dismiss, item_dismiss, scope, min_width);
-                if let Some(cb) = arrow_left_dismiss {
-                    builder.arrow_left_dismiss_shared(cb);
-                }
-            });
+            visual_layer()
+                .scale(0.96 + 0.04 * visibility)
+                .pivot([0.0, 0.0])
+                .child(move || {
+                    provide_context(MenuClosing(closing), move || {
+                        let builder =
+                            menu_panel(content, on_dismiss, item_dismiss, scope, min_width);
+                        if let Some(cb) = arrow_left_dismiss {
+                            builder.arrow_left_dismiss_shared(cb);
+                        }
+                    });
+                });
         });
 }
 
