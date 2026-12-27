@@ -6,7 +6,7 @@
 [readme-en-url]: https://github.com/tessera-ui/tessera/blob/main/crates/tessera-components/README.md
 
 `tessera-components` 提供 Tessera 的官方组件。crate 根模块包含布局容器、图片等与设计系统无关的基础组件。
-每套设计系统各自负责组件、排版、滚动和交互反馈：`md3` 实现 Material Design 3，`experiment::hig` 包含实验性的 Apple Human Interface Guidelines 组件。
+每套设计系统各自负责组件、排版、滚动和交互反馈：`md3` 实现 Material Design 3，`experiment::cupertino` 包含实验性的 Apple Cupertino 组件。
 
 ## 使用
 

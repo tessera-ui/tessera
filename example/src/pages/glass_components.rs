@@ -2,7 +2,7 @@ use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     boxed::boxed,
     column::column,
-    experiment::hig::{
+    experiment::cupertino::{
         glass::{GlassAppearance, GlassMaterial, glass},
         glass_group::glass_group,
     },

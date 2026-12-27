@@ -9,7 +9,7 @@
 contains layout containers, images, and other primitives that are independent
 of a design system. Each design system owns its components, typography,
 scrolling, and interaction feedback: `md3` implements Material Design 3, and
-`experiment::hig` contains experimental Apple Human Interface Guidelines
+`experiment::cupertino` contains experimental Apple Cupertino
 components.
 
 ## Usage

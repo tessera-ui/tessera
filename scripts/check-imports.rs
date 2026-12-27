@@ -627,8 +627,9 @@ fn check_design_system_layering(path: &Path) -> Result<()> {
         .trim_end_matches(".rs");
     let ast = syn::parse_file(&fs::read_to_string(&path)?)?;
     let forbidden: &[&str] = if relative == "md3.rs" || relative.starts_with("md3/") {
-        &["experiment", "hig"]
-    } else if relative == "experiment/hig.rs" || relative.starts_with("experiment/hig/") {
+        &["experiment", "cupertino"]
+    } else if relative == "experiment/cupertino.rs" || relative.starts_with("experiment/cupertino/")
+    {
         &["md3"]
     } else {
         &[]
@@ -640,7 +641,7 @@ fn check_design_system_layering(path: &Path) -> Result<()> {
         };
         boundary.visit_file(&ast);
         if let Some(line) = boundary.line {
-            bail!("Line {line}: md3 and hig must not reference each other, including tests.");
+            bail!("Line {line}: md3 and cupertino must not reference each other, including tests.");
         }
     }
     if relative == "md3.rs"
@@ -996,8 +997,8 @@ mod tests {
     fn design_system_boundaries_reject_grouped_imports_and_qualified_calls_in_tests() {
         for (source, forbidden, expected) in [
             (
-                "use crate::{boxed::boxed, experiment::hig::text};",
-                &["experiment", "hig"][..],
+                "use crate::{boxed::boxed, experiment::cupertino::text};",
+                &["experiment", "cupertino"][..],
                 Some(1),
             ),
             (
@@ -1006,8 +1007,8 @@ mod tests {
                 Some(2),
             ),
             (
-                "fn app() { tessera_components::experiment::hig::text::text(\"Label\"); }",
-                &["experiment", "hig"][..],
+                "fn app() { tessera_components::experiment::cupertino::text::text(\"Label\"); }",
+                &["experiment", "cupertino"][..],
                 Some(1),
             ),
             (

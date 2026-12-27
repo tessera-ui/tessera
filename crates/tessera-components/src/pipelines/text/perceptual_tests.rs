@@ -9,7 +9,7 @@ use tessera_ui::{
 use crate::{
     alignment::Alignment,
     boxed::boxed,
-    experiment::hig::{text::text, theme::TextStyle},
+    experiment::cupertino::{text::text, theme::TextStyle},
     modifier::ModifierExt as _,
     pipelines::text::pipeline::register_font_bytes,
 };

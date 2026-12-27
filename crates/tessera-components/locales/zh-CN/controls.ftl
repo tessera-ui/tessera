@@ -203,8 +203,8 @@ md3-weekday-sat-narrow = 六
 
 md3-weekday-sun-narrow = 日
 
-hig-close-window = 关闭
+cupertino-close-window = 关闭
 
-hig-minimize-window = 最小化
+cupertino-minimize-window = 最小化
 
-hig-zoom-window = 缩放
+cupertino-zoom-window = 缩放

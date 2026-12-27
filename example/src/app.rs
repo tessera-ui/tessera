@@ -28,9 +28,9 @@ use tessera_ui::{
 
 use crate::{
     pages::{
+        cupertino_components::{AppDrawerOpener, CupertinoComponentsPageDestination},
         custom_shader::CustomShaderPageDestination,
         glass_components::GlassComponentsPageDestination,
-        hig_components::{AppDrawerOpener, HigComponentsPageDestination},
         home::HomePageDestination,
         material_components::{MaterialComponentsPageDestination, current_article},
     },
@@ -75,10 +75,10 @@ pub(crate) fn app(
                     ..handles
                 });
             }
-            let is_hig =
-                nav_controller.with(RouterController::current_is::<HigComponentsPageDestination>);
+            let is_cupertino = nav_controller
+                .with(RouterController::current_is::<CupertinoComponentsPageDestination>);
             let app_scaffold = scaffold().window_insets(WindowInsets::SafeDrawing);
-            let app_scaffold = if is_hig {
+            let app_scaffold = if is_cupertino {
                 app_scaffold
             } else {
                 app_scaffold.top_bar(move || {
@@ -176,8 +176,8 @@ pub(crate) fn app(
                                     .icon_asset(outlined::WIDGETS_SVG)
                                     .selected_icon_asset(filled::WIDGETS_SVG);
                                     nav_item(
-                                        "ui-hig-components",
-                                        HigComponentsPageDestination {},
+                                        "ui-cupertino-components",
+                                        CupertinoComponentsPageDestination {},
                                         nav_controller,
                                         side_sheet_controller,
                                     )
@@ -452,7 +452,7 @@ mod tests {
             "Glass components",
             "Custom shader",
             "Material components",
-            "HIG components",
+            "Cupertino components",
         ] {
             if !handles.directory.with(SideSheetController::is_open) {
                 click(&mut renderer, "Open navigation drawer");
@@ -471,7 +471,7 @@ mod tests {
                 "Glass components" => router.current_is::<GlassComponentsPageDestination>(),
                 "Custom shader" => router.current_is::<CustomShaderPageDestination>(),
                 "Material components" => router.current_is::<MaterialComponentsPageDestination>(),
-                "HIG components" => router.current_is::<HigComponentsPageDestination>(),
+                "Cupertino components" => router.current_is::<CupertinoComponentsPageDestination>(),
                 _ => unreachable!(),
             }));
             assert!(!handles.directory.with(SideSheetController::is_open));
@@ -536,8 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn hig_showcase_switches_screens_and_opens_the_app_drawer() {
-        use crate::pages::hig_components::HigComponentsPageDestination;
+    fn cupertino_showcase_switches_screens_and_opens_the_app_drawer() {
+        use crate::pages::cupertino_components::CupertinoComponentsPageDestination;
 
         let navigation = TestProbe::default();
         let mut session = UiTest::new()
@@ -550,7 +550,7 @@ mod tests {
         session.run(|| {
             handles.directory.with_mut(SideSheetController::close);
             router.with_mut(|router| {
-                router.push(HigComponentsPageDestination {});
+                router.push(CupertinoComponentsPageDestination {});
             });
         });
         session.advance(std::time::Duration::from_millis(1_000));

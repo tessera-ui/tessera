@@ -304,7 +304,7 @@ mod tests {
                                 )
                                 .children(move || {
                                     if stage.get() == 3 {
-                                        crate::experiment::hig::glass::glass()
+                                        crate::experiment::cupertino::glass::glass()
                                             .corner_radius(Dp(0.0))
                                             .modifier(Modifier::new().fill_max_size())
                                             .child(|| {});

@@ -91,7 +91,7 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     ("split_button_layout", "opt_slot", "leading_button"),
     ("split_button_layout", "opt_slot", "trailing_button"),
     ("tabs", "opt_slot_with", "content"),
-    // tessera-components HIG
+    // tessera-components Cupertino
     ("alert", "opt_slot", "icon"),
     ("button", "opt_slot", "icon"),
     ("button_scope", "opt_slot_with", "child"),
@@ -101,6 +101,7 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     ("context_menu", "opt_slot", "child"),
     ("context_menu", "opt_slot", "menu"),
     ("control_group", "opt_slot", "content"),
+    ("cupertino_theme", "opt_slot", "child"),
     ("disclosure_group", "opt_slot", "content"),
     ("disclosure_group", "opt_slot", "header"),
     ("form", "opt_slot", "content"),
@@ -116,7 +117,6 @@ const BUILTIN_SLOTS: &[(&str, &str, &str)] = &[
     ("h_split_view", "opt_slot", "leading"),
     ("h_split_view", "opt_slot", "trailing"),
     ("help", "opt_slot", "child"),
-    ("hig_theme", "opt_slot", "child"),
     ("inspector", "opt_slot", "child"),
     ("inspector", "opt_slot", "content"),
     ("label", "opt_slot", "icon"),
