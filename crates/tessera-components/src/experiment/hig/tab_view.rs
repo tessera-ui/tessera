@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    glass::{GlassAppearance, GlassMaterial, glass},
+    glass::{GlassAppearance, GlassMaterial, RecessedGlassPillDraw, glass},
     list::{ListStyle, list, list_row},
     segmented_control::{Segment, segmented_control},
     text::text,
@@ -712,12 +712,10 @@ fn floating_tab_item(
     };
     let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
     if is_selected {
-        let active_fill = if dark {
-            Color::BLACK.with_alpha(0.75)
-        } else {
-            Color::BLACK.with_alpha(0.07)
-        };
-        item_modifier = item_modifier.background_with_shape(active_fill, Shape::CAPSULE);
+        item_modifier = item_modifier.push_draw(RecessedGlassPillDraw {
+            dark,
+            corner_radius: None,
+        });
     }
     item_modifier = item_modifier.selectable(SelectableArgs {
         selected: is_selected,

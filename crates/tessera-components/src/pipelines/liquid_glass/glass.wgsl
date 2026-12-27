@@ -319,16 +319,22 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
     let ring_field = group_field(p - params.ring.xy, params.field.y);
 
     var highlight = 0.0;
+    var rim_mask = 0.0;
     let hl_height = params.highlight.z;
     if hl_height > 0.0 {
-        let off = params.highlight_tone.y + d;
+        let inv_len = 1.0 / max(length(grad), 1e-4);
+        let n = grad * inv_len;
+        let dn = d * inv_len;
+        let aa_n = aa * inv_len;
+        let off = params.highlight_tone.y * (0.5 * hl_height) + dn;
         let nd = -off;
-        let half_aa = aa * 0.5;
+        let half_aa = aa_n * 0.5;
         let skip = off >= half_aa || coverage >= 1.0 || alpha == 0.0;
-        let mask = alpha * (1.0 - coverage) * clamp(nd / aa + 0.5, 0.0, 1.0);
+        let mask = alpha * (1.0 - coverage) * clamp(nd / aa_n + 0.5, 0.0, 1.0);
+        rim_mask = select(mask, 0.0, skip);
         let spread = params.highlight.w;
         let inv = 1.0 / max(1.0 - spread, 1e-5);
-        let k = dot(grad, params.highlight.xy);
+        let k = dot(n, params.highlight.xy);
         let v = clamp((vec2(k, -k) - spread) * inv, vec2(0.0), vec2(1.0)) * mask;
         let r = v / max(params.highlight_tone.x * (1.0 - v) + 1.0, vec2(1e-5));
         highlight = select(r.x + r.y, 0.0, skip);
@@ -350,7 +356,8 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
         shadow_amount = params.blur.w * shadow_field.w * gauss_tail(shadow_field.x * params.shadow.z);
     }
     let shadow = shadow_amount * params.shadow_colour;
-    if coverage == 0.0 && shadow_amount < 1e-6 && highlight < 1e-6 && ring < 1e-6 {
+    let light_tint_rim = rim_mask > 1e-6 && ft.tint.a > 0.0 && params.sampling.y <= 0.5;
+    if coverage == 0.0 && shadow_amount < 1e-6 && highlight < 1e-6 && ring < 1e-6 && !light_tint_rim {
         return vec4(0.0);
     }
 
@@ -400,12 +407,25 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
     var out = shadow + (body - shadow) * coverage;
     out = out * (1.0 - ring) + vec4(0.0, 0.0, 0.0, ring);
 
-    if highlight > 1e-6 {
+    let limit = params.ring_clamp.z;
+    if limit > 0.0 && out.a > 1e-6 {
+        let a = out.a;
+        var rgb = out.rgb / a;
+        if params.ring_clamp.w > 0.0 {
+            let m = max(rgb.r, max(rgb.g, rgb.b));
+            rgb = select(rgb, rgb * (limit / m), m > limit);
+        } else {
+            rgb = clamp(rgb, vec3(-0.75), vec3(limit));
+        }
+        out = vec4(rgb * a, a);
+    }
+
+    if highlight > 1e-6 || light_tint_rim {
         let a = out.a;
         let ub = unpremultiply(backdrop(uv0, 0.0));
         var tinted = ub;
         let face = params.mix_opacity.w;
-        if face > 0.0 {
+        if face > 0.0 && highlight > 1e-6 {
             tinted = face_transform(ub);
             tinted = select(max(tinted, ub), min(tinted, ub), params.highlight_tone.z < 0.0);
             tinted = ub + (tinted - ub) * (face * highlight);
@@ -414,21 +434,21 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
         let rgb = select(tinted * (1.0 - a) + out.rgb, out.rgb, full);
         let fill = select(ub, vec3(0.0), full);
         let bias = params.highlight_tone.z * highlight;
-        let rgb2 = (bias * (3.0 - 2.0 * rgb) + 1.0) * rgb;
-        out = vec4(rgb2 - (1.0 - a) * fill, a);
-    }
-
-    let limit = params.ring_clamp.z;
-    if limit > 0.0 {
-        let a = out.a;
-        var rgb = out.rgb / max(a, 1e-6);
-        if params.ring_clamp.w > 0.0 {
-            let m = max(rgb.r, max(rgb.g, rgb.b));
-            rgb = select(rgb, rgb * (limit / m), m > limit);
-        } else {
-            rgb = clamp(rgb, vec3(-0.75), vec3(limit));
+        var rgb2 = (bias * (3.0 - 2.0 * rgb) + 1.0) * rgb;
+        if light_tint_rim && !full {
+            let tf = ft.tint.rgb * (0.84 + 0.14 * dot(rgb2, LUMA)) * (1.0 + bias * 0.65);
+            let rim_tinted = ub + (tf - ub) * rim_mask;
+            rgb2 = mix(rgb2, rim_tinted, ft.tint.a);
         }
-        out = vec4(rgb * a, a);
+        if limit > 0.0 {
+            if params.ring_clamp.w > 0.0 {
+                let m = max(rgb2.r, max(rgb2.g, rgb2.b));
+                rgb2 = select(rgb2, rgb2 * (limit / m), m > limit);
+            } else {
+                rgb2 = clamp(rgb2, vec3(-0.75), vec3(limit));
+            }
+        }
+        out = vec4(rgb2 - (1.0 - a) * fill, a);
     }
     return out;
 }

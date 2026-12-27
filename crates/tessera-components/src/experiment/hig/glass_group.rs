@@ -215,29 +215,18 @@ pub(super) fn record_glass_command(command: &LiquidGlassCommand) {
 impl GlassGroupLayout {
     fn build_command(&self, scale: f32) -> LiquidGlassCommand {
         let measured = self.rects.borrow();
-        let has_child_tint = measured
-            .iter()
-            .any(|entry| entry.config.and_then(|config| config.tint).is_some());
-        let material = if has_child_tint {
-            self.material.optics(self.appearance)
-        } else {
-            self.material.with_tint(self.appearance, self.tint)
-        };
+        let material = self.material.optics(self.appearance);
         let elements = measured
             .iter()
             .map(|entry| {
                 let [x, y, width, height] = entry.rect;
                 let (width, height) = (width / scale, height / scale);
-                let tint = if has_child_tint {
-                    entry
-                        .config
-                        .and_then(|config| config.tint)
-                        .or(self.tint)
-                        .map(color_to_srgba)
-                        .unwrap_or([0.0; 4])
-                } else {
-                    [0.0; 4]
-                };
+                let tint = entry
+                    .config
+                    .and_then(|config| config.tint)
+                    .or(self.tint)
+                    .map(color_to_srgba)
+                    .unwrap_or([0.0; 4]);
                 LiquidGlassElement {
                     x: x / scale,
                     y: y / scale,

@@ -71,12 +71,12 @@ pub(super) fn blur_lod(blur: f32) -> f32 {
 }
 
 impl LiquidGlassMaterial {
-    fn blur_radius_px(self) -> f32 {
-        self.blur_radius * 1.6
+    fn blur_radius_px(self, scale: f32) -> f32 {
+        self.blur_radius * 1.6 * (scale * 0.5)
     }
 
-    fn blur_fill_radius_px(self) -> f32 {
-        self.blur_fill_radius * 1.6
+    fn blur_fill_radius_px(self, scale: f32) -> f32 {
+        self.blur_fill_radius * 1.6 * (scale * 0.5)
     }
 
     fn blur_fill_enabled(self) -> bool {
@@ -84,10 +84,10 @@ impl LiquidGlassMaterial {
     }
 
     /// Number of chain levels needed by the deepest blur this material samples.
-    pub(super) fn levels(self) -> usize {
-        let body = blur_lod(self.blur_radius_px() * self.blur_opacity[0].max(1.0));
+    pub(super) fn levels(self, scale: f32) -> usize {
+        let body = blur_lod(self.blur_radius_px(scale) * self.blur_opacity[0].max(1.0));
         let fill = if self.blur_fill_enabled() {
-            blur_lod(self.blur_fill_radius_px())
+            blur_lod(self.blur_fill_radius_px(scale))
         } else {
             0.0
         };
@@ -165,8 +165,8 @@ pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
         blur_alpha: Vec4::new(o[0], o[0] - o[1], o[1] - o[2], o[2] - o[3]),
         blur_dist: Vec4::from_array(m.blur_distance),
         blur: Vec4::new(
-            m.blur_radius_px(),
-            m.blur_fill_radius_px(),
+            m.blur_radius_px(command.pixels_per_point),
+            m.blur_fill_radius_px(command.pixels_per_point),
             f32::from(u8::from(m.blur_fill_enabled())),
             m.shadow_opacity,
         ),

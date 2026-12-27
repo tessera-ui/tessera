@@ -114,8 +114,6 @@ fn surface_colors(dark: bool) -> (Color, Color) {
 
 #[derive(Clone, PartialEq)]
 struct CardSurfaceDraw {
-    color: Color,
-    border: Color,
     radius: Dp,
     dark: bool,
 }
@@ -126,20 +124,9 @@ impl DrawModifierNode for CardSurfaceDraw {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        let fill = |color, outline| PerceptualFillCommand {
-            outline_width: outline,
-            snap_to_pixels: false,
-            path: None,
-            color,
-            radii: [self.radius; 2],
-            insets: [Dp::ZERO; 4],
-            clip_radius: None,
-            line: None,
-            edge_smoothness: 1.0,
-            stroke: None,
-        };
         {
             let mut metadata = context.render_input.metadata_mut();
+            let size = metadata.computed_data();
             let fragment = metadata.fragment_mut();
             fragment.push_draw_command(ShapeCommand::Shadow {
                 color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
@@ -149,8 +136,17 @@ impl DrawModifierNode for CardSurfaceDraw {
                 },
                 smoothness: Dp(30.0).to_pixels_f32(),
             });
-            fragment.push_draw_command(fill(self.color, Dp::ZERO));
-            fragment.push_draw_command(fill(self.border, Dp(0.5)));
+            if let Some(size) = size {
+                let scale = Dp(1.0).to_pixels_f32();
+                let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+                fragment.push_draw_command(super::glass::regular_surface_command(
+                    width,
+                    height,
+                    self.radius.0 as f32,
+                    scale,
+                    self.dark,
+                ));
+            }
         }
         content.draw(context.render_input);
     }
@@ -518,7 +514,7 @@ fn presented_popover(
         Some(theme) => theme.get().appearance == Appearance::Dark,
         None => false,
     };
-    let (color, border) = surface_colors(dark);
+    let (color, _) = surface_colors(dark);
     let mut modifier = Modifier::new().alpha(visibility);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
@@ -534,7 +530,7 @@ fn presented_popover(
         .on_dismiss_request(dismiss)
         .modifier(modifier)
         .child(move || {
-            popover_surface(anchor, content, scope, color, border, dark);
+            popover_surface(anchor, content, scope, color, dark);
         });
 }
 
@@ -544,31 +540,22 @@ fn popover_surface(
     content: RenderSlot,
     scope: FocusScopeNode,
     color: Color,
-    border: Color,
     dark: bool,
 ) {
     layout(PopoverLayout { anchor }).child(move || {
-        popover_panel(content, scope, color, border, dark);
+        popover_panel(content, scope, dark);
         popover_beak(color, false);
         popover_beak(color, true);
     });
 }
 
 #[tessera]
-fn popover_panel(
-    content: RenderSlot,
-    scope: FocusScopeNode,
-    color: Color,
-    border: Color,
-    dark: bool,
-) {
+fn popover_panel(content: RenderSlot, scope: FocusScopeNode, dark: bool) {
     column()
         .modifier(
             Modifier::new()
                 .focus_scope(Some(scope))
                 .push_draw(CardSurfaceDraw {
-                    color,
-                    border,
                     radius: POPOVER_RADIUS,
                     dark,
                 })
@@ -1237,7 +1224,6 @@ fn touch_action_sheet_body(
         None => theme.tint_color(),
     };
     let dark = theme.appearance == Appearance::Dark;
-    let (color, border) = surface_colors(dark);
     let secondary_color = theme.secondary_label_color();
     let destructive_color = theme.system_red();
 
@@ -1259,8 +1245,6 @@ fn touch_action_sheet_body(
                     Modifier::new()
                         .fill_max_width()
                         .push_draw(CardSurfaceDraw {
-                            color,
-                            border,
                             radius: ACTION_SHEET_RADIUS,
                             dark,
                         })
@@ -1327,8 +1311,6 @@ fn touch_action_sheet_body(
                 dismiss,
             )
             .surface(CardSurfaceDraw {
-                color,
-                border,
                 radius: Dp(26.0),
                 dark,
             });

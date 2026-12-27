@@ -4,7 +4,7 @@
 //!
 //! Use as a translucent background for floating controls, panels, and toolbars.
 
-use std::{array, f32::consts::FRAC_PI_2};
+use std::f32::consts::FRAC_PI_2;
 
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
@@ -193,6 +193,7 @@ impl GlassMaterial {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_tint(
         self,
         appearance: GlassAppearance,
@@ -210,7 +211,7 @@ impl GlassMaterial {
         let untinted = base.face.rows();
         base.face_max_luma = base.face_max_luma + (1.0 - base.face_max_luma) * ta;
         const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
-        let rows = array::from_fn(|i| {
+        let rows = std::array::from_fn(|i| {
             let u = untinted[i].to_array();
             let tinted = match appearance {
                 GlassAppearance::Light => [
@@ -226,7 +227,7 @@ impl GlassMaterial {
                     0.96 * t[i],
                 ],
             };
-            array::from_fn(|j| u[j] + (tinted[j] - u[j]) * ta)
+            std::array::from_fn(|j| u[j] + (tinted[j] - u[j]) * ta)
         });
         base.face_rows = Some(rows);
         base
@@ -416,7 +417,129 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
             };
             let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
             let command = LiquidGlassCommand {
-                material: self.material.with_tint(self.appearance, self.tint),
+                material: self.material.optics(self.appearance),
+                elements: vec![LiquidGlassElement {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                    radius: self
+                        .corner_radius
+                        .map_or(width.min(height) * 0.5, |radius| radius.0 as f32),
+                    tint: self.tint.map(color_to_srgba).unwrap_or([0.0; 4]),
+                }],
+                smoothness: 0.0,
+                pixels_per_point: scale,
+                opacity: 1.0,
+                dark: self.appearance == GlassAppearance::Dark,
+            };
+            #[cfg(test)]
+            super::glass_group::record_glass_command(&command);
+            ctx.render_input
+                .metadata_mut()
+                .fragment_mut()
+                .push_draw_command(command);
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+/// Builds a standalone `GlassMaterial::Regular` draw command for popup and overlay panels.
+pub(super) fn regular_surface_command(
+    width: f32,
+    height: f32,
+    radius: f32,
+    scale: f32,
+    dark: bool,
+) -> LiquidGlassCommand {
+    let appearance = if dark {
+        GlassAppearance::Dark
+    } else {
+        GlassAppearance::Light
+    };
+    LiquidGlassCommand {
+        material: GlassMaterial::Regular.optics(appearance),
+        elements: vec![LiquidGlassElement {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            radius,
+            tint: [0.0; 4],
+        }],
+        smoothness: 0.0,
+        pixels_per_point: scale,
+        opacity: 1.0,
+        dark,
+    }
+}
+
+/// Backdrop-aware sRGB subtractive darkening material matching Apple's active glass capsule pill.
+pub(crate) fn recessed_pill_material(dark: bool) -> LiquidGlassMaterial {
+    LiquidGlassMaterial {
+        margin: 0.0,
+        field_extent: 1.0,
+        inner_refraction: [0.0, 0.0],
+        outer_refraction: [0.0, 0.0],
+        refraction_distance: [-1.0, 0.0],
+        refraction_opacity: 0.0,
+        blur_radius: 0.0,
+        blur_opacity: [0.0; 4],
+        blur_distance: [-1.0, 0.0, 0.0, 0.0],
+        blur_fill_radius: 0.0,
+        blur_fill: [0.0; 3],
+        face: if dark {
+            ToneMatrix {
+                white: 0.914,
+                black: -0.086,
+                saturation: 1.12,
+                fill: [0.0; 4],
+            }
+        } else {
+            ToneMatrix {
+                white: 0.922,
+                black: -0.078,
+                saturation: 1.04,
+                fill: [0.0; 4],
+            }
+        },
+        face_rows: None,
+        face_max_luma: 1.0,
+        face_opacity: 1.0,
+        shadow: ToneMatrix {
+            white: 1.0,
+            black: 0.0,
+            saturation: 1.0,
+            fill: [0.0; 4],
+        },
+        shadow_opacity: 0.0,
+        shadow_radius: 0.0,
+        shadow_offset: 0.0,
+        ring: [0.0; 5],
+        highlight: [0.0; 6],
+        clamp: 1.0,
+        vibrant: [[0.0; 5]; 4],
+    }
+}
+
+/// Draws a recessed active-selection pill over glass using sRGB subtractive darkening.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct RecessedGlassPillDraw {
+    pub dark: bool,
+    pub corner_radius: Option<Dp>,
+}
+
+impl tessera_ui::DrawModifierNode for RecessedGlassPillDraw {
+    fn draw(
+        &self,
+        ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
+        content: &mut dyn tessera_ui::DrawModifierContent,
+    ) {
+        let scale = Dp(1.0).to_pixels_f32();
+        if let Some(size) = ctx.render_input.metadata_mut().computed_data() {
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            let command = LiquidGlassCommand {
+                material: recessed_pill_material(self.dark),
                 elements: vec![LiquidGlassElement {
                     x: 0.0,
                     y: 0.0,
@@ -430,10 +553,8 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
                 smoothness: 0.0,
                 pixels_per_point: scale,
                 opacity: 1.0,
-                dark: self.appearance == GlassAppearance::Dark,
+                dark: self.dark,
             };
-            #[cfg(test)]
-            super::glass_group::record_glass_command(&command);
             ctx.render_input
                 .metadata_mut()
                 .fragment_mut()

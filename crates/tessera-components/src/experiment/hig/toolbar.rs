@@ -194,6 +194,11 @@ pub fn toolbar(
     } else {
         ITEM_SPACING
     };
+    let action_spacing = if floating && idiom.is_touch() {
+        Dp(12.0)
+    } else {
+        ITEM_SPACING
+    };
     let label_color = theme.primary_label_color(idiom);
 
     if floating {
@@ -202,6 +207,7 @@ pub fn toolbar(
             has_navigation,
             leading,
             trailing_edge,
+            action_spacing,
             label_color,
             modifier.unwrap_or_default().fill_max_width().height(HEIGHT),
         )
@@ -231,6 +237,7 @@ pub fn toolbar(
                 has_navigation,
                 leading,
                 trailing_edge,
+                action_spacing,
                 label_color,
                 Modifier::new().fill_max_width().height(HEIGHT),
             )
@@ -259,6 +266,7 @@ fn toolbar_row(
     has_navigation: bool,
     leading: Dp,
     trailing_edge: Dp,
+    action_spacing: Dp,
     label_color: Color,
     modifier: Modifier,
 ) {
@@ -305,7 +313,7 @@ fn toolbar_row(
                 });
             if let Some(actions) = actions {
                 flow_row()
-                    .item_spacing(ITEM_SPACING)
+                    .item_spacing(action_spacing)
                     .children_shared(actions);
             }
             if let Some(search) = search {
@@ -405,6 +413,7 @@ impl SemanticsModifierNode for StaticButtonSemantics {
 struct ToolbarGroupRowLayout {
     gap: Dp,
     inset: Dp,
+    vertical_inset: Dp,
 }
 
 impl LayoutPolicy for ToolbarGroupRowLayout {
@@ -420,6 +429,7 @@ impl LayoutPolicy for ToolbarGroupRowLayout {
         let parent = *scope.parent_constraint().as_ref();
         let gap = self.gap.to_pixels_f32();
         let inset = self.inset.to_pixels_f32();
+        let vertical_inset = self.vertical_inset.to_pixels_f32();
         let children = scope.children();
         let child_constraint = Constraint::new(
             tessera_ui::AxisConstraint::new(Px::ZERO, parent.width.resolve_max()),
@@ -430,10 +440,11 @@ impl LayoutPolicy for ToolbarGroupRowLayout {
             sizes.push(child.measure(scope, &child_constraint)?.size());
         }
         let max_height = sizes.iter().map(|s| s.height).max().unwrap_or(Px::ZERO);
+        let total_height = Px((max_height.to_f32() + vertical_inset * 2.0).ceil() as i32);
         let mut x = inset;
         let mut result = LayoutResult::default();
         for (child, size) in children.into_iter().zip(sizes) {
-            let y = (max_height - size.height).to_f32() * 0.5;
+            let y = vertical_inset + (max_height - size.height).to_f32() * 0.5;
             result.place_child(child, PxPosition::from_f32_xy(x, y));
             x += size.width.to_f32() + gap;
         }
@@ -444,7 +455,7 @@ impl LayoutPolicy for ToolbarGroupRowLayout {
         };
         Ok(result.with_size(ComputedData {
             width: parent.width.clamp(Px(width_f.ceil() as i32)),
-            height: parent.height.clamp(max_height),
+            height: parent.height.clamp(total_height),
         }))
     }
 }
@@ -461,7 +472,8 @@ impl LayoutPolicy for ToolbarGroupRowLayout {
 /// ## Parameters
 ///
 /// - `spacing` — kept for API compatibility with fused groups.
-/// - `gap` — spacing between adjacent buttons in the group; defaults to `2.0` dp.
+/// - `gap` — spacing between adjacent buttons in the group; defaults to `8.0` dp on touch and
+///   `2.0` dp on desktop.
 /// - `modifier` — layout and semantics overrides for the group container.
 /// - `content` — the grouped [`toolbar_button`] items.
 ///
@@ -499,7 +511,10 @@ pub fn toolbar_group(
         Some(theme) => theme.get(),
         None => HigTheme::default(),
     };
-    let gap = gap.unwrap_or(Dp(2.0));
+    let is_touch = use_context::<HigIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let gap = gap.unwrap_or(if is_touch { Dp(8.0) } else { Dp(2.0) });
+    let inset = if is_touch { Dp(6.0) } else { Dp(4.0) };
+    let vertical_inset = if is_touch { Dp(2.0) } else { Dp::ZERO };
     glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))
@@ -511,7 +526,8 @@ pub fn toolbar_group(
         .child(move || {
             layout(ToolbarGroupRowLayout {
                 gap,
-                inset: Dp(4.0),
+                inset,
+                vertical_inset,
             })
             .child(move || {
                 provide_context(ToolbarGroupContext, move || {

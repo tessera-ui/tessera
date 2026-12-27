@@ -166,7 +166,7 @@ impl LiquidGlassPipeline {
             [left, height - bottom, right, height - top],
             (command.material.margin + 2.0) * scale,
             target,
-            command.material.levels(),
+            command.material.levels(scale),
         );
         let rects = layout.level_rects();
         let atlas_size = layout.atlas_size();

@@ -23,13 +23,13 @@ use tessera_ui::{
 use crate::{
     animation::animate_to,
     column::column,
-    pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    pipelines::shape::command::ShapeCommand,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
 };
 
 use super::{
     motion::Eased,
-    theme::{Appearance, HigTheme, hig_theme, srgb, srgba},
+    theme::{Appearance, HigTheme, hig_theme},
 };
 
 /// Duration of a popup fading in or out.
@@ -436,8 +436,6 @@ fn presented_surface(
 
 #[derive(Clone, PartialEq)]
 struct SurfaceBackground {
-    color: Color,
-    border: Color,
     radius: Dp,
     dark: bool,
 }
@@ -448,19 +446,8 @@ impl DrawModifierNode for SurfaceBackground {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        let fill = |color, outline| PerceptualFillCommand {
-            outline_width: outline,
-            snap_to_pixels: false,
-            path: None,
-            color,
-            radii: [self.radius; 2],
-            insets: [Dp::ZERO; 4],
-            clip_radius: None,
-            line: None,
-            edge_smoothness: 1.0,
-            stroke: None,
-        };
         let mut metadata = context.render_input.metadata_mut();
+        let size = metadata.computed_data();
         let fragment = metadata.fragment_mut();
         fragment.push_draw_command(ShapeCommand::Shadow {
             color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
@@ -470,8 +457,17 @@ impl DrawModifierNode for SurfaceBackground {
             },
             smoothness: Dp(30.0).to_pixels_f32(),
         });
-        fragment.push_draw_command(fill(self.color, Dp::ZERO));
-        fragment.push_draw_command(fill(self.border, Dp(0.5)));
+        if let Some(size) = size {
+            let scale = Dp(1.0).to_pixels_f32();
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            fragment.push_draw_command(super::glass::regular_surface_command(
+                width,
+                height,
+                self.radius.0 as f32,
+                scale,
+                self.dark,
+            ));
+        }
         content.draw(context.render_input);
     }
 }
@@ -481,23 +477,11 @@ fn surface_panel(content: RenderSlot, style: SurfaceStyle, scope: FocusScopeNode
     let dark = use_context::<HigTheme>()
         .map(|theme| theme.get().appearance == Appearance::Dark)
         .unwrap_or(false);
-    let color = if dark {
-        srgb(36, 36, 38)
-    } else {
-        srgba(246, 246, 248, 0.96)
-    };
-    let border = if dark {
-        Color::WHITE.with_alpha(0.14)
-    } else {
-        Color::BLACK.with_alpha(0.10)
-    };
     column()
         .modifier(
             Modifier::new()
                 .focus_scope(Some(scope))
                 .push_draw(SurfaceBackground {
-                    color,
-                    border,
                     radius: style.radius,
                     dark,
                 })

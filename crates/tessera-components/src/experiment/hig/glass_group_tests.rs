@@ -265,3 +265,204 @@ fn mixed_tint_glass_children_fuse_into_one_command_with_distinct_tints() {
         GlassMaterial::Regular.optics(GlassAppearance::Dark)
     );
 }
+
+#[tessera]
+fn glass_optics_fixture() {
+    use crate::{
+        experiment::hig::{
+            tab_view::{TabItem, TabViewStyle, tab_view},
+            theme::{HigIdiom, srgb},
+        },
+        modifier::ModifierExt as _,
+    };
+
+    let orange = srgb(224, 180, 44);
+    let lavender = srgb(232, 208, 246);
+    let blue = srgb(0, 136, 255);
+    let teal = srgb(8, 72, 80);
+    let light_cyan = HigTheme {
+        appearance: Appearance::Light,
+    }
+    .system_cyan();
+    let dark_cyan = HigTheme {
+        appearance: Appearance::Dark,
+    }
+    .system_cyan();
+
+    boxed()
+        .alignment(Alignment::TopStart)
+        .modifier(Modifier::new().size(Dp(260.0), Dp(272.0)))
+        .children(move || {
+            // Row 1: untinted Light Regular capsule over pure white.
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(
+                    Modifier::new()
+                        .size(Dp(260.0), Dp(64.0))
+                        .background(Color::WHITE),
+                )
+                .children(|| {
+                    glass()
+                        .material(GlassMaterial::Regular)
+                        .appearance(GlassAppearance::Light)
+                        .modifier(
+                            Modifier::new()
+                                .offset(Dp(40.0), Dp(14.0))
+                                .size(Dp(100.0), Dp(36.0)),
+                        );
+                });
+
+            // Row 2: cyan-tinted Light & Dark Regular capsules over warm orange.
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(
+                    Modifier::new()
+                        .offset(Dp::ZERO, Dp(64.0))
+                        .size(Dp(260.0), Dp(64.0))
+                        .background(orange),
+                )
+                .children(move || {
+                    glass()
+                        .material(GlassMaterial::Regular)
+                        .appearance(GlassAppearance::Light)
+                        .tint(light_cyan)
+                        .modifier(
+                            Modifier::new()
+                                .offset(Dp(20.0), Dp(14.0))
+                                .size(Dp(80.0), Dp(36.0)),
+                        );
+                    glass()
+                        .material(GlassMaterial::Regular)
+                        .appearance(GlassAppearance::Dark)
+                        .tint(dark_cyan)
+                        .modifier(
+                            Modifier::new()
+                                .offset(Dp(150.0), Dp(14.0))
+                                .size(Dp(80.0), Dp(36.0)),
+                        );
+                });
+
+            // Row 3: untinted Light Regular capsule 10dp right of a blue block on lavender.
+            boxed()
+                .alignment(Alignment::TopStart)
+                .modifier(
+                    Modifier::new()
+                        .offset(Dp::ZERO, Dp(128.0))
+                        .size(Dp(260.0), Dp(64.0))
+                        .background(lavender),
+                )
+                .children(move || {
+                    spacer().modifier(
+                        Modifier::new()
+                            .offset(Dp(20.0), Dp(14.0))
+                            .size(Dp(50.0), Dp(36.0))
+                            .background(blue),
+                    );
+                    glass()
+                        .material(GlassMaterial::Regular)
+                        .appearance(GlassAppearance::Light)
+                        .modifier(
+                            Modifier::new()
+                                .offset(Dp(80.0), Dp(14.0))
+                                .size(Dp(100.0), Dp(36.0)),
+                        );
+                });
+
+            // Row 4: Dark floating tab bar over saturated teal backdrop.
+            hig_theme()
+                .theme(HigTheme {
+                    appearance: Appearance::Dark,
+                })
+                .idiom(HigIdiom::Touch)
+                .child(move || {
+                    boxed()
+                        .alignment(Alignment::TopStart)
+                        .modifier(
+                            Modifier::new()
+                                .offset(Dp::ZERO, Dp(192.0))
+                                .size(Dp(260.0), Dp(80.0))
+                                .background(teal),
+                        )
+                        .children(|| {
+                            tab_view(0, vec!["Glass".into(), "Catalog".into()])
+                                .style(TabViewStyle::FloatingBar)
+                                .items(vec![TabItem::new("Glass"), TabItem::new("Catalog")])
+                                .modifier(Modifier::new().fill_max_size());
+                        });
+                });
+        });
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for glass pixels"]
+fn liquid_glass_renders_apple_hairline_rims_refraction_and_recessed_pills() {
+    let mut ui = UiTest::new()
+        .viewport(520, 544)
+        .scale_factor(2.0)
+        .samples(4)
+        .rendered(crate::TesseraComponents)
+        .content(glass_optics_fixture);
+    ui.frames(3);
+    let pixels = ui.read_pixels();
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 520 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // 1. Hairline outer rim on untinted Light glass over white.
+    let left_rim = px(79, 64);
+    let top_rim = px(180, 27);
+    let outside_left = px(78, 64);
+    assert!(
+        (190..=206).contains(&left_rim[0]),
+        "expected left outer rim in 190..=206, got {left_rim:?}"
+    );
+    assert!(
+        (228..=241).contains(&top_rim[0]),
+        "expected top outer rim in 228..=241, got {top_rim:?}"
+    );
+    assert!(
+        outside_left[0] >= 252,
+        "expected 2px outside left edge to stay white, got {outside_left:?}"
+    );
+
+    // 2. Cyan-tinted outer right rim: cyan in Light mode, darkened warm backdrop in Dark mode.
+    let light_right_rim = px(200, 192);
+    let dark_right_rim = px(460, 192);
+    assert!(
+        i32::from(light_right_rim[2]) > i32::from(light_right_rim[0]) + 100,
+        "expected Light tinted right rim to be cyan-dominant, got {light_right_rim:?}"
+    );
+    assert!(
+        i32::from(dark_right_rim[0]) > i32::from(dark_right_rim[2]) + 60,
+        "expected Dark tinted right rim to darken warm backdrop, got {dark_right_rim:?}"
+    );
+
+    // 3. Refraction pulls blue block 10dp left into inner-left meniscus of glass capsule.
+    let meniscus_edge = px(160, 320);
+    let meniscus = px(161, 320);
+    let interior = px(260, 320);
+    let meniscus_edge_br = i32::from(meniscus_edge[2]) - i32::from(meniscus_edge[0]);
+    let meniscus_br = i32::from(meniscus[2]) - i32::from(meniscus[0]);
+    let interior_br = i32::from(interior[2]) - i32::from(interior[0]);
+    assert!(
+        meniscus_edge_br >= interior_br + 35 && meniscus_br >= interior_br + 18,
+        "expected blue refraction meniscus: edge={meniscus_edge:?} meniscus={meniscus:?} interior={interior:?}"
+    );
+
+    // 4. Recessed active tab pill darkens luminance while preserving teal chroma.
+    let active_tab = px(64, 458);
+    let inactive_tab = px(456, 458);
+    let active_luma =
+        i32::from(active_tab[0]) + i32::from(active_tab[1]) + i32::from(active_tab[2]);
+    let inactive_luma =
+        i32::from(inactive_tab[0]) + i32::from(inactive_tab[1]) + i32::from(inactive_tab[2]);
+    assert!(
+        active_luma < inactive_luma,
+        "expected active recessed pill darker than inactive: active={active_tab:?} inactive={inactive_tab:?}"
+    );
+    assert!(
+        active_tab[2] >= 65,
+        "expected active recessed pill to preserve teal chroma: active={active_tab:?}"
+    );
+}

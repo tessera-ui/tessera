@@ -458,9 +458,8 @@ impl LayoutPolicy for MenuColumn {
 
 #[derive(Clone, PartialEq)]
 struct PanelBackground {
-    color: Color,
-    border: Color,
     radius: Dp,
+    dark: bool,
 }
 
 impl DrawModifierNode for PanelBackground {
@@ -470,6 +469,7 @@ impl DrawModifierNode for PanelBackground {
         content: &mut dyn DrawModifierContent,
     ) {
         let mut metadata = context.render_input.metadata_mut();
+        let size = metadata.computed_data();
         let fragment = metadata.fragment_mut();
         fragment.push_draw_command(ShapeCommand::Shadow {
             color: Color::BLACK.with_alpha(0.2),
@@ -479,11 +479,17 @@ impl DrawModifierNode for PanelBackground {
             },
             smoothness: Dp(20.0).to_pixels_f32(),
         });
-        fragment.push_draw_command(fill(self.color, self.radius, [Dp::ZERO; 4]));
-        fragment.push_draw_command(PerceptualFillCommand {
-            outline_width: Dp(0.5),
-            ..fill(self.border, self.radius, [Dp::ZERO; 4])
-        });
+        if let Some(size) = size {
+            let scale = Dp(1.0).to_pixels_f32();
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            fragment.push_draw_command(super::glass::regular_surface_command(
+                width,
+                height,
+                self.radius.0 as f32,
+                scale,
+                self.dark,
+            ));
+        }
         content.draw(context.render_input);
     }
 }
@@ -519,11 +525,6 @@ fn menu_panel(
         .map(|idiom| idiom.get())
         .unwrap_or_default();
     let radius = Dp(if idiom.is_touch() { 16.0 } else { 13.0 });
-    let background = if dark {
-        Color::from_rgb(0.03, 0.03, 0.03).with_alpha(0.96)
-    } else {
-        Color::from_rgb(0.92, 0.92, 0.92).with_alpha(0.96)
-    };
     let modifier = Modifier::new()
         .focus_scope(Some(scope))
         .focus_group(None)
@@ -532,11 +533,7 @@ fn menu_panel(
             dismiss: on_dismiss,
             arrow_left_dismiss,
         })
-        .push_draw(PanelBackground {
-            color: background,
-            border: if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.12),
-            radius,
-        })
+        .push_draw(PanelBackground { radius, dark })
         .semantics(SemanticsArgs {
             role: Some(Role::Menu),
             ..Default::default()

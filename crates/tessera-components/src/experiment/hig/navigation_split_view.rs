@@ -248,9 +248,11 @@ fn sidebar_panel(
         Some(idiom) => idiom.get(),
         None => HigIdiom::default(),
     };
-    let fill = match theme.appearance {
-        Appearance::Light => srgb(0xF2, 0xF2, 0xF7),
-        Appearance::Dark => srgb(0x14, 0x15, 0x18),
+    let fill = match (idiom.is_touch(), theme.appearance) {
+        (true, Appearance::Light) => srgb(230, 234, 238),
+        (true, Appearance::Dark) => srgb(25, 30, 33),
+        (false, Appearance::Light) => srgb(0xF2, 0xF2, 0xF7),
+        (false, Appearance::Dark) => srgb(0x14, 0x15, 0x18),
     };
     let has_header = sidebar_title.is_some()
         || sidebar_leading.is_some()
