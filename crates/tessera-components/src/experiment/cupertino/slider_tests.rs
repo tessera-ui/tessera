@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     CursorEventContent, Dp, FocusRequester, GestureState, KeyboardEvent, MOUSE_POINTER_ID,
@@ -7,6 +5,7 @@ use tessera_ui::{
     accesskit::{Action, Role},
     remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
+    time::Instant,
     winit::{event::ElementState, keyboard::NamedKey},
 };
 

@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
     sync::mpsc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use indextree::NodeId;
@@ -20,7 +20,10 @@ use serde::Serialize;
 use serde_json;
 use tracing::error;
 
-use crate::{component_tree::LayoutFrameDiagnostics, time::Instant};
+use crate::{
+    component_tree::LayoutFrameDiagnostics,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// Profiling phases that can be emitted.
 #[derive(Clone, Copy)]

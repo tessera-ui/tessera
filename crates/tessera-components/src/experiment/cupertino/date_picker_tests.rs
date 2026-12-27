@@ -201,3 +201,38 @@ fn compact_date_time_pill_renders_companion_time_and_updates_via_popover() {
         Some("9:01 AM")
     );
 }
+
+#[tessera]
+fn default_today_compact_fixture(probe: TestProbe<Option<State<CalendarDate>>>) {
+    let selection = remember(|| date(2026, 11, 21));
+    probe.set(Some(selection));
+    column().children(move || {
+        date_picker(selection.get())
+            .label("Schedule")
+            .style(DatePickerStyle::Compact)
+            .on_change(move |next| selection.set(next));
+    });
+}
+
+#[test]
+fn compact_pill_without_explicit_today_opens_calendar_using_current_utc_date() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 420)
+        .content(|| default_today_compact_fixture(probe.clone()));
+    ui.frame();
+    let selection = probe.get().expect("fixture state");
+
+    let (_, pill) = ui.accessibility_node("Schedule");
+    let bounds = pill.bounds().expect("pill bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    ));
+    ui.frames(3);
+
+    let (day, _) = ui.accessibility_node("November 25, 2026");
+    assert!(ui.accessibility_action(day, Action::Click));
+    ui.frames(3);
+    assert_eq!(selection.get(), date(2026, 11, 25));
+}
