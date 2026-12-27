@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{
     Color, ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext,
@@ -14,12 +12,13 @@ use tessera_ui::{
 
 use crate::{
     boxed::boxed,
+    fonts::register_font_bytes,
     md3::{
         text::text,
         theme::{TextStyle, material_theme},
     },
     modifier::ModifierExt as _,
-    pipelines::{shape::command::ShapeCommand, text::pipeline::register_font_bytes},
+    pipelines::shape::command::ShapeCommand,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -321,8 +320,8 @@ fn paint_state_updates_pixels() {
 fn visual_layer_scaled_text_fixture(probe: TestProbe<Option<State<f32>>>) {
     remember(|| {
         register_font_bytes(
-            "Tessera Visual Layer Test",
-            Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec()),
+            Some("Tessera Visual Layer Test"),
+            include_bytes!("../../../assets/Roboto-Regular.ttf"),
         )
     });
     let scale = remember(|| 1.0_f32);

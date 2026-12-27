@@ -6,7 +6,10 @@ use std::{
     },
 };
 
-use fontique::{Blob, FontInfoOverride, Language};
+use fontique::{
+    Blob, FallbackKey, FamilyId, FontInfoOverride, Language, Script, ScriptExt as _,
+    UnicodeRangeSet,
+};
 use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
 use parking_lot::{ArcRwLockWriteGuard, Mutex, RawRwLock, RwLock};
@@ -31,6 +34,9 @@ pub(crate) struct TextEngine {
     pub(crate) font_cx: FontContext,
     pub(crate) layout_cx: LayoutContext<TextBrush>,
     pub(crate) default_locale: Option<Language>,
+    fallback_families: Vec<FamilyId>,
+    #[cfg(target_family = "wasm")]
+    startup_family: Option<FamilyId>,
 }
 
 impl TextEngine {
@@ -45,15 +51,30 @@ impl TextEngine {
         )]
         let mut font_cx = FontContext::new();
         #[cfg(target_family = "wasm")]
-        {
+        let startup_family = {
             let data = Blob::from(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec());
             let registered = font_cx.collection.register_fonts(data, None);
-            if let Some((family_id, _)) = registered.first() {
-                font_cx
-                    .collection
-                    .set_generic_families(GenericFamily::SansSerif, std::iter::once(*family_id));
+            let family_id = registered.first().map(|(id, _)| *id);
+            if let Some(family_id) = family_id {
+                for generic in [
+                    GenericFamily::SansSerif,
+                    GenericFamily::SystemUi,
+                    GenericFamily::Serif,
+                    GenericFamily::Monospace,
+                ] {
+                    font_cx
+                        .collection
+                        .set_generic_families(generic, std::iter::once(family_id));
+                }
+                register_fallback_family(
+                    &mut font_cx.collection,
+                    family_id,
+                    default_locale.as_ref(),
+                    None,
+                );
             }
-        }
+            family_id
+        };
         #[cfg(target_os = "android")]
         super::android::configure_font_context(
             &mut font_cx,
@@ -63,6 +84,9 @@ impl TextEngine {
             font_cx,
             layout_cx: LayoutContext::new(),
             default_locale,
+            fallback_families: Vec::new(),
+            #[cfg(target_family = "wasm")]
+            startup_family,
         }
     }
 }
@@ -189,20 +213,151 @@ pub(crate) fn current_font_revision() -> u32 {
         .load(Ordering::Relaxed)
 }
 
-/// Registers font bytes into the active runtime session's font context.
-pub(crate) fn register_font_bytes(family_name: &str, bytes: Arc<Vec<u8>>) -> bool {
-    let resources = tessera_ui::runtime_resource::<TextResources>();
-    let mut engine = resources.engine.write();
-    let blob = Blob::new(bytes);
-    let info_override = (!family_name.is_empty()).then_some(FontInfoOverride {
-        family_name: Some(family_name),
-        ..Default::default()
+fn append_fallback_preserving_system(
+    collection: &mut fontique::Collection,
+    key: FallbackKey,
+    family_id: FamilyId,
+    tail_family: Option<FamilyId>,
+) {
+    let mut families: Vec<FamilyId> = collection.fallback_families(key).collect();
+    if families.contains(&family_id) {
+        return;
+    }
+    if let Some(pos) = tail_family.and_then(|tail| families.iter().position(|&id| id == tail)) {
+        families.insert(pos, family_id);
+        collection.set_fallbacks(key, families.into_iter());
+    } else {
+        collection.append_fallbacks(key, std::iter::once(family_id));
+    }
+}
+
+fn register_fallback_family(
+    collection: &mut fontique::Collection,
+    family_id: FamilyId,
+    default_locale: Option<&Language>,
+    tail_family: Option<FamilyId>,
+) {
+    const META_SCRIPTS: [Script; 3] = [
+        Script::from_bytes(*b"Zyyy"),
+        Script::from_bytes(*b"Zinh"),
+        Script::from_bytes(*b"Zzzz"),
+    ];
+    const HANI_LOCALES: [&str; 6] = ["zh-HK", "zh-TW", "zh-MO", "zh-SG", "ja", "ko"];
+
+    for script in Script::all_samples()
+        .iter()
+        .map(|&(script, _)| script)
+        .chain(META_SCRIPTS)
+    {
+        append_fallback_preserving_system(
+            collection,
+            FallbackKey::new(script, None),
+            family_id,
+            tail_family,
+        );
+        if let Some(locale) = default_locale {
+            let localized = FallbackKey::new(script, Some(locale));
+            if localized.is_tracked() && !localized.is_default() {
+                append_fallback_preserving_system(collection, localized, family_id, tail_family);
+            }
+        }
+    }
+    let hani = Script::from_bytes(*b"Hani");
+    for tag in HANI_LOCALES {
+        if let Ok(locale) = Language::parse(tag) {
+            append_fallback_preserving_system(
+                collection,
+                FallbackKey::new(hani, Some(&locale)),
+                family_id,
+                tail_family,
+            );
+        }
+    }
+}
+
+fn register_font_into_engine(
+    engine: &mut TextEngine,
+    family_name: &str,
+    bytes: Arc<Vec<u8>>,
+    fallback: &[(u32, u32)],
+    coverage: &[(u32, u32)],
+) -> bool {
+    let unicode_range = (!coverage.is_empty() && coverage != [(0, 0x10ffff)]).then(|| {
+        UnicodeRangeSet::new(
+            coverage
+                .iter()
+                .filter(|&&(start, end)| start <= end)
+                .map(|&(start, end)| start..=end),
+        )
     });
+    let info_override =
+        (!family_name.is_empty() || unicode_range.is_some()).then_some(FontInfoOverride {
+            family_name: (!family_name.is_empty()).then_some(family_name),
+            unicode_range: unicode_range.as_ref(),
+            ..Default::default()
+        });
     let registered = engine
         .font_cx
         .collection
-        .register_fonts(blob, info_override);
+        .register_fonts(Blob::new(bytes), info_override);
     if registered.is_empty() {
+        return false;
+    }
+    #[cfg(target_family = "wasm")]
+    if family_name == "Roboto Variable" {
+        for &(family_id, _) in &registered {
+            for generic in [GenericFamily::SansSerif, GenericFamily::SystemUi] {
+                let mut families: Vec<FamilyId> = engine
+                    .font_cx
+                    .collection
+                    .generic_families(generic)
+                    .collect();
+                if !families.contains(&family_id) {
+                    let insert_at = engine
+                        .startup_family
+                        .and_then(|startup| families.iter().position(|&id| id == startup))
+                        .unwrap_or(families.len());
+                    families.insert(insert_at, family_id);
+                    engine
+                        .font_cx
+                        .collection
+                        .set_generic_families(generic, families.into_iter());
+                }
+            }
+        }
+    }
+    if !fallback.is_empty() {
+        #[cfg(target_family = "wasm")]
+        let tail_family = engine.startup_family;
+        #[cfg(not(target_family = "wasm"))]
+        let tail_family = None;
+        for &(family_id, _) in &registered {
+            if !engine.fallback_families.contains(&family_id) {
+                engine.fallback_families.push(family_id);
+                register_fallback_family(
+                    &mut engine.font_cx.collection,
+                    family_id,
+                    engine.default_locale.as_ref(),
+                    tail_family,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Registers font bytes into the active runtime session's font context,
+/// including optional script fallback registration and CSS `unicode-range`
+/// coverage constraints.
+pub(crate) fn register_font_source(
+    family_name: &str,
+    bytes: Arc<Vec<u8>>,
+    fallback: &[(u32, u32)],
+    coverage: &[(u32, u32)],
+) -> bool {
+    let resources = tessera_ui::runtime_resource::<TextResources>();
+    let mut engine = resources.engine.write();
+    if !register_font_into_engine(&mut engine, family_name, bytes, fallback, coverage) {
         return false;
     }
     let revision = resources.font_revision.load(Ordering::Relaxed);
@@ -889,7 +1044,9 @@ impl TextData {
     }
 
     pub(crate) fn matches_text(&self, text: &str, format: TextFormat) -> bool {
-        self.text.as_ref() == text && self.format == format
+        self.text.as_ref() == text
+            && self.format == format
+            && self.layout.font_revision == current_font_revision()
     }
 
     pub(crate) fn relayout(&mut self, constraint: &TextConstraint) {
@@ -1087,9 +1244,7 @@ mod tests {
     use parley::PositionedLayoutItem;
     use tessera_ui::{Color, Dp};
 
-    use super::{
-        TextConstraint, TextData, TextFormat, TextScroll, register_font_bytes, shaping_engine,
-    };
+    use super::{TextConstraint, TextData, TextFormat, TextScroll, shaping_engine};
 
     fn body_large_format() -> TextFormat {
         TextFormat::new(Dp(16.0), Dp(24.0), 400, Dp(0.5), None)
@@ -1319,17 +1474,24 @@ mod tests {
     fn register_font_bytes_honors_family_name_override() {
         let session = tessera_ui::RuntimeSession::new();
         let _session = session.enter();
-        let font_bytes = include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec();
-        let expected_bytes = Arc::new(font_bytes);
-        assert!(register_font_bytes(
-            "Tessera Alias Sans",
-            Arc::clone(&expected_bytes)
+        let font_bytes = include_bytes!("../../../assets/Roboto-Regular.ttf");
+        assert!(crate::fonts::register_font_bytes(
+            Some("Tessera Alias Sans"),
+            font_bytes
         ));
+        assert!(crate::fonts::register_font_bytes(None, font_bytes));
         assert!(
             shaping_engine()
                 .font_cx
                 .collection
                 .family_id("Tessera Alias Sans")
+                .is_some()
+        );
+        assert!(
+            shaping_engine()
+                .font_cx
+                .collection
+                .family_id("Roboto")
                 .is_some()
         );
         let format = TextFormat::new(
@@ -1350,7 +1512,7 @@ mod tests {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(run) = item {
                     let data = run.run().font().data.data();
-                    if data == expected_bytes.as_slice() {
+                    if data == font_bytes.as_slice() {
                         matched_font = true;
                     }
                 }
@@ -1360,5 +1522,190 @@ mod tests {
             matched_font,
             "shaped run must resolve to the font registered under the overridden family name"
         );
+    }
+
+    fn empty_text_engine() -> super::TextEngine {
+        super::TextEngine {
+            font_cx: parley::FontContext {
+                collection: fontique::Collection::new(fontique::CollectionOptions {
+                    shared: false,
+                    system_fonts: false,
+                }),
+                source_cache: fontique::SourceCache::default(),
+            },
+            layout_cx: parley::LayoutContext::new(),
+            default_locale: fontique::Language::parse("zh-CN").ok(),
+            fallback_families: Vec::new(),
+            #[cfg(target_family = "wasm")]
+            startup_family: None,
+        }
+    }
+
+    #[test]
+    fn subset_fallback_faces_respect_unicode_range_and_resolve_mixed_runs() {
+        let mut engine = empty_text_engine();
+        let font_data = include_bytes!("../../../assets/Roboto-Regular.ttf");
+        let primary_bytes = Arc::new(font_data.to_vec());
+        let subset_a_bytes = Arc::new(font_data.to_vec());
+        let subset_b_bytes = Arc::new(font_data.to_vec());
+
+        assert!(super::register_font_into_engine(
+            &mut engine,
+            "Latin Only",
+            Arc::clone(&primary_bytes),
+            &[],
+            &[(u32::from('A'), u32::from('A'))],
+        ));
+        let latin_id = engine
+            .font_cx
+            .collection
+            .family_id("Latin Only")
+            .expect("primary family registered");
+        engine
+            .font_cx
+            .collection
+            .set_generic_families(parley::GenericFamily::SansSerif, std::iter::once(latin_id));
+
+        assert!(super::register_font_into_engine(
+            &mut engine,
+            "Web Subset Fallback",
+            Arc::clone(&subset_a_bytes),
+            &[(u32::from('A'), u32::from('A'))],
+            &[(u32::from('A'), u32::from('A'))],
+        ));
+        assert!(super::register_font_into_engine(
+            &mut engine,
+            "Web Subset Fallback",
+            Arc::clone(&subset_b_bytes),
+            &[(u32::from('B'), u32::from('B'))],
+            &[(u32::from('B'), u32::from('B'))],
+        ));
+
+        let mut query = engine
+            .font_cx
+            .collection
+            .query(&mut engine.font_cx.source_cache);
+        query.set_families([fontique::QueryFamily::Named("Web Subset Fallback")]);
+        let mut subset_ranges = Vec::new();
+        query.matches_with(|font| {
+            subset_ranges.push((
+                font.blob.data().as_ptr(),
+                font.in_unicode_range('A'),
+                font.in_unicode_range('B'),
+                font.in_unicode_range('C'),
+            ));
+            fontique::QueryStatus::Continue
+        });
+        assert_eq!(subset_ranges.len(), 2);
+        assert!(subset_ranges.contains(&(subset_a_bytes.as_ptr(), true, false, false)));
+        assert!(subset_ranges.contains(&(subset_b_bytes.as_ptr(), false, true, false)));
+        drop(query);
+
+        for family in [None, Some("Latin Only")] {
+            let format = TextFormat::new(Dp(16.0), Dp(24.0), 400, Dp::ZERO, family);
+            let layout = super::shape_parley_layout(
+                &mut engine,
+                "AB",
+                format,
+                None,
+                parley::Alignment::Start,
+                super::TextBrush::default(),
+                false,
+            );
+            let mut resolved = Vec::new();
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(run) = item {
+                        let ptr = run.run().font().data.data().as_ptr();
+                        let range = run.run().text_range();
+                        let non_zero = run.positioned_glyphs().all(|glyph| glyph.id != 0);
+                        resolved.push((range, ptr, non_zero));
+                    }
+                }
+            }
+            assert_eq!(resolved.len(), 2, "family={family:?}");
+            assert_eq!(resolved[0], (0..1, primary_bytes.as_ptr(), true));
+            assert_eq!(resolved[1], (1..2, subset_b_bytes.as_ptr(), true));
+        }
+    }
+
+    #[test]
+    fn fallback_family_registers_hani_and_common_scripts() {
+        let mut engine = empty_text_engine();
+        let bytes = Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec());
+        assert!(super::register_font_into_engine(
+            &mut engine,
+            "Noto Sans SC Variable",
+            bytes,
+            &[(0x4E00, 0x9FFF)],
+            &[(0x4E00, 0x9FFF)],
+        ));
+        let fallback_id = engine
+            .font_cx
+            .collection
+            .family_id("Noto Sans SC Variable")
+            .expect("fallback family registered");
+        let hani = fontique::Script::from_bytes(*b"Hani");
+        assert!(
+            engine
+                .font_cx
+                .collection
+                .fallback_families(fontique::FallbackKey::new(hani, None))
+                .any(|id| id == fallback_id)
+        );
+        for tag in ["zh-CN", "zh-TW", "zh-HK", "ja", "ko"] {
+            let locale = fontique::Language::parse(tag).expect("valid locale tag");
+            assert!(
+                engine
+                    .font_cx
+                    .collection
+                    .fallback_families(fontique::FallbackKey::new(hani, Some(&locale)))
+                    .any(|id| id == fallback_id),
+                "missing Hani fallback for {tag}"
+            );
+        }
+        let common = fontique::Script::from_bytes(*b"Zyyy");
+        assert!(
+            engine
+                .font_cx
+                .collection
+                .fallback_families(fontique::FallbackKey::new(common, None))
+                .any(|id| id == fallback_id)
+        );
+    }
+
+    #[test]
+    fn fallback_family_inserts_before_tail_family() {
+        let mut engine = empty_text_engine();
+        let bytes = Arc::new(include_bytes!("../../../assets/Roboto-Regular.ttf").to_vec());
+        let blob = fontique::Blob::new(bytes);
+        let startup = engine.font_cx.collection.register_fonts(blob.clone(), None)[0].0;
+        let dynamic = engine.font_cx.collection.register_fonts(
+            blob,
+            Some(fontique::FontInfoOverride {
+                family_name: Some("Dynamic Fallback"),
+                ..Default::default()
+            }),
+        )[0]
+        .0;
+        super::register_fallback_family(
+            &mut engine.font_cx.collection,
+            startup,
+            engine.default_locale.as_ref(),
+            None,
+        );
+        super::register_fallback_family(
+            &mut engine.font_cx.collection,
+            dynamic,
+            engine.default_locale.as_ref(),
+            Some(startup),
+        );
+        let hani = fontique::Script::from_bytes(*b"Hani");
+        let list: Vec<_> = engine
+            .font_cx
+            .collection
+            .fallback_families(fontique::FallbackKey::new(hani, None))
+            .collect();
+        assert_eq!(list, vec![dynamic, startup]);
     }
 }

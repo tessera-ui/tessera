@@ -179,6 +179,21 @@ pub fn text_table(
             .unwrap_or(0)
     });
     let rows = validate(&cells, columns);
+    let fonts = cells
+        .iter()
+        .fold((Some(0_u64), Some(0_u64)), |(body, head), cell| {
+            let family = if cell.heading != TextTableHeading::None {
+                header_style.font_family
+            } else {
+                style.font_family
+            };
+            let prepared = crate::fonts::prepare(&cell.text, family);
+            if cell.heading != TextTableHeading::None {
+                (body, head.zip(prepared).map(|(a, b)| a.max(b)))
+            } else {
+                (body.zip(prepared).map(|(a, b)| a.max(b)), head)
+            }
+        });
     let metrics_key = (
         cells.clone(),
         ShapingStyleKey::from(style),
@@ -190,6 +205,7 @@ pub fn text_table(
             padding.bottom.0.to_bits(),
         ],
         Dp(1.0).to_pixels_f32().to_bits(),
+        fonts,
     );
     let intrinsic = remember_with_key(metrics_key, move || {
         measure_intrinsics(&cells, style, header_style, padding)

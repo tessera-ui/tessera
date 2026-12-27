@@ -1,8 +1,8 @@
 //! Fonts loaded on demand when text uses their family or Unicode ranges.
 //!
-//! Text uses system fonts unless an application registers [`Fonts`] or a
-//! [`FontStylesheet`] at its entry. Web builds bundle a startup font and load
-//! additional fonts from a CDN.
+//! Text uses system fonts unless an application registers [`Fonts`], a
+//! [`FontStylesheet`], or runtime font data via [`register_font_bytes`]. Web
+//! builds bundle a startup font and load additional fonts from a CDN.
 
 #[cfg(target_family = "wasm")]
 mod web;
@@ -11,12 +11,13 @@ use std::{borrow::Cow, cell::RefCell, io, rc::Rc, sync::Arc};
 
 use skrifa::FontRef;
 use tessera_ui::{
-    Asset, Dispatcher, EntryRegistry, LoadState, Resource, TesseraPackage, asset::Bytes, on,
+    Asset, Dispatcher, EntryRegistry, LoadState, ModelStore, Resource, State, TesseraPackage,
+    asset::Bytes, on,
 };
 
 pub use tessera_ui::FontAsset as Font;
 
-use crate::pipelines::text::pipeline::register_font_bytes;
+use crate::pipelines::text::pipeline::register_font_source;
 
 #[cfg(target_family = "wasm")]
 use web::fetch;
@@ -40,27 +41,49 @@ pub struct FontStylesheet(
 
 impl TesseraPackage for Fonts {
     fn register(self, _: &mut EntryRegistry) {
-        let registry = registry();
-        let mut registry = registry.borrow_mut();
-        for font in self.0 {
-            let font = FontSource::from(*font);
-            if !registry
-                .sources
-                .iter()
-                .any(|source| source.origin == font.origin)
-            {
-                registry.sources.push(font);
+        let update = {
+            let registry = registry();
+            let mut registry = registry.borrow_mut();
+            let mut added = false;
+            for font in self.0 {
+                let font = FontSource::from(*font);
+                if !registry
+                    .sources
+                    .iter()
+                    .any(|source| source.origin == font.origin)
+                {
+                    registry.sources.push(font);
+                    added = true;
+                }
             }
+            if added {
+                registry.revision += 1;
+                Some((registry.dynamic_revision, registry.revision))
+            } else {
+                None
+            }
+        };
+        if let Some((dynamic_revision, revision)) = update {
+            dynamic_revision.set(revision);
         }
     }
 }
 
 impl TesseraPackage for FontStylesheet {
     fn register(self, _: &mut EntryRegistry) {
-        let registry = registry();
-        let mut registry = registry.borrow_mut();
-        if !registry.stylesheets.iter().any(|sheet| sheet.url == self.0) {
-            registry.stylesheets.push(Stylesheet::new(self.0));
+        let update = {
+            let registry = registry();
+            let mut registry = registry.borrow_mut();
+            if !registry.stylesheets.iter().any(|sheet| sheet.url == self.0) {
+                registry.stylesheets.push(Stylesheet::new(self.0));
+                registry.revision += 1;
+                Some((registry.dynamic_revision, registry.revision))
+            } else {
+                None
+            }
+        };
+        if let Some((dynamic_revision, revision)) = update {
+            dynamic_revision.set(revision);
         }
     }
 }
@@ -130,25 +153,33 @@ struct FontRequest {
     installed: Option<u64>,
 }
 
-#[cfg_attr(not(target_family = "wasm"), derive(Default))]
 struct FontRegistry {
+    _store: ModelStore,
+    dynamic_revision: State<u64>,
     sources: Vec<FontSource>,
     stylesheets: Vec<Stylesheet>,
     requests: Vec<FontRequest>,
     revision: u64,
 }
 
-#[cfg(target_family = "wasm")]
 impl Default for FontRegistry {
     fn default() -> Self {
+        let store = ModelStore::new();
+        let dynamic_revision = store.model(|| State::new(0_u64)).with(|state| *state);
+        #[cfg(target_family = "wasm")]
+        let stylesheets = [
+            "https://cdn.jsdelivr.net/npm/@fontsource-variable/roboto/index.css",
+            "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-sans-sc/index.css",
+        ]
+        .map(Stylesheet::new)
+        .into();
+        #[cfg(not(target_family = "wasm"))]
+        let stylesheets = Vec::new();
         Self {
+            _store: store,
+            dynamic_revision,
             sources: Vec::new(),
-            stylesheets: [
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/roboto/index.css",
-                "https://cdn.jsdelivr.net/npm/@fontsource-variable/noto-sans-sc/index.css",
-            ]
-            .map(Stylesheet::new)
-            .into(),
+            stylesheets,
             requests: Vec::new(),
             revision: 0,
         }
@@ -159,7 +190,45 @@ fn registry() -> Rc<RefCell<FontRegistry>> {
     tessera_ui::runtime_resource::<RefCell<FontRegistry>>()
 }
 
+/// Registers font bytes into the current UI session.
+///
+/// Accepts TrueType, OpenType, font collection, or WOFF2 data. Pass
+/// `Some(family)` to expose the faces under an explicit family name, or `None`
+/// to keep the family names declared by the font tables.
+///
+/// Returns `true` when at least one supported face was registered. Mounted
+/// text remeasures on the next frame.
+///
+/// # Examples
+///
+/// ```
+/// use tessera_components::fonts::register_font_bytes;
+/// use tessera_ui::RuntimeSession;
+///
+/// RuntimeSession::new().run(|| {
+///     assert!(!register_font_bytes(Some("Custom Sans"), b"not a font"));
+/// });
+/// ```
+pub fn register_font_bytes(family: Option<&str>, bytes: impl AsRef<[u8]>) -> bool {
+    let Ok(decoded) = decode_font_bytes(bytes.as_ref()) else {
+        return false;
+    };
+    if !register_font_source(family.unwrap_or(""), decoded, &[], &[]) {
+        return false;
+    }
+    let (dynamic_revision, next_revision) = {
+        let registry = registry();
+        let mut registry = registry.borrow_mut();
+        registry.revision += 1;
+        (registry.dynamic_revision, registry.revision)
+    };
+    dynamic_revision.set(next_revision);
+    true
+}
+
 pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
+    let dynamic_revision = registry().borrow().dynamic_revision;
+    let dynamic_key = dynamic_revision.get();
     let registry = registry();
     let mut registry = registry.borrow_mut();
     let FontRegistry {
@@ -167,6 +236,7 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
         stylesheets,
         requests,
         revision,
+        ..
     } = &mut *registry;
     let mut pending = false;
     stylesheets.retain_mut(|sheet| {
@@ -189,7 +259,7 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
         }
         false
     });
-    let mut key = 0;
+    let mut key = dynamic_key;
     for font in sources.iter().filter(|font| needed(font, family, text)) {
         let index = match requests
             .iter()
@@ -213,7 +283,12 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
                     continue;
                 }
                 LoadState::Ready(bytes) => {
-                    if register_font_bytes(&font.family, Arc::clone(&bytes)) {
+                    if register_font_source(
+                        &font.family,
+                        Arc::clone(&bytes),
+                        &font.fallback,
+                        &font.coverage,
+                    ) {
                         *revision += 1;
                         *revision
                     } else {
@@ -243,16 +318,20 @@ fn needed(font: &FontSource, family: Option<&str>, text: &str) -> bool {
         })
 }
 
-fn parse_font(bytes: Bytes) -> io::Result<Arc<Vec<u8>>> {
-    let bytes = if bytes.starts_with(b"wOF2") {
-        wuff::decompress_woff2(&bytes).map_err(|error| io::Error::other(format!("{error:?}")))?
+fn decode_font_bytes(raw: &[u8]) -> io::Result<Arc<Vec<u8>>> {
+    let bytes = if raw.starts_with(b"wOF2") {
+        wuff::decompress_woff2(raw).map_err(|error| io::Error::other(format!("{error:?}")))?
     } else {
-        bytes.to_vec()
+        raw.to_vec()
     };
     if FontRef::from_index(&bytes, 0).is_err() {
         return Err(io::Error::other("font contains no supported faces"));
     }
     Ok(Arc::new(bytes))
+}
+
+fn parse_font(bytes: Bytes) -> io::Result<Arc<Vec<u8>>> {
+    decode_font_bytes(&bytes)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -353,5 +432,64 @@ mod tests {
         );
         assert!(fonts[1].origin == FontOrigin::Url("https://cdn.test/other.ttf".into()));
         assert_eq!(*fonts[1].coverage, [(0, 0x10ffff)]);
+    }
+
+    #[test]
+    fn register_font_bytes_accepts_named_default_and_rejects_invalid_bytes() {
+        let roboto = include_bytes!("../assets/Roboto-Regular.ttf");
+        tessera_ui::RuntimeSession::new().run(|| {
+            assert!(!register_font_bytes(None, b"invalid"));
+            assert!(!register_font_bytes(Some("Invalid Font"), b"invalid"));
+            assert!(register_font_bytes(Some("Runtime Custom"), roboto));
+            assert!(register_font_bytes(None, roboto));
+            let mut engine = crate::pipelines::text::pipeline::shaping_engine();
+            assert!(
+                engine
+                    .font_cx
+                    .collection
+                    .family_id("Runtime Custom")
+                    .is_some()
+            );
+            assert!(engine.font_cx.collection.family_id("Roboto").is_some());
+        });
+    }
+
+    #[tessera_ui::tessera]
+    fn late_font_fixture() {
+        crate::md3::text::text("Hello").style(crate::md3::theme::TextStyle {
+            font_family: Some("Runtime Late Font"),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn register_font_bytes_invalidates_mounted_text_on_next_frame() {
+        let mut ui = tessera_ui::testing::UiTest::new()
+            .content(late_font_fixture)
+            .viewport(240, 80);
+        ui.frame();
+        assert_eq!(
+            ui.run(|| prepare("Hello", Some("Runtime Late Font"))),
+            Some(0)
+        );
+        let registered = ui.run(|| {
+            register_font_bytes(
+                Some("Runtime Late Font"),
+                include_bytes!("../assets/Roboto-Regular.ttf"),
+            )
+        });
+        assert!(registered);
+        ui.frames(1);
+        assert!(
+            ui.work()
+                .phase(tessera_ui::testing::WorkPhase::Measure)
+                .count()
+                > 0,
+            "mounted text must remeasure after runtime font registration"
+        );
+        assert!(matches!(
+            ui.run(|| prepare("Hello", Some("Runtime Late Font"))),
+            Some(revision) if revision > 0
+        ));
     }
 }
