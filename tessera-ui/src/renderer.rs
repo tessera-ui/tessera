@@ -19,14 +19,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(any(
-    target_os = "ios",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux"
-))]
-use std::cell::RefCell;
-
 use accesskit::{self, TreeUpdate};
 use accesskit_winit::{Adapter as AccessKitAdapter, Event as AccessKitEvent};
 use tracing::{debug, error, instrument, warn};
@@ -73,6 +65,14 @@ use crate::{
 };
 
 use self::core::{RenderCore, RenderSurfaceOutcome};
+
+#[cfg(any(
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
+use std::cell::RefCell;
 
 #[cfg(feature = "debug-dirty-overlay")]
 use crate::PxRect;

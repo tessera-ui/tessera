@@ -1,14 +1,15 @@
 #[cfg(all(test, not(target_os = "android")))]
 use std::collections::HashMap;
+
+#[cfg(any(target_os = "android", test))]
+use roxmltree::Document;
+
+#[cfg(target_os = "android")]
+use parley::fontique::{self, FallbackKey, FamilyId, GenericFamily, Language, Script};
 #[cfg(target_os = "android")]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "android")]
 use std::path::{Path, PathBuf};
-
-#[cfg(target_os = "android")]
-use parley::fontique::{self, FallbackKey, FamilyId, GenericFamily, Language, Script};
-#[cfg(any(target_os = "android", test))]
-use roxmltree::Document;
 
 #[cfg(target_os = "android")]
 const FONT_CONFIG_PATHS: &[&str] = &["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];

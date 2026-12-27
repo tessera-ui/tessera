@@ -202,3 +202,9 @@ md3-weekday-fri-narrow = F
 md3-weekday-sat-narrow = S
 
 md3-weekday-sun-narrow = S
+
+cupertino-close-window = Close
+
+cupertino-minimize-window = Minimize
+
+cupertino-zoom-window = Zoom

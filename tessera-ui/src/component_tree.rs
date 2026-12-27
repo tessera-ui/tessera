@@ -48,17 +48,18 @@ pub use node::{
     PointerInput, PointerInputHandlerFn,
 };
 
-#[cfg(any(target_os = "android", test))]
-pub(crate) use node::encode_android_ime_editor_info;
-#[cfg(any(target_os = "ios", test))]
-pub(crate) use node::{IosImeTraits, encode_ios_ime_traits};
-
 pub(crate) use calls::{CallId, EmittedNode, SnapshotUpdate};
 pub(crate) use node::{
     ComponentNode, ComponentNodeMetaData, ComponentNodeMetaDatas, ComponentNodeTree, NodeRole,
     WindowDragRequest, WindowRequests, direct_layout_children, measure_node, sibling_index,
 };
 pub(crate) use scene::RetainedScene;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) use node::encode_android_ime_editor_info;
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use node::{IosImeTraits, encode_ios_ime_traits};
 
 #[cfg(feature = "profiling")]
 use crate::profiler::{NodeMeta, Phase as ProfilerPhase, ScopeGuard as ProfilerScopeGuard};
@@ -5253,10 +5254,14 @@ fn map_clip_region(
         region.size[0] * transform.scale(),
         region.size[1] * transform.scale(),
     ];
-    if let crate::render::ClipShape::RoundedRectangle { ref mut radii, .. } = region.shape {
-        for radius in radii {
-            *radius *= transform.scale();
+    match region.shape {
+        crate::render::ClipShape::RoundedRectangle { ref mut radii, .. }
+        | crate::render::ClipShape::ContinuousRoundedRectangle { ref mut radii } => {
+            for radius in radii {
+                *radius *= transform.scale();
+            }
         }
+        crate::render::ClipShape::Ellipse => {}
     }
     region
 }

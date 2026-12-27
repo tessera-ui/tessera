@@ -824,10 +824,11 @@ fn rasterize_color_glyph(
     None
 }
 
-/// Rasterizes a glyph using `skrifa` and `tiny-skia`.
+/// Rasterizes a glyph using `skrifa` and `tiny-skia` with outline hinting.
 ///
 /// Handles COLRv0/COLRv1 color vector glyphs, embedded PNG bitmap strikes
 /// (`sbix`/`CBDT`), and hinted or unhinted monochrome outlines.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_glyph(
     font_data: &FontData,
     glyph_id: u32,
@@ -837,6 +838,56 @@ pub(crate) fn rasterize_glyph(
     skew_deg: f32,
     embolden: bool,
     fg_rgba: [u8; 4],
+) -> Option<RasterizedGlyph> {
+    rasterize_glyph_inner(
+        font_data,
+        glyph_id,
+        font_size,
+        normalized_coords,
+        offset,
+        skew_deg,
+        embolden,
+        fg_rgba,
+        true,
+    )
+}
+
+/// Rasterizes an unhinted glyph at subpixel coordinates for perceptual rendering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_glyph_unhinted(
+    font_data: &FontData,
+    glyph_id: u32,
+    font_size: f32,
+    normalized_coords: &[NormalizedCoord],
+    offset: (f32, f32),
+    skew_deg: f32,
+    embolden: bool,
+    fg_rgba: [u8; 4],
+) -> Option<RasterizedGlyph> {
+    rasterize_glyph_inner(
+        font_data,
+        glyph_id,
+        font_size,
+        normalized_coords,
+        offset,
+        skew_deg,
+        embolden,
+        fg_rgba,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_glyph_inner(
+    font_data: &FontData,
+    glyph_id: u32,
+    font_size: f32,
+    normalized_coords: &[NormalizedCoord],
+    offset: (f32, f32),
+    skew_deg: f32,
+    embolden: bool,
+    fg_rgba: [u8; 4],
+    hinted: bool,
 ) -> Option<RasterizedGlyph> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -851,13 +902,17 @@ pub(crate) fn rasterize_glyph(
     }
 
     let size = Size::new(font_size);
-    let hinting = HintingInstance::new(
-        &font.outline_glyphs(),
-        size,
-        location,
-        HintingOptions::default(),
-    )
-    .ok();
+    let hinting = hinted
+        .then(|| {
+            HintingInstance::new(
+                &font.outline_glyphs(),
+                size,
+                location,
+                HintingOptions::default(),
+            )
+            .ok()
+        })
+        .flatten();
     let path = outline_to_path(&font, gid, size, location, hinting.as_ref())
         .or_else(|| outline_to_path(&font, gid, size, location, None))?;
 

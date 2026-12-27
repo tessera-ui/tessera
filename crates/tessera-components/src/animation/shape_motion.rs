@@ -12,7 +12,7 @@ use crate::{
         Motion,
         material_motion::{Scalar, Spec},
     },
-    shape_def::{RoundedCorner, Shape},
+    shape_def::{CONTINUOUS_G2_K_VALUE, RoundedCorner, Shape},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -26,6 +26,7 @@ impl CornerMotion {
     fn new(corner: RoundedCorner) -> Self {
         let (fraction, radius, curvature) = match corner {
             RoundedCorner::Capsule => (0.5, 0.0, 2.0),
+            RoundedCorner::Continuous { radius } => (0.0, radius.0, CONTINUOUS_G2_K_VALUE),
             RoundedCorner::Manual { radius, g2_k_value } => (0.0, radius.0, g2_k_value),
             RoundedCorner::Relative {
                 fraction,

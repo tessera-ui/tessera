@@ -9,9 +9,9 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::{Motion, animate_to},
+    animation::{Motion, animate_to, cubic_bezier_easing},
     boxed::boxed,
-    md3::{progress::cubic_bezier_easing, surface::surface, text::text, theme::MaterialTheme},
+    md3::{surface::surface, text::text, theme::MaterialTheme},
     shape_def::Shape,
 };
 
@@ -205,7 +205,7 @@ pub(super) fn value_indicator(
     let foreground = theme.color_scheme.inverse_on_surface;
     let background = theme.color_scheme.inverse_surface;
     popup(IndicatorPosition { orientation, scale })
-        .modifier(Modifier::new().semantics(SemanticsArgs {
+        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
             hidden: true,
             ..Default::default()
         }))
@@ -215,7 +215,7 @@ pub(super) fn value_indicator(
                 Some(AxisConstraint::new(scale_dp(44.0, scale).to_px(), None)),
             );
             #[cfg(test)]
-            let modifier = modifier.semantics(SemanticsArgs {
+            let modifier = modifier.clear_and_set_semantics(SemanticsArgs {
                 test_tag: Some("slider-value-label".into()),
                 label: Some(label.clone()),
                 ..Default::default()

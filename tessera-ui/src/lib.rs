@@ -102,16 +102,6 @@ pub use wgpu;
 pub use winit;
 
 pub(crate) use indextree::NodeId;
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm",
-    test
-))]
-pub(crate) use platform_view::PlatformViewId;
 
 pub use crate::{
     accessibility::{AccessibilityActionHandler, AccessibilityId, AccessibilityNode},
@@ -163,6 +153,19 @@ pub use crate::{
     },
 };
 
+pub(crate) use crate::thread_utils::SendSync;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm",
+    test
+))]
+pub(crate) use platform_view::PlatformViewId;
+
 #[cfg(target_family = "wasm")]
 pub use platform_view::WebPlatformViewFactory;
 
@@ -171,14 +174,14 @@ pub use linux_platform_views::{
     LinuxPlatformViewFactory, LinuxViewInputEvent, WaylandChildSurface, WaylandViewPlacement,
     X11ChildWindow,
 };
+
 #[cfg(target_os = "macos")]
 pub use macos_platform_views::MacosPlatformViewFactory;
+
 #[cfg(target_os = "windows")]
 pub use windows_platform_views::{
     WindowsPlatformViewFactory, WindowsViewInputEvent, WindowsViewPlacement,
 };
-
-pub(crate) use crate::thread_utils::SendSync;
 
 pub(crate) fn next_unique_id() -> u128 {
     static NEXT_UNIQUE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

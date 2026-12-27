@@ -553,7 +553,6 @@ fn tooltip_plain_mock(label: String) {
         .modifier(Modifier::new().semantics(SemanticsArgs {
             role: Some(Role::Tooltip),
             label: Some(I18N.text(&(label))),
-            merge_descendants: true,
             ..Default::default()
         }))
         .child(move || {
@@ -1207,7 +1206,6 @@ fn tooltip_keyboard_table() {
                         .semantics(SemanticsArgs {
                             role: Some(Role::Table),
                             label: Some(I18N.text("ui-tooltip-keyboard-navigation")),
-                            merge_descendants: true,
                             collection_info: Some((3, 2, false)),
                             ..Default::default()
                         }),
@@ -1246,7 +1244,6 @@ fn tooltip_keyboard_table() {
                                             )
                                             .semantics(SemanticsArgs {
                                                 role: Some(Role::Row),
-                                                merge_descendants: true,
                                                 collection_item_info: Some((index, 1, 0, 2, false)),
                                                 ..Default::default()
                                             }),
@@ -1266,7 +1263,7 @@ fn tooltip_keyboard_table() {
                                                     Modifier::new()
                                                         .weight(weight)
                                                         .padding_all(Dp(16.0))
-                                                        .semantics(SemanticsArgs {
+                                                        .clear_and_set_semantics(SemanticsArgs {
                                                             role: Some(if index == 0 {
                                                                 Role::ColumnHeader
                                                             } else if column_index == 0 {
@@ -1282,7 +1279,6 @@ fn tooltip_keyboard_table() {
                                                                 false,
                                                             )),
                                                             label: Some(I18N.text(content)),
-                                                            merge_descendants: false,
                                                             ..Default::default()
                                                         }),
                                                 )
@@ -1294,7 +1290,7 @@ fn tooltip_keyboard_table() {
                                                     };
                                                     let modifier = Modifier::new();
                                                     let modifier = if index == 0 {
-                                                        modifier.semantics(SemanticsArgs { test_tag: Some(format!("tooltip-table-header-{column_index}")), merge_descendants: true,
+                                                        modifier.semantics(SemanticsArgs { test_tag: Some(format!("tooltip-table-header-{column_index}")),
 ..Default::default() })
                                                     } else { modifier };
                                                     text(I18N.text(content))
@@ -1329,7 +1325,6 @@ fn tooltip_focus_marker(number: usize, x: f64, y: f64) {
                     label: Some(
                         I18N.format("ui-focus-order-marker-value", [("v0", (number).into())]),
                     ),
-                    merge_descendants: true,
                     ..Default::default()
                 }),
         )
@@ -1399,7 +1394,6 @@ fn tooltip_focus_sequence() {
                                                         .semantics(SemanticsArgs {
                                                             role: Some(Role::Link),
                                                             label: Some(I18N.text("ui-permission-settings-link-illustration")),
-                                                            merge_descendants: true,
                                                             ..Default::default()
                                                         }),
                                                 )
@@ -1570,7 +1564,6 @@ fn tooltip_role_box(entries: Vec<(String, String)>, x: f64, y: f64, width: f64) 
                 .semantics(SemanticsArgs {
                     role: Some(Role::Note),
                     label: Some(I18N.text(label)),
-                    merge_descendants: true,
                     ..Default::default()
                 }),
         )
@@ -1884,7 +1877,6 @@ fn tooltip_color_pair(rich: bool) {
                             I18N.text(if rich { "ui-rich" } else { "ui-plain" }).into(),
                         )],
                     )),
-                    merge_descendants: true,
                     ..Default::default()
                 }),
         )
@@ -1922,7 +1914,6 @@ fn tooltip_color_pair(rich: bool) {
                                             ],
                                         ),
                                     ),
-                                    merge_descendants: true,
                                     ..Default::default()
                                 }),
                             )
@@ -2012,16 +2003,42 @@ fn tooltip_configuration_canvas() {
 #[tessera]
 fn tooltip_configuration(number: usize, headline: bool, actions: usize, x: Dp, y: Dp) {
     let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
-    column().modifier(Modifier::new().offset(x,Dp(y.0-48.0)).semantics(SemanticsArgs {
-        role: Some(Role::Group),label: Some(I18N.format("ui-rich-tooltip-configuration-value", [("v0", number.into())])),merge_descendants:true,..Default::default()
-    })).children(move || {
-            boxed().alignment(Alignment::Center)
-                .modifier(Modifier::new().size(Dp(24.0), Dp(24.0)).border_with_shape(Dp(1.0), scheme.on_surface, Shape::Ellipse))
-                .children(move || {text(number.to_string()).style(type_style(14.0,20.0)).color(scheme.on_surface);});
+    column()
+        .modifier(
+            Modifier::new()
+                .offset(x, Dp(y.0 - 48.0))
+                .semantics(SemanticsArgs {
+                    role: Some(Role::Group),
+                    label: Some(
+                        I18N.format(
+                            "ui-rich-tooltip-configuration-value",
+                            [("v0", number.into())],
+                        ),
+                    ),
+                    ..Default::default()
+                }),
+        )
+        .children(move || {
+            boxed()
+                .alignment(Alignment::Center)
+                .modifier(
+                    Modifier::new().size(Dp(24.0), Dp(24.0)).border_with_shape(
+                        Dp(1.0),
+                        scheme.on_surface,
+                        Shape::Ellipse,
+                    ),
+                )
+                .children(move || {
+                    text(number.to_string())
+                        .style(type_style(14.0, 20.0))
+                        .color(scheme.on_surface);
+                });
             gap(Dp(24.0));
-            let tooltip = tooltip_panel(I18N.text("ui-rich-tooltips-bring-attention-to-a-particular-element-or-feature-that-warrants-a-person-s"))
-                .modifier(Modifier::new().width(Dp(312.0)))
-                .variant(TooltipVariant::Rich);
+            let tooltip = tooltip_panel(I18N.text(
+                "ui-rich-tooltips-bring-attention-to-a-particular-element-or-feature-that-warrants-a-person-s",
+            ))
+            .modifier(Modifier::new().width(Dp(312.0)))
+            .variant(TooltipVariant::Rich);
             if headline {
                 tooltip.headline(I18N.text("ui-rich-tooltip"));
             }
@@ -2029,14 +2046,20 @@ fn tooltip_configuration(number: usize, headline: bool, actions: usize, x: Dp, y
                 tooltip.actions(move || {
                     row().children(move || {
                         for action in 1..=actions {
-                            button().text()
-                                .accessibility_label(I18N.format("ui-tooltip-configuration-value-action-value", [("v0", (number).into()), ("v1", (action).into())]))
-                                .child(move || { text(I18N.text("ui-action")); });
+                            button()
+                                .text()
+                                .accessibility_label(I18N.format(
+                                    "ui-tooltip-configuration-value-action-value",
+                                    [("v0", (number).into()), ("v1", (action).into())],
+                                ))
+                                .child(move || {
+                                    text(I18N.text("ui-action"));
+                                });
                         }
                     });
                 });
             }
-    });
+        });
 }
 
 fn tooltip_reference_theme(dark: bool) -> MaterialTheme {
@@ -2117,7 +2140,6 @@ fn tooltip_stage(
                             .semantics(SemanticsArgs {
                                 role: Some(Role::Group),
                                 label: Some(I18N.text(&(label))),
-                                merge_descendants: true,
                                 ..Default::default()
                             }),
                     )
@@ -2228,7 +2250,7 @@ fn tooltip_reference_popup(
             watch_in_space(geometry, "headline_label")
                 .size_in(None, Some(Dp(280.0)), None, None)
                 .alpha(0.0)
-                .semantics(SemanticsArgs {
+                .clear_and_set_semantics(SemanticsArgs {
                     hidden: true,
                     ..Default::default()
                 }),
@@ -2672,7 +2694,6 @@ fn tooltip_color_marker(number: usize, label: String, x: Dp, y: Dp) {
                         "ui-tooltip-color-role-value-value",
                         [("v0", (number).into()), ("v1", I18N.text(&label).into())],
                     )),
-                    merge_descendants: true,
                     ..Default::default()
                 }),
         )
@@ -2793,7 +2814,6 @@ fn placement_examples() {
                                     "ui-placement-preview-value",
                                     [("v0", format!("{:?}", alignment).into())],
                                 )),
-                                merge_descendants: true,
                                 ..Default::default()
                             }),
                     )

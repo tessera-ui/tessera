@@ -54,10 +54,18 @@ impl DrawModifierNode for ShapeClipModifierNode {
             ResolvedShape::Rounded {
                 corner_radii,
                 corner_g2,
-            } => ClipShape::RoundedRectangle {
-                radii: corner_radii,
-                exponents: corner_g2,
-            },
+            } => {
+                if corner_g2.iter().any(|&k| k < 0.0) {
+                    ClipShape::ContinuousRoundedRectangle {
+                        radii: corner_radii,
+                    }
+                } else {
+                    ClipShape::RoundedRectangle {
+                        radii: corner_radii,
+                        exponents: corner_g2,
+                    }
+                }
+            }
             ResolvedShape::Ellipse => ClipShape::Ellipse,
         };
         metadata.set_clip_shape(shape);

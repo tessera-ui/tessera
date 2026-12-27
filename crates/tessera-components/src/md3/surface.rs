@@ -537,7 +537,9 @@ fn try_build_simple_rect_command(
 
             let zero_eps = 0.0001;
             if corners.iter().all(|corner| match corner {
-                RoundedCorner::Manual { radius, .. } => radius.to_pixels_f32().abs() <= zero_eps,
+                RoundedCorner::Manual { radius, .. } | RoundedCorner::Continuous { radius } => {
+                    radius.to_pixels_f32().abs() <= zero_eps
+                }
                 RoundedCorner::Capsule | RoundedCorner::Relative { .. } => false,
             }) {
                 Some(SimpleRectCommand { color })

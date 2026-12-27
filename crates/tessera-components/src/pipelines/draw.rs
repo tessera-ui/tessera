@@ -1,17 +1,54 @@
 use tessera_ui::render::PipelineContext;
 
 use crate::pipelines::{
-    checkmark::pipeline::CheckmarkPipeline, divider::DividerPipeline,
-    fluid_glass::pipeline::FluidGlassPipeline, image::pipeline::ImagePipeline,
-    image_vector::pipeline::ImageVectorPipeline, linear_wave::pipeline::LinearWavePipeline,
+    checkmark::pipeline::CheckmarkPipeline,
+    divider::DividerPipeline,
+    image::pipeline::ImagePipeline,
+    image_vector::pipeline::ImageVectorPipeline,
+    linear_wave::pipeline::LinearWavePipeline,
+    liquid_glass::{lens::LiquidLensPipeline, pipeline::LiquidGlassPipeline},
     loading_shape::pipeline::LoadingShapePipeline,
     overscroll_stretch::pipeline::OverscrollStretchPipeline,
-    path_stroke::pipeline::PathStrokePipeline, progress_arc::pipeline::ProgressArcPipeline,
-    shape::pipeline::ShapePipeline, simple_rect::pipeline::SimpleRectPipeline,
-    text::pipeline::TextPipeline,
+    path_stroke::pipeline::PathStrokePipeline,
+    perceptual_fill::{
+        PerceptualDialPipeline, PerceptualFillPipeline, PerceptualSpokesPipeline,
+        PerceptualSweepPipeline,
+    },
+    progress_arc::pipeline::ProgressArcPipeline,
+    shape::pipeline::ShapePipeline,
+    simple_rect::pipeline::SimpleRectPipeline,
+    text::pipeline::{TextPipeline, perceptual::PerceptualTextPipeline},
 };
 
 pub(super) fn register(context: &mut PipelineContext<'_>) {
+    context.register_draw_pipeline_factory(|resources| {
+        PerceptualSweepPipeline::new(
+            resources.device,
+            resources.surface_config.format,
+            resources.sample_count,
+        )
+    });
+    context.register_draw_pipeline_factory(|resources| {
+        PerceptualFillPipeline::new(
+            resources.device,
+            resources.surface_config.format,
+            resources.sample_count,
+        )
+    });
+    context.register_draw_pipeline_factory(|resources| {
+        PerceptualDialPipeline::new(
+            resources.device,
+            resources.surface_config.format,
+            resources.sample_count,
+        )
+    });
+    context.register_draw_pipeline_factory(|resources| {
+        PerceptualSpokesPipeline::new(
+            resources.device,
+            resources.surface_config.format,
+            resources.sample_count,
+        )
+    });
     context.register_draw_pipeline_factory(|resources| {
         SimpleRectPipeline::new(
             resources.device,
@@ -67,7 +104,24 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
     });
 
     context.register_draw_pipeline_factory(|resources| {
-        FluidGlassPipeline::new(
+        PerceptualTextPipeline::new(
+            resources.device,
+            resources.surface_config.format,
+            resources.sample_count,
+        )
+    });
+
+    context.register_draw_pipeline_factory(|resources| {
+        LiquidGlassPipeline::new(
+            resources.device,
+            resources.pipeline_cache,
+            resources.surface_config,
+            resources.sample_count,
+        )
+    });
+
+    context.register_draw_pipeline_factory(|resources| {
+        LiquidLensPipeline::new(
             resources.device,
             resources.pipeline_cache,
             resources.surface_config,

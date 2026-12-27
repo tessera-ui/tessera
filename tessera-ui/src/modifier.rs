@@ -21,13 +21,14 @@ use std::{
 use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 
-pub(crate) use self::storage::clear_fragment_pool;
-
 use self::storage::{Chain as ModifierElement, NodeRef};
 
 pub use self::attached::{ModifierNodeContext, ModifierNodeId};
 
-pub(crate) use self::attached::{AttachedModifierChain, flush_lifecycle};
+pub(crate) use self::{
+    attached::{AttachedModifierChain, flush_lifecycle},
+    storage::clear_fragment_pool,
+};
 
 macro_rules! modifier_lifecycle {
     () => {
