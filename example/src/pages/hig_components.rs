@@ -9,7 +9,6 @@ use tessera_components::{
         list::{ListStyle, list, list_row, list_section},
         navigation_split_view::{NavigationSplitViewVisibility, navigation_split_view},
         navigation_stack::{NavigationTitleDisplayMode, navigation_stack},
-        picker::{PickerStyle, picker},
         tab_view::{TabItem, TabViewStyle, tab_view},
         text::text,
         text_field::{TextFieldStyle, text_field},
@@ -19,13 +18,14 @@ use tessera_components::{
     md3::theme::MaterialTheme,
     modifier::ModifierExt as _,
     row::row,
+    shape_def::Shape,
     spacer::spacer,
 };
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
+use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SelectableArgs};
 use tessera_shard::shard;
 use tessera_ui::{
-    Callback, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot, State,
-    accesskit::Role, modifier::FocusModifierExt as _, provide_context, remember, tessera,
+    Callback, CallbackWith, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot,
+    State, accesskit::Role, modifier::FocusModifierExt as _, provide_context, remember, tessera,
     use_context,
 };
 
@@ -566,14 +566,14 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
     let has_query = !search_query.with(String::is_empty);
     glass()
         .material(GlassMaterial::Regular)
-        .modifier(Modifier::new().width(Dp(200.0)).height(Dp(40.0)))
+        .modifier(Modifier::new().width(Dp(240.0)).height(Dp(44.0)))
         .child(move || {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(
                     Modifier::new()
                         .fill_max_size()
-                        .padding_symmetric(Dp(12.0), Dp::ZERO),
+                        .padding_symmetric(Dp(14.0), Dp::ZERO),
                 )
                 .children(move || {
                     hig_symbol(HigSymbol::MagnifyingGlass, Dp(16.5)).color(ink.with_alpha(0.75));
@@ -604,6 +604,58 @@ fn toolbar_search_capsule(theme: HigTheme, search_query: State<String>) {
 }
 
 #[tessera]
+fn floating_scope_bar(
+    selected: usize,
+    labels: Vec<String>,
+    theme: HigTheme,
+    on_select: CallbackWith<usize>,
+) {
+    let dark = theme.appearance == Appearance::Dark;
+    let active_fill = Color::BLACK.with_alpha(if dark { 0.75 } else { 0.16 });
+    let ink = theme.glass_ink_color();
+    glass()
+        .material(GlassMaterial::Regular)
+        .padding(Dp(4.0))
+        .modifier(Modifier::new().fill_max_width().height(Dp(36.0)))
+        .child(move || {
+            let labels = labels.clone();
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    for (index, label) in labels.iter().cloned().enumerate() {
+                        let is_selected = index == selected;
+                        let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
+                        if is_selected {
+                            item_modifier =
+                                item_modifier.background_with_shape(active_fill, Shape::CAPSULE);
+                        }
+                        item_modifier = item_modifier.selectable(SelectableArgs {
+                            selected: is_selected,
+                            on_click: Callback::new(move || on_select.call(index)),
+                            role: Some(Role::RadioButton),
+                            label: Some(label.clone()),
+                            ..Default::default()
+                        });
+                        boxed()
+                            .alignment(Alignment::Center)
+                            .modifier(item_modifier)
+                            .children(move || {
+                                text(label.clone())
+                                    .single_line(true)
+                                    .style(TextStyle::footnote().with_weight(if is_selected {
+                                        600
+                                    } else {
+                                        500
+                                    }))
+                                    .color(ink);
+                            });
+                    }
+                });
+        });
+}
+
+#[tessera]
 fn showcase_detail_stack(
     env: ShowcaseEnv,
     theme: HigTheme,
@@ -618,6 +670,7 @@ fn showcase_detail_stack(
         _ => theme.system_background(),
     };
     let show_toolbar_search = current == ShowcaseScreen::SearchAndInputs && !is_compact;
+    let show_compact_scopes = current == ShowcaseScreen::SearchAndInputs && is_compact;
 
     column()
         .modifier(Modifier::new().fill_max_size().background(detail_bg))
@@ -636,7 +689,6 @@ fn showcase_detail_stack(
                             .on_click(|| {});
                     });
                     if show_toolbar_search {
-                        spacer().modifier(Modifier::new().width(Dp(8.0)));
                         toolbar_search_capsule(theme, env.search_query);
                     }
                 });
@@ -652,32 +704,44 @@ fn showcase_detail_stack(
                 stack
             };
 
-            if show_catalog_bar {
+            if show_compact_scopes {
+                stack.bottom_accessory(move || {
+                    floating_scope_bar(
+                        env.search_scope.get(),
+                        vec![
+                            "All".into(),
+                            "Controls".into(),
+                            "Shaders".into(),
+                            "Tokens".into(),
+                        ],
+                        theme,
+                        CallbackWith::new(move |index| env.search_scope.set(index)),
+                    );
+                });
+            } else if show_catalog_bar {
                 let catalog_idx = match current {
                     ShowcaseScreen::IndicatorsAndEmpty => 1,
                     ShowcaseScreen::Presentations => 2,
                     _ => 0,
                 };
                 stack.bottom_accessory(move || {
-                    picker(
+                    floating_scope_bar(
                         catalog_idx,
                         vec![
                             I18N.text("ui-hig-catalog-collections"),
                             I18N.text("ui-hig-catalog-progress"),
                             I18N.text("ui-hig-catalog-sheets"),
                         ],
-                    )
-                    .style(PickerStyle::Segmented)
-                    .accessibility_label(I18N.text("ui-hig-tab-catalog"))
-                    .on_select(move |index| {
-                        let next = match index {
-                            1 => ShowcaseScreen::IndicatorsAndEmpty,
-                            2 => ShowcaseScreen::Presentations,
-                            _ => ShowcaseScreen::Collections,
-                        };
-                        env.screen.set(next);
-                    })
-                    .modifier(Modifier::new().fill_max_width());
+                        theme,
+                        CallbackWith::new(move |index| {
+                            let next = match index {
+                                1 => ShowcaseScreen::IndicatorsAndEmpty,
+                                2 => ShowcaseScreen::Presentations,
+                                _ => ShowcaseScreen::Collections,
+                            };
+                            env.screen.set(next);
+                        }),
+                    );
                 });
             }
 

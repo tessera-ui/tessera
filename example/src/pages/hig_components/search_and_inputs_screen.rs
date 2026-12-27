@@ -64,41 +64,42 @@ pub(crate) fn search_and_inputs_screen() {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    if compact {
-                        searchable(search_query.get())
-                            .prompt("Search HIG components, symbols, tokens")
-                            .scopes(vec![
-                                "All".into(),
-                                "Controls".into(),
-                                "Shaders".into(),
-                                "Tokens".into(),
-                            ])
-                            .scope(search_scope.get())
-                            .suggestions(vec![
-                                "GlassEffectContainer".into(),
-                                "GlassButtonStyle".into(),
-                                "NavigationSplitView".into(),
-                            ])
-                            .on_change(move |next| search_query.set(next))
-                            .on_scope_change(move |index| search_scope.set(index))
+                    if env.is_none() {
+                        if compact {
+                            searchable(search_query.get())
+                                .prompt("Search HIG components, symbols, tokens")
+                                .scopes(vec![
+                                    "All".into(),
+                                    "Controls".into(),
+                                    "Shaders".into(),
+                                    "Tokens".into(),
+                                ])
+                                .scope(search_scope.get())
+                                .suggestions(vec![
+                                    "GlassEffectContainer".into(),
+                                    "GlassButtonStyle".into(),
+                                    "NavigationSplitView".into(),
+                                ])
+                                .on_change(move |next| search_query.set(next))
+                                .on_scope_change(move |index| search_scope.set(index))
+                                .modifier(Modifier::new().fill_max_width());
+                        } else {
+                            picker(
+                                search_scope.get(),
+                                vec![
+                                    "All".into(),
+                                    "Controls".into(),
+                                    "Shaders".into(),
+                                    "Tokens".into(),
+                                ],
+                            )
+                            .style(PickerStyle::Segmented)
+                            .accessibility_label("Search Scope")
+                            .on_select(move |index| search_scope.set(index))
                             .modifier(Modifier::new().fill_max_width());
-                    } else {
-                        picker(
-                            search_scope.get(),
-                            vec![
-                                "All".into(),
-                                "Controls".into(),
-                                "Shaders".into(),
-                                "Tokens".into(),
-                            ],
-                        )
-                        .style(PickerStyle::Segmented)
-                        .accessibility_label("Search Scope")
-                        .on_select(move |index| search_scope.set(index))
-                        .modifier(Modifier::new().fill_max_width());
+                        }
+                        spacer().modifier(Modifier::new().height(Dp(20.0)));
                     }
-
-                    spacer().modifier(Modifier::new().height(Dp(20.0)));
                     tokens_and_matches_card(theme, accent, search_query);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     text_fields_card(theme);

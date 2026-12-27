@@ -15,7 +15,7 @@ use tessera_components::{
         },
         scroll_view::scroll_view,
         text::text,
-        theme::{HigTheme, TextStyle},
+        theme::{Appearance, HigTheme, TextStyle, srgb},
         toggle::{ToggleStyle, toggle},
     },
     flow_row::flow_row,
@@ -266,7 +266,11 @@ fn triggers_card(
 
 #[tessera]
 fn sheet_specimen_card(theme: HigTheme) {
-    let surface = theme.tertiary_system_background();
+    let surface = if theme.appearance == Appearance::Dark {
+        srgb(42, 42, 42)
+    } else {
+        srgb(244, 244, 245)
+    };
     let border = theme.separator_color();
     let grabber = theme.tertiary_label_color();
     let secondary = theme.secondary_label_color();
@@ -353,7 +357,11 @@ fn specimen_kv(#[prop(into)] key: String, #[prop(into)] value: String, value_col
 
 #[tessera]
 fn alert_specimen_card(theme: HigTheme, suppress_alerts: State<bool>) {
-    let surface = theme.tertiary_system_background();
+    let surface = if theme.appearance == Appearance::Dark {
+        srgb(36, 36, 36)
+    } else {
+        srgb(246, 246, 247)
+    };
     let border = theme.separator_color();
     let secondary = theme.secondary_label_color();
     let red = theme.system_red();
