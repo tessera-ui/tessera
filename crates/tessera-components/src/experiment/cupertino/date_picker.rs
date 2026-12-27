@@ -4,8 +4,6 @@
 //!
 //! Choose a due date, a release schedule, or a date range limit in forms and settings.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color, Dp,
@@ -15,7 +13,9 @@ use tessera_ui::{
     accesskit::Role,
     layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    remember, tessera,
+    time::{SystemTime, UNIX_EPOCH},
+    use_context,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},

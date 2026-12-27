@@ -2,6 +2,7 @@ use std::{fs, path::Path};
 
 use tessera_components::experiment::cupertino::theme::{Appearance, CupertinoIdiom};
 use tessera_ui::{
+    PxPosition,
     accesskit::{Action, Node, Role},
     testing::UiTest,
 };
@@ -20,6 +21,16 @@ fn find_node(ui: &UiTest, label: &str, role: Role) -> (tessera_ui::accesskit::No
         .find(|(_, node)| node.role() == role && crate::has_label(node, label))
         .map(|(id, node)| (*id, node.clone()))
         .unwrap_or_else(|| panic!("missing {role:?}: {label}"))
+}
+
+fn click_node(ui: &mut UiTest, label: &str, role: Role) {
+    let (_, node) = find_node(ui, label, role);
+    let bounds = node.bounds().expect("node bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    ));
+    ui.frames(2);
 }
 
 fn has_heading(ui: &UiTest, label: &str) -> bool {
@@ -97,6 +108,66 @@ fn sidebar_selects_all_seven_screens_and_settings_controls_update_theme() {
     ui.frames(2);
     let (_, dark) = find_node(&ui, "Dark", Role::RadioButton);
     assert_eq!(dark.toggled(), Some(tessera_ui::accesskit::Toggled::True));
+}
+
+#[test]
+fn pointer_clicks_navigate_across_all_sidebar_and_compact_tab_screens() {
+    let mut ui = UiTest::new()
+        .viewport(2000, 1284)
+        .scale_factor(2.0)
+        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
+    setup(&ui);
+    ui.frames(3);
+
+    for screen in [
+        ShowcaseScreen::SystemSettings,
+        ShowcaseScreen::ControlsAndMenus,
+        ShowcaseScreen::SearchAndInputs,
+        ShowcaseScreen::Collections,
+        ShowcaseScreen::IndicatorsAndEmpty,
+        ShowcaseScreen::Presentations,
+        ShowcaseScreen::LiquidGlass,
+    ] {
+        let title = ui.run(|| screen.title());
+        click_node(&mut ui, &title, Role::ListBoxOption);
+        assert!(has_heading(&ui, &title), "missing heading for {title}");
+    }
+
+    click_node(&mut ui, "Hide Sidebar", Role::Button);
+    click_node(&mut ui, "Show Sidebar", Role::Button);
+    click_node(&mut ui, "System Settings", Role::ListBoxOption);
+    assert!(has_heading(&ui, "System Settings"));
+
+    ui.resize(780, 1688);
+    ui.frames(3);
+
+    for (tab, heading) in [
+        ("Settings", "System Settings"),
+        ("Controls", "Controls & Menus"),
+        ("Inputs", "Search & Inputs"),
+        ("Catalog", "Collections & Tables"),
+    ] {
+        click_node(&mut ui, tab, Role::Tab);
+        assert!(
+            has_heading(&ui, heading),
+            "missing heading {heading} after clicking tab {tab}"
+        );
+    }
+
+    for (scope, heading) in [
+        ("Progress", "Progress & Gauges"),
+        ("Sheets", "Sheets & Alerts"),
+        ("Collections", "Collections & Tables"),
+    ] {
+        click_node(&mut ui, scope, Role::RadioButton);
+        assert!(
+            has_heading(&ui, heading),
+            "missing heading {heading} after clicking scope {scope}"
+        );
+    }
+
+    click_node(&mut ui, "Glass", Role::Tab);
+    assert!(has_heading(&ui, "Liquid Glass"));
 }
 
 #[test]
