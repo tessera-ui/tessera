@@ -1,12 +1,13 @@
+use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Dp, KeyboardEvent, Modifier, PxPosition, State,
+    Color, Dp, KeyboardEvent, Modifier, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
     winit::{event::ElementState, keyboard::NamedKey},
 };
 
-use crate::column::column;
+use crate::{boxed::boxed, column::column, modifier::ModifierExt as _, spacer::spacer};
 
 use super::{
     super::theme::{HigIdiom, hig_theme},
@@ -381,5 +382,155 @@ fn text_editors_take_several_lines() {
     assert_eq!(
         controller.with(|editor| editor.text().to_string()),
         "first\nsecond"
+    );
+}
+
+#[tessera]
+fn bullet_style_fixture(
+    probe: TestProbe<
+        Option<(
+            State<TextFieldController>,
+            State<TextFieldController>,
+            State<TextFieldController>,
+        )>,
+    >,
+) {
+    let touch_secure = remember(|| TextFieldController::new(Dp(17.0), Some(Dp(22.0))));
+    let desktop_secure = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
+    let plain = remember(|| TextFieldController::new(Dp(17.0), Some(Dp(22.0))));
+    probe.set(Some((touch_secure, desktop_secure, plain)));
+    column().children(move || {
+        hig_theme().idiom(HigIdiom::Touch).child(move || {
+            secure_field()
+                .controller(touch_secure)
+                .accessibility_label("Touch secure");
+            text_field().controller(plain).accessibility_label("Plain");
+        });
+        hig_theme().idiom(HigIdiom::Desktop).child(move || {
+            secure_field()
+                .controller(desktop_secure)
+                .accessibility_label("Desktop secure");
+        });
+    });
+}
+
+#[test]
+fn secure_fields_configure_apple_proportioned_bullet_styles() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 140)
+        .content(|| bullet_style_fixture(probe.clone()));
+    ui.frame();
+    let (touch_secure, desktop_secure, plain) = probe.get().expect("bullet controllers");
+    let touch_bullet = touch_secure
+        .with(|editor| editor.secure_bullet_style())
+        .expect("touch secure bullet style");
+    assert_eq!(touch_bullet.bullet, BULLET);
+    assert!(
+        (touch_bullet.diameter.0 - 7.15).abs() < 0.05,
+        "unexpected touch bullet diameter: {}",
+        touch_bullet.diameter.0
+    );
+    let desktop_bullet = desktop_secure
+        .with(|editor| editor.secure_bullet_style())
+        .expect("desktop secure bullet style");
+    assert_eq!(desktop_bullet.bullet, BULLET);
+    assert!(
+        (desktop_bullet.diameter.0 - 13.0 * (7.15 / 17.0)).abs() < 0.05,
+        "unexpected desktop bullet diameter: {}",
+        desktop_bullet.diameter.0
+    );
+    assert!(plain.with(|editor| editor.secure_bullet_style()).is_none());
+}
+
+#[tessera]
+fn gpu_secure_dots_fixture() {
+    boxed().children(|| {
+        spacer().modifier(
+            Modifier::new()
+                .size(Dp(260.0), Dp(80.0))
+                .background(Color::WHITE),
+        );
+        hig_theme().idiom(HigIdiom::Touch).child(|| {
+            secure_field()
+                .initial_text("0123456789")
+                .accessibility_label("Token")
+                .modifier(Modifier::new().offset(Dp(20.0), Dp(20.0)).width(Dp(220.0)));
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn secure_field_renders_circular_dots_matching_apple_diameter_and_pitch() {
+    let mut ui = UiTest::new()
+        .viewport(520, 160)
+        .scale_factor(2.0)
+        .samples(4)
+        .rendered(crate::TesseraComponents)
+        .content(gpu_secure_dots_fixture);
+    ui.frames(3);
+    // Scan interior of the field (x in 24..236 pt, y in 23..51 pt at 2x scale).
+    let (x0, x1) = (48_u32, 472_u32);
+    let (y0, y1) = (46_u32, 102_u32);
+    let col_dark: Vec<bool> = (x0..x1)
+        .map(|x| {
+            (y0..y1).any(|y| {
+                let p = ui.pixel(x, y);
+                let lum = (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+                lum < 140
+            })
+        })
+        .collect();
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (idx, active) in col_dark.iter().copied().enumerate() {
+        match (active, start) {
+            (true, None) => start = Some(x0 + idx as u32),
+            (false, Some(s)) => {
+                runs.push((s, x0 + idx as u32 - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, x1 - 1));
+    }
+    assert_eq!(runs.len(), 10, "expected 10 password dots, found {runs:?}");
+    let mut centers = Vec::with_capacity(runs.len());
+    for (rx0, rx1) in runs {
+        let mut min_y = u32::MAX;
+        let mut max_y = 0_u32;
+        for y in y0..y1 {
+            for x in rx0..=rx1 {
+                let p = ui.pixel(x, y);
+                let lum = (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+                if lum < 140 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let w_pt = f64::from(rx1 - rx0 + 1) / 2.0;
+        let h_pt = f64::from(max_y - min_y + 1) / 2.0;
+        assert!(
+            (6.6..=7.7).contains(&w_pt) && (6.6..=7.7).contains(&h_pt),
+            "dot bbox out of range: {w_pt:.2}x{h_pt:.2} pt"
+        );
+        assert!(
+            (w_pt - h_pt).abs() <= 0.5,
+            "dot must be circular: {w_pt:.2}x{h_pt:.2} pt"
+        );
+        centers.push(f64::from(rx0 + rx1) * 0.25);
+    }
+    let avg_pitch: f64 = centers
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .sum::<f64>()
+        / (centers.len() - 1) as f64;
+    assert!(
+        (9.8..=10.7).contains(&avg_pitch),
+        "unexpected dot pitch: {avg_pitch:.2} pt"
     );
 }

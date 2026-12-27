@@ -103,6 +103,85 @@ fn push_cursor_rect(
     push_rect_with_radius(fragment, rect, color, radius);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SecureBulletStyle {
+    pub(crate) bullet: char,
+    pub(crate) diameter: Dp,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_secure_bullets(
+    fragment: &mut tessera_ui::render::RenderFragment,
+    text_data: &TextData,
+    bullet_style: SecureBulletStyle,
+    offset: PxPosition,
+    viewport: Option<tessera_ui::PxSize>,
+    text_color: Color,
+    selection_rects: &[RectDef],
+    selected_text_color: Option<Color>,
+) -> bool {
+    let Some(centers) = text_data.uniform_char_centers_px(bullet_style.bullet) else {
+        return false;
+    };
+    let diam_px = bullet_style.diameter.to_pixels_f32().max(1.0);
+    let box_px = (diam_px + 4.0).ceil();
+    let box_size = Px(box_px as i32);
+    let base_inset = (box_px - diam_px) * 0.5;
+    let radius = Dp(bullet_style.diameter.0 * 0.5);
+    let ox = offset.x;
+    let oy = offset.y;
+    let vp_w = viewport.map(|vp| vp.width.to_f32());
+    let vp_h = viewport.map(|vp| vp.height.to_f32());
+    for (cx, cy) in centers {
+        let px_x = cx + ox;
+        let px_y = cy + oy;
+        if let (Some(w), Some(h)) = (vp_w, vp_h) {
+            let margin = box_px * 0.5;
+            if px_x + margin < 0.0 || px_x - margin > w || px_y + margin < 0.0 || px_y - margin > h
+            {
+                continue;
+            }
+        }
+        let origin_x = (px_x - box_px * 0.5).round();
+        let origin_y = (px_y - box_px * 0.5).round();
+        let frac_x = (px_x - box_px * 0.5) - origin_x;
+        let frac_y = (px_y - box_px * 0.5) - origin_y;
+        let top = Dp::from_pixels_f32(base_inset + frac_y);
+        let bottom = Dp::from_pixels_f32(base_inset - frac_y);
+        let left = Dp::from_pixels_f32(base_inset + frac_x);
+        let right = Dp::from_pixels_f32(base_inset - frac_x);
+        let color = selected_text_color
+            .filter(|_| {
+                selection_rects.iter().any(|r| {
+                    let rx = r.x.to_f32();
+                    let ry = r.y.to_f32();
+                    px_x >= rx
+                        && px_x <= rx + r.width.to_f32()
+                        && px_y >= ry
+                        && px_y <= ry + r.height.to_f32()
+                })
+            })
+            .unwrap_or(text_color);
+        let index = fragment.push_draw_command(PerceptualFillCommand {
+            color,
+            radii: [radius; 2],
+            insets: [top, right, bottom, left],
+            clip_radius: None,
+            edge_smoothness: 1.0,
+            stroke: None,
+            path: None,
+            line: None,
+            outline_width: Dp::ZERO,
+            snap_to_pixels: false,
+        });
+        if let Some(op) = fragment.ops_mut().get_mut(index as usize) {
+            op.position_override = Some(PxPosition::new(Px(origin_x as i32), Px(origin_y as i32)));
+            op.size_override = Some(tessera_ui::PxSize::new(box_size, box_size));
+        }
+    }
+    true
+}
+
 fn push_highlight_rects(
     fragment: &mut tessera_ui::render::RenderFragment,
     rects: &[RectDef],
@@ -734,6 +813,7 @@ struct TextEditState {
     cursor_color: Color,
     style: TextStyle,
     native_raster: bool,
+    secure_bullet: Option<SecureBulletStyle>,
     single_line: bool,
     max_length: Option<usize>,
     preferred_cursor_x: Option<f32>,
@@ -2540,6 +2620,7 @@ impl TextEditorController {
                 cursor_color,
                 style,
                 native_raster: false,
+                secure_bullet: None,
                 single_line: false,
                 max_length: None,
                 preferred_cursor_x: None,
@@ -2724,6 +2805,16 @@ impl TextEditorController {
 
     pub(crate) fn native_ink(&self) -> Option<Color> {
         self.edit_state.native_raster.then_some(self.text_color())
+    }
+
+    pub(crate) fn secure_bullet_style(&self) -> Option<SecureBulletStyle> {
+        self.edit_state.secure_bullet
+    }
+
+    pub(crate) fn set_secure_bullet_style(&mut self, style: Option<SecureBulletStyle>) {
+        if self.edit_state.secure_bullet != style {
+            self.edit_state.secure_bullet = style;
+        }
     }
 
     pub(crate) fn set_text_raster_style(&mut self, style: TextStyle, native_raster: bool) {
@@ -4775,6 +4866,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
             indicator_opacity,
             text_data,
             native_raster,
+            secure_bullet,
             empty_native_editor,
             overscroll,
         ) = self.controller.with(|c| {
@@ -4818,6 +4910,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                 indicator_opacity,
                 c.current_text_data(),
                 c.edit_state.native_raster,
+                c.edit_state.secure_bullet,
                 c.edit_state.native_raster && c.edit_state.editor.text().is_empty(),
                 c.overscroll_offset(),
             )
@@ -4882,31 +4975,46 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
             }
         }
         if let Some(text_data) = text_data {
-            if native_raster {
-                let tint = self
-                    .selected_text_color
-                    .filter(|_| !selection_rects.is_empty())
-                    .map(|color| {
-                        let rects = selection_rects
-                            .iter()
-                            .map(|r| tessera_ui::px::PxRect {
-                                x: r.x,
-                                y: r.y,
-                                width: r.width,
-                                height: r.height,
-                            })
-                            .collect();
-                        (color, rects)
+            let vp_size = viewport.map(|vp| tessera_ui::PxSize::new(vp.width, vp.height));
+            let drew_bullets = secure_bullet.is_some_and(|bullet_style| {
+                push_secure_bullets(
+                    fragment,
+                    &text_data,
+                    bullet_style,
+                    PxPosition::new(ox, oy),
+                    vp_size,
+                    text_color,
+                    &selection_rects,
+                    self.selected_text_color,
+                )
+            });
+            if !drew_bullets {
+                if native_raster {
+                    let tint = self
+                        .selected_text_color
+                        .filter(|_| !selection_rects.is_empty())
+                        .map(|color| {
+                            let rects = selection_rects
+                                .iter()
+                                .map(|r| tessera_ui::px::PxRect {
+                                    x: r.x,
+                                    y: r.y,
+                                    width: r.width,
+                                    height: r.height,
+                                })
+                                .collect();
+                            (color, rects)
+                        });
+                    fragment.push_draw_command(PerceptualTextCommand {
+                        data: text_data,
+                        tint,
                     });
-                fragment.push_draw_command(PerceptualTextCommand {
-                    data: text_data,
-                    tint,
-                });
-            } else {
-                fragment.push_draw_command(TextCommand {
-                    data: text_data,
-                    offset: PxPosition::new(ox, oy),
-                });
+                } else {
+                    fragment.push_draw_command(TextCommand {
+                        data: text_data,
+                        offset: PxPosition::new(ox, oy),
+                    });
+                }
             }
         }
         if indicator_opacity > 0.0
@@ -4956,16 +5064,25 @@ impl tessera_ui::DrawModifierNode for TextMagnifierSliceDraw {
         metadata.set_clips_children(true);
         let dx = Px((self.unscaled_size.width.to_f32() * 0.5 - self.focal_local.x).round() as i32);
         let dy = Px((self.unscaled_size.height.to_f32() * 0.5 - self.focal_local.y).round() as i32);
-        let (mut selection_rects, mut composition_rects, selection_color, cursor_color, text_data) =
-            self.controller.with(|c| {
-                (
-                    c.current_selection_rects().to_vec(),
-                    c.current_composition_rects().to_vec(),
-                    c.selection_color(),
-                    c.cursor_color(),
-                    c.current_text_data(),
-                )
-            });
+        let (
+            mut selection_rects,
+            mut composition_rects,
+            selection_color,
+            cursor_color,
+            text_color,
+            secure_bullet,
+            text_data,
+        ) = self.controller.with(|c| {
+            (
+                c.current_selection_rects().to_vec(),
+                c.current_composition_rects().to_vec(),
+                c.selection_color(),
+                c.cursor_color(),
+                c.text_color(),
+                c.edit_state.secure_bullet,
+                c.current_text_data(),
+            )
+        });
         for rect in &mut selection_rects {
             rect.x += dx;
             rect.y += dy;
@@ -4984,10 +5101,24 @@ impl tessera_ui::DrawModifierNode for TextMagnifierSliceDraw {
             push_cursor_rect(fragment, &caret, cursor_color);
         }
         if let Some(text_data) = text_data {
-            fragment.push_draw_command(TextCommand {
-                data: text_data,
-                offset: PxPosition::new(dx, dy),
+            let drew_bullets = secure_bullet.is_some_and(|bullet_style| {
+                push_secure_bullets(
+                    fragment,
+                    &text_data,
+                    bullet_style,
+                    PxPosition::new(dx, dy),
+                    Some(self.unscaled_size),
+                    text_color,
+                    &selection_rects,
+                    None,
+                )
             });
+            if !drew_bullets {
+                fragment.push_draw_command(TextCommand {
+                    data: text_data,
+                    offset: PxPosition::new(dx, dy),
+                });
+            }
         }
         content.draw(input);
     }

@@ -19,9 +19,12 @@ use crate::{
     alignment::Alignment,
     boxed::boxed,
     modifier::ModifierExt as _,
-    pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    pipelines::{
+        perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+        text::pipeline::{TextData, TextFormat},
+    },
     shape_def::Shape,
-    text_edit_core::{TextStyle as EditorTextStyle, text_edit_core},
+    text_edit_core::{SecureBulletStyle, TextStyle as EditorTextStyle, text_edit_core},
     text_edit_input::{TextEditInput, TextEditInsets, attach_text_edit_input},
 };
 
@@ -135,6 +138,31 @@ impl FieldKind {
 
 /// Bullet shown for each character of a secure field.
 const BULLET: char = '\u{2022}';
+/// Apple HIG 27 secure-field dot diameter relative to font size (`7.15 pt` at `17 pt` body).
+const SECURE_BULLET_DIAMETER_RATIO: f64 = 7.15 / 17.0;
+/// Apple HIG 27 secure-field center-to-center dot pitch relative to font size (`10.26 pt` at `17 pt` body).
+const SECURE_BULLET_PITCH_RATIO: f64 = 10.26 / 17.0;
+
+fn secure_bullet_letter_spacing(style: EditorTextStyle) -> Dp {
+    let line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
+    let line_height_px = line_height.to_px().to_f32();
+    let points = style.font_size.0 as f32;
+    let format = TextFormat::new(
+        style.font_size,
+        line_height,
+        style.font_weight,
+        Dp::ZERO,
+        style.font_family,
+    )
+    .with_line_height_px(line_height_px)
+    .with_optical_size(Some(points.max(17.0)))
+    .with_point_size(Some(points))
+    .with_native_rasterization(true);
+    match TextData::single_glyph_advance_dp(BULLET, format) {
+        Some(raw_adv) => Dp(style.font_size.0 * SECURE_BULLET_PITCH_RATIO - raw_adv),
+        None => style.letter_spacing,
+    }
+}
 
 /// Applies an edit of the bullets shown by a secure field to its real text. `selection` is the
 /// selected character range before the edit; characters that are not bullets were typed or
@@ -724,12 +752,21 @@ fn field(
         enabled,
         window_active,
     );
-    let editor_style = EditorTextStyle {
+    let mut editor_style = EditorTextStyle {
         font_size: text_style.font_size,
         line_height: Some(text_style.line_height),
         font_weight: text_style.font_weight,
         letter_spacing: text_style.letter_spacing,
         font_family: text_style.font_family,
+    };
+    let secure_bullet = if secure {
+        editor_style.letter_spacing = secure_bullet_letter_spacing(editor_style);
+        Some(SecureBulletStyle {
+            bullet: BULLET,
+            diameter: Dp(text_style.font_size.0 * SECURE_BULLET_DIAMETER_RATIO),
+        })
+    } else {
+        None
     };
 
     let initial_secret = if secure && controller.is_none() {
@@ -752,6 +789,7 @@ fn field(
             } else if let Some(initial) = initial_text.as_deref() {
                 owned.set_text(initial);
             }
+            owned.set_secure_bullet_style(secure_bullet);
             owned.set_text_raster_style(editor_style, true);
             owned
         }),
@@ -772,6 +810,9 @@ fn field(
 
     if controller.with(TextFieldController::single_line) != single_line {
         controller.with_mut(|editor| editor.set_single_line(single_line));
+    }
+    if controller.with(|editor| editor.secure_bullet_style()) != secure_bullet {
+        controller.with_mut(|editor| editor.set_secure_bullet_style(secure_bullet));
     }
     if controller
         .with(|editor| editor.text_style() != editor_style || editor.native_ink().is_none())

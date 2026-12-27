@@ -924,6 +924,62 @@ impl TextData {
         self.layout.measure
     }
 
+    pub(crate) fn single_glyph_advance_dp(ch: char, format: impl Into<TextFormat>) -> Option<f64> {
+        let data = Self::shape(
+            ch.to_string(),
+            Color::BLACK,
+            format,
+            TextConstraint::default(),
+        );
+        for line in data.layout.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let adv = run.advance();
+                if adv.is_finite() && adv > 0.0 {
+                    return Some(Dp::from_pixels_f32(adv).0);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn uniform_char_centers_px(&self, target: char) -> Option<Vec<(f32, f32)>> {
+        if self.text.is_empty() {
+            return Some(Vec::new());
+        }
+        if !self.text.chars().all(|c| c == target) {
+            return None;
+        }
+        let mut centers = Vec::with_capacity(self.text.chars().count());
+        for line in self.layout.layout.lines() {
+            let m = line.metrics();
+            let line_h = (m.block_max_coord - m.block_min_coord).max(m.line_height);
+            let center_y = m.block_min_coord + line_h * 0.5 - self.layout.scroll.vertical;
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let glyphs: Vec<_> = glyph_run.positioned_glyphs().collect();
+                for (idx, glyph) in glyphs.iter().enumerate() {
+                    let cell = if idx + 1 < glyphs.len() {
+                        glyphs[idx + 1].x - glyph.x
+                    } else if glyphs.len() >= 2 {
+                        glyphs[1].x - glyphs[0].x
+                    } else {
+                        glyph.advance
+                    };
+                    centers.push((
+                        glyph.x + cell * 0.5 - self.layout.scroll.horizontal,
+                        center_y,
+                    ));
+                }
+            }
+        }
+        Some(centers)
+    }
+
     pub(crate) fn apply_opacity(&mut self, opacity: f32) {
         let opacity = opacity.clamp(0.0, 1.0);
         let target_alpha = (self.base_color.a * opacity).clamp(0.0, 1.0);
