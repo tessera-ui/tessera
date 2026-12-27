@@ -379,6 +379,12 @@ impl RenderCore {
             windows_platform_views.as_ref(),
         )
         .await;
+        #[cfg(target_family = "wasm")]
+        let size = window
+            .as_ref()
+            .map(|window| window_drawable_size(window))
+            .filter(|live| live.width > 0 && live.height > 0)
+            .unwrap_or(size);
         let adapter_info = adapter.get_info();
         info!("Using WGPU adapter: {adapter_info:#?}");
         #[cfg(target_os = "android")]

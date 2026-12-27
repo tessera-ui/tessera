@@ -69,7 +69,7 @@ impl Observer {
         }
         let viewport_width = browser.inner_width().ok()?.as_f64()?;
         let viewport_height = browser.inner_height().ok()?.as_f64()?;
-        let size = window.inner_size();
+        let size = crate::renderer::window_drawable_size(window);
         let x = size.width as f64 / rect.width() / window.scale_factor();
         let y = size.height as f64 / rect.height() / window.scale_factor();
         let system = Insets::new(

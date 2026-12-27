@@ -2394,13 +2394,17 @@ fn canvas_physical_size(logical: [f64; 2], density: f64) -> Option<winit::dpi::P
     ))
 }
 
-fn window_drawable_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
+pub(crate) fn window_drawable_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
     // UIKit draws across the entire window, while Winit's inner size excludes the safe area.
     #[cfg(target_os = "ios")]
     {
         window.outer_size()
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_family = "wasm")]
+    {
+        web_canvas_physical_size(window).unwrap_or_else(|| window.inner_size())
+    }
+    #[cfg(all(not(target_os = "ios"), not(target_family = "wasm")))]
     {
         window.inner_size()
     }

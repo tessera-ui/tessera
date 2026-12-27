@@ -908,6 +908,18 @@ mod tests {
     }
 
     #[test]
+    fn web_templates_fill_scene_host_and_canvas() {
+        let blank_template = include_str!("../../templates/blank/gen/web/index.html.hbs");
+        assert_eq!(INDEX_TEMPLATE, blank_template);
+        assert!(INDEX_TEMPLATE.contains(
+            "[data-tessera-scene] {\n        width: 100%;\n        height: 100%;\n      }"
+        ));
+        assert!(
+            INDEX_TEMPLATE.contains("width: 100%;\n        height: 100%;\n        outline: none;")
+        );
+    }
+
+    #[test]
     fn web_build_forwards_selected_features_without_changing_default_builds() {
         for (release, features) in [
             (false, Vec::new()),
