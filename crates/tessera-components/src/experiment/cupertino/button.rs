@@ -719,13 +719,20 @@ pub(super) fn push_button(
     }
     let pressed = enabled
         && (pulsing || keyboard_pressed.get() || interaction.with(InteractionState::is_pressed));
-    let press_motion =
-        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
-    launch(
-        pressed,
-        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
-    );
-    let press_t = press_motion.with(Eased::value);
+    let style = style.unwrap_or_default();
+    let grouped = group.is_some();
+    let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
+    let press_target = if pressed { 1.0 } else { 0.0 };
+    let press_motion = remember(|| Eased::new(press_target, Duration::from_millis(110)));
+    let press_t = if touch || is_glass {
+        launch(pressed, animate_to(press_motion, press_target));
+        press_motion.with(Eased::value)
+    } else {
+        if press_motion.with(Eased::value) != press_target {
+            press_motion.set(Eased::new(press_target, Duration::from_millis(110)));
+        }
+        press_target
+    };
     let focused = enabled && active && requester.is_focus_visible();
     let ring = remember(|| Eased::new(0.0, FOCUS_RING));
     launch(focused, focus_ring(ring, focused));
@@ -734,7 +741,6 @@ pub(super) fn push_button(
     } else {
         0.0
     };
-    let style = style.unwrap_or_default();
     let resolved_size = control_size
         .or_else(|| group.and_then(|group| group.control_size))
         .unwrap_or_default();
@@ -744,8 +750,6 @@ pub(super) fn push_button(
     }
     let destructive = role == Some(ButtonRole::Destructive);
     let hovered = interaction.with(InteractionState::is_hovered);
-    let grouped = group.is_some();
-    let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
     let glass_prominent =
         style == ButtonStyle::GlassProminent || default_action || toggled == Some(true);
     let highlighted = default_action
