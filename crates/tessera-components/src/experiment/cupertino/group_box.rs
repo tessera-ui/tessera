@@ -56,26 +56,20 @@ fn group_box_header(label: RenderSlot, style: TextStyle) {
         None => CupertinoIdiom::default(),
     };
     let ink = theme.primary_label_color(idiom);
-    boxed()
-        .alignment(Alignment::CenterStart)
-        .modifier(Modifier::new().clip_to_bounds())
-        .children(move || {
-            provide_context(style, move || {
-                provide_context(ContentColor(ink), move || {
-                    label.render();
-                });
+    boxed().alignment(Alignment::CenterStart).children(move || {
+        provide_context(style, move || {
+            provide_context(ContentColor(ink), move || {
+                label.render();
             });
         });
+    });
 }
 
 #[tessera]
 fn group_box_content(child: RenderSlot) {
-    boxed()
-        .alignment(Alignment::TopStart)
-        .modifier(Modifier::new().clip_to_bounds())
-        .children(move || {
-            child.render();
-        });
+    boxed().alignment(Alignment::TopStart).children(move || {
+        child.render();
+    });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -233,6 +227,7 @@ pub fn group_box(
         modifier
             .unwrap_or_default()
             .push_semantics(GroupSemantics(title.clone()))
+            .clip_to_bounds()
             .background_with_shape(
                 theme.secondary_system_background(),
                 Shape::continuous_rounded_rectangle(card_radius),

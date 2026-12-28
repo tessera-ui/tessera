@@ -221,6 +221,7 @@ impl DrawModifierNode for GroupBackground {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         content.draw(context.render_input);
         let Some(divider_color) = self.divider else {
@@ -259,6 +260,7 @@ impl DrawModifierNode for GroupBackground {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         }
     }

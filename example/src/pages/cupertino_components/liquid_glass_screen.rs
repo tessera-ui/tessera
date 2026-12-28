@@ -29,11 +29,12 @@ use tessera_ui::{
     remember, tessera, use_context,
 };
 
+use crate::res::I18N;
+
 use super::{
     ShowcaseEnv,
     shared::{
-        CupertinoSymbol, blend_over, cupertino_symbol, rounded_linear_gradient_image,
-        rounded_mesh_gradient_image,
+        CupertinoSymbol, blend_over, cupertino_symbol, linear_gradient_image, mesh_gradient_image,
     },
 };
 
@@ -51,12 +52,6 @@ pub(crate) fn liquid_glass_screen() {
         None => 1024.0,
     };
     let compact = viewport_width < 680.0;
-    let card_width_dp = (if compact {
-        viewport_width - 36.0
-    } else {
-        viewport_width - 296.0 - 36.0
-    })
-    .max(240.0) as f32;
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
@@ -70,11 +65,11 @@ pub(crate) fn liquid_glass_screen() {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    hero_glass_stage(theme, playback_active, volume, compact, card_width_dp);
+                    hero_glass_stage(theme, playback_active, volume, compact);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    glass_buttons_card(theme, volume, card_width_dp);
+                    glass_buttons_card(theme, volume);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
-                    fused_glass_card(theme, card_width_dp);
+                    fused_glass_card(theme);
                     if compact {
                         spacer().modifier(Modifier::new().height(Dp(84.0)));
                     }
@@ -108,12 +103,16 @@ impl LayoutPolicy for BackgroundStack {
 }
 
 #[tessera]
-fn gradient_card(bg: ImageData, child: Option<RenderSlot>) {
+fn gradient_card(bg: ImageData, radius: Dp, child: Option<RenderSlot>) {
     let content = child.unwrap_or_else(RenderSlot::empty);
     layout(BackgroundStack)
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
-            image().painter(bg.clone());
+            image().painter(bg.clone()).modifier(
+                Modifier::new()
+                    .fill_max_size()
+                    .clip_shape(Shape::continuous_rounded_rectangle(radius)),
+            );
             column()
                 .modifier(Modifier::new().fill_max_width().padding_all(Dp(20.0)))
                 .children(move || {
@@ -128,30 +127,24 @@ fn hero_glass_stage(
     playback_active: State<bool>,
     volume: State<f64>,
     compact: bool,
-    card_width_dp: f32,
 ) {
-    let mesh = rounded_mesh_gradient_image(
-        card_width_dp,
-        300.0,
-        28.0,
+    let mesh = mesh_gradient_image([
         [
-            [
-                theme.system_indigo(),
-                theme.system_cyan(),
-                theme.system_mint(),
-            ],
-            [
-                theme.system_purple(),
-                theme.system_blue(),
-                theme.system_teal(),
-            ],
-            [
-                theme.system_pink(),
-                theme.system_orange(),
-                theme.system_yellow(),
-            ],
+            theme.system_indigo(),
+            theme.system_cyan(),
+            theme.system_mint(),
         ],
-    );
+        [
+            theme.system_purple(),
+            theme.system_blue(),
+            theme.system_teal(),
+        ],
+        [
+            theme.system_pink(),
+            theme.system_orange(),
+            theme.system_yellow(),
+        ],
+    ]);
     let active = playback_active.get();
     let pct = (volume.get() * 100.0).round() as i32;
     let ink = theme.glass_ink_color();
@@ -161,9 +154,11 @@ fn hero_glass_stage(
         .alignment(Alignment::TopStart)
         .modifier(Modifier::new().fill_max_width().height(Dp(300.0)))
         .children(move || {
-            image()
-                .painter(mesh.clone())
-                .modifier(Modifier::new().fill_max_size());
+            image().painter(mesh.clone()).modifier(
+                Modifier::new()
+                    .fill_max_size()
+                    .clip_shape(Shape::continuous_rounded_rectangle(Dp(28.0))),
+            );
 
             column()
                 .modifier(Modifier::new().fill_max_size().padding_all(Dp(22.0)))
@@ -175,7 +170,7 @@ fn hero_glass_stage(
                             column()
                                 .modifier(Modifier::new().weight(1.0))
                                 .children(move || {
-                                    text("SPATIAL AUDIO & OPTICS")
+                                    text(I18N.text("ui-cupertino-glass-eyebrow"))
                                         .style(TextStyle {
                                             font_size: Dp(12.0),
                                             line_height: Dp(16.0),
@@ -186,7 +181,7 @@ fn hero_glass_stage(
                                         .color(Color::WHITE.with_alpha(0.85))
                                         .single_line(true);
                                     spacer().modifier(Modifier::new().height(Dp(4.0)));
-                                    text("Monterey Coastline")
+                                    text(I18N.text("ui-cupertino-glass-hero-title"))
                                         .style(
                                             if compact {
                                                 TextStyle::title2()
@@ -209,15 +204,25 @@ fn hero_glass_stage(
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
                             metric_tile(
-                                "Refraction",
+                                I18N.text("ui-cupertino-glass-refraction"),
                                 "1.48 nD",
                                 CupertinoSymbol::HexagonGrid,
                                 compact,
                             );
                             spacer().modifier(Modifier::new().width(tile_gap));
-                            metric_tile("Elevation", "24 pt", CupertinoSymbol::Layers3D, compact);
+                            metric_tile(
+                                I18N.text("ui-cupertino-glass-elevation"),
+                                "24 pt",
+                                CupertinoSymbol::Layers3D,
+                                compact,
+                            );
                             spacer().modifier(Modifier::new().width(tile_gap));
-                            metric_tile("Luminance", "HDR", CupertinoSymbol::SunBadge, compact);
+                            metric_tile(
+                                I18N.text("ui-cupertino-glass-luminance"),
+                                "HDR",
+                                CupertinoSymbol::SunBadge,
+                                compact,
+                            );
                         });
                 });
 
@@ -239,14 +244,15 @@ fn hero_glass_stage(
                                 .spacing(Dp(20.0))
                                 .gap(Dp(12.0))
                                 .child(move || {
+                                    let play_label = I18N.text(if active {
+                                        "ui-cupertino-glass-playing"
+                                    } else {
+                                        "ui-cupertino-glass-paused"
+                                    });
                                     glass()
                                         .material(GlassMaterial::Regular)
                                         .accessibility_role(Role::Button)
-                                        .accessibility_label(if active {
-                                            "Playing"
-                                        } else {
-                                            "Paused"
-                                        })
+                                        .accessibility_label(play_label.clone())
                                         .on_click(move || {
                                             playback_active.set(!playback_active.get())
                                         })
@@ -269,7 +275,7 @@ fn hero_glass_stage(
                                                     .color(ink);
                                                     spacer()
                                                         .modifier(Modifier::new().width(Dp(8.0)));
-                                                    text(if active { "Playing" } else { "Paused" })
+                                                    text(play_label.clone())
                                                         .style(TextStyle::subheadline_emphasized())
                                                         .color(ink)
                                                         .single_line(true);
@@ -292,13 +298,15 @@ fn hero_glass_stage(
                                                     .color(pill_ink);
                                                     spacer()
                                                         .modifier(Modifier::new().width(Dp(8.0)));
-                                                    text(format!("Spatial {pct}%"))
-                                                        .style(
-                                                            TextStyle::subheadline()
-                                                                .with_weight(500),
-                                                        )
-                                                        .color(pill_ink)
-                                                        .single_line(true);
+                                                    text(I18N.format(
+                                                        "ui-cupertino-glass-spatial",
+                                                        [("percent", pct.into())],
+                                                    ))
+                                                    .style(
+                                                        TextStyle::subheadline().with_weight(500),
+                                                    )
+                                                    .color(pill_ink)
+                                                    .single_line(true);
                                                 });
                                         },
                                     );
@@ -311,7 +319,7 @@ fn hero_glass_stage(
                                 .corner_radius(Dp(20.0))
                                 .modifier(Modifier::new().size(Dp(40.0), Dp(40.0)))
                                 .accessibility_role(Role::Button)
-                                .accessibility_label("AirPlay")
+                                .accessibility_label(I18N.text("ui-cupertino-glass-airplay"))
                                 .on_click(|| {})
                                 .child(move || {
                                     boxed()
@@ -364,12 +372,9 @@ fn metric_tile(
 }
 
 #[tessera]
-fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>, card_width_dp: f32) {
+fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>) {
     let base = theme.system_background();
-    let bg = rounded_linear_gradient_image(
-        card_width_dp,
-        196.0,
-        24.0,
+    let bg = linear_gradient_image(
         &[
             blend_over(theme.system_blue(), 0.28, base),
             blend_over(theme.system_purple(), 0.26, base),
@@ -380,12 +385,12 @@ fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>, card_width_dp: 
     );
     let secondary = theme.secondary_label_color();
 
-    gradient_card(bg).child(move || {
-        text("Native Glass Button Styles")
+    gradient_card(bg, Dp(24.0)).child(move || {
+        text(I18N.text("ui-cupertino-glass-buttons-title"))
             .style(TextStyle::headline())
             .single_line(true);
         spacer().modifier(Modifier::new().height(Dp(2.0)));
-        text("Standard .glass and .glassProminent styles over chromatic surfaces")
+        text(I18N.text("ui-cupertino-glass-buttons-subtitle"))
             .style(TextStyle::subheadline())
             .color(secondary);
         spacer().modifier(Modifier::new().height(Dp(16.0)));
@@ -395,11 +400,13 @@ fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>, card_width_dp: 
             .line_spacing(Dp(10.0))
             .modifier(Modifier::new().fill_max_width())
             .children(|| {
-                button("Download")
+                button(I18N.text("ui-cupertino-glass-download"))
                     .style(ButtonStyle::GlassProminent)
                     .on_click(|| {});
-                button("Preview").style(ButtonStyle::Glass).on_click(|| {});
-                button("Bookmark")
+                button(I18N.text("ui-cupertino-glass-preview"))
+                    .style(ButtonStyle::Glass)
+                    .on_click(|| {});
+                button(I18N.text("ui-cupertino-glass-bookmark"))
                     .style(ButtonStyle::Glass)
                     .icon(|| {
                         cupertino_symbol(CupertinoSymbol::Bookmark, Dp(17.0));
@@ -408,7 +415,7 @@ fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>, card_width_dp: 
             });
         spacer().modifier(Modifier::new().height(Dp(16.0)));
         slider(volume.get())
-            .accessibility_label("Ambient Intensity")
+            .accessibility_label(I18N.text("ui-cupertino-glass-ambient-intensity"))
             .minimum_value_label(|| {
                 cupertino_symbol(CupertinoSymbol::SunMin, Dp(17.0));
             })
@@ -421,12 +428,9 @@ fn glass_buttons_card(theme: CupertinoTheme, volume: State<f64>, card_width_dp: 
 }
 
 #[tessera]
-fn fused_glass_card(theme: CupertinoTheme, card_width_dp: f32) {
+fn fused_glass_card(theme: CupertinoTheme) {
     let base = theme.system_background();
-    let bg = rounded_linear_gradient_image(
-        card_width_dp,
-        156.0,
-        24.0,
+    let bg = linear_gradient_image(
         &[
             blend_over(theme.system_teal(), 0.35, base),
             blend_over(theme.system_indigo(), 0.35, base),
@@ -437,14 +441,12 @@ fn fused_glass_card(theme: CupertinoTheme, card_width_dp: f32) {
     let secondary = theme.secondary_label_color();
     let ink = theme.glass_ink_color();
 
-    gradient_card(bg).child(move || {
-        text("Fused GlassEffectContainer Cluster").style(TextStyle::headline());
+    gradient_card(bg, Dp(24.0)).child(move || {
+        text(I18N.text("ui-cupertino-glass-cluster-title")).style(TextStyle::headline());
         spacer().modifier(Modifier::new().height(Dp(2.0)));
-        text(
-            "Adjacent glass shapes within the container spacing threshold merge smoothly at rest.",
-        )
-        .style(TextStyle::subheadline())
-        .color(secondary);
+        text(I18N.text("ui-cupertino-glass-cluster-subtitle"))
+            .style(TextStyle::subheadline())
+            .color(secondary);
         spacer().modifier(Modifier::new().height(Dp(16.0)));
         flow_row()
             .cross_axis_alignment(CrossAxisAlignment::Center)

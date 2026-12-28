@@ -717,3 +717,55 @@ fn tab_semantics_and_touch_capsule_scrub_across_segments() {
         .expect("large bounds");
     assert_eq!(scale_bounds.y1 - scale_bounds.y0, 32.0);
 }
+
+#[test]
+fn touch_capsule_pill_slides_through_intermediate_positions_and_settles() {
+    use crate::animation::{Motion as _, test_instant};
+
+    use super::CapsulePillMotion;
+
+    let ms = |value: u64| test_instant(value * 1_000_000);
+    let mut motion = CapsulePillMotion::new(Some(0.0));
+    assert!(motion.is_settled_at(&Some(0.0)));
+    assert_eq!(motion.position(), 0.0);
+    assert_eq!(motion.presence(), 1.0);
+
+    motion.retarget(Some(2.0), ms(0));
+    assert!(motion.advance(ms(80)));
+    let mid = motion.position();
+    assert!(
+        mid > 0.2 && mid < 1.9,
+        "capsule pill should slide through intermediate positions: {mid}"
+    );
+    let mut t = 96u64;
+    let mut running = true;
+    while running && t < 1500 {
+        running = motion.advance(ms(t));
+        t += 16;
+    }
+    assert!(!running, "capsule pill must settle");
+    assert!((motion.position() - 2.0).abs() < 1e-3);
+
+    // Selecting from None snaps position and fades presence in.
+    let mut empty = CapsulePillMotion::new(None);
+    assert!(empty.is_settled_at(&None));
+    empty.retarget(Some(1.0), ms(0));
+    assert_eq!(empty.position(), 1.0);
+    empty.advance(ms(60));
+    assert!(empty.presence() > 0.1 && empty.presence() < 1.0);
+
+    // UI-level settlement check after switching segment.
+    let selected = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 120)
+        .scale_factor(1.0)
+        .content(|| touch_tabs_fixture(selected.clone()));
+    ui.frame();
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+    let current = selected.get().expect("selected state");
+    current.set(2);
+    ui.frames(2);
+    assert!(ui.frame_clock_diagnostics().waiting_tasks > 0);
+    ui.frames(75);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}

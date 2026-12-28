@@ -208,3 +208,151 @@ cupertino-close-window = Close
 cupertino-minimize-window = Minimize
 
 cupertino-zoom-window = Zoom
+
+cupertino-search = Search
+
+cupertino-clear-text = Clear text
+
+cupertino-search-scope = Search scope
+
+cupertino-cancel = Cancel
+
+cupertino-ok = OK
+
+cupertino-done = Done
+
+cupertino-back = Back
+
+cupertino-help = Help
+
+cupertino-show-sidebar = Show Sidebar
+
+cupertino-hide-sidebar = Hide Sidebar
+
+cupertino-dont-ask-again = Don’t ask again
+
+cupertino-increment = Increment
+
+cupertino-decrement = Decrement
+
+cupertino-ascending = ascending
+
+cupertino-descending = descending
+
+cupertino-color = Color
+
+cupertino-color-red = Red
+
+cupertino-color-orange = Orange
+
+cupertino-color-yellow = Yellow
+
+cupertino-color-green = Green
+
+cupertino-color-mint = Mint
+
+cupertino-color-teal = Teal
+
+cupertino-color-blue = Blue
+
+cupertino-color-purple = Purple
+
+cupertino-color-pink = Pink
+
+cupertino-color-brown = Brown
+
+cupertino-color-black = Black
+
+cupertino-color-dark-gray = Dark Gray
+
+cupertino-color-gray = Gray
+
+cupertino-color-light-gray = Light Gray
+
+cupertino-color-silver = Silver
+
+cupertino-color-white = White
+
+cupertino-month = Month
+
+cupertino-day = Day
+
+cupertino-year = Year
+
+cupertino-previous-month = Previous Month
+
+cupertino-next-month = Next Month
+
+cupertino-previous-hour = Previous Hour
+
+cupertino-next-hour = Next Hour
+
+cupertino-previous-15-minutes = Previous 15 Minutes
+
+cupertino-next-15-minutes = Next 15 Minutes
+
+cupertino-month-1 = January
+
+cupertino-month-2 = February
+
+cupertino-month-3 = March
+
+cupertino-month-4 = April
+
+cupertino-month-5 = May
+
+cupertino-month-6 = June
+
+cupertino-month-7 = July
+
+cupertino-month-8 = August
+
+cupertino-month-9 = September
+
+cupertino-month-10 = October
+
+cupertino-month-11 = November
+
+cupertino-month-12 = December
+
+cupertino-month-short-1 = Jan
+
+cupertino-month-short-2 = Feb
+
+cupertino-month-short-3 = Mar
+
+cupertino-month-short-4 = Apr
+
+cupertino-month-short-5 = May
+
+cupertino-month-short-6 = Jun
+
+cupertino-month-short-7 = Jul
+
+cupertino-month-short-8 = Aug
+
+cupertino-month-short-9 = Sep
+
+cupertino-month-short-10 = Oct
+
+cupertino-month-short-11 = Nov
+
+cupertino-month-short-12 = Dec
+
+cupertino-weekday-sun-narrow = S
+
+cupertino-weekday-mon-narrow = M
+
+cupertino-weekday-tue-narrow = T
+
+cupertino-weekday-wed-narrow = W
+
+cupertino-weekday-thu-narrow = T
+
+cupertino-weekday-fri-narrow = F
+
+cupertino-weekday-sat-narrow = S
+
+cupertino-date-medium = { $month } { $day }, { $year }
+
+cupertino-month-year = { $month } { $year }

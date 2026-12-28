@@ -90,11 +90,12 @@ pub(crate) enum CupertinoSymbol {
     ExclamationBubble,
     TrashCircle,
     WarningTriangle,
+    Globe,
 }
 
 impl CupertinoSymbol {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 65] = [
+    pub(crate) const ALL: [Self; 66] = [
         Self::SparklesStack,
         Self::Gear,
         Self::SliderGrid,
@@ -160,6 +161,7 @@ impl CupertinoSymbol {
         Self::ExclamationBubble,
         Self::TrashCircle,
         Self::WarningTriangle,
+        Self::Globe,
     ];
 }
 
@@ -708,6 +710,14 @@ pub(crate) fn symbol_svg_spec(symbol: CupertinoSymbol) -> (f32, f32, &'static st
             18.9,
             r##"<path fill="currentColor" fill-rule="evenodd" d="M8.7 1.3 Q10.3 -0.9 11.9 1.3 L20.1 16.3 Q21.5 18.9 18.5 18.9 H2.1 Q-0.9 18.9 0.5 16.3 Z M9.1 6.6 H11.5 L11.1 12.6 H9.5 Z M9.0 15.3 A1.3 1.3 0 1 0 11.6 15.3 A1.3 1.3 0 1 0 9.0 15.3 Z"/>"##,
         ),
+        // globe — 20.0x20.0 @20
+        CupertinoSymbol::Globe => (
+            22.0,
+            22.0,
+            r##"<circle cx="11.0" cy="11.0" r="9.8" fill="none" stroke="currentColor" stroke-width="1.9"/>
+<ellipse cx="11.0" cy="11.0" rx="4.3" ry="9.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
+<path fill="none" stroke="currentColor" stroke-width="1.7" d="M1.4 8.2 H20.6 M1.4 13.8 H20.6"/>"##,
+        ),
     }
 }
 
@@ -952,12 +962,25 @@ fn rounded_rect_coverage(px: u32, py: u32, width: u32, height: u32, radius_px: f
     if radius_px <= 0.0 {
         return 1.0;
     }
-    const SAMPLES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
     let hw = width as f32 * 0.5;
     let hh = height as f32 * 0.5;
     let r = radius_px.min(hw).min(hh);
+    let corner_extent = (r * 1.528_665).ceil() + 1.0;
     let fx = px as f32;
     let fy = py as f32;
+    if (fx >= corner_extent && fx <= width as f32 - 1.0 - corner_extent)
+        || (fy >= corner_extent && fy <= height as f32 - 1.0 - corner_extent)
+    {
+        return 1.0;
+    }
+    let center_d = apple_continuous_rect_sdf(fx + 0.5 - hw, fy + 0.5 - hh, hw, hh, r);
+    if center_d <= -0.8 {
+        return 1.0;
+    }
+    if center_d >= 0.8 {
+        return 0.0;
+    }
+    const SAMPLES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
     let mut sum = 0.0f32;
     for sy in SAMPLES {
         for sx in SAMPLES {
@@ -970,7 +993,135 @@ fn rounded_rect_coverage(px: u32, py: u32, width: u32, height: u32, radius_px: f
     sum * (1.0 / 16.0)
 }
 
+fn render_mesh_pixels(width: u32, height: u32, colors: [[Color; 3]; 3], radius_px: f32) -> Vec<u8> {
+    let grid = colors.map(|row| row.map(color_to_srgb_f32));
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let wm = (width.saturating_sub(1)).max(1) as f32;
+    let hm = (height.saturating_sub(1)).max(1) as f32;
+    for py in 0..height {
+        let v = py as f32 / hm;
+        for px in 0..width {
+            let cov = rounded_rect_coverage(px, py, width, height, radius_px);
+            let u = px as f32 / wm;
+            let r0 = sample_mesh_1d(grid[0][0], grid[0][1], grid[0][2], u);
+            let r1 = sample_mesh_1d(grid[1][0], grid[1][1], grid[1][2], u);
+            let r2 = sample_mesh_1d(grid[2][0], grid[2][1], grid[2][2], u);
+            let c = sample_mesh_1d(r0, r1, r2, v);
+            let idx = ((py * width + px) * 4) as usize;
+            pixels[idx] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[idx + 3] = (c[3].clamp(0.0, 1.0) * cov * 255.0).round() as u8;
+        }
+    }
+    pixels
+}
+
+fn render_linear_pixels(
+    width: u32,
+    height: u32,
+    stops: &[Color],
+    start: [f32; 2],
+    end: [f32; 2],
+    radius_px: f32,
+) -> Vec<u8> {
+    let srgb_stops: Vec<[f32; 4]> = stops.iter().copied().map(color_to_srgb_f32).collect();
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let len_sq = (dx * dx + dy * dy).max(1e-6);
+    let wm = (width.saturating_sub(1)).max(1) as f32;
+    let hm = (height.saturating_sub(1)).max(1) as f32;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for py in 0..height {
+        let v = py as f32 / hm;
+        for px in 0..width {
+            let cov = rounded_rect_coverage(px, py, width, height, radius_px);
+            let u = px as f32 / wm;
+            let t = (((u - start[0]) * dx + (v - start[1]) * dy) / len_sq).clamp(0.0, 1.0);
+            let c = match srgb_stops.as_slice() {
+                [] => [0.0, 0.0, 0.0, 0.0],
+                [single] => *single,
+                many => {
+                    let scaled = t * (many.len() - 1) as f32;
+                    let idx = (scaled.floor() as usize).min(many.len() - 2);
+                    let frac = scaled - idx as f32;
+                    lerp4(many[idx], many[idx + 1], frac)
+                }
+            };
+            let out = ((py * width + px) * 4) as usize;
+            pixels[out] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[out + 1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[out + 2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels[out + 3] = (c[3].clamp(0.0, 1.0) * cov * 255.0).round() as u8;
+        }
+    }
+    pixels
+}
+
+/// Generates and caches a resolution-independent opaque `3×3` mesh gradient image for GPU clipping.
+pub(crate) fn mesh_gradient_image(colors: [[Color; 3]; 3]) -> ImageData {
+    static CACHE: OnceLock<Mutex<HashMap<[[u32; 3]; 3], ImageData>>> = OnceLock::new();
+    let key_colors = colors.map(|row| {
+        row.map(|color| {
+            let [r, g, b, a] = color_to_srgba8(color);
+            u32::from_be_bytes([r, g, b, a])
+        })
+    });
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(image) = guard.get(&key_colors) {
+        return image.clone();
+    }
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    let image = ImageData::from_rgba(render_mesh_pixels(128, 96, colors, 0.0), 128, 96);
+    guard.insert(key_colors, image.clone());
+    image
+}
+
+/// Generates and caches a resolution-independent opaque linear gradient image for GPU clipping.
+pub(crate) fn linear_gradient_image(stops: &[Color], start: [f32; 2], end: [f32; 2]) -> ImageData {
+    static CACHE: OnceLock<Mutex<HashMap<(Vec<u32>, [i32; 4]), ImageData>>> = OnceLock::new();
+    let stop_key: Vec<u32> = stops
+        .iter()
+        .map(|&color| {
+            let [r, g, b, a] = color_to_srgba8(color);
+            u32::from_be_bytes([r, g, b, a])
+        })
+        .collect();
+    let coords_key = [
+        (start[0] * 1000.0).round() as i32,
+        (start[1] * 1000.0).round() as i32,
+        (end[0] * 1000.0).round() as i32,
+        (end[1] * 1000.0).round() as i32,
+    ];
+    let key = (stop_key, coords_key);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(image) = guard.get(&key) {
+        return image.clone();
+    }
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    let image = ImageData::from_rgba(
+        render_linear_pixels(128, 96, stops, start, end, 0.0),
+        128,
+        96,
+    );
+    guard.insert(key, image.clone());
+    image
+}
+
 /// Generates and caches a smooth `3×3` mesh gradient image with anti-aliased rounded corners.
+#[allow(dead_code)]
 pub(crate) fn rounded_mesh_gradient_image(
     width_dp: f32,
     height_dp: f32,
@@ -988,37 +1139,25 @@ pub(crate) fn rounded_mesh_gradient_image(
             u32::from_be_bytes([r, g, b, a])
         })
     });
+    let key = (width, height, radius_key, key_colors);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard
-        .entry((width, height, radius_key, key_colors))
-        .or_insert_with(|| {
-            let grid = colors.map(|row| row.map(color_to_srgb_f32));
-            let mut pixels = vec![0u8; (width * height * 4) as usize];
-            let wm = (width.saturating_sub(1)).max(1) as f32;
-            let hm = (height.saturating_sub(1)).max(1) as f32;
-            for py in 0..height {
-                let v = py as f32 / hm;
-                for px in 0..width {
-                    let cov = rounded_rect_coverage(px, py, width, height, radius_px);
-                    let u = px as f32 / wm;
-                    let r0 = sample_mesh_1d(grid[0][0], grid[0][1], grid[0][2], u);
-                    let r1 = sample_mesh_1d(grid[1][0], grid[1][1], grid[1][2], u);
-                    let r2 = sample_mesh_1d(grid[2][0], grid[2][1], grid[2][2], u);
-                    let c = sample_mesh_1d(r0, r1, r2, v);
-                    let idx = ((py * width + px) * 4) as usize;
-                    pixels[idx] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[idx + 1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[idx + 2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[idx + 3] = (c[3].clamp(0.0, 1.0) * cov * 255.0).round() as u8;
-                }
-            }
-            ImageData::from_rgba(pixels, width, height)
-        })
-        .clone()
+    if let Some(image) = guard.get(&key) {
+        return image.clone();
+    }
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    let image = ImageData::from_rgba(
+        render_mesh_pixels(width, height, colors, radius_px),
+        width,
+        height,
+    );
+    guard.insert(key, image.clone());
+    image
 }
 
 /// Generates and caches a multi-stop linear gradient image with anti-aliased rounded corners.
@@ -1048,47 +1187,25 @@ pub(crate) fn rounded_linear_gradient_image(
         (end[0] * 1000.0).round() as i32,
         (end[1] * 1000.0).round() as i32,
     ];
+    let key = (width, height, radius_key, stop_key, coords_key);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard
-        .entry((width, height, radius_key, stop_key, coords_key))
-        .or_insert_with(|| {
-            let srgb_stops: Vec<[f32; 4]> = stops.iter().copied().map(color_to_srgb_f32).collect();
-            let dx = end[0] - start[0];
-            let dy = end[1] - start[1];
-            let len_sq = (dx * dx + dy * dy).max(1e-6);
-            let wm = (width.saturating_sub(1)).max(1) as f32;
-            let hm = (height.saturating_sub(1)).max(1) as f32;
-            let mut pixels = vec![0u8; (width * height * 4) as usize];
-            for py in 0..height {
-                let v = py as f32 / hm;
-                for px in 0..width {
-                    let cov = rounded_rect_coverage(px, py, width, height, radius_px);
-                    let u = px as f32 / wm;
-                    let t = (((u - start[0]) * dx + (v - start[1]) * dy) / len_sq).clamp(0.0, 1.0);
-                    let c = match srgb_stops.as_slice() {
-                        [] => [0.0, 0.0, 0.0, 0.0],
-                        [single] => *single,
-                        many => {
-                            let scaled = t * (many.len() - 1) as f32;
-                            let idx = (scaled.floor() as usize).min(many.len() - 2);
-                            let frac = scaled - idx as f32;
-                            lerp4(many[idx], many[idx + 1], frac)
-                        }
-                    };
-                    let out = ((py * width + px) * 4) as usize;
-                    pixels[out] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[out + 1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[out + 2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    pixels[out + 3] = (c[3].clamp(0.0, 1.0) * cov * 255.0).round() as u8;
-                }
-            }
-            ImageData::from_rgba(pixels, width, height)
-        })
-        .clone()
+    if let Some(image) = guard.get(&key) {
+        return image.clone();
+    }
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    let image = ImageData::from_rgba(
+        render_linear_pixels(width, height, stops, start, end, radius_px),
+        width,
+        height,
+    );
+    guard.insert(key, image.clone());
+    image
 }
 
 /// Generates and caches a circular linear gradient avatar image with anti-aliased SDF edge alpha.

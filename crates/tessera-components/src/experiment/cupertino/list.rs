@@ -213,6 +213,7 @@ impl DrawModifierNode for SectionCardDraw {
                     line: None,
                     edge_smoothness: 1.0,
                     stroke: None,
+                    gradient: None,
                 });
         }
     }

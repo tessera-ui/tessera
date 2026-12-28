@@ -403,6 +403,7 @@ impl DrawModifierNode for GroupedCardDraw {
                         line: None,
                         edge_smoothness: 1.0,
                         stroke: None,
+                        gradient: None,
                     });
             }
         }
@@ -845,11 +846,7 @@ fn grouped_section_card(
         radius,
         separators,
     })
-    .modifier(
-        Modifier::new()
-            .fill_max_width()
-            .clip_shape(Shape::continuous_rounded_rectangle(radius)),
-    )
+    .modifier(Modifier::new().fill_max_width())
     .child(move || {
         provide_context(FormSectionCardContext, move || {
             content.render();

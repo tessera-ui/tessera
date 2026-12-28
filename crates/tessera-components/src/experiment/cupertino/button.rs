@@ -29,7 +29,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::run_frames,
+    animation::{animate_to, run_frames},
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -383,6 +383,7 @@ impl DrawModifierNode for Chevron {
                     width: Dp(1.5),
                     points: self.points,
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -496,6 +497,7 @@ impl DrawModifierNode for ButtonBackground {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -719,6 +721,20 @@ pub(super) fn push_button(
     }
     let pressed = enabled
         && (pulsing || keyboard_pressed.get() || interaction.with(InteractionState::is_pressed));
+    let style = style.unwrap_or_default();
+    let grouped = group.is_some();
+    let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
+    let press_target = if pressed { 1.0 } else { 0.0 };
+    let press_motion = remember(|| Eased::new(press_target, Duration::from_millis(110)));
+    let press_t = if touch || is_glass {
+        launch(pressed, animate_to(press_motion, press_target));
+        press_motion.with(Eased::value)
+    } else {
+        if press_motion.with(Eased::value) != press_target {
+            press_motion.set(Eased::new(press_target, Duration::from_millis(110)));
+        }
+        press_target
+    };
     let focused = enabled && active && requester.is_focus_visible();
     let ring = remember(|| Eased::new(0.0, FOCUS_RING));
     launch(focused, focus_ring(ring, focused));
@@ -727,7 +743,6 @@ pub(super) fn push_button(
     } else {
         0.0
     };
-    let style = style.unwrap_or_default();
     let resolved_size = control_size
         .or_else(|| group.and_then(|group| group.control_size))
         .unwrap_or_default();
@@ -737,8 +752,6 @@ pub(super) fn push_button(
     }
     let destructive = role == Some(ButtonRole::Destructive);
     let hovered = interaction.with(InteractionState::is_hovered);
-    let grouped = group.is_some();
-    let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
     let glass_prominent =
         style == ButtonStyle::GlassProminent || default_action || toggled == Some(true);
     let highlighted = default_action
@@ -759,88 +772,99 @@ pub(super) fn push_button(
         ButtonStyle::Automatic | ButtonStyle::Bordered | ButtonStyle::BorderedProminent
     ) || highlighted;
     let touch_toggle_button = touch && active && toggled.is_some() && !is_glass && !grouped;
-    let fill = if grouped {
-        base_tint.with_alpha(if pressed && enabled && active {
-            0.08
-        } else {
-            0.0
-        })
-    } else if !active && toggled == Some(true) && bordered {
-        base_tint.with_alpha(if enabled { 0.125 } else { 0.065 })
-    } else if !enabled && toggled == Some(true) && active {
-        if dark {
-            srgb(15, 98, 187)
-        } else {
-            srgb(72, 154, 244)
-        }
-    } else if touch_toggle_button && enabled {
-        if toggled == Some(true) {
-            fill_accent.with_alpha(match (dark, pressed) {
-                (true, true) => 0.30,
-                (true, false) => 0.24,
-                (false, true) => 0.24,
-                (false, false) => 0.16,
+    let fill_for = |pressed: bool| {
+        if grouped {
+            base_tint.with_alpha(if pressed && enabled && active {
+                0.08
+            } else {
+                0.0
             })
-        } else if pressed {
-            base_tint.with_alpha(0.08)
+        } else if !active && toggled == Some(true) && bordered {
+            base_tint.with_alpha(if enabled { 0.125 } else { 0.065 })
+        } else if !enabled && toggled == Some(true) && active {
+            if dark {
+                srgb(15, 98, 187)
+            } else {
+                srgb(72, 154, 244)
+            }
+        } else if touch_toggle_button && enabled {
+            if toggled == Some(true) {
+                fill_accent.with_alpha(match (dark, pressed) {
+                    (true, true) => 0.30,
+                    (true, false) => 0.24,
+                    (false, true) => 0.24,
+                    (false, false) => 0.16,
+                })
+            } else if pressed {
+                base_tint.with_alpha(0.08)
+            } else {
+                Color::TRANSPARENT
+            }
+        } else if enabled && highlighted && active {
+            if pressed {
+                mix(fill_accent, Color::BLACK, 0.3)
+            } else {
+                fill_accent
+            }
+        } else if bordered {
+            base_tint.with_alpha(match (dark, enabled, pressed && active) {
+                (false, false, _) => 0.04,
+                (false, true, true) => 0.16,
+                (false, true, false) => 0.075,
+                (true, false, _) => 0.035,
+                (true, true, true) => 0.16,
+                (true, true, false) => 0.08,
+            })
+        } else if matches!(
+            style,
+            ButtonStyle::AccessoryBar | ButtonStyle::AccessoryBarAction
+        ) && enabled
+        {
+            base_tint.with_alpha(if pressed {
+                0.12
+            } else if hovered {
+                0.06
+            } else {
+                0.0
+            })
         } else {
             Color::TRANSPARENT
         }
-    } else if enabled && highlighted && active {
-        if pressed {
-            mix(fill_accent, Color::BLACK, 0.3)
-        } else {
-            fill_accent
-        }
-    } else if bordered {
-        base_tint.with_alpha(match (dark, enabled, pressed && active) {
-            (false, false, _) => 0.04,
-            (false, true, true) => 0.16,
-            (false, true, false) => 0.075,
-            (true, false, _) => 0.035,
-            (true, true, true) => 0.16,
-            (true, true, false) => 0.08,
-        })
-    } else if matches!(
-        style,
-        ButtonStyle::AccessoryBar | ButtonStyle::AccessoryBarAction
-    ) && enabled
-    {
-        base_tint.with_alpha(if pressed {
-            0.12
-        } else if hovered {
-            0.06
-        } else {
-            0.0
-        })
-    } else {
-        Color::TRANSPARENT
     };
+    let fill = mix(fill_for(false), fill_for(true), press_t);
 
-    let glass_tint = if !is_glass {
-        None
-    } else if glass_prominent {
-        Some(if !enabled {
-            fill_accent.with_alpha(0.45)
-        } else if !active {
-            fill_accent.with_alpha(0.55)
-        } else if pressed {
-            if dark {
-                mix(fill_accent, Color::WHITE, 0.16)
+    let glass_tint_for = |pressed: bool| {
+        if !is_glass {
+            None
+        } else if glass_prominent {
+            Some(if !enabled {
+                fill_accent.with_alpha(0.45)
+            } else if !active {
+                fill_accent.with_alpha(0.55)
+            } else if pressed {
+                if dark {
+                    mix(fill_accent, Color::WHITE, 0.16)
+                } else {
+                    mix(fill_accent, Color::BLACK, 0.18)
+                }
             } else {
-                mix(fill_accent, Color::BLACK, 0.18)
-            }
+                fill_accent
+            })
+        } else if enabled && active && pressed {
+            Some(if dark {
+                Color::WHITE.with_alpha(0.12)
+            } else {
+                Color::BLACK.with_alpha(0.08)
+            })
         } else {
-            fill_accent
-        })
-    } else if enabled && active && pressed {
-        Some(if dark {
-            Color::WHITE.with_alpha(0.12)
-        } else {
-            Color::BLACK.with_alpha(0.08)
-        })
-    } else {
-        None
+            None
+        }
+    };
+    let glass_tint = match (glass_tint_for(false), glass_tint_for(true)) {
+        (Some(rest), Some(held)) => Some(mix(rest, held, press_t)),
+        (None, Some(held)) if press_t > 0.0 => Some(held.with_alpha(held.a * press_t)),
+        (Some(rest), None) if press_t < 1.0 => Some(rest.with_alpha(rest.a * (1.0 - press_t))),
+        _ => None,
     };
 
     let on = toggled == Some(true) && active;
@@ -876,12 +900,11 @@ pub(super) fn push_button(
     } else {
         theme.primary_label_color(idiom)
     };
-    let ink = if pressed
-        && matches!(
-            style,
-            ButtonStyle::Plain | ButtonStyle::Borderless | ButtonStyle::Link
-        ) {
-        base_ink.with_alpha(base_ink.a * 0.5)
+    let ink = if matches!(
+        style,
+        ButtonStyle::Plain | ButtonStyle::Borderless | ButtonStyle::Link
+    ) {
+        mix(base_ink, base_ink.with_alpha(base_ink.a * 0.5), press_t)
     } else {
         base_ink
     };

@@ -252,6 +252,7 @@ impl DrawModifierNode for PopUpPanelBackground {
             line: None,
             edge_smoothness: 1.0,
             stroke: None,
+            gradient: None,
         });
         fragment.push_draw_command(PerceptualFillCommand {
             outline_width: Dp(0.5),
@@ -264,6 +265,7 @@ impl DrawModifierNode for PopUpPanelBackground {
             line: None,
             edge_smoothness: 1.0,
             stroke: None,
+            gradient: None,
         });
         content.draw(context.render_input);
     }

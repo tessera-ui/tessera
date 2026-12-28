@@ -22,6 +22,7 @@ use crate::{
     column::column,
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+    res::I18N,
     row::row,
     spacer::spacer,
 };
@@ -185,6 +186,7 @@ impl DrawModifierNode for RowChrome {
                     line: None,
                     edge_smoothness: 1.0,
                     stroke: None,
+                    gradient: None,
                 });
         }
         content.draw(context.render_input);
@@ -208,6 +210,7 @@ impl DrawModifierNode for RowChrome {
                         line: None,
                         edge_smoothness: 1.0,
                         stroke: None,
+                        gradient: None,
                     });
             }
         }
@@ -251,6 +254,7 @@ impl DrawModifierNode for SortIndicator {
                     width: Dp(1.6),
                     points,
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -265,8 +269,11 @@ impl SemanticsModifierNode for HeaderSortSemantics {
     fn apply(&self, node: &mut AccessibilityNode, _: &mut Option<AccessibilityActionHandler>) {
         node.collection_item_info = Some((0, 1, self.column, 1, true));
         if let Some(ascending) = self.ascending {
-            node.state_description =
-                Some(if ascending { "ascending" } else { "descending" }.to_owned());
+            node.state_description = Some(I18N.text(if ascending {
+                "cupertino-ascending"
+            } else {
+                "cupertino-descending"
+            }));
         }
     }
 }
@@ -383,6 +390,7 @@ pub fn table(
             widths.clone(),
             header_height,
             inset,
+            touch,
             theme,
             accent,
         )
@@ -397,6 +405,7 @@ pub fn table(
                 row_height,
                 alternating,
                 inset,
+                touch,
                 theme,
             )
             .selection_optional(selection)
@@ -409,16 +418,23 @@ pub fn table(
 }
 
 #[tessera]
+#[allow(clippy::too_many_arguments)]
 fn header_row(
     titles: Vec<String>,
     widths: Columns,
     height: Dp,
     inset: bool,
+    touch: bool,
     theme: CupertinoTheme,
     accent: Color,
     sort: Option<TableSort>,
     on_sort: Option<CallbackWith<TableSort>>,
 ) {
+    let divider_color = if inset && touch {
+        Color::TRANSPARENT
+    } else {
+        theme.separator_color()
+    };
     let divider_inset = if inset { Dp(8.0) } else { Dp::ZERO };
     layout(widths)
         .modifier(
@@ -428,7 +444,7 @@ fn header_row(
                     fill: Color::TRANSPARENT,
                     radius: Dp::ZERO,
                     inset: Dp::ZERO,
-                    divider_color: theme.separator_color(),
+                    divider_color,
                     divider_inset,
                 })
                 .semantics(SemanticsArgs {
@@ -518,12 +534,14 @@ fn header_cell(
 }
 
 #[tessera]
+#[allow(clippy::too_many_arguments)]
 fn rows(
     row_count: usize,
     widths: Columns,
     row_height: Dp,
     alternating: bool,
     inset: bool,
+    touch: bool,
     theme: CupertinoTheme,
     selection: Option<usize>,
     on_select: Option<CallbackWith<usize>>,
@@ -532,38 +550,39 @@ fn rows(
     cell: Option<RenderSlotWith<(usize, usize)>>,
 ) {
     let columns = widths.0.len();
-    column()
-        .modifier(
-            Modifier::new()
-                .focus_group(None)
-                .focus_traversal_policy(FocusTraversalPolicy::linear().single_tab_stop(true)),
-        )
-        .children(move || {
-            for row_index in 0..row_count {
-                let is_selected = selection == Some(row_index);
-                let next_selected = selection == Some(row_index + 1);
-                let show_divider = row_index + 1 < row_count && !is_selected && !next_selected;
-                table_row(
-                    row_index,
-                    columns,
-                    widths.clone(),
-                    row_height,
-                    is_selected,
-                    alternating,
-                    inset,
-                    show_divider,
-                    theme,
-                )
-                .on_select_optional(on_select)
-                .disclosure_optional(
-                    disclosure
-                        .as_ref()
-                        .and_then(|rows| rows.get(row_index).copied()),
-                )
-                .on_expanded_change_optional(on_expanded_change)
-                .cell_optional(cell);
-            }
-        });
+    let mut modifier = Modifier::new()
+        .focus_group(None)
+        .focus_traversal_policy(FocusTraversalPolicy::linear().single_tab_stop(true));
+    if inset && !touch {
+        modifier = modifier.padding_symmetric(Dp::ZERO, Dp(4.0));
+    }
+    column().modifier(modifier).children(move || {
+        for row_index in 0..row_count {
+            let is_selected = selection == Some(row_index);
+            let next_selected = selection == Some(row_index + 1);
+            let show_divider = row_index + 1 < row_count && !is_selected && !next_selected;
+            table_row(
+                row_index,
+                columns,
+                widths.clone(),
+                row_height,
+                is_selected,
+                alternating,
+                inset,
+                touch,
+                show_divider,
+                theme,
+            )
+            .on_select_optional(on_select)
+            .disclosure_optional(
+                disclosure
+                    .as_ref()
+                    .and_then(|rows| rows.get(row_index).copied()),
+            )
+            .on_expanded_change_optional(on_expanded_change)
+            .cell_optional(cell);
+        }
+    });
 }
 
 struct RowSelection(bool);
@@ -584,6 +603,7 @@ fn table_row(
     selected: bool,
     alternating: bool,
     inset: bool,
+    touch: bool,
     show_divider: bool,
     theme: CupertinoTheme,
     on_select: Option<CallbackWith<usize>>,
@@ -607,15 +627,22 @@ fn table_row(
     } else {
         Color::TRANSPARENT
     };
+    let (pill_radius, pill_inset, divider_inset) = if !inset {
+        (Dp::ZERO, Dp::ZERO, Dp::ZERO)
+    } else if touch {
+        (Dp(row_height.0 * 0.5), Dp(4.0), Dp(CELL_PADDING + 8.0))
+    } else {
+        (Dp(6.0), Dp(6.0), Dp(CELL_PADDING + 4.0))
+    };
     let requester = remember(FocusRequester::new).get();
     let mut modifier = Modifier::new()
         .height(row_height)
         .push_draw(RowChrome {
             fill,
-            radius: if inset { Dp(12.0) } else { Dp::ZERO },
-            inset: if inset { Dp(6.0) } else { Dp::ZERO },
+            radius: pill_radius,
+            inset: pill_inset,
             divider_color,
-            divider_inset: if inset { Dp(12.0) } else { Dp::ZERO },
+            divider_inset,
         })
         .semantics(SemanticsArgs {
             role: Some(Role::Row),

@@ -5,15 +5,16 @@
 //! Title a window or page and offer navigation and actions in unified or floating Liquid Glass
 //! toolbars.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use glam::Vec2;
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
+use tessera_foundation::modifier::{ClickableArgs, InteractionState, ModifierExt as _};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, Color, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, SemanticsModifierNode,
     accesskit::{Role, Toggled},
+    launch,
     layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
     provide_context, remember,
@@ -23,6 +24,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::animate_to,
     boxed::boxed,
     column::column,
     flow_row::flow_row,
@@ -40,6 +42,7 @@ use crate::{
 use super::{
     divider::divider,
     glass::{GlassAppearance, GlassMaterial, glass},
+    motion::Eased,
     text::text,
     theme::{
         AccentColor, Appearance, ContentColor, CupertinoIdiom, CupertinoTheme, TextStyle, srgb,
@@ -661,6 +664,35 @@ pub fn toolbar_button(
         if icon_only {
             item_modifier = item_modifier.width(item_size);
         }
+        let press_t = if let Some(on_click) = on_click {
+            let interaction = remember(InteractionState::new);
+            let pressed = interaction.with(InteractionState::is_pressed);
+            let press_motion = remember(|| {
+                Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110))
+            });
+            launch(
+                pressed,
+                animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+            );
+            item_modifier = item_modifier.clickable(ClickableArgs {
+                on_click,
+                role: Some(Role::Button),
+                label: spoken_label,
+                focus_requester: Some(focus_requester),
+                interaction_state: Some(interaction),
+                ..Default::default()
+            });
+            if let Some(toggled) = toggled {
+                item_modifier = item_modifier.push_semantics(ToggledSemantics(toggled));
+            }
+            press_motion.with(Eased::value)
+        } else {
+            item_modifier = item_modifier.push_semantics(StaticButtonSemantics {
+                label: spoken_label,
+                toggled,
+            });
+            0.0
+        };
         if is_active {
             let highlight = tint_color.with_alpha(if theme.appearance == Appearance::Dark {
                 0.24
@@ -669,22 +701,13 @@ pub fn toolbar_button(
             });
             item_modifier = item_modifier.background_with_shape(highlight, Shape::CAPSULE);
         }
-        if let Some(on_click) = on_click {
-            item_modifier = item_modifier.clickable(ClickableArgs {
-                on_click,
-                role: Some(Role::Button),
-                label: spoken_label,
-                focus_requester: Some(focus_requester),
-                ..Default::default()
-            });
-            if let Some(toggled) = toggled {
-                item_modifier = item_modifier.push_semantics(ToggledSemantics(toggled));
-            }
-        } else {
-            item_modifier = item_modifier.push_semantics(StaticButtonSemantics {
-                label: spoken_label,
-                toggled,
-            });
+        if press_t > 0.0 {
+            let press_fill = if theme.appearance == Appearance::Dark {
+                Color::WHITE.with_alpha(0.12 * press_t)
+            } else {
+                Color::BLACK.with_alpha(0.07 * press_t)
+            };
+            item_modifier = item_modifier.background_with_shape(press_fill, Shape::CAPSULE);
         }
         boxed()
             .alignment(Alignment::Center)
@@ -856,6 +879,7 @@ impl DrawModifierNode for BackChevron {
                         [11.0 / 18.0, 15.0 / 18.0],
                     ],
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -886,6 +910,7 @@ impl DrawModifierNode for AppearanceGlyph {
                 edge_smoothness: 1.0,
                 line: None,
                 stroke: None,
+                gradient: None,
             });
             fragment.push_draw_command(PerceptualFillCommand {
                 outline_width: Dp::ZERO,
@@ -898,6 +923,7 @@ impl DrawModifierNode for AppearanceGlyph {
                 edge_smoothness: 1.0,
                 line: None,
                 stroke: None,
+                gradient: None,
             });
         }
         content.draw(context.render_input);
@@ -923,6 +949,7 @@ fn fill_pill(color: Color, insets: [Dp; 4], radius: Dp) -> PerceptualFillCommand
         edge_smoothness: 1.0,
         line: None,
         stroke: None,
+        gradient: None,
     }
 }
 

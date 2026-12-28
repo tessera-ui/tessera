@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tessera_foundation::{
     modifier::{ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs},
     pointer_gestures::TapGestureConfig,
@@ -13,12 +15,14 @@ use tessera_ui::{
     key, launch,
     layout::{MeasureScope, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, remember_with_key, tessera, use_context,
+    remember, remember_with_key, tessera,
+    time::Instant,
+    use_context,
     winit::window::CursorIcon,
 };
 
 use crate::{
-    animation::animate_to,
+    animation::{Animatable, FrameDelta, Motion, animate_to},
     pipelines::{
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
         shape::command::ShapeCommand,
@@ -366,6 +370,7 @@ impl DrawModifierNode for SegmentFocusRing {
             line: None,
             outline_width: Dp(4.0),
             snap_to_pixels: false,
+            gradient: None,
         });
         // Expand only this paint operation, not the segment's input or layout bounds.
         let op = &mut fragment.ops_mut()[index as usize];
@@ -471,6 +476,7 @@ impl DrawModifierNode for SegmentFill {
                 1.0
             },
             stroke,
+            gradient: None,
         });
         if paint_trailing {
             // Place the divider before either neighbor's focus ring, without
@@ -584,12 +590,151 @@ impl MomentaryPress {
     }
 }
 
+const CAPSULE_PILL_SPRING: (f32, f32) = (12.0, 0.76);
+const CAPSULE_PILL_FADE: Duration = Duration::from_millis(120);
+const CAPSULE_PRESS_FADE: Duration = Duration::from_millis(100);
+
+fn capsule_pill_spring(value: f32) -> Animatable {
+    Animatable::spring(value, CAPSULE_PILL_SPRING.0, CAPSULE_PILL_SPRING.1)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CapsulePillMotion {
+    position: Animatable,
+    has_selection: bool,
+    presence: Eased,
+    delta: FrameDelta,
+}
+
+impl CapsulePillMotion {
+    fn new(initial: Option<f32>) -> Self {
+        Self {
+            position: capsule_pill_spring(initial.unwrap_or(0.0)),
+            has_selection: initial.is_some(),
+            presence: Eased::new(if initial.is_some() { 1.0 } else { 0.0 }, CAPSULE_PILL_FADE),
+            delta: FrameDelta::default(),
+        }
+    }
+
+    fn position(&self) -> f32 {
+        self.position.value()
+    }
+
+    fn presence(&self) -> f32 {
+        self.presence.value()
+    }
+}
+
+impl Motion for CapsulePillMotion {
+    type Target = Option<f32>;
+
+    fn is_settled_at(&self, target: &Option<f32>) -> bool {
+        match (self.has_selection, target) {
+            (true, Some(idx)) => {
+                self.position.target() == *idx
+                    && self.position.is_idle()
+                    && self.presence.is_settled_at(&1.0)
+            }
+            (false, None) => self.position.is_idle() && self.presence.is_settled_at(&0.0),
+            _ => false,
+        }
+    }
+
+    fn retarget(&mut self, target: Option<f32>, now: Instant) {
+        self.advance(now);
+        if let Some(idx) = target {
+            if !self.has_selection {
+                self.position = capsule_pill_spring(idx);
+            } else {
+                self.position.set_target(idx);
+            }
+            self.has_selection = true;
+            self.presence.retarget(1.0, now);
+        } else {
+            self.has_selection = false;
+            self.presence.retarget(0.0, now);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let dt = self.delta.step(now);
+        self.position.tick(dt);
+        let fading = self.presence.advance(now);
+        !self.position.is_idle() || fading
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct SlidingCapsulePillDraw {
+    color: Color,
+    radius: Dp,
+    pill_inset: Dp,
+    position: f32,
+    count: usize,
+    presence: f32,
+}
+
+impl DrawModifierNode for SlidingCapsulePillDraw {
+    fn draw(
+        &self,
+        context: &mut DrawModifierContext<'_, '_>,
+        content: &mut dyn DrawModifierContent,
+    ) {
+        let mut metadata = context.render_input.metadata_mut();
+        if self.count > 0
+            && self.presence > 0.0
+            && let Some(size) = metadata.computed_data()
+        {
+            let slot_w = size.width.to_f32() / self.count as f32;
+            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+            let inset_px = self.pill_inset.to_px();
+            let left = Px((slot_w * clamped).round() as i32) + inset_px;
+            let pill_w = (Px(slot_w.round() as i32) - inset_px * 2).max(Px::ZERO);
+            let pill_h = (size.height - inset_px * 2).max(Px::ZERO);
+            if pill_w > Px::ZERO && pill_h > Px::ZERO {
+                let fragment = metadata.fragment_mut();
+                let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
+                    color: Color::BLACK.with_alpha(0.12 * self.presence),
+                    shape: ResolvedShape::Rounded {
+                        corner_radii: [self.radius.to_pixels_f32(); 4],
+                        corner_g2: [2.0; 4],
+                    },
+                    smoothness: Dp(6.0).to_pixels_f32(),
+                });
+                let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
+                shadow_op.position_override =
+                    Some(PxPosition::new(left, inset_px + Dp(1.0).to_px()));
+                shadow_op.size_override = Some(PxSize::new(pill_w, pill_h));
+
+                let fill_index = fragment.push_draw_command(PerceptualFillCommand {
+                    outline_width: Dp::ZERO,
+                    snap_to_pixels: false,
+                    path: None,
+                    color: self.color.with_alpha(self.color.a * self.presence),
+                    radii: [self.radius; 2],
+                    insets: [Dp::ZERO; 4],
+                    clip_radius: None,
+                    line: None,
+                    edge_smoothness: 1.0,
+                    stroke: None,
+                    gradient: None,
+                });
+                let fill_op = &mut fragment.ops_mut()[fill_index as usize];
+                fill_op.position_override = Some(PxPosition::new(left, inset_px));
+                fill_op.size_override = Some(PxSize::new(pill_w, pill_h));
+            }
+        }
+        content.draw(context.render_input);
+    }
+}
+
 #[tessera]
 fn segment_item(
     index: usize,
     item: Segment,
     tracking: SegmentTracking,
     metrics: SegmentedMetrics,
+    sliding_pill: bool,
     tab_semantics: bool,
     selected: bool,
     divider: bool,
@@ -655,6 +800,9 @@ fn segment_item(
     let color_for = |selected: bool| {
         if metrics.capsule {
             if selected {
+                if sliding_pill {
+                    return Color::TRANSPARENT;
+                }
                 let pill_base = if dark {
                     if pressed {
                         srgb(118, 118, 125)
@@ -840,7 +988,7 @@ fn segment_item(
             radius: Dp(metrics.track_radius),
             accent_radius: Dp(metrics.accent_radius),
             pill_inset: Dp(metrics.pill_inset),
-            shadow_alpha: if metrics.capsule && selection {
+            shadow_alpha: if metrics.capsule && selection && !sliding_pill {
                 progress
             } else {
                 0.0
@@ -930,11 +1078,8 @@ pub(super) fn segmented_control(
         None => CupertinoIdiom::default(),
     };
     let metrics = segmented_metrics(idiom, control_size.unwrap_or_default());
-    let tint = if theme.appearance == Appearance::Dark {
-        Color::WHITE
-    } else {
-        Color::BLACK
-    };
+    let dark = theme.appearance == Appearance::Dark;
+    let tint = if dark { Color::WHITE } else { Color::BLACK };
     let track_color = if metrics.capsule {
         theme.tertiary_system_fill()
     } else {
@@ -992,6 +1137,58 @@ pub(super) fn segmented_control(
         None
     };
     let segment_count = segments.len();
+    let sliding_pill = metrics.capsule && choosing && segment_count > 0;
+    let pill_target = selected
+        .filter(|&index| index < segment_count)
+        .map(|index| index as f32);
+    let pill_motion = remember(|| CapsulePillMotion::new(pill_target));
+    launch(
+        (sliding_pill, pill_target.map(f32::to_bits)),
+        animate_to(pill_motion, pill_target),
+    );
+    let pointed = selection_pointer
+        .and_then(|(press, _)| press.with(|press| press.and_then(|press| press.target)));
+    let pill_pressed =
+        sliding_pill && enabled && active && selected.is_some_and(|index| pointed == Some(index));
+    let pill_press =
+        remember(|| Eased::new(if pill_pressed { 1.0 } else { 0.0 }, CAPSULE_PRESS_FADE));
+    launch(
+        pill_pressed,
+        animate_to(pill_press, if pill_pressed { 1.0 } else { 0.0 }),
+    );
+    if sliding_pill {
+        let (position, presence) = pill_motion.with(|m| (m.position(), m.presence()));
+        let press_t = pill_press.with(Eased::value);
+        if presence > 0.0 {
+            let rest_pill = if dark {
+                srgb(105, 105, 111)
+            } else {
+                Color::WHITE
+            };
+            let pressed_pill = if dark {
+                srgb(118, 118, 125)
+            } else {
+                srgb(0xF2, 0xF2, 0xF7)
+            };
+            let mut pill_color = mix(rest_pill, pressed_pill, press_t);
+            let selected_enabled = selected
+                .and_then(|index| segments.get(index))
+                .is_some_and(|item| enabled && item.enabled);
+            if !selected_enabled {
+                pill_color = pill_color.with_alpha(0.55);
+            } else if !active {
+                pill_color = pill_color.with_alpha(0.75);
+            }
+            modifier = modifier.push_draw(SlidingCapsulePillDraw {
+                color: pill_color,
+                radius: Dp(metrics.accent_radius),
+                pill_inset: Dp(metrics.pill_inset + f64::from(press_t)),
+                position,
+                count: segment_count,
+                presence,
+            });
+        }
+    }
     let mut momentary_presses = Vec::new();
     if tracking == SegmentTracking::Momentary {
         for index in 0..segment_count {
@@ -1037,7 +1234,16 @@ pub(super) fn segmented_control(
             });
             key((index, tracking), move || {
                 segment_item(
-                    index, item, tracking, metrics, tabs, selected, divider, joined, active,
+                    index,
+                    item,
+                    tracking,
+                    metrics,
+                    sliding_pill,
+                    tabs,
+                    selected,
+                    divider,
+                    joined,
+                    active,
                     callback,
                 )
                 .selection_pointer_optional(selection_pointer)

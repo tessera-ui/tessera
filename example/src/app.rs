@@ -252,6 +252,40 @@ fn drawer_header() {
             text("Tessera")
                 .style(theme.typography.title_large)
                 .color(theme.color_scheme.on_surface);
+            spacer().modifier(Modifier::new().weight(1.0));
+            if let Some(locale) = I18n::try_current() {
+                button()
+                    .text()
+                    .accessibility_label(
+                        I18N.format(
+                            "ui-switch-language",
+                            [(
+                                "language",
+                                I18N.text(if locale.locale() == langid!("zh-CN") {
+                                    "ui-english"
+                                } else {
+                                    "ui-language-chinese"
+                                })
+                                .into(),
+                            )],
+                        ),
+                    )
+                    .on_click(move || {
+                        let chinese = locale.locale() == langid!("zh-CN");
+                        locale.set_locale(if chinese {
+                            langid!("en")
+                        } else {
+                            langid!("zh-CN")
+                        });
+                    })
+                    .child(move || {
+                        text(if locale.locale() == langid!("zh-CN") {
+                            "EN"
+                        } else {
+                            "中文"
+                        });
+                    });
+            }
         });
 }
 

@@ -4,19 +4,23 @@
 //!
 //! Use as a translucent background for floating controls, panels, and toolbars.
 
-use std::f32::consts::FRAC_PI_2;
+use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     Callback, Color, ComputedData, Constraint, Dp, FocusRequester, LayoutResult, MeasurementError,
     Modifier, Px, PxPosition, RenderSlot,
     accesskit::Role,
+    launch,
     layout::{MeasureScope, layout},
     modifier::ModifierCapabilityExt as _,
     remember, tessera, use_context,
 };
 
 use crate::{
+    animation::animate_to,
     padding_utils::remove_padding_from_constraint,
     pipelines::liquid_glass::{
         LiquidGlassCommand, LiquidGlassElement, LiquidGlassMaterial, ToneMatrix,
@@ -25,6 +29,7 @@ use crate::{
 
 use super::{
     glass_group::{GlassGroupChildConfig, GlassGroupChildData, GlassGroupContext},
+    motion::{Eased, mix},
     theme::{Appearance, CupertinoTheme},
 };
 
@@ -303,7 +308,37 @@ pub fn glass(
     let focus_requester = remember(FocusRequester::new).get();
     let role = accessibility_role.or_else(|| accessibility_focusable.then_some(Role::Button));
     let mut modifier = modifier.unwrap_or_default();
+    let mut resolved_tint = tint;
     if let Some(on_click) = on_click {
+        let interaction = remember(InteractionState::new);
+        let pressed = interaction.with(InteractionState::is_pressed);
+        let press_motion =
+            remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+        launch(
+            pressed,
+            animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+        );
+        let press_t = press_motion.with(Eased::value);
+        if press_t > 0.0 {
+            let dark = appearance == GlassAppearance::Dark;
+            let press_color = if dark {
+                Color::WHITE.with_alpha(0.14)
+            } else {
+                Color::BLACK.with_alpha(0.08)
+            };
+            resolved_tint = Some(match tint {
+                Some(base) => mix(
+                    base,
+                    if dark {
+                        mix(base, Color::WHITE, 0.16)
+                    } else {
+                        mix(base, Color::BLACK, 0.18)
+                    },
+                    press_t,
+                ),
+                None => press_color.with_alpha(press_color.a * press_t),
+            });
+        }
         modifier = modifier.clickable(ClickableArgs {
             on_click,
             block_input,
@@ -311,6 +346,7 @@ pub fn glass(
             label: accessibility_label,
             description: accessibility_description,
             focus_requester: Some(focus_requester),
+            interaction_state: Some(interaction),
             ..Default::default()
         });
     } else {
@@ -335,14 +371,14 @@ pub fn glass(
     let in_glass_group = use_context::<GlassGroupContext>().is_some();
     if in_glass_group {
         modifier = modifier.push_parent_data(GlassGroupChildData(GlassGroupChildConfig {
-            tint,
+            tint: resolved_tint,
             corner_radius,
         }));
     }
     let policy = GlassLayout {
         material: material.unwrap_or_default(),
         appearance,
-        tint,
+        tint: resolved_tint,
         corner_radius,
         padding: padding.unwrap_or(Dp(0.0)),
         draw_glass: !in_glass_group,
@@ -519,47 +555,5 @@ pub(crate) fn recessed_pill_material(dark: bool) -> LiquidGlassMaterial {
         highlight: [0.0; 6],
         clamp: 1.0,
         vibrant: [[0.0; 5]; 4],
-    }
-}
-
-/// Draws a recessed active-selection pill over glass using sRGB subtractive darkening.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct RecessedGlassPillDraw {
-    pub dark: bool,
-    pub corner_radius: Option<Dp>,
-}
-
-impl tessera_ui::DrawModifierNode for RecessedGlassPillDraw {
-    fn draw(
-        &self,
-        ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
-        content: &mut dyn tessera_ui::DrawModifierContent,
-    ) {
-        let scale = Dp(1.0).to_pixels_f32();
-        if let Some(size) = ctx.render_input.metadata_mut().computed_data() {
-            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
-            let command = LiquidGlassCommand {
-                material: recessed_pill_material(self.dark),
-                elements: vec![LiquidGlassElement {
-                    x: 0.0,
-                    y: 0.0,
-                    width,
-                    height,
-                    radius: self
-                        .corner_radius
-                        .map_or(width.min(height) * 0.5, |radius| radius.0 as f32),
-                    tint: [0.0; 4],
-                }],
-                smoothness: 0.0,
-                pixels_per_point: scale,
-                opacity: 1.0,
-                dark: self.dark,
-            };
-            ctx.render_input
-                .metadata_mut()
-                .fragment_mut()
-                .push_draw_command(command);
-        }
-        content.draw(ctx.render_input);
     }
 }

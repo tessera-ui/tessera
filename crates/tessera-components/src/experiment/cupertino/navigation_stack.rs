@@ -15,7 +15,7 @@ use tessera_ui::{
     winit::{event::ElementState, keyboard::Key},
 };
 
-use crate::{boxed::boxed, column::column};
+use crate::{boxed::boxed, column::column, res::I18N};
 
 use super::{
     text::text,
@@ -145,7 +145,7 @@ pub fn navigation_stack(
     let can_go_back = !path.is_empty();
     let title = path.last().cloned().unwrap_or(root_title);
     let back = on_back.unwrap_or_else(Callback::noop);
-    let back_label = back_label.unwrap_or_else(|| "Back".to_owned());
+    let back_label = back_label.unwrap_or_else(|| I18N.text("cupertino-back"));
 
     let is_large = match title_display_mode.unwrap_or_default() {
         NavigationTitleDisplayMode::Automatic => idiom.is_touch() && !can_go_back,

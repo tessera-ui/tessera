@@ -305,3 +305,77 @@ fn inherited_appearance_title_removal_focus_and_collapsed_recovery_update_real_p
         check_pixels,
     );
 }
+
+fn check_focused_text_field_ring() {
+    use super::super::text_field::{TextFieldStyle, text_field};
+
+    let mut ui = UiTest::new()
+        .viewport(360, 140)
+        .scale_factor(1.0)
+        .rendered(crate::TesseraComponents)
+        .content(|| {
+            cupertino_theme().child(move || {
+                boxed()
+                    .alignment(Alignment::Center)
+                    .modifier(Modifier::new().fill_max_size().background(Color::WHITE))
+                    .children(move || {
+                        group_box()
+                            .title("Inputs")
+                            .modifier(Modifier::new().width(Dp(280.0)))
+                            .child(move || {
+                                text_field()
+                                    .style(TextFieldStyle::RoundedBorder)
+                                    .initial_text("Project")
+                                    .accessibility_label("Project Name")
+                                    .modifier(Modifier::new().fill_max_width().semantics(
+                                        SemanticsArgs {
+                                            test_tag: Some("project_field".into()),
+                                            ..Default::default()
+                                        },
+                                    ));
+                            });
+                    });
+            });
+        });
+    ui.frames(2);
+    let (id, _) = ui.accessibility_node("Project Name");
+    assert!(ui.accessibility_action(id, Action::Focus));
+    ui.frames(18);
+    let bounds = ui.frame().node("project_field").bounds();
+    let mid_x = (bounds.x.0 + bounds.width.0 / 2) as u32;
+    let mid_y = (bounds.y.0 + bounds.height.0 / 2) as u32;
+    let has_blue = |pixels: Vec<(u32, u32)>| {
+        pixels.into_iter().any(|(x, y)| {
+            let p = ui.pixel(x, y);
+            p[2] > p[0].saturating_add(40)
+        })
+    };
+    let left: Vec<_> = ((bounds.x.0 - 4)..bounds.x.0)
+        .map(|x| (x as u32, mid_y))
+        .collect();
+    let right: Vec<_> = ((bounds.x.0 + bounds.width.0)..(bounds.x.0 + bounds.width.0 + 4))
+        .map(|x| (x as u32, mid_y))
+        .collect();
+    let top: Vec<_> = ((bounds.y.0 - 4)..bounds.y.0)
+        .map(|y| (mid_x, y as u32))
+        .collect();
+    let bottom: Vec<_> = ((bounds.y.0 + bounds.height.0)..(bounds.y.0 + bounds.height.0 + 4))
+        .map(|y| (mid_x, y as u32))
+        .collect();
+    assert!(has_blue(left), "left focus ring edge must not be clipped");
+    assert!(has_blue(right), "right focus ring edge must not be clipped");
+    assert!(has_blue(top), "top focus ring edge must not be clipped");
+    assert!(
+        has_blue(bottom),
+        "bottom focus ring edge must not be clipped"
+    );
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for text field focus ring pixels inside group_box"]
+fn focused_text_field_inside_group_box_keeps_unclipped_focus_ring() {
+    crate::test_utils::run_isolated_test(
+        "experiment::cupertino::group_box::tests::focused_text_field_inside_group_box_keeps_unclipped_focus_ring",
+        check_focused_text_field_ring,
+    );
+}

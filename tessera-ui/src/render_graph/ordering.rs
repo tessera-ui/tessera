@@ -249,7 +249,10 @@ impl ReadyQueue {
     }
 
     fn pop(&mut self, previous: Option<usize>) -> Option<(usize, usize)> {
-        let category = self.highest_ready_category()?;
+        let category = previous
+            .map(|id| self.batches[id].key.0)
+            .filter(|&cat| self.ready_by_category[cat as usize] > 0)
+            .or_else(|| self.highest_ready_category())?;
         let id = previous
             .and_then(|previous_id| {
                 let previous_batch = &self.batches[previous_id];

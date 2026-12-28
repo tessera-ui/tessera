@@ -257,3 +257,22 @@ fn floating_bar_custom_icon_inherits_active_and_inactive_content_colors() {
         "unselected tab icon keeps crisp contrast: {inactive_ink:?}"
     );
 }
+
+#[test]
+fn floating_bar_tab_switch_animates_and_settles_with_zero_waiting_tasks() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new().viewport(402, 874).content(|| {
+        floating_bar_fixture(TabViewStyle::FloatingBar, probe.clone());
+    });
+    ui.frame();
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+    let page = probe.get().expect("page state");
+    page.set(1);
+    ui.frames(2);
+    assert!(
+        ui.frame_clock_diagnostics().waiting_tasks > 0,
+        "tab switch should drive the sliding pill animation"
+    );
+    ui.frames(75);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}

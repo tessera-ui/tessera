@@ -224,6 +224,7 @@ impl DrawModifierNode for DividerLine {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         content.draw(context.render_input);
     }

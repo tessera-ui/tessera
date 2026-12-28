@@ -89,6 +89,10 @@ impl LiquidLensCommand {
 }
 
 impl DrawCommand for LiquidLensCommand {
+    fn supports_partial_redraw(&self) -> bool {
+        true
+    }
+
     fn draw_region(&self) -> DrawRegion {
         DrawRegion::PaddedLocal(PaddingRect::uniform(self.padding()))
     }

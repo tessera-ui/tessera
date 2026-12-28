@@ -208,3 +208,151 @@ cupertino-close-window = 关闭
 cupertino-minimize-window = 最小化
 
 cupertino-zoom-window = 缩放
+
+cupertino-search = 搜索
+
+cupertino-clear-text = 清除文本
+
+cupertino-search-scope = 搜索范围
+
+cupertino-cancel = 取消
+
+cupertino-ok = 确定
+
+cupertino-done = 完成
+
+cupertino-back = 返回
+
+cupertino-help = 帮助
+
+cupertino-show-sidebar = 显示边栏
+
+cupertino-hide-sidebar = 隐藏边栏
+
+cupertino-dont-ask-again = 不再询问
+
+cupertino-increment = 增加
+
+cupertino-decrement = 减少
+
+cupertino-ascending = 升序
+
+cupertino-descending = 降序
+
+cupertino-color = 颜色
+
+cupertino-color-red = 红色
+
+cupertino-color-orange = 橙色
+
+cupertino-color-yellow = 黄色
+
+cupertino-color-green = 绿色
+
+cupertino-color-mint = 薄荷绿
+
+cupertino-color-teal = 青绿
+
+cupertino-color-blue = 蓝色
+
+cupertino-color-purple = 紫色
+
+cupertino-color-pink = 粉色
+
+cupertino-color-brown = 棕色
+
+cupertino-color-black = 黑色
+
+cupertino-color-dark-gray = 深灰
+
+cupertino-color-gray = 灰色
+
+cupertino-color-light-gray = 浅灰
+
+cupertino-color-silver = 银灰
+
+cupertino-color-white = 白色
+
+cupertino-month = 月
+
+cupertino-day = 日
+
+cupertino-year = 年
+
+cupertino-previous-month = 上个月
+
+cupertino-next-month = 下个月
+
+cupertino-previous-hour = 上一小时
+
+cupertino-next-hour = 下一小时
+
+cupertino-previous-15-minutes = 减少 15 分钟
+
+cupertino-next-15-minutes = 增加 15 分钟
+
+cupertino-month-1 = 1月
+
+cupertino-month-2 = 2月
+
+cupertino-month-3 = 3月
+
+cupertino-month-4 = 4月
+
+cupertino-month-5 = 5月
+
+cupertino-month-6 = 6月
+
+cupertino-month-7 = 7月
+
+cupertino-month-8 = 8月
+
+cupertino-month-9 = 9月
+
+cupertino-month-10 = 10月
+
+cupertino-month-11 = 11月
+
+cupertino-month-12 = 12月
+
+cupertino-month-short-1 = 1月
+
+cupertino-month-short-2 = 2月
+
+cupertino-month-short-3 = 3月
+
+cupertino-month-short-4 = 4月
+
+cupertino-month-short-5 = 5月
+
+cupertino-month-short-6 = 6月
+
+cupertino-month-short-7 = 7月
+
+cupertino-month-short-8 = 8月
+
+cupertino-month-short-9 = 9月
+
+cupertino-month-short-10 = 10月
+
+cupertino-month-short-11 = 11月
+
+cupertino-month-short-12 = 12月
+
+cupertino-weekday-sun-narrow = 日
+
+cupertino-weekday-mon-narrow = 一
+
+cupertino-weekday-tue-narrow = 二
+
+cupertino-weekday-wed-narrow = 三
+
+cupertino-weekday-thu-narrow = 四
+
+cupertino-weekday-fri-narrow = 五
+
+cupertino-weekday-sat-narrow = 六
+
+cupertino-date-medium = { $year }年{ $month }{ $day }日
+
+cupertino-month-year = { $year }年{ $month }

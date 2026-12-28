@@ -4,6 +4,8 @@
 //!
 //! Collect names, passwords, search terms, and longer notes in forms and settings.
 
+use std::time::Duration;
+
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Callback, CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
@@ -17,12 +19,14 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
+    animation::animate_to,
     boxed::boxed,
     modifier::ModifierExt as _,
     pipelines::{
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
         text::pipeline::{TextData, TextFormat},
     },
+    res::I18N,
     shape_def::Shape,
     text_edit_core::{SecureBulletStyle, TextStyle as EditorTextStyle, text_edit_core},
     text_edit_input::{TextEditInput, TextEditInsets, attach_text_edit_input},
@@ -74,6 +78,7 @@ impl DrawModifierNode for FieldFocusRing {
             line: None,
             outline_width: Dp(3.5),
             snap_to_pixels: false,
+            gradient: None,
         });
         let op = &mut fragment.ops_mut()[index as usize];
         op.position_override = Some(PxPosition::new(-outset, -outset));
@@ -637,7 +642,7 @@ pub fn search_field(
 ) {
     let resolved_placeholder = match placeholder {
         Some(value) => value,
-        None => "Search".to_owned(),
+        None => I18N.text("cupertino-search"),
     };
     field(FieldKind::Search, false)
         .placeholder(resolved_placeholder)
@@ -981,7 +986,19 @@ fn field(
         Alignment::TopStart
     };
 
-    let clear_action = if kind == FieldKind::Search && !placeholder_visible && enabled {
+    let show_clear = kind == FieldKind::Search && !placeholder_visible && enabled;
+    let clear_fade = remember(|| {
+        Eased::new(
+            if show_clear { 1.0 } else { 0.0 },
+            Duration::from_millis(120),
+        )
+    });
+    launch(
+        show_clear,
+        animate_to(clear_fade, if show_clear { 1.0 } else { 0.0 }),
+    );
+    let clear_t = clear_fade.with(Eased::value);
+    let clear_action = if show_clear {
         Some(Callback::new(move || {
             let kept = resolved_change.call(String::new());
             controller.with_mut(|editor| editor.set_text(&kept));
@@ -1023,8 +1040,9 @@ fn field(
                             .window_active(window_active)
                             .selected_text_color(selected_text_color);
                     });
-                if let Some(clear) = clear_action {
-                    search_clear_button(clear, clear_badge_color, clear_cross_color, touch);
+                if show_clear || clear_t > 0.0 {
+                    search_clear_button(clear_badge_color, clear_cross_color, touch, clear_t)
+                        .on_clear_optional(clear_action);
                 }
             });
     } else {
@@ -1052,25 +1070,36 @@ fn field(
 }
 
 #[tessera]
-fn search_clear_button(on_clear: Callback, badge_color: Color, cross_color: Color, touch: bool) {
+fn search_clear_button(
+    on_clear: Option<Callback>,
+    badge_color: Color,
+    cross_color: Color,
+    touch: bool,
+    fade: f32,
+) {
     let extent = if touch { Dp(32.0) } else { Dp(26.0) };
-    let badge_dp = if touch { 17.0 } else { 14.0 };
-    layout(Stack).modifier(
-        Modifier::new()
-            .align(Alignment::CenterEnd)
-            .size(extent, extent)
-            .clickable(ClickableArgs {
-                on_click: on_clear,
-                role: Some(Role::Button),
-                label: Some("Clear text".into()),
-                ..Default::default()
-            })
-            .push_draw(ClearBadge {
-                badge_color,
-                cross_color,
-                badge_dp,
-            }),
-    );
+    let badge_dp = (if touch { 17.0 } else { 14.0 }) * (0.75 + 0.25 * f64::from(fade));
+    let mut modifier = Modifier::new()
+        .align(Alignment::CenterEnd)
+        .size(extent, extent);
+    if let Some(on_clear) = on_clear {
+        modifier = modifier.clickable(ClickableArgs {
+            on_click: on_clear,
+            role: Some(Role::Button),
+            label: Some(I18N.text("cupertino-clear-text")),
+            ..Default::default()
+        });
+    } else {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    layout(Stack).modifier(modifier.push_draw(ClearBadge {
+        badge_color: badge_color.with_alpha(badge_color.a * fade),
+        cross_color: cross_color.with_alpha(cross_color.a * fade),
+        badge_dp,
+    }));
 }
 
 #[derive(Clone, PartialEq)]
@@ -1098,6 +1127,7 @@ fn decoration(color: Color, area: [Dp; 4]) -> PerceptualFillCommand {
         line: None,
         edge_smoothness: 1.0,
         stroke: None,
+        gradient: None,
     }
 }
 

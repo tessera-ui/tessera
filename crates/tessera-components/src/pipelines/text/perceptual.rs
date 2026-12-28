@@ -6,6 +6,7 @@ use std::{
 use lru::LruCache;
 use parley::{FontData, Layout, PositionedLayoutItem};
 use skrifa::instance::NormalizedCoord;
+use smallvec::SmallVec;
 use tessera_ui::{
     Color, Px, PxPosition, PxSize,
     px::PxRect,
@@ -39,6 +40,17 @@ fn quantize_subpixel_64(pos: f32) -> (i32, u8) {
     } else {
         (floor as i32, bin)
     }
+}
+
+fn quantize_origin_8(coord: f32) -> (f32, u8, f32) {
+    let mut base = coord.floor();
+    let mut bin = ((coord - base) * 8.0).round() as i32;
+    if bin >= 8 {
+        base += 1.0;
+        bin = 0;
+    }
+    let bin = bin.clamp(0, 7) as u8;
+    (base, bin, f32::from(bin) * 0.125)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -131,6 +143,7 @@ impl GlyphCache {
 struct InkPixels {
     coverage: Vec<u8>,
     intrinsic: Option<Vec<[u8; 4]>>,
+    has_intrinsic: bool,
 }
 
 impl InkPixels {
@@ -138,6 +151,16 @@ impl InkPixels {
         Self {
             coverage: vec![0; len],
             intrinsic: None,
+            has_intrinsic: false,
+        }
+    }
+
+    fn reset(&mut self, len: usize) {
+        self.coverage.clear();
+        self.coverage.resize(len, 0);
+        self.has_intrinsic = false;
+        if let Some(intrinsic) = &mut self.intrinsic {
+            intrinsic.clear();
         }
     }
 
@@ -146,10 +169,15 @@ impl InkPixels {
         let remaining = 255 - alpha;
         self.coverage[index] =
             (u32::from(mask) + u32::from(self.coverage[index]) * remaining / 255) as u8;
-        if color[3] != 0 && self.intrinsic.is_none() {
-            self.intrinsic = Some(vec![[0; 4]; self.coverage.len()]);
+        if color[3] != 0 && !self.has_intrinsic {
+            let intrinsic = self.intrinsic.get_or_insert_with(Vec::new);
+            intrinsic.clear();
+            intrinsic.resize(self.coverage.len(), [0; 4]);
+            self.has_intrinsic = true;
         }
-        if let Some(intrinsic) = &mut self.intrinsic {
+        if self.has_intrinsic
+            && let Some(intrinsic) = &mut self.intrinsic
+        {
             let pixel = &mut intrinsic[index];
             for channel in 0..3 {
                 pixel[channel] = (u32::from(color[channel]) * u32::from(color[3]) / 255
@@ -168,6 +196,10 @@ pub(crate) struct PerceptualTextCommand {
 }
 
 impl DrawCommand for PerceptualTextCommand {
+    fn supports_partial_redraw(&self) -> bool {
+        true
+    }
+
     fn sample_region(&self) -> Option<SampleRegion> {
         Some(SampleRegion::uniform_padding_local(Px(1)))
     }
@@ -187,7 +219,7 @@ struct MaskKey {
     scroll: [u32; 2],
     native_grid: Option<u32>,
     scale: u32,
-    position: [u32; 2],
+    position: [u8; 2],
     bounds: [u32; 2],
 }
 
@@ -213,6 +245,7 @@ pub(crate) struct PerceptualTextPipeline {
     masks: LruCache<MaskKey, Mask>,
     glyphs: GlyphCache,
     transparent: wgpu::TextureView,
+    scratch: InkPixels,
     bytes: u64,
     frame: u64,
 }
@@ -330,9 +363,10 @@ impl PerceptualTextPipeline {
         Self {
             pipeline,
             layout,
-            masks: LruCache::new(NonZeroUsize::new(256).expect("nonzero capacity")),
+            masks: LruCache::new(NonZeroUsize::new(2048).expect("nonzero capacity")),
             glyphs: GlyphCache::new(),
             transparent,
+            scratch: InkPixels::new(0),
             bytes: 0,
             frame: 0,
         }
@@ -352,8 +386,11 @@ impl PerceptualTextPipeline {
         size: PxSize,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Option<MaskKey> {
-        let fraction = [origin.x - origin.x.floor(), origin.y - origin.y.floor()];
+    ) -> Option<(MaskKey, [f32; 2])> {
+        let (base_x, bin_x, frac_x) = quantize_origin_8(origin.x);
+        let (base_y, bin_y, frac_y) = quantize_origin_8(origin.y);
+        let base = [base_x, base_y];
+        let fraction = [frac_x, frac_y];
         let key = MaskKey {
             layout: Arc::as_ptr(&data.layout.layout) as usize,
             scroll: [
@@ -362,14 +399,14 @@ impl PerceptualTextPipeline {
             ],
             native_grid: data.format.native_grid.map(f32::to_bits),
             scale: scale.to_bits(),
-            position: fraction.map(f32::to_bits),
+            position: [bin_x, bin_y],
             bounds: [size.width.positive(), size.height.positive()],
         };
         if let Some(mask) = self.masks.get_mut(&key)
             && mask.layout.upgrade().is_some()
         {
             mask.frame = self.frame;
-            return Some(key);
+            return Some((key, base));
         }
         let width = (data.layout.measure.size[0].min(key.bounds[0]) as f32 * scale + fraction[0])
             .ceil() as u32;
@@ -384,7 +421,7 @@ impl PerceptualTextPipeline {
         {
             return None;
         }
-        let mut pixels = InkPixels::new(area as usize);
+        self.scratch.reset(area as usize);
         let area_left = fraction[0] - data.layout.scroll.horizontal * scale;
         let area_top = fraction[1] - data.layout.scroll.vertical * scale;
         for line in data.layout.layout.lines() {
@@ -400,7 +437,7 @@ impl PerceptualTextPipeline {
                 if !font_size.is_finite() || font_size <= 0.0 {
                     continue;
                 }
-                let coords: Vec<NormalizedCoord> = run
+                let coords: SmallVec<[NormalizedCoord; 4]> = run
                     .normalized_coords()
                     .iter()
                     .map(|c| NormalizedCoord::from_bits(c.to_bits()))
@@ -486,7 +523,7 @@ impl PerceptualTextPipeline {
                                         .expect("RGBA8 pixel"),
                                 ),
                             };
-                            pixels.blend(target, mask, color);
+                            self.scratch.blend(target, mask, color);
                         }
                     }
                 }
@@ -508,7 +545,7 @@ impl PerceptualTextPipeline {
         });
         queue.write_texture(
             texture.as_image_copy(),
-            &pixels.coverage,
+            &self.scratch.coverage,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width),
@@ -517,30 +554,34 @@ impl PerceptualTextPipeline {
             texture.size(),
         );
         let view = texture.create_view(&Default::default());
-        let intrinsic = pixels.intrinsic.map(|pixels| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Intrinsic text color"),
-                size: texture.size(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                texture.as_image_copy(),
-                bytemuck::cast_slice(&pixels),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                texture.size(),
-            );
-            let view = texture.create_view(&Default::default());
-            (texture, view)
-        });
+        let intrinsic = if self.scratch.has_intrinsic {
+            self.scratch.intrinsic.as_deref().map(|pixels| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Intrinsic text color"),
+                    size: texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    bytemuck::cast_slice(pixels),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    texture.size(),
+                );
+                let view = texture.create_view(&Default::default());
+                (texture, view)
+            })
+        } else {
+            None
+        };
         let bytes = area * if intrinsic.is_some() { 5 } else { 1 };
         while self.bytes + bytes > MASK_BYTES || self.masks.len() == self.masks.cap().get() {
             self.evict();
@@ -558,7 +599,7 @@ impl PerceptualTextPipeline {
             self.bytes -= old.bytes();
         }
         self.bytes += bytes;
-        Some(key)
+        Some((key, base))
     }
 }
 
@@ -579,7 +620,7 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
         for (command, geometry) in context.commands {
             let origin = geometry.local_to_window.map_point(PxPosition::ZERO);
             let scale = geometry.local_to_window.scale();
-            let Some(key) = self.mask(
+            let Some((key, base)) = self.mask(
                 &command.data,
                 origin,
                 scale,
@@ -596,7 +637,7 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
                 .map_or((Color::TRANSPARENT, &[][..]), |(color, rects)| {
                     (*color, rects.as_slice())
                 });
-            let tint_bounds: Vec<_> = tint_rects
+            let tint_bounds: SmallVec<[[f32; 4]; 4]> = tint_rects
                 .iter()
                 .map(|r| {
                     let min = geometry
@@ -619,8 +660,8 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
             );
             let uniform = [
                 [
-                    origin.x.floor(),
-                    origin.y.floor(),
+                    base[0],
+                    base[1],
                     mask.texture.width() as f32,
                     mask.texture.height() as f32,
                 ],

@@ -210,6 +210,7 @@ impl DrawModifierNode for Chevron {
                     width: self.stroke_width,
                     points,
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }

@@ -19,6 +19,8 @@ use tessera_components::{
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{Dp, Modifier, State, remember, tessera, use_context};
 
+use crate::res::I18N;
+
 use super::{
     ShowcaseEnv,
     shared::{CupertinoSymbol, cupertino_symbol, group_header},
@@ -69,27 +71,31 @@ fn progress_card(theme: CupertinoTheme, compile_progress: State<f64>, compact: b
     let teal = theme.system_teal();
     let secondary = theme.secondary_label_color();
 
+    let title = I18N.text("ui-cupertino-indicators-progress-title");
+    let header_title = title.clone();
     group_box()
-        .title("Determinate Progress Views")
-        .label(|| {
-            group_header("Determinate Progress Views", CupertinoSymbol::ChartDoc);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::ChartDoc);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
+                    let precompiling = I18N.text("ui-cupertino-indicators-precompiling");
+                    let precompiling_a11y = precompiling.clone();
                     progress_view()
                         .value(fraction)
                         .total(1.0)
                         .style(ProgressViewStyle::Linear)
-                        .accessibility_label("Precompiling Metal & WebGPU Pipelines")
+                        .accessibility_label(precompiling_a11y)
                         .label(move || {
                             row()
                                 .cross_axis_alignment(CrossAxisAlignment::Center)
                                 .modifier(Modifier::new().fill_max_width())
                                 .children(move || {
-                                    text("Precompiling Metal & WebGPU Pipelines")
+                                    text(precompiling.clone())
                                         .style(
                                             if compact {
                                                 TextStyle::footnote()
@@ -112,23 +118,28 @@ fn progress_card(theme: CupertinoTheme, compile_progress: State<f64>, compact: b
                                 });
                         })
                         .current_value_label(move || {
-                            text(format!("{warm} of 42 pipeline states warm"))
-                                .style(TextStyle::caption1())
-                                .color(secondary)
-                                .single_line(true);
+                            text(I18N.format(
+                                "ui-cupertino-indicators-warm-states",
+                                [("count", warm.into())],
+                            ))
+                            .style(TextStyle::caption1())
+                            .color(secondary)
+                            .single_line(true);
                         })
                         .modifier(Modifier::new().fill_max_width());
 
                     spacer().modifier(Modifier::new().height(Dp(18.0)));
 
+                    let verify_label = I18N.text("ui-cupertino-indicators-verify-assets");
+                    let verify_a11y = verify_label.clone();
                     progress_view()
                         .value(0.45)
                         .total(1.0)
                         .style(ProgressViewStyle::Linear)
                         .tint(teal)
-                        .accessibility_label("Asset Bundle Verification")
-                        .label(|| {
-                            text("Asset Bundle Verification")
+                        .accessibility_label(verify_a11y)
+                        .label(move || {
+                            text(verify_label.clone())
                                 .style(TextStyle::subheadline())
                                 .single_line(true);
                         })
@@ -146,13 +157,12 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
     let secondary = theme.secondary_label_color();
     let gauge_gap = if compact { Dp(16.0) } else { Dp(24.0) };
 
+    let title = I18N.text("ui-cupertino-indicators-gauges-title");
+    let header_title = title.clone();
     group_box()
-        .title("Capacity & Accessory Gauges")
-        .label(|| {
-            group_header(
-                "Capacity & Accessory Gauges",
-                CupertinoSymbol::GaugeNeedleFill,
-            );
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::GaugeNeedleFill);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -164,7 +174,7 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                         .style(GaugeStyle::LinearCapacity)
                         .gradient(vec![green, mint, cyan])
                         .label(|| {
-                            text("120 Hz Frame Budget (2.8 ms / 8.33 ms)")
+                            text(I18N.text("ui-cupertino-indicators-frame-budget-label"))
                                 .style(TextStyle::subheadline().with_weight(500));
                         })
                         .current_value_label(|| {
@@ -178,7 +188,7 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                                 .style(TextStyle::caption1())
                                 .single_line(true);
                         })
-                        .accessibility_label("Frame Budget")
+                        .accessibility_label(I18N.text("ui-cupertino-indicators-frame-budget"))
                         .modifier(Modifier::new().fill_max_width());
 
                     spacer().modifier(Modifier::new().height(Dp(18.0)));
@@ -201,7 +211,7 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                                         })
                                         .accessibility_label("GPU");
                                     spacer().modifier(Modifier::new().height(Dp(6.0)));
-                                    text("GPU Load")
+                                    text(I18N.text("ui-cupertino-indicators-gpu-load"))
                                         .style(TextStyle::caption1())
                                         .color(secondary)
                                         .single_line(true);
@@ -223,7 +233,7 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                                         })
                                         .accessibility_label("VRAM");
                                     spacer().modifier(Modifier::new().height(Dp(6.0)));
-                                    text("Atlas Cache")
+                                    text(I18N.text("ui-cupertino-indicators-atlas-cache"))
                                         .style(TextStyle::caption1())
                                         .color(secondary)
                                         .single_line(true);
@@ -234,7 +244,8 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                             column()
                                 .modifier(Modifier::new().weight(1.0))
                                 .children(move || {
-                                    text("Thermal Headroom")
+                                    let thermal = I18N.text("ui-cupertino-indicators-thermal");
+                                    text(thermal.clone())
                                         .style(TextStyle::caption1().with_weight(500))
                                         .single_line(true);
                                     spacer().modifier(Modifier::new().height(Dp(6.0)));
@@ -242,9 +253,10 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
                                         .style(GaugeStyle::AccessoryLinearCapacity)
                                         .tint(green)
                                         .label(|| {
-                                            text("Nominal").single_line(true);
+                                            text(I18N.text("ui-cupertino-indicators-nominal"))
+                                                .single_line(true);
                                         })
-                                        .accessibility_label("Thermal Headroom")
+                                        .accessibility_label(thermal)
                                         .modifier(Modifier::new().fill_max_width());
                                 });
                         });
@@ -255,18 +267,20 @@ fn gauges_card(theme: CupertinoTheme, compact: bool) {
 #[tessera]
 fn empty_state_card(theme: CupertinoTheme, compile_progress: State<f64>) {
     let secondary = theme.secondary_label_color();
+    let title = I18N.text("ui-cupertino-indicators-empty-title");
+    let header_title = title.clone();
     group_box()
-        .title("Content Unavailable View")
-        .label(|| {
-            group_header("Content Unavailable View", CupertinoSymbol::Tray);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::Tray);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
-            content_unavailable_view("No Recorded Trace Snapshots")
+            content_unavailable_view(I18N.text("ui-cupertino-indicators-no-traces"))
                 .icon(move || {
                     cupertino_symbol(CupertinoSymbol::WaveformEcg, Dp(46.0)).color(secondary);
                 })
-                .description("Capture a GPU frame trace or import a reference bundle to compare layout geometry and pixels.")
+                .description(I18N.text("ui-cupertino-indicators-no-traces-desc"))
                 .actions(move || {
                     empty_state_actions(compile_progress);
                 })
@@ -277,14 +291,14 @@ fn empty_state_card(theme: CupertinoTheme, compile_progress: State<f64>) {
 #[tessera]
 fn empty_state_actions(compile_progress: State<f64>) {
     row().children(move || {
-        button("Start Capture")
+        button(I18N.text("ui-cupertino-indicators-start-capture"))
             .style(ButtonStyle::BorderedProminent)
             .on_click(move || {
                 let next = compile_progress.get() + 0.08;
                 compile_progress.set(if next > 1.0 { 0.36 } else { next });
             });
         spacer().modifier(Modifier::new().width(Dp(12.0)));
-        button("Import Bundle…")
+        button(I18N.text("ui-cupertino-indicators-import-bundle"))
             .style(ButtonStyle::Bordered)
             .on_click(|| {});
     });

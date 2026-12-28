@@ -27,6 +27,8 @@ use tessera_components::{
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{Callback, Color, Dp, Modifier, State, remember, tessera, use_context};
 
+use crate::res::I18N;
+
 use super::{
     ShowcaseEnv,
     shared::{CupertinoSymbol, cupertino_symbol, group_header},
@@ -73,17 +75,25 @@ pub(crate) fn presentations_screen() {
 #[tessera]
 fn inspector_properties() {
     form().style(FormStyle::Grouped).content(|| {
-        form_section().header("Layer Properties").content(|| {
-            labeled_content("Material").content(|| {
-                text("Liquid Glass").single_line(true);
+        form_section()
+            .header(I18N.text("ui-cupertino-presentations-layer-props"))
+            .content(|| {
+                labeled_content(I18N.text("ui-cupertino-presentations-material")).content(|| {
+                    text(I18N.text("ui-cupertino-glass")).single_line(true);
+                });
+                labeled_content(I18N.text("ui-cupertino-presentations-corner-style")).content(
+                    || {
+                        text(I18N.text("ui-cupertino-presentations-corner-value"))
+                            .single_line(true);
+                    },
+                );
+                labeled_content(I18N.text("ui-cupertino-presentations-blend-group")).content(
+                    || {
+                        text(I18N.text("ui-cupertino-presentations-primary-toolbar"))
+                            .single_line(true);
+                    },
+                );
             });
-            labeled_content("Corner Style").content(|| {
-                text("Continuous 24pt").single_line(true);
-            });
-            labeled_content("Blend Group").content(|| {
-                text("Primary Toolbar").single_line(true);
-            });
-        });
     });
 }
 
@@ -116,49 +126,70 @@ fn presentations_body(
                         .padding_symmetric(Dp(16.0), Dp(12.0)),
                 )
                 .children(move || {
-                    button("Cancel")
+                    button(I18N.text("ui-cupertino-cancel"))
                         .style(ButtonStyle::Glass)
                         .on_click(move || show_sheet.set(false));
                     spacer().modifier(Modifier::new().weight(1.0));
-                    text("Export Reference")
+                    text(I18N.text("ui-cupertino-presentations-export-reference"))
                         .style(TextStyle::headline())
                         .single_line(true);
                     spacer().modifier(Modifier::new().weight(1.0));
-                    button("Export")
+                    button(I18N.text("ui-cupertino-export"))
                         .style(ButtonStyle::GlassProminent)
                         .on_click(move || show_sheet.set(false));
                 });
         })
         .content(|| {
             form().style(FormStyle::Grouped).content(|| {
-                form_section().header("Export Configuration").content(|| {
-                    labeled_content("Target Scale").content(|| {
-                        text("@2x & @3x Retina").single_line(true);
+                form_section()
+                    .header(I18N.text("ui-cupertino-presentations-export-config"))
+                    .content(|| {
+                        labeled_content(I18N.text("ui-cupertino-presentations-target-scale"))
+                            .content(|| {
+                                text("@2x & @3x Retina").single_line(true);
+                            });
+                        labeled_content(I18N.text("ui-cupertino-presentations-color-profile"))
+                            .content(|| {
+                                text("sRGB IEC61966-2.1").single_line(true);
+                            });
                     });
-                    labeled_content("Color Profile").content(|| {
-                        text("sRGB IEC61966-2.1").single_line(true);
-                    });
-                });
             });
         });
 
-    alert("Reset Reference Baselines?", show_alert.get())
-        .severity(DialogSeverity::Critical)
-        .message("All cached golden screenshots in the local workspace will be regenerated on the next capture run.")
-        .actions(vec![
-            AlertAction::new("Cancel", close_alert).role(ButtonRole::Cancel),
-            AlertAction::new("Reset Baselines", close_alert).role(ButtonRole::Destructive),
-        ])
-        .on_dismiss_shared(close_alert);
+    alert(
+        I18N.text("ui-cupertino-presentations-reset-title"),
+        show_alert.get(),
+    )
+    .severity(DialogSeverity::Critical)
+    .message(I18N.text("ui-cupertino-presentations-reset-msg"))
+    .actions(vec![
+        AlertAction::new(I18N.text("ui-cupertino-cancel"), close_alert).role(ButtonRole::Cancel),
+        AlertAction::new(
+            I18N.text("ui-cupertino-presentations-reset-action"),
+            close_alert,
+        )
+        .role(ButtonRole::Destructive),
+    ])
+    .on_dismiss_shared(close_alert);
 
-    confirmation_dialog("Export Snapshot Archive", show_confirmation.get())
-        .message("Choose an output format for the selected Cupertino reference screen.")
-        .actions(vec![
-            AlertAction::new("Export Lossless PNG + JSON", close_confirmation),
-            AlertAction::new("Export Layout Manifest Only", close_confirmation),
-            AlertAction::new("Cancel", close_confirmation).role(ButtonRole::Cancel),
-        ])
-        .on_dismiss_shared(close_confirmation);
+    confirmation_dialog(
+        I18N.text("ui-cupertino-presentations-export-archive"),
+        show_confirmation.get(),
+    )
+    .message(I18N.text("ui-cupertino-presentations-export-archive-msg"))
+    .actions(vec![
+        AlertAction::new(
+            I18N.text("ui-cupertino-presentations-export-png-json"),
+            close_confirmation,
+        ),
+        AlertAction::new(
+            I18N.text("ui-cupertino-presentations-export-manifest"),
+            close_confirmation,
+        ),
+        AlertAction::new(I18N.text("ui-cupertino-cancel"), close_confirmation)
+            .role(ButtonRole::Cancel),
+    ])
+    .on_dismiss_shared(close_confirmation);
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())
@@ -201,17 +232,19 @@ fn triggers_card(
     show_inspector: State<bool>,
 ) {
     let secondary = theme.secondary_label_color();
+    let title = I18N.text("ui-cupertino-presentations-triggers-title");
+    let header_title = title.clone();
     group_box()
-        .title("Interactive Presentation Triggers")
-        .label(|| {
-            group_header("Interactive Presentation Triggers", CupertinoSymbol::WindowOnRect);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::WindowOnRect);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    text("Trigger native modal sheets, popovers, alerts, confirmation dialogs, and trailing inspectors.")
+                    text(I18N.text("ui-cupertino-presentations-triggers-subtitle"))
                         .style(TextStyle::subheadline())
                         .color(secondary);
                     spacer().modifier(Modifier::new().height(Dp(14.0)));
@@ -221,7 +254,7 @@ fn triggers_card(
                         .line_spacing(Dp(10.0))
                         .modifier(Modifier::new().fill_max_width())
                         .children(move || {
-                            button("Present Sheet")
+                            button(I18N.text("ui-cupertino-presentations-present-sheet"))
                                 .style(ButtonStyle::BorderedProminent)
                                 .on_click(move || show_sheet.set(true));
 
@@ -233,30 +266,38 @@ fn triggers_card(
                                             Modifier::new().width(Dp(240.0)).padding_all(Dp(16.0)),
                                         )
                                         .children(move || {
-                                            text("Inspector Popover")
-                                                .style(TextStyle::headline())
-                                                .single_line(true);
+                                            text(
+                                                I18N.text(
+                                                    "ui-cupertino-presentations-popover-title",
+                                                ),
+                                            )
+                                            .style(TextStyle::headline())
+                                            .single_line(true);
                                             spacer().modifier(Modifier::new().height(Dp(6.0)));
-                                            text("Anchored non-modal callout surface with automatic arrow placement.")
-                                                .style(TextStyle::caption1())
-                                                .color(secondary);
+                                            text(
+                                                I18N.text(
+                                                    "ui-cupertino-presentations-popover-desc",
+                                                ),
+                                            )
+                                            .style(TextStyle::caption1())
+                                            .color(secondary);
                                         });
                                 })
                                 .child(move || {
-                                    button("Show Popover")
+                                    button(I18N.text("ui-cupertino-presentations-show-popover"))
                                         .style(ButtonStyle::Bordered)
                                         .on_click(move || show_popover.set(true));
                                 });
 
-                            button("Critical Alert")
+                            button(I18N.text("ui-cupertino-presentations-critical-alert"))
                                 .style(ButtonStyle::Bordered)
                                 .on_click(move || show_alert.set(true));
 
-                            button("Action Sheet")
+                            button(I18N.text("ui-cupertino-presentations-action-sheet"))
                                 .style(ButtonStyle::Bordered)
                                 .on_click(move || show_confirmation.set(true));
 
-                            button("Toggle Inspector")
+                            button(I18N.text("ui-cupertino-presentations-toggle-inspector"))
                                 .style(ButtonStyle::Bordered)
                                 .on_click(move || show_inspector.set(!show_inspector.get()));
                         });
@@ -275,14 +316,13 @@ fn sheet_specimen_card(theme: CupertinoTheme) {
     let grabber = theme.tertiary_label_color();
     let secondary = theme.secondary_label_color();
     let shape = Shape::continuous_rounded_rectangle(Dp(22.0));
+    let title = I18N.text("ui-cupertino-presentations-sheet-specimen");
+    let header_title = title.clone();
 
     group_box()
-        .title("Sheet Chrome & Detent Handle Specimen")
-        .label(|| {
-            group_header(
-                "Sheet Chrome & Detent Handle Specimen",
-                CupertinoSymbol::BottomSheetInset,
-            );
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::BottomSheetInset);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -309,17 +349,19 @@ fn sheet_specimen_card(theme: CupertinoTheme) {
                                 .padding_symmetric(Dp(12.0), Dp(12.0)),
                         )
                         .children(|| {
-                            button("Cancel").style(ButtonStyle::Glass).on_click(|| {});
+                            button(I18N.text("ui-cupertino-cancel"))
+                                .style(ButtonStyle::Glass)
+                                .on_click(|| {});
                             spacer().modifier(Modifier::new().width(Dp(8.0)));
                             boxed()
                                 .alignment(Alignment::Center)
                                 .modifier(Modifier::new().weight(1.0))
                                 .children(|| {
-                                    text("New Capture Profile")
+                                    text(I18N.text("ui-cupertino-presentations-new-profile"))
                                         .style(TextStyle::subheadline_emphasized());
                                 });
                             spacer().modifier(Modifier::new().width(Dp(8.0)));
-                            button("Done")
+                            button(I18N.text("ui-cupertino-done"))
                                 .style(ButtonStyle::GlassProminent)
                                 .on_click(|| {});
                         });
@@ -327,11 +369,23 @@ fn sheet_specimen_card(theme: CupertinoTheme) {
                     column()
                         .modifier(Modifier::new().fill_max_width().padding_all(Dp(14.0)))
                         .children(move || {
-                            specimen_kv("Target Device", "iPhone 18 Pro · macOS 27", secondary);
+                            specimen_kv(
+                                I18N.text("ui-cupertino-presentations-target-device"),
+                                "iPhone 18 Pro · macOS 27",
+                                secondary,
+                            );
                             spacer().modifier(Modifier::new().height(Dp(10.0)));
-                            specimen_kv("Scale Factor", "2.0× / 3.0× Retina", secondary);
+                            specimen_kv(
+                                I18N.text("ui-cupertino-presentations-scale-factor"),
+                                "2.0× / 3.0× Retina",
+                                secondary,
+                            );
                             spacer().modifier(Modifier::new().height(Dp(10.0)));
-                            specimen_kv("Backdrop Sampling", "PaddedLocal (24 pt)", secondary);
+                            specimen_kv(
+                                I18N.text("ui-cupertino-presentations-backdrop-sampling"),
+                                "PaddedLocal (24 pt)",
+                                secondary,
+                            );
                         });
                 });
         });
@@ -367,20 +421,23 @@ fn alert_specimen_card(theme: CupertinoTheme, suppress_alerts: State<bool>) {
     let red = theme.system_red();
     let yellow = theme.system_yellow();
     let shape = Shape::continuous_rounded_rectangle(Dp(22.0));
+    let title = I18N.text("ui-cupertino-presentations-alert-specimen");
+    let header_title = title.clone();
 
     group_box()
-        .title("Critical Alert & Suppression Specimen")
-        .label(|| {
-            group_header(
-                "Critical Alert & Suppression Specimen",
-                CupertinoSymbol::ExclamationBubble,
-            );
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::ExclamationBubble);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
             boxed()
                 .alignment(Alignment::Center)
-                .modifier(Modifier::new().fill_max_width().padding_symmetric(Dp::ZERO, Dp(8.0)))
+                .modifier(
+                    Modifier::new()
+                        .fill_max_width()
+                        .padding_symmetric(Dp::ZERO, Dp(8.0)),
+                )
                 .children(move || {
                     column()
                         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -401,8 +458,11 @@ fn alert_specimen_card(theme: CupertinoTheme, suppress_alerts: State<bool>) {
                                         .alignment(Alignment::Center)
                                         .modifier(Modifier::new().fill_max_size())
                                         .children(move || {
-                                            cupertino_symbol(CupertinoSymbol::TrashCircle, Dp(44.0))
-                                                .color(red);
+                                            cupertino_symbol(
+                                                CupertinoSymbol::TrashCircle,
+                                                Dp(44.0),
+                                            )
+                                            .color(red);
                                         });
                                     boxed()
                                         .alignment(Alignment::Center)
@@ -415,40 +475,46 @@ fn alert_specimen_card(theme: CupertinoTheme, suppress_alerts: State<bool>) {
                                                 ),
                                         )
                                         .children(move || {
-                                            cupertino_symbol(CupertinoSymbol::WarningTriangle, Dp(14.0))
-                                                .color(yellow);
+                                            cupertino_symbol(
+                                                CupertinoSymbol::WarningTriangle,
+                                                Dp(14.0),
+                                            )
+                                            .color(yellow);
                                         });
                                 });
                             spacer().modifier(Modifier::new().height(Dp(14.0)));
-                            text("Delete Cached Golden Captures?").style(TextStyle::headline());
+                            text(I18N.text("ui-cupertino-presentations-delete-golden-title"))
+                                .style(TextStyle::headline());
                             spacer().modifier(Modifier::new().height(Dp(6.0)));
-                            text("Removing this snapshot set cannot be undone. Future runs will re-render every screen from scratch.")
+                            text(I18N.text("ui-cupertino-presentations-delete-golden-msg"))
                                 .style(TextStyle::footnote())
                                 .color(secondary);
                             spacer().modifier(Modifier::new().height(Dp(14.0)));
+                            let dont_ask = I18N.text("ui-cupertino-presentations-dont-ask-drafts");
+                            let dont_ask_a11y = dont_ask.clone();
                             row()
                                 .cross_axis_alignment(CrossAxisAlignment::Center)
                                 .modifier(Modifier::new().fill_max_width())
                                 .children(move || {
-                                    text("Do not ask again for draft branches")
+                                    text(dont_ask.clone())
                                         .style(TextStyle::footnote())
                                         .modifier(Modifier::new().weight(1.0));
                                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                                     toggle(suppress_alerts.get())
                                         .style(ToggleStyle::Switch)
-                                        .accessibility_label("Do not ask again for draft branches")
+                                        .accessibility_label(dont_ask_a11y.clone())
                                         .on_value_change(move |value| suppress_alerts.set(value));
                                 });
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
                             row()
                                 .modifier(Modifier::new().fill_max_width())
                                 .children(|| {
-                                    button("Cancel")
+                                    button(I18N.text("ui-cupertino-cancel"))
                                         .style(ButtonStyle::Bordered)
                                         .on_click(|| {})
                                         .modifier(Modifier::new().weight(1.0));
                                     spacer().modifier(Modifier::new().width(Dp(10.0)));
-                                    button("Delete")
+                                    button(I18N.text("ui-cupertino-delete"))
                                         .style(ButtonStyle::BorderedProminent)
                                         .role(ButtonRole::Destructive)
                                         .on_click(|| {})

@@ -175,6 +175,7 @@ fn push_secure_bullets(
             line: None,
             outline_width: Dp::ZERO,
             snap_to_pixels: false,
+            gradient: None,
         });
         if let Some(op) = fragment.ops_mut().get_mut(index as usize) {
             op.position_override = Some(PxPosition::new(Px(origin_x as i32), Px(origin_y as i32)));
@@ -4984,6 +4985,7 @@ impl tessera_ui::DrawModifierNode for TextEditDraw {
                     line: None,
                     outline_width: Dp::ZERO,
                     snap_to_pixels: false,
+                    gradient: None,
                 });
                 if let Some(op) = fragment.ops_mut().get_mut(index as usize) {
                     op.position_override = Some(PxPosition::new(cursor_rect.x, cursor_rect.y));

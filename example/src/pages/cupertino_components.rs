@@ -22,11 +22,19 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SelectableArgs};
+use tessera_i18n::{I18n, langid};
 use tessera_shard::shard;
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot,
-    State, accesskit::Role, modifier::FocusModifierExt as _, provide_context, remember, tessera,
-    use_context,
+    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp, LayoutCoordinates,
+    LayoutPolicy, LayoutResult, MeasurementError, Model, ModelInit, Modifier, Px, PxPosition,
+    RenderSlot, State,
+    accesskit::Role,
+    launch,
+    layout::{MeasureScope, PlacementResult, PlacementScope, layout},
+    modifier::FocusModifierExt as _,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context, with_frame_time,
 };
 
 use crate::res::I18N;
@@ -581,9 +589,9 @@ fn toolbar_search_capsule(theme: CupertinoTheme, search_query: State<String>) {
                     spacer().modifier(Modifier::new().width(Dp(6.0)));
                     text_field()
                         .style(TextFieldStyle::Plain)
-                        .placeholder("Search")
+                        .placeholder(I18N.text("ui-cupertino-search-placeholder"))
                         .initial_text(search_query.get())
-                        .accessibility_label("Toolbar Search")
+                        .accessibility_label(I18N.text("ui-cupertino-toolbar-search"))
                         .on_change(move |next: String| {
                             search_query.set(next.clone());
                             next
@@ -596,12 +604,156 @@ fn toolbar_search_capsule(theme: CupertinoTheme, search_query: State<String>) {
                             .modifier(Modifier::new().clickable(ClickableArgs {
                                 on_click: Callback::new(move || search_query.set(String::new())),
                                 role: Some(Role::Button),
-                                label: Some(String::from("Clear Search")),
+                                label: Some(I18N.text("ui-cupertino-clear-search")),
                                 ..Default::default()
                             }));
                     }
                 });
         });
+}
+
+const SCOPE_PILL_OMEGA: f32 = 12.0;
+const SCOPE_PILL_ZETA: f32 = 0.76;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScopePillSpring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    last_frame: Option<Instant>,
+}
+
+impl ScopePillSpring {
+    fn settled(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target: value,
+            last_frame: None,
+        }
+    }
+
+    fn is_settled_at(&self, target: f32) -> bool {
+        (self.value - target).abs() <= 1.0e-4
+            && (self.target - target).abs() <= 1.0e-4
+            && self.velocity.abs() <= 1.0e-3
+    }
+
+    fn retarget(&mut self, target: f32, now: Instant) {
+        self.advance(now);
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let previous = self.last_frame.unwrap_or(now);
+        let now = now.max(previous);
+        self.last_frame = Some(now);
+        let dt = now.saturating_duration_since(previous).as_secs_f32();
+        if dt.is_finite() && dt > 0.0 {
+            let max_step = (0.25 / SCOPE_PILL_OMEGA).clamp(1.0 / 480.0, 1.0 / 30.0);
+            let mut remaining = dt.min(0.25);
+            while remaining > 1.0e-8 {
+                let step = remaining.min(max_step);
+                remaining -= step;
+                let displacement = self.value - self.target;
+                let accel = -SCOPE_PILL_OMEGA * SCOPE_PILL_OMEGA * displacement
+                    - 2.0 * SCOPE_PILL_ZETA * SCOPE_PILL_OMEGA * self.velocity;
+                self.velocity += accel * step;
+                self.value += self.velocity * step;
+                if !self.value.is_finite() || !self.velocity.is_finite() {
+                    self.value = self.target;
+                    self.velocity = 0.0;
+                    break;
+                }
+            }
+        }
+        if (self.value - self.target).abs() <= 1.0e-4 && self.velocity.abs() <= 1.0e-3 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ScopePillLayout {
+    position: f32,
+    count: usize,
+}
+
+impl ScopePillLayout {
+    fn pill_left(&self, width: Px) -> Px {
+        if self.count == 0 {
+            return Px::ZERO;
+        }
+        let slot_w = width.to_f32() / self.count as f32;
+        let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+        Px((slot_w * clamped).round() as i32)
+    }
+}
+
+impl LayoutPolicy for ScopePillLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.count == other.count
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.position.to_bits() == other.position.to_bits()
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let width = parent
+            .width
+            .clamp(parent.width.resolve_max().unwrap_or(Px::ZERO));
+        let height = parent
+            .height
+            .clamp(parent.height.resolve_max().unwrap_or(Px::ZERO));
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        let slot_w = if self.count > 0 {
+            Px((width.to_f32() / self.count as f32).round() as i32).max(Px::ZERO)
+        } else {
+            Px::ZERO
+        };
+        let left = self.pill_left(width);
+        for (index, child) in scope.children().iter().enumerate() {
+            if index == 0 {
+                child.measure(
+                    scope,
+                    &Constraint::new(AxisConstraint::exact(slot_w), AxisConstraint::exact(height)),
+                )?;
+                result.place_child(*child, PxPosition::new(left, Px::ZERO));
+            } else {
+                child.measure(
+                    scope,
+                    &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(height)),
+                )?;
+                result.place_child(*child, PxPosition::ZERO);
+            }
+        }
+        Ok(result)
+    }
+
+    fn place(
+        &self,
+        scope: &PlacementScope<'_>,
+        _inner: &PlacementResult,
+    ) -> Option<PlacementResult> {
+        let width = scope.size().width;
+        let left = self.pill_left(width);
+        let mut result = LayoutResult::new(scope.size());
+        for (index, child) in scope.children_iter().enumerate() {
+            let pos = if index == 0 {
+                PxPosition::new(left, Px::ZERO)
+            } else {
+                PxPosition::ZERO
+            };
+            result.place_child(child, pos);
+        }
+        Some(result.into_placement_result())
+    }
 }
 
 #[tessera]
@@ -614,44 +766,84 @@ fn floating_scope_bar(
     let dark = theme.appearance == Appearance::Dark;
     let active_fill = Color::BLACK.with_alpha(if dark { 0.75 } else { 0.16 });
     let ink = theme.glass_ink_color();
+    let count = labels.len();
+    let target = if count > 0 {
+        selected.min(count - 1) as f32
+    } else {
+        0.0
+    };
+    let pill = remember(|| ScopePillSpring::settled(target));
+    launch(target.to_bits(), async move {
+        if pill.with(|state| state.is_settled_at(target)) {
+            return;
+        }
+        let mut pending = Some(target);
+        loop {
+            let running = with_frame_time(|now| {
+                pill.with_mut(|state| {
+                    if let Some(next_target) = pending.take() {
+                        state.retarget(next_target, now);
+                    }
+                    state.advance(now)
+                })
+            })
+            .await;
+            if !running {
+                break;
+            }
+        }
+    });
+    let position = pill.with(|state| state.value);
     glass()
         .material(GlassMaterial::Regular)
         .padding(Dp(4.0))
         .modifier(Modifier::new().fill_max_width().height(Dp(36.0)))
         .child(move || {
             let labels = labels.clone();
-            row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
+            layout(ScopePillLayout { position, count })
                 .modifier(Modifier::new().fill_max_size())
-                .children(move || {
-                    for (index, label) in labels.iter().cloned().enumerate() {
-                        let is_selected = index == selected;
-                        let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
-                        if is_selected {
-                            item_modifier =
-                                item_modifier.background_with_shape(active_fill, Shape::CAPSULE);
-                        }
-                        item_modifier = item_modifier.selectable(SelectableArgs {
-                            selected: is_selected,
-                            on_click: Callback::new(move || on_select.call(index)),
-                            role: Some(Role::RadioButton),
-                            label: Some(label.clone()),
-                            ..Default::default()
-                        });
-                        boxed()
-                            .alignment(Alignment::Center)
-                            .modifier(item_modifier)
-                            .children(move || {
-                                text(label.clone())
-                                    .single_line(true)
-                                    .style(TextStyle::footnote().with_weight(if is_selected {
-                                        600
-                                    } else {
-                                        500
-                                    }))
-                                    .color(ink);
-                            });
+                .child(move || {
+                    if count > 0 {
+                        spacer().modifier(
+                            Modifier::new().background_with_shape(active_fill, Shape::CAPSULE),
+                        );
+                    } else {
+                        spacer();
                     }
+                    let labels = labels.clone();
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .modifier(Modifier::new().fill_max_size())
+                        .children(move || {
+                            for (index, label) in labels.iter().cloned().enumerate() {
+                                let is_selected = index == selected;
+                                let item_modifier = Modifier::new()
+                                    .weight(1.0)
+                                    .fill_max_height()
+                                    .selectable(SelectableArgs {
+                                        selected: is_selected,
+                                        on_click: Callback::new(move || on_select.call(index)),
+                                        role: Some(Role::RadioButton),
+                                        label: Some(label.clone()),
+                                        ..Default::default()
+                                    });
+                                boxed()
+                                    .alignment(Alignment::Center)
+                                    .modifier(item_modifier)
+                                    .children(move || {
+                                        text(label.clone())
+                                            .single_line(true)
+                                            .style(
+                                                TextStyle::footnote().with_weight(if is_selected {
+                                                    600
+                                                } else {
+                                                    500
+                                                }),
+                                            )
+                                            .color(ink);
+                                    });
+                            }
+                        });
                 });
         });
 }
@@ -680,6 +872,34 @@ fn showcase_detail_stack(
                 .title_display_mode(NavigationTitleDisplayMode::Large)
                 .actions(move || {
                     toolbar_group().content(move || {
+                        if let Some(locale) = I18n::try_current() {
+                            toolbar_button()
+                                .icon(|| {
+                                    cupertino_symbol(CupertinoSymbol::Globe, Dp(19.0));
+                                })
+                                .accessibility_label(
+                                    I18N.format(
+                                        "ui-switch-language",
+                                        [(
+                                            "language",
+                                            I18N.text(if locale.locale() == langid!("zh-CN") {
+                                                "ui-english"
+                                            } else {
+                                                "ui-language-chinese"
+                                            })
+                                            .into(),
+                                        )],
+                                    ),
+                                )
+                                .on_click(move || {
+                                    let chinese = locale.locale() == langid!("zh-CN");
+                                    locale.set_locale(if chinese {
+                                        langid!("en")
+                                    } else {
+                                        langid!("zh-CN")
+                                    });
+                                });
+                        }
                         toolbar_button()
                             .symbol(ToolbarSymbol::Filter)
                             .accessibility_label(I18N.text("ui-cupertino-filter"))
@@ -710,10 +930,10 @@ fn showcase_detail_stack(
                     floating_scope_bar(
                         env.search_scope.get(),
                         vec![
-                            "All".into(),
-                            "Controls".into(),
-                            "Shaders".into(),
-                            "Tokens".into(),
+                            I18N.text("ui-cupertino-scope-all"),
+                            I18N.text("ui-cupertino-scope-controls"),
+                            I18N.text("ui-cupertino-scope-shaders"),
+                            I18N.text("ui-cupertino-scope-tokens"),
                         ],
                         theme,
                         CallbackWith::new(move |index| env.search_scope.set(index)),

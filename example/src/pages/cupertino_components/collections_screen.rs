@@ -20,6 +20,8 @@ use tessera_components::{
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{Color, Dp, Modifier, State, remember, tessera, use_context};
 
+use crate::res::I18N;
+
 use super::{
     ShowcaseEnv,
     shared::{CupertinoSymbol, cupertino_symbol, group_header, status_pill},
@@ -29,39 +31,39 @@ use super::{
 struct PipelineRow {
     id: usize,
     pipeline: &'static str,
-    category: &'static str,
+    category_key: &'static str,
     frame_time_ms: f64,
-    status: &'static str,
+    status_key: &'static str,
 }
 
 const PIPELINES: [PipelineRow; 4] = [
     PipelineRow {
         id: 0,
         pipeline: "Liquid Glass Lens",
-        category: "Barrier Shader",
+        category_key: "ui-cupertino-collections-cat-barrier",
         frame_time_ms: 0.42,
-        status: "Optimal",
+        status_key: "ui-cupertino-collections-status-optimal",
     },
     PipelineRow {
         id: 1,
         pipeline: "Parley Text Atlas",
-        category: "Raster Cache",
+        category_key: "ui-cupertino-collections-cat-raster",
         frame_time_ms: 0.19,
-        status: "Optimal",
+        status_key: "ui-cupertino-collections-status-optimal",
     },
     PipelineRow {
         id: 2,
         pipeline: "Dual-Layer Shadow",
-        category: "SDF Draw",
+        category_key: "ui-cupertino-collections-cat-sdf",
         frame_time_ms: 0.14,
-        status: "Optimal",
+        status_key: "ui-cupertino-collections-status-optimal",
     },
     PipelineRow {
         id: 3,
         pipeline: "Stencil Shape Mask",
-        category: "Depth/Stencil",
+        category_key: "ui-cupertino-collections-cat-stencil",
         frame_time_ms: 0.08,
-        status: "Cached",
+        status_key: "ui-cupertino-collections-status-cached",
     },
 ];
 
@@ -70,38 +72,50 @@ fn sorted_pipelines(sort: TableSort) -> Vec<PipelineRow> {
     rows.sort_by(|a, b| {
         let ord = match sort.column {
             0 => a.pipeline.cmp(b.pipeline),
-            1 => a.category.cmp(b.category),
+            1 => I18N.text(a.category_key).cmp(&I18N.text(b.category_key)),
             2 => a
                 .frame_time_ms
                 .partial_cmp(&b.frame_time_ms)
                 .unwrap_or(std::cmp::Ordering::Equal),
-            _ => a.status.cmp(b.status),
+            _ => I18N.text(a.status_key).cmp(&I18N.text(b.status_key)),
         };
         if sort.ascending { ord } else { ord.reverse() }
     });
     rows
 }
 
-fn file_meta(title: &str, theme: CupertinoTheme) -> (CupertinoSymbol, Color, &'static str) {
+fn file_meta(title: &str, theme: CupertinoTheme) -> (CupertinoSymbol, Color, String) {
     match title {
-        "crates/tessera-components" => (CupertinoSymbol::Folder, theme.system_blue(), "42 files"),
-        "glass.rs" => (CupertinoSymbol::Sparkles, theme.system_cyan(), "19.8 KB"),
+        "crates/tessera-components" => (
+            CupertinoSymbol::Folder,
+            theme.system_blue(),
+            I18N.text("ui-cupertino-collections-file-count"),
+        ),
+        "glass.rs" => (
+            CupertinoSymbol::Sparkles,
+            theme.system_cyan(),
+            String::from("19.8 KB"),
+        ),
         "button.rs" => (
             CupertinoSymbol::CapsuleFill,
             theme.system_indigo(),
-            "14.2 KB",
+            String::from("14.2 KB"),
         ),
         "table.rs" => (
             CupertinoSymbol::TableCellsFill,
             theme.system_teal(),
-            "18.6 KB",
+            String::from("18.6 KB"),
         ),
         "pipelines/liquid_glass.wgsl" => (
             CupertinoSymbol::FunctionFx,
             theme.system_purple(),
-            "11.4 KB",
+            String::from("11.4 KB"),
         ),
-        _ => (CupertinoSymbol::DocText, theme.secondary_label_color(), ""),
+        _ => (
+            CupertinoSymbol::DocText,
+            theme.secondary_label_color(),
+            String::new(),
+        ),
     }
 }
 
@@ -188,10 +202,12 @@ fn pipeline_table_card(
     elevated: Color,
     theme: CupertinoTheme,
 ) {
+    let title = I18N.text("ui-cupertino-collections-table-title");
+    let header_title = title.clone();
     group_box()
-        .title("Sortable Multi-Column Table")
-        .label(|| {
-            group_header("Sortable Multi-Column Table", CupertinoSymbol::TableCells);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::TableCells);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -211,10 +227,12 @@ fn pipeline_table_card(
                     let select_rows = rows.clone();
                     let table_widget = table(
                         vec![
-                            TableColumn::new("Pipeline"),
-                            TableColumn::new("Subsystem"),
-                            TableColumn::new("GPU Time").width(Dp(108.0)),
-                            TableColumn::new("Status").width(Dp(124.0)),
+                            TableColumn::new(I18N.text("ui-cupertino-collections-col-pipeline")),
+                            TableColumn::new(I18N.text("ui-cupertino-collections-col-subsystem")),
+                            TableColumn::new(I18N.text("ui-cupertino-collections-col-gpu-time"))
+                                .width(Dp(108.0)),
+                            TableColumn::new(I18N.text("ui-cupertino-collections-col-status"))
+                                .width(Dp(124.0)),
                         ],
                         rows.len(),
                     )
@@ -240,10 +258,12 @@ fn pipeline_table_card(
 
 #[tessera]
 fn outline_hierarchy_card(elevated: Color, theme: CupertinoTheme) {
+    let title = I18N.text("ui-cupertino-collections-outline-title");
+    let header_title = title.clone();
     group_box()
-        .title("Expandable Outline Hierarchy")
-        .label(|| {
-            group_header("Expandable Outline Hierarchy", CupertinoSymbol::ListIndent);
+        .title(title)
+        .label(move || {
+            group_header(header_title.clone(), CupertinoSymbol::ListIndent);
         })
         .modifier(Modifier::new().fill_max_width())
         .child(move || {
@@ -274,7 +294,7 @@ fn pipeline_table_cell(entry: PipelineRow, column: usize, theme: CupertinoTheme)
                 .single_line(true);
         }
         1 => {
-            text(entry.category)
+            text(I18N.text(entry.category_key))
                 .style(TextStyle::subheadline())
                 .color(theme.secondary_label_color())
                 .single_line(true);
@@ -285,7 +305,7 @@ fn pipeline_table_cell(entry: PipelineRow, column: usize, theme: CupertinoTheme)
                 .single_line(true);
         }
         _ => {
-            status_pill(entry.status, theme.system_green());
+            status_pill(I18N.text(entry.status_key), theme.system_green());
         }
     }
 }
@@ -314,7 +334,7 @@ fn outline_file_row(title: String, theme: CupertinoTheme, tint_override: Option<
                 .style(TextStyle::body())
                 .single_line(true);
             spacer().modifier(Modifier::new().weight(1.0));
-            text(size_text)
+            text(size_text.clone())
                 .style(TextStyle::caption1())
                 .color(secondary)
                 .single_line(true);
@@ -331,7 +351,7 @@ fn compact_collections(theme: CupertinoTheme, crates_expanded: State<bool>) {
         .modifier(Modifier::new().fill_max_size())
         .content(move || {
             list_section()
-                .header("Workspace Tree (Disclosure)")
+                .header(I18N.text("ui-cupertino-collections-disclosure-header"))
                 .content(move || {
                     list_row(0).content(move || {
                         disclosure_group("crates/tessera-components")
@@ -354,7 +374,7 @@ fn compact_collections(theme: CupertinoTheme, crates_expanded: State<bool>) {
                 });
 
             list_section()
-                .header("GPU Render Pipelines")
+                .header(I18N.text("ui-cupertino-collections-pipelines-header"))
                 .content(move || {
                     for (idx, entry) in PIPELINES.iter().copied().enumerate() {
                         list_row(10 + idx)
@@ -369,7 +389,7 @@ fn compact_collections(theme: CupertinoTheme, crates_expanded: State<bool>) {
                                                 text(entry.pipeline)
                                                     .style(TextStyle::body().with_weight(500))
                                                     .single_line(true);
-                                                text(entry.category)
+                                                text(I18N.text(entry.category_key))
                                                     .style(TextStyle::caption1())
                                                     .color(secondary)
                                                     .single_line(true);
@@ -381,7 +401,7 @@ fn compact_collections(theme: CupertinoTheme, crates_expanded: State<bool>) {
                                                 text(format!("{:.2} ms", entry.frame_time_ms))
                                                     .style(TextStyle::subheadline())
                                                     .single_line(true);
-                                                text(entry.status)
+                                                text(I18N.text(entry.status_key))
                                                     .style(TextStyle::caption2().with_weight(600))
                                                     .color(green)
                                                     .single_line(true);

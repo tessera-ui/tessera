@@ -17,11 +17,11 @@ use tessera_ui::{
     PointerInputModifierNode, PxPosition, RenderSlot, State, focus, key, launch,
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
-    animation::animate_to,
+    animation::{Animatable, SpringMotion, animate_to},
     column::column,
     pipelines::shape::command::ShapeCommand,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
@@ -34,8 +34,14 @@ use super::{
 
 /// Duration of a popup fading in or out.
 const POPUP_FADE: Duration = Duration::from_millis(180);
-/// Distance a top- or bottom-centred sheet slides while appearing.
-const SHEET_SLIDE: f64 = 12.0;
+/// Distance a desktop top-centred sheet slides while appearing.
+const SHEET_SLIDE: f64 = 14.0;
+/// Distance a touch bottom-centred sheet slides while appearing.
+const TOUCH_SHEET_SLIDE: f64 = 48.0;
+/// Critically damped alert spring calibrated from iOS/iPadOS 27 (`m=1, k=522.35, c=45.71`).
+const ALERT_SPRING: (f32, f32) = (22.85, 1.0);
+/// Initial alert scale factor on presentation calibrated from iOS/iPadOS 27 (`1.20 -> 1.0`).
+const ALERT_INITIAL_SCALE: f32 = 1.20;
 
 /// Where a popup appears relative to its anchor rectangle or available bounds.
 #[allow(dead_code)]
@@ -388,17 +394,28 @@ fn presented_surface(
 ) {
     let closing = !open;
     let target = if closing { 0.0 } else { 1.0 };
+    let is_center = style.placement == PopupPlacement::Center;
     let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    let alert_shown =
+        remember(|| SpringMotion::new(Animatable::spring(0.0, ALERT_SPRING.0, ALERT_SPRING.1)));
     launch(closing, async move {
-        animate_to(shown, target).await;
+        if is_center {
+            animate_to(alert_shown, target).await;
+        } else {
+            animate_to(shown, target).await;
+        }
         if closing && mounted.is_alive() {
             mounted.set(false);
         }
     });
-    let visibility = shown.with(Eased::value);
+    let visibility = if is_center {
+        alert_shown.with(SpringMotion::value).clamp(0.0, 1.0)
+    } else {
+        shown.with(Eased::value)
+    };
     let slide = match style.placement {
         PopupPlacement::TopCenter => Dp(-SHEET_SLIDE * f64::from(1.0 - visibility)),
-        PopupPlacement::BottomCenter => Dp(SHEET_SLIDE * f64::from(1.0 - visibility)),
+        PopupPlacement::BottomCenter => Dp(TOUCH_SHEET_SLIDE * f64::from(1.0 - visibility)),
         _ => Dp::ZERO,
     };
     let scope = remember(FocusScopeNode::new).get();
@@ -430,7 +447,21 @@ fn presented_surface(
     .on_dismiss_request(dismiss)
     .modifier(modifier)
     .child(move || {
-        surface_panel(content, style, scope);
+        if is_center {
+            let scale = if closing {
+                1.0
+            } else {
+                1.0 + (ALERT_INITIAL_SCALE - 1.0) * (1.0 - visibility)
+            };
+            visual_layer()
+                .scale(scale)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    surface_panel(content, style, scope);
+                });
+        } else {
+            surface_panel(content, style, scope);
+        }
     });
 }
 

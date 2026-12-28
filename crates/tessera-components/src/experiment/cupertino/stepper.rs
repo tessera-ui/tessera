@@ -30,12 +30,13 @@ use tessera_ui::{
 };
 
 use crate::{
+    animation::animate_to,
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
 };
 
 use super::{
-    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, ring_shape},
+    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, mix, ring_shape},
     theme::{Appearance, ContentColor, ControlSize, CupertinoIdiom, CupertinoTheme},
 };
 
@@ -393,6 +394,7 @@ impl DrawModifierNode for HalfFill {
                     width: self.stroke_w,
                     points,
                 }),
+                gradient: None,
             });
         let y = if self.up { 1.0 } else { 0.0 };
         context
@@ -415,6 +417,7 @@ impl DrawModifierNode for HalfFill {
                     width: Dp(1.0),
                     points: [[0.175, y], [0.5, y], [0.825, y]],
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -449,6 +452,7 @@ impl DrawModifierNode for TouchCapsuleChrome {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         if let (Some(divider_color), Some(size)) = (self.divider, size) {
             let width = Dp::from_pixels_f32(size.width.to_f32()).0;
@@ -470,6 +474,7 @@ impl DrawModifierNode for TouchCapsuleChrome {
                         line: None,
                         edge_smoothness: 1.0,
                         stroke: None,
+                        gradient: None,
                     });
             }
         }
@@ -517,6 +522,7 @@ impl DrawModifierNode for TouchHalfGlyph {
                 width: self.stroke_w,
                 points: [[0.5 - dx, 0.5], [0.5, 0.5], [0.5 + dx, 0.5]],
             }),
+            gradient: None,
         });
         if self.plus {
             fragment.push_draw_command(PerceptualFillCommand {
@@ -535,6 +541,7 @@ impl DrawModifierNode for TouchHalfGlyph {
                     width: self.stroke_w,
                     points: [[0.5, 0.5 - dy], [0.5, 0.5], [0.5, 0.5 + dy]],
                 }),
+                gradient: None,
             });
         }
         content.draw(context.render_input);
@@ -658,16 +665,12 @@ impl LayoutPolicy for LabeledStepperRowLayout {
 }
 
 #[tessera]
-fn stepper_half(up: bool, enabled: bool, pressed: bool, stroke_w: Dp, dark: bool) {
+fn stepper_half(up: bool, enabled: bool, press_t: f32, stroke_w: Dp, dark: bool) {
     let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let rest_alpha = if enabled { 0.075 } else { 0.04 };
+    let fill_alpha = rest_alpha + (0.18 - rest_alpha) * press_t;
     layout(Stack).modifier(Modifier::new().push_draw(HalfFill {
-        fill: tint.with_alpha(if pressed {
-            0.18
-        } else if enabled {
-            0.075
-        } else {
-            0.04
-        }),
+        fill: tint.with_alpha(fill_alpha),
         ink: tint.with_alpha(if !enabled {
             0.22
         } else if dark {
@@ -685,7 +688,7 @@ fn stepper_half(up: bool, enabled: bool, pressed: bool, stroke_w: Dp, dark: bool
 fn touch_stepper_half(
     plus: bool,
     enabled: bool,
-    pressed: bool,
+    press_t: f32,
     glyph_span: Dp,
     stroke_w: Dp,
     theme: CupertinoTheme,
@@ -693,11 +696,8 @@ fn touch_stepper_half(
 ) {
     let dark = theme.appearance == Appearance::Dark;
     let tint = if dark { Color::WHITE } else { Color::BLACK };
-    let fill = if pressed {
-        tint.with_alpha(if dark { 0.16 } else { 0.10 })
-    } else {
-        Color::TRANSPARENT
-    };
+    let pressed_fill = tint.with_alpha(if dark { 0.16 } else { 0.10 });
+    let fill = mix(Color::TRANSPARENT, pressed_fill, press_t);
     let ink = if enabled {
         theme.primary_label_color(idiom)
     } else {
@@ -785,8 +785,34 @@ fn stepper_control_core(
     }
     let up_pressed = active && press.is_some_and(|press| press.up && press.inside);
     let down_pressed = active && press.is_some_and(|press| !press.up && press.inside);
+    let up_fade = remember(|| {
+        Eased::new(
+            if up_pressed { 1.0 } else { 0.0 },
+            Duration::from_millis(110),
+        )
+    });
+    let down_fade = remember(|| {
+        Eased::new(
+            if down_pressed { 1.0 } else { 0.0 },
+            Duration::from_millis(110),
+        )
+    });
+    launch(
+        up_pressed,
+        animate_to(up_fade, if up_pressed { 1.0 } else { 0.0 }),
+    );
+    launch(
+        down_pressed,
+        animate_to(down_fade, if down_pressed { 1.0 } else { 0.0 }),
+    );
+    let up_t = up_fade.with(Eased::value);
+    let down_t = down_fade.with(Eased::value);
     if metrics.horizontal {
-        let divider = (!up_pressed && !down_pressed).then(|| theme.separator_color());
+        let divider_alpha = 1.0 - up_t.max(down_t);
+        let divider = (divider_alpha > 0.0).then(|| {
+            let base = theme.separator_color();
+            base.with_alpha(base.a * divider_alpha)
+        });
         control_modifier = control_modifier.push_draw(TouchCapsuleChrome {
             fill: theme.tertiary_system_fill(),
             divider,
@@ -794,18 +820,21 @@ fn stepper_control_core(
             radius: Dp(metrics.radius),
         });
     }
+    if up_t > 0.0 || down_t > 0.0 {
+        control_modifier = control_modifier.clip_shape(shape);
+    }
     layout(StepperLayout {
         horizontal: metrics.horizontal,
         width: Dp(metrics.width),
         height: Dp(metrics.height),
     })
-    .modifier(control_modifier.clip_shape(shape))
+    .modifier(control_modifier)
     .child(move || {
         if metrics.horizontal {
             touch_stepper_half(
                 false,
                 current.available(false),
-                down_pressed,
+                down_t,
                 Dp(metrics.glyph_span),
                 Dp(metrics.stroke_w),
                 theme,
@@ -814,7 +843,7 @@ fn stepper_control_core(
             touch_stepper_half(
                 true,
                 current.available(true),
-                up_pressed,
+                up_t,
                 Dp(metrics.glyph_span),
                 Dp(metrics.stroke_w),
                 theme,
@@ -824,14 +853,14 @@ fn stepper_control_core(
             stepper_half(
                 true,
                 current.available(true),
-                up_pressed,
+                up_t,
                 Dp(metrics.stroke_w),
                 dark,
             );
             stepper_half(
                 false,
                 current.available(false),
-                down_pressed,
+                down_t,
                 Dp(metrics.stroke_w),
                 dark,
             );

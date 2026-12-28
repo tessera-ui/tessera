@@ -17,6 +17,7 @@ use crate::{
     column::column,
     modifier::ModifierExt as _,
     pipelines::progress_arc::command::{ProgressArcCap, ProgressArcCommand},
+    res::I18N,
     row::row,
     shape_def::Shape,
     spacer::spacer,
@@ -39,24 +40,24 @@ const DESKTOP_WELL_DIAMETER: Dp = Dp(28.0);
 const TOUCH_WELL_DIAMETER: Dp = Dp(32.0);
 
 /// Named system colors and grayscale swatches offered in the color palette popover.
-fn palette() -> [(&'static str, Color); 16] {
+fn palette() -> [(String, Color); 16] {
     [
-        ("Red", srgb(255, 56, 60)),
-        ("Orange", srgb(255, 141, 40)),
-        ("Yellow", srgb(255, 204, 0)),
-        ("Green", srgb(52, 199, 89)),
-        ("Mint", srgb(0, 200, 179)),
-        ("Teal", srgb(0, 195, 208)),
-        ("Blue", srgb(0, 136, 255)),
-        ("Purple", srgb(203, 48, 224)),
-        ("Pink", srgb(255, 45, 85)),
-        ("Brown", srgb(172, 127, 94)),
-        ("Black", srgb(0, 0, 0)),
-        ("Dark Gray", srgb(64, 64, 64)),
-        ("Gray", srgb(128, 128, 128)),
-        ("Light Gray", srgb(192, 192, 192)),
-        ("Silver", srgb(224, 224, 224)),
-        ("White", srgb(255, 255, 255)),
+        (I18N.text("cupertino-color-red"), srgb(255, 56, 60)),
+        (I18N.text("cupertino-color-orange"), srgb(255, 141, 40)),
+        (I18N.text("cupertino-color-yellow"), srgb(255, 204, 0)),
+        (I18N.text("cupertino-color-green"), srgb(52, 199, 89)),
+        (I18N.text("cupertino-color-mint"), srgb(0, 200, 179)),
+        (I18N.text("cupertino-color-teal"), srgb(0, 195, 208)),
+        (I18N.text("cupertino-color-blue"), srgb(0, 136, 255)),
+        (I18N.text("cupertino-color-purple"), srgb(203, 48, 224)),
+        (I18N.text("cupertino-color-pink"), srgb(255, 45, 85)),
+        (I18N.text("cupertino-color-brown"), srgb(172, 127, 94)),
+        (I18N.text("cupertino-color-black"), srgb(0, 0, 0)),
+        (I18N.text("cupertino-color-dark-gray"), srgb(64, 64, 64)),
+        (I18N.text("cupertino-color-gray"), srgb(128, 128, 128)),
+        (I18N.text("cupertino-color-light-gray"), srgb(192, 192, 192)),
+        (I18N.text("cupertino-color-silver"), srgb(224, 224, 224)),
+        (I18N.text("cupertino-color-white"), srgb(255, 255, 255)),
     ]
 }
 
@@ -170,7 +171,7 @@ pub fn color_picker(
     let visible_label = label.filter(|value| !value.is_empty());
     let spoken_label = accessibility_label
         .or_else(|| visible_label.clone())
-        .or_else(|| Some("Color".to_owned()));
+        .or_else(|| Some(I18N.text("cupertino-color")));
 
     let theme = match use_context::<CupertinoTheme>() {
         Some(theme) => theme.get(),
@@ -329,16 +330,14 @@ fn palette_panel(
             }
             let row_colors = row_colors.to_vec();
             row().children(move || {
-                for (col_index, (name, color)) in row_colors.iter().copied().enumerate() {
+                for (col_index, (name, color)) in row_colors.iter().cloned().enumerate() {
                     if col_index > 0 {
                         spacer().modifier(Modifier::new().width(Dp(6.0)));
                     }
-                    swatch(name.to_string(), color, color == selection, accent, border).on_choose(
-                        move || {
-                            choose.call(color);
-                            dismiss.call();
-                        },
-                    );
+                    swatch(name, color, color == selection, accent, border).on_choose(move || {
+                        choose.call(color);
+                        dismiss.call();
+                    });
                 }
             });
         }

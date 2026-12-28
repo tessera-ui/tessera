@@ -382,6 +382,7 @@ pub(super) fn choice_control(
                     clip_radius: None,
                     line: None,
                     edge_smoothness: 1.0,
+                    gradient: None,
                 },
                 style.glyph_size,
                 theme.appearance,

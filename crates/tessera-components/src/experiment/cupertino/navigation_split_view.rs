@@ -21,6 +21,7 @@ use crate::{
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
+    res::I18N,
     row::row,
     spacer::spacer,
 };
@@ -192,7 +193,7 @@ pub fn navigation_split_view(
                         .children(move || {
                             toolbar_button()
                                 .symbol(ToolbarSymbol::Sidebar)
-                                .accessibility_label("Show Sidebar")
+                                .accessibility_label(I18N.text("cupertino-show-sidebar"))
                                 .on_click(move || {
                                     on_change.call(NavigationSplitViewVisibility::All)
                                 });
@@ -319,7 +320,7 @@ fn sidebar_panel(
                     if let Some(on_change) = on_column_visibility_change {
                         toolbar_button()
                             .symbol(ToolbarSymbol::Sidebar)
-                            .accessibility_label("Hide Sidebar")
+                            .accessibility_label(I18N.text("cupertino-hide-sidebar"))
                             .on_click(move || on_change.call(collapsed_visibility));
                     }
                 });
