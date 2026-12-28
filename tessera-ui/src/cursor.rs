@@ -137,6 +137,10 @@ impl CursorState {
         self.events.drain(..).collect()
     }
 
+    pub(crate) fn queued_events(&self) -> &VecDeque<PointerChange> {
+        &self.events
+    }
+
     /// Clears all cursor state and pending events.
     pub fn clear(&mut self) {
         self.events.clear();

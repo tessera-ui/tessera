@@ -19,7 +19,7 @@ use crate::{
         clear_redraw_waker, release_retired_replay_snapshots, reset_build_invalidations,
         reset_focus_read_dependencies, reset_frame_clock, reset_layout_dirty_tracking,
         reset_render_slot_read_dependencies, reset_state_read_dependencies,
-        take_layout_dirty_nodes, tick_frame_clock,
+        take_layout_dirty_nodes, tick_frame_clock_with_cursor,
     },
     time::Instant,
 };
@@ -637,7 +637,7 @@ impl<'a> UiTest<'a> {
         #[cfg(not(target_family = "wasm"))]
         crate::asset::settle();
         // Match renderer frame order so frame callbacks update state before build.
-        tick_frame_clock();
+        tick_frame_clock_with_cursor(&self.cursor);
         let _ = build_component_tree(&self.content);
 
         let screen_size = PxSize::new(

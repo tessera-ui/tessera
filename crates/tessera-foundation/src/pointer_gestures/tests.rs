@@ -312,6 +312,15 @@ fn stationary_long_press_is_one_shot_and_movement_or_cancel_prevents_it() {
     test.frame();
     test.advance(Duration::from_secs(1));
     assert_eq!(events.borrow().as_slice(), [(2, "press"), (2, "cancel")]);
+    events.borrow_mut().clear();
+    test.pointer_press(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
+    test.frame();
+    test.pointer_release(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
+    test.advance(Duration::from_millis(600));
+    assert_eq!(
+        events.borrow().as_slice(),
+        [(2, "press"), (2, "release"), (2, "tap")]
+    );
 }
 
 #[tessera_ui::tessera]
