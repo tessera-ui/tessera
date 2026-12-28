@@ -20,7 +20,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::{Animatable, Motion, animate_to},
+    animation::{Animatable, Motion, animate_to, color_motion::ColorMotion, material_motion::Spec},
     boxed::boxed,
     md3::{
         icon::IconSize,
@@ -221,6 +221,63 @@ impl ButtonMotionTarget {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ButtonColorsTarget {
+    colors: [Color; 3],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ButtonColorsMotion {
+    channels: [ColorMotion; 3],
+    target: ButtonColorsTarget,
+}
+
+impl ButtonColorsMotion {
+    fn new(target: ButtonColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: ButtonColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 3] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for ButtonColorsMotion {
+    type Target = ButtonColorsTarget;
+
+    fn is_settled_at(&self, target: &ButtonColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: ButtonColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
 struct ButtonMotion {
     fraction: Animatable,
     radius: Animatable,
@@ -231,20 +288,16 @@ struct ButtonMotion {
 }
 
 impl ButtonMotion {
-    fn spatial(value: f32, toggle: bool) -> Animatable {
-        if toggle {
-            Animatable::spring(value, 800.0_f32.sqrt(), 0.6)
-        } else {
-            Animatable::spring(value, 40.0, 1.0)
-        }
+    fn spatial(value: f32) -> Animatable {
+        Animatable::spring(value, 800.0_f32.sqrt(), 0.6)
     }
 
     fn new(target: ButtonMotionTarget) -> Self {
         Self {
-            fraction: Self::spatial(target.fraction, target.toggle),
-            radius: Self::spatial(target.radius, target.toggle),
+            fraction: Self::spatial(target.fraction),
+            radius: Self::spatial(target.radius),
             elevation: Animatable::spring(target.elevation, 40.0, 1.0),
-            outline: Self::spatial(target.outline, true),
+            outline: Self::spatial(target.outline),
             target,
             last_frame: None,
         }
@@ -278,19 +331,13 @@ impl Motion for ButtonMotion {
 
     fn retarget(&mut self, target: ButtonMotionTarget, now: Instant) {
         self.advance(now);
-        if target.toggle != self.target.toggle {
-            self.fraction = Self::spatial(self.fraction.value(), target.toggle)
-                .with_velocity(self.fraction.velocity());
-            self.radius = Self::spatial(self.radius.value(), target.toggle)
-                .with_velocity(self.radius.velocity());
-        }
         self.fraction.set_target(target.fraction);
         self.radius.set_target(target.radius);
         self.elevation.set_target(target.elevation);
         if target.toggle {
             self.outline.set_target(target.outline);
         } else {
-            self.outline = Self::spatial(target.outline, true);
+            self.outline = Self::spatial(target.outline);
         }
         self.target = target;
     }
@@ -675,27 +722,47 @@ pub fn button(
                 });
             });
     });
-    let container_color = if button_args.enabled {
+    let target_container_color = if button_args.enabled {
         button_args.color
     } else {
         button_args.disabled_container_color
     };
-
-    let content_color = if button_args.enabled {
+    let target_content_color = if button_args.enabled {
         button_args.content_color
     } else {
         button_args.disabled_content_color
     };
+    let target_border_color = if button_args.enabled {
+        button_args.border_color.unwrap_or(target_container_color)
+    } else {
+        button_args.disabled_border_color
+    };
+    let colors_target = ButtonColorsTarget {
+        colors: [
+            target_container_color,
+            target_content_color,
+            target_border_color,
+        ],
+        enabled: button_args.enabled,
+    };
+    let colors_motion = remember(|| ButtonColorsMotion::new(colors_target));
+    let snap_colors = !button_args.enabled
+        || presentation_state.is_some()
+        || colors_motion.with(|motion| motion.target.enabled != button_args.enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [container_color, content_color, resolved_border_color] =
+        colors_motion.with(ButtonColorsMotion::value);
 
     let style = if button_args.border_width.to_pixels_f32() > 0.0 {
-        let border_color = if button_args.enabled {
-            button_args.border_color.unwrap_or(container_color)
-        } else {
-            button_args.disabled_border_color
-        };
         SurfaceStyle::FilledOutlined {
             fill_color: container_color,
-            border_color,
+            border_color: resolved_border_color,
             border_width: button_args.border_width,
         }
     } else {

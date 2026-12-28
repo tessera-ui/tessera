@@ -18,7 +18,10 @@ use tessera_ui::{
 };
 
 use crate::{
-    animation::{Motion as FrameMotion, animate_to, cubic_bezier_easing},
+    animation::{
+        Motion as FrameMotion, animate_to, cubic_bezier_easing,
+        material_motion::{Scalar, Spec},
+    },
     md3::{progress::ProgressStrokeCap, theme::MaterialTheme},
 };
 
@@ -191,18 +194,39 @@ pub fn circular_wavy_progress_indicator(
             * 1_000_000.0)
             .min(u64::MAX as f64) as u64
     });
+    let paused = paused.unwrap_or(false);
+    let progress_motion = remember(|| DeterminateProgressMotion::new(progress.unwrap_or(0.0)));
+    let was_determinate = remember(|| progress.is_some());
+    if let Some(target) = progress {
+        if paused || !was_determinate.get() {
+            if !progress_motion.with(|motion| motion.is_settled_at(&f64::from(target))) {
+                progress_motion.with_mut(|motion| motion.snap(target));
+            }
+            if !was_determinate.get() {
+                was_determinate.set(true);
+            }
+        } else {
+            launch(
+                target.to_bits(),
+                animate_to(progress_motion, f64::from(target)),
+            );
+        }
+    } else if was_determinate.get() {
+        was_determinate.set(false);
+    }
+    let visual_progress = progress.map(|_| progress_motion.with(DeterminateProgressMotion::value));
     let motion = Motion {
         amplitude,
         period_nanos,
         indeterminate: progress.is_none(),
-        paused: paused.unwrap_or(false),
+        paused,
         circular: true,
     };
     let clock = remember(|| Clock::new(motion));
     launch(motion, animate_to(clock, motion));
     let cache = remember(Cache::default).get();
     let clock = clock.get();
-    let (fraction, rotation) = progress
+    let (fraction, rotation) = visual_progress
         .map(|progress| (progress, 0.0))
         .unwrap_or_else(|| circular_indeterminate(clock.elapsed));
     let scheme = use_context::<MaterialTheme>()
@@ -254,6 +278,49 @@ pub fn circular_wavy_progress_indicator(
             track_color: track_color.unwrap_or(scheme.secondary_container),
             reverse: reverse_direction.unwrap_or(false),
         });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DeterminateProgressMotion {
+    progress: Scalar,
+    target: f64,
+}
+
+impl DeterminateProgressMotion {
+    fn new(value: f32) -> Self {
+        let target = f64::from(value);
+        Self {
+            progress: Scalar::new(target),
+            target,
+        }
+    }
+
+    fn snap(&mut self, value: f32) {
+        *self = Self::new(value);
+    }
+
+    fn value(&self) -> f32 {
+        (self.progress.value as f32).clamp(0.0, 1.0)
+    }
+}
+
+impl FrameMotion for DeterminateProgressMotion {
+    type Target = f64;
+
+    fn is_settled_at(&self, target: &f64) -> bool {
+        !self.progress.is_animating() && self.target == *target && self.progress.value == *target
+    }
+
+    fn retarget(&mut self, target: f64, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.progress.retarget(target, Spec::SlowEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.progress.advance(now);
+        self.progress.is_animating()
+    }
 }
 
 fn normalized(value: f32) -> f32 {
@@ -498,17 +565,38 @@ pub fn linear_wavy_progress_indicator(
         ((wavelength.0 / speed.0 * 1000.0).round().max(50.0) * 1_000_000.0).min(u64::MAX as f64)
             as u64
     });
+    let paused = paused.unwrap_or(false);
+    let progress_motion = remember(|| DeterminateProgressMotion::new(progress.unwrap_or(0.0)));
+    let was_determinate = remember(|| progress.is_some());
+    if let Some(target) = progress {
+        if paused || !was_determinate.get() {
+            if !progress_motion.with(|motion| motion.is_settled_at(&f64::from(target))) {
+                progress_motion.with_mut(|motion| motion.snap(target));
+            }
+            if !was_determinate.get() {
+                was_determinate.set(true);
+            }
+        } else {
+            launch(
+                target.to_bits(),
+                animate_to(progress_motion, f64::from(target)),
+            );
+        }
+    } else if was_determinate.get() {
+        was_determinate.set(false);
+    }
+    let visual_progress = progress.map(|_| progress_motion.with(DeterminateProgressMotion::value));
     let motion = Motion {
         amplitude,
         period_nanos,
         indeterminate: progress.is_none(),
-        paused: paused.unwrap_or(false),
+        paused,
         circular: false,
     };
     let clock = remember(|| Clock::new(motion));
     launch(motion, animate_to(clock, motion));
     let clock = clock.get();
-    let fractions = progress
+    let fractions = visual_progress
         .map(|progress| [[0.0, progress], [0.0, 0.0]])
         .unwrap_or_else(|| indeterminate_fractions(clock.elapsed));
     let scheme = use_context::<MaterialTheme>()

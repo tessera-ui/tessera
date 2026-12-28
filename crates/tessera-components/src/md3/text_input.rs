@@ -19,6 +19,7 @@ use tessera_ui::{
     ScrollEventContent, ScrollEventSource, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
+    launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     remember,
@@ -32,7 +33,11 @@ pub use tessera_platform::ClipboardImage;
 pub use tessera_ui::{ImeAction, KeyboardCapitalization, KeyboardType};
 
 use crate::{
-    animation::Animatable,
+    animation::{
+        Animatable, Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     md3::{
         menus::MenuController,
         scrollable::scrollbar::editor_scrollbar,
@@ -791,6 +796,90 @@ pub fn text_input(
     });
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct InputSurfaceMotionTarget {
+    fill: Color,
+    border: Color,
+    border_width: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct InputSurfaceMotion {
+    fill: ColorMotion,
+    border: ColorMotion,
+    border_width: Scalar,
+    target: InputSurfaceMotionTarget,
+}
+
+impl InputSurfaceMotion {
+    fn new(target: InputSurfaceMotionTarget) -> Self {
+        Self {
+            fill: ColorMotion::new(target.fill),
+            border: ColorMotion::new(target.border),
+            border_width: Scalar::new(target.border_width),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: InputSurfaceMotionTarget) {
+        *self = Self::new(target);
+    }
+
+    fn style(&self) -> SurfaceStyle {
+        let fill = self.fill.value();
+        let border = self.border.value();
+        let width = self.border_width.value.max(0.0);
+        if width > 0.0 {
+            if fill.a > 0.001 {
+                SurfaceStyle::FilledOutlined {
+                    fill_color: fill,
+                    border_color: border,
+                    border_width: Dp(width),
+                }
+            } else {
+                SurfaceStyle::Outlined {
+                    color: border,
+                    width: Dp(width),
+                }
+            }
+        } else {
+            SurfaceStyle::Filled { color: fill }
+        }
+    }
+}
+
+impl Motion for InputSurfaceMotion {
+    type Target = InputSurfaceMotionTarget;
+
+    fn is_settled_at(&self, target: &InputSurfaceMotionTarget) -> bool {
+        !self.fill.is_animating()
+            && !self.border.is_animating()
+            && !self.border_width.is_animating()
+            && self.target == *target
+            && self.fill.value() == target.fill
+            && self.border.value() == target.border
+            && self.border_width.value == target.border_width
+    }
+
+    fn retarget(&mut self, target: InputSurfaceMotionTarget, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.fill
+            .retarget(target.fill, Spec::FastEffects, now, false);
+        self.border
+            .retarget(target.border, Spec::FastEffects, now, false);
+        self.border_width
+            .retarget(target.border_width, Spec::FastEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.fill.advance(now);
+        self.border.advance(now);
+        self.border_width.advance(now);
+        self.fill.is_animating() || self.border.is_animating() || self.border_width.is_animating()
+    }
+}
+
 #[tessera]
 fn standalone_text_input_surface(
     editor_args: State<TextInputProps>,
@@ -829,8 +918,43 @@ fn standalone_text_input_surface(
             },
         };
     }
+    let target = match text_input_surface.style {
+        SurfaceStyle::FilledOutlined {
+            fill_color,
+            border_color,
+            border_width,
+        } => InputSurfaceMotionTarget {
+            fill: fill_color,
+            border: border_color,
+            border_width: border_width.0,
+        },
+        SurfaceStyle::Outlined { color, width } => InputSurfaceMotionTarget {
+            fill: color.with_alpha(0.0),
+            border: color,
+            border_width: width.0,
+        },
+        SurfaceStyle::Filled { color } => InputSurfaceMotionTarget {
+            fill: color,
+            border: color.with_alpha(0.0),
+            border_width: 0.0,
+        },
+    };
+    let snap = !args.enabled || args.presentation_state.is_some();
+    let was_snap = remember(|| snap);
+    let motion = remember(|| InputSurfaceMotion::new(target));
+    if snap || was_snap.get() {
+        if !motion.with(|m| m.is_settled_at(&target)) {
+            motion.with_mut(|m| m.snap(target));
+        }
+    } else {
+        launch(target, animate_to(motion, target));
+    }
+    if was_snap.get() != snap {
+        was_snap.set(snap);
+    }
+    let style = motion.with(InputSurfaceMotion::style);
     surface()
-        .style(text_input_surface.style)
+        .style(style)
         .shape(text_input_surface.shape)
         .block_input(text_input_surface.block_input)
         .modifier(text_input_surface.modifier)

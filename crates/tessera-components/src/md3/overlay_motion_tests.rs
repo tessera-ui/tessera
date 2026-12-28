@@ -7,16 +7,18 @@ use std::time::Duration;
 
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Color, Dp, Modifier,
+    Color, Dp, Modifier, PxPosition, State,
     accesskit::{Node, Role},
-    remember, tessera,
-    testing::UiTest,
+    remember,
+    system_back::{BackSwipeEdge, SystemBackEvent},
+    tessera,
+    testing::{TestProbe, UiTest},
 };
 
 use crate::{
     md3::{
         bottom_sheet::{BottomSheetController, bottom_sheet},
-        dialog::{DialogController, dialog},
+        dialog::{DialogController, basic_dialog, dialog},
         side_sheet::{
             SideSheetController, SideSheetPosition, modal_side_sheet, standard_side_sheet,
         },
@@ -241,4 +243,115 @@ fn overlay_reversal_preserves_pixels_geometry_and_restores_the_scene() {
         "md3::overlay_motion_tests::overlay_reversal_preserves_pixels_geometry_and_restores_the_scene",
         check,
     );
+}
+
+#[tessera]
+fn non_dismissible_dialog_fixture(probe: TestProbe<Option<State<DialogController>>>) {
+    material_theme().child(move || {
+        let controller = remember(|| DialogController::new(true));
+        probe.set(Some(controller));
+        dialog(|| {})
+            .controller(controller)
+            .accessibility_label("Locked dialog")
+            .content(|| {
+                basic_dialog()
+                    .headline("Locked dialog")
+                    .supporting_text("Dismissal is rejected.");
+            });
+    });
+}
+
+fn dialog_node(renderer: &UiTest) -> Node {
+    renderer
+        .accessibility_snapshot()
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|(_, node)| node)
+        .find(|node| matches!(node.role(), Role::Dialog | Role::AlertDialog))
+        .expect("mounted dialog node")
+}
+
+#[test]
+fn non_dismissible_dialog_springs_back_after_committed_system_back() {
+    let probe = TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(600, 500)
+        .frame_step(Duration::from_millis(16))
+        .content(|| non_dismissible_dialog_fixture(probe.clone()));
+    renderer.frames(4);
+    let controller = probe.get().expect("mounted dialog controller");
+    let initial = dialog_node(&renderer).bounds().expect("initial bounds");
+
+    renderer.dispatch_system_back_at(
+        SystemBackEvent::Started(BackSwipeEdge::Left),
+        PxPosition::from_f32_xy(8.0, 200.0),
+    );
+    renderer.dispatch_system_back_at(
+        SystemBackEvent::Progress {
+            progress: 0.8,
+            edge: BackSwipeEdge::Left,
+        },
+        PxPosition::from_f32_xy(320.0, 320.0),
+    );
+    renderer.frames(1);
+    let preview = dialog_node(&renderer).bounds().expect("preview bounds");
+    assert!(
+        preview.width() < initial.width() - 8.0,
+        "preview must shrink: initial={initial:?}, preview={preview:?}"
+    );
+    let initial_cx = (initial.x0 + initial.x1) * 0.5;
+    let preview_cx = (preview.x0 + preview.x1) * 0.5;
+    let initial_cy = (initial.y0 + initial.y1) * 0.5;
+    let preview_cy = (preview.y0 + preview.y1) * 0.5;
+    assert!(preview_cx > initial_cx + 4.0);
+    assert!(preview_cy > initial_cy + 4.0);
+
+    renderer.dispatch_system_back(SystemBackEvent::Committed);
+    assert!(renderer.run(|| controller.with(DialogController::is_open)));
+    renderer.frames(4);
+    let springing = dialog_node(&renderer).bounds().expect("springing bounds");
+    assert!(
+        springing.width() > preview.width() && springing.width() < initial.width(),
+        "rejected commit must spring back through intermediate bounds: preview={preview:?}, springing={springing:?}, initial={initial:?}"
+    );
+    renderer.frames(40);
+    let settled = dialog_node(&renderer).bounds().expect("settled bounds");
+    assert!((settled.width() - initial.width()).abs() < 0.5);
+    assert!((settled.height() - initial.height()).abs() < 0.5);
+    assert!((settled.x0 - initial.x0).abs() < 0.5);
+    assert!((settled.y0 - initial.y0).abs() < 0.5);
+}
+
+#[test]
+fn dialog_spatial_scale_opens_and_closes_smoothly() {
+    let output = TestProbe::default();
+    let mut renderer = UiTest::new()
+        .viewport(800, 600)
+        .frame_step(Duration::from_millis(16))
+        .content(|| fixture(Kind::Dialog, output.clone()));
+    renderer.frames(4);
+    let open = output.get().expect("mounted dialog controller");
+    open.set(true);
+    renderer.frames(1);
+    let start_open = marker(&renderer).unwrap().bounds().unwrap();
+    renderer.frames(5);
+    let mid_open = marker(&renderer).unwrap().bounds().unwrap();
+    renderer.frames(50);
+    let settled = marker(&renderer).unwrap().bounds().unwrap();
+    assert!((settled.width() - 200.0).abs() < 0.5);
+    assert!(
+        start_open.width() < mid_open.width() - 4.0 && mid_open.width() < settled.width() - 1.0,
+        "dialog open must scale up smoothly: start={start_open:?}, mid={mid_open:?}, settled={settled:?}"
+    );
+
+    open.set(false);
+    renderer.frames(6);
+    let mid_close = marker(&renderer).unwrap().bounds().unwrap();
+    assert!(
+        mid_close.width() < settled.width() - 2.0 && mid_close.width() > 200.0 * 0.91,
+        "dialog close must shrink smoothly: mid_close={mid_close:?}, settled={settled:?}"
+    );
+    renderer.frames(50);
+    assert!(marker(&renderer).is_none());
 }

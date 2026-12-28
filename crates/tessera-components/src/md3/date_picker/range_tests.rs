@@ -423,7 +423,7 @@ fn check_range() {
     );
     assert_color(&renderer, day.x0 + 2.0, y as f64, [255, 255, 255]);
     renderer.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(590.0, 940.0));
-    renderer.frames(3);
+    renderer.frames(20);
     assert_eq!(
         &renderer.read_pixels()[offset..offset + 4],
         &idle[offset..offset + 4],

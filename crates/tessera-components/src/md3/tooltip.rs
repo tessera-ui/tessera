@@ -19,7 +19,7 @@ use tessera_ui::{
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
     remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -27,7 +27,12 @@ use tessera_ui::{
 };
 
 use crate::{
-    animation::{Delay, run_frames},
+    animation::{
+        Delay,
+        material_motion::{Scalar, Spec},
+        run_frames,
+        visibility_motion::BackPreviewMotion,
+    },
     column::column,
     md3::{button::button, surface::surface, text::text, theme::MaterialTheme},
     shape_def::Shape,
@@ -686,6 +691,39 @@ pub fn tooltip_box(
         launch_once(run_frames(controller, TooltipController::advance));
     }
     let open = controller.with(TooltipController::is_open);
+    let opacity_motion = remember(|| Scalar::new(f64::from(open)));
+    let was_open = remember(|| open);
+    let back_motion = remember(BackPreviewMotion::new);
+    if was_open.get() != open {
+        was_open.set(open);
+        opacity_motion.with_mut(|motion| {
+            motion.request_retarget(f64::from(open), Spec::FastEffects);
+        });
+        if open {
+            back_motion.with_mut(BackPreviewMotion::on_open);
+        } else {
+            back_motion.with_mut(BackPreviewMotion::on_close);
+        }
+    }
+    let opacity_active = opacity_motion.with(Scalar::is_animating);
+    if opacity_active {
+        launch_once(run_frames(opacity_motion, |motion, now| {
+            motion.advance(now);
+            motion.is_animating()
+        }));
+    }
+    if back_motion.with(BackPreviewMotion::is_animating) {
+        launch_once(run_frames(back_motion, BackPreviewMotion::advance));
+    }
+    let show_popup = open || opacity_active;
+    if !show_popup
+        && back_motion.with(|motion| {
+            let sample = motion.sample();
+            sample.progress > 0.0 || sample.touch_dy.abs() > 0.5 || sample.active
+        })
+    {
+        back_motion.with_mut(BackPreviewMotion::reset);
+    }
     if let Some(active) = group {
         if open && active.get() != Some(controller) {
             if let Some(previous) = active.get()
@@ -720,7 +758,8 @@ pub fn tooltip_box(
             tooltip_touch_detector(scope, controller)
         });
     let next = (
-        open,
+        show_popup,
+        !open,
         message,
         headline,
         action_label,
@@ -737,7 +776,8 @@ pub fn tooltip_box(
     }
     layout(Stack).modifier(modifier).child(move || {
         let (
-            open,
+            show_popup,
+            closing,
             message,
             headline,
             action_label,
@@ -751,12 +791,19 @@ pub fn tooltip_box(
         if let Some(child) = child {
             child.render();
         }
-        if open {
-            let panel = tooltip_popup(placement, controller, message)
-                .modifier_optional(popup_modifier)
-                .variant(variant)
-                .headline_optional(headline)
-                .action_label_optional(action_label);
+        if show_popup {
+            let panel = tooltip_popup(
+                placement,
+                controller,
+                message,
+                closing,
+                opacity_motion,
+                back_motion,
+            )
+            .modifier_optional(popup_modifier)
+            .variant(variant)
+            .headline_optional(headline)
+            .action_label_optional(action_label);
             if let Some(on_action) = on_action {
                 panel.on_action_shared(on_action);
             }
@@ -772,6 +819,9 @@ fn tooltip_popup(
     placement: TooltipPlacement,
     controller: State<TooltipController>,
     message: String,
+    closing: bool,
+    opacity_motion: State<Scalar>,
+    back_motion: State<BackPreviewMotion>,
     variant: Option<TooltipVariant>,
     headline: Option<String>,
     action_label: Option<String>,
@@ -779,8 +829,45 @@ fn tooltip_popup(
     actions: Option<RenderSlot>,
     modifier: Option<Modifier>,
 ) {
+    let has_actions = actions.is_some();
+    let interactive =
+        variant == Some(TooltipVariant::Rich) && (action_label.is_some() || has_actions);
+    let alpha = opacity_motion.with(|motion| motion.value.clamp(0.0, 1.0) as f32);
+    let back = back_motion.with(BackPreviewMotion::sample);
+    let back_pivot = match placement {
+        TooltipPlacement::Above => [0.5, 1.0],
+        TooltipPlacement::Below => [0.5, 0.0],
+        TooltipPlacement::Start => [1.0, 0.5],
+        TooltipPlacement::End => [0.0, 0.5],
+    };
+    let back_scale = if interactive {
+        (1.0 - 0.10 * back.progress).max(0.01)
+    } else {
+        1.0
+    };
+    let popup_root_modifier = if closing {
+        Modifier::new().clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        })
+    } else {
+        Modifier::new()
+    };
     popup(placement)
-        .on_dismiss_request(move || controller.with_mut(TooltipController::dismiss))
+        .modifier(popup_root_modifier)
+        .dismiss_on_outside_press(!closing)
+        .dismiss_on_escape(!closing)
+        .dismiss_on_back(!closing && interactive)
+        .on_back_preview(move |event| {
+            if !closing && interactive {
+                back_motion.with_mut(|motion| motion.preview_back(event));
+            }
+        })
+        .on_dismiss_request(move || {
+            if !closing {
+                controller.with_mut(TooltipController::dismiss);
+            }
+        })
         .child(move || {
             let (message, modifier, headline, action_label, actions) = (
                 message.clone(),
@@ -789,36 +876,58 @@ fn tooltip_popup(
                 action_label.clone(),
                 actions.clone(),
             );
-            tooltip_margin(move || {
-                let modifier = modifier
-                    .clone()
-                    .unwrap_or_default()
-                    .focus_group(Some(controller.with(|controller| controller.popup_group)))
-                    .focus_requester(controller.with(|controller| controller.popup_focus))
-                    .on_focus_changed(move |_: FocusState| sync_tooltip_focus(controller, true))
-                    .push_keyboard_input(TooltipRestoreInput { controller })
-                    .push_pointer_final_input(TooltipRestoreInput { controller })
-                    .push_pointer_preview_input(TooltipPointer {
-                        controller,
-                        popup: true,
-                    });
-                let panel = tooltip_panel(message.clone())
-                    .modifier(modifier)
-                    .variant_optional(variant)
-                    .headline_optional(headline.clone())
-                    .action_label_optional(action_label.clone());
-                if action_label.is_some() {
-                    panel.on_action(move || {
-                        controller.with_mut(TooltipController::dismiss);
-                        if let Some(on_action) = on_action {
-                            on_action.call();
+            visual_layer()
+                .scale(back_scale)
+                .pivot(back_pivot)
+                .opacity(alpha)
+                .child(move || {
+                    let (message, modifier, headline, action_label, actions) = (
+                        message.clone(),
+                        modifier.clone(),
+                        headline.clone(),
+                        action_label.clone(),
+                        actions.clone(),
+                    );
+                    tooltip_margin(move || {
+                        let modifier = modifier.clone().unwrap_or_default();
+                        let modifier = if closing {
+                            modifier
+                        } else {
+                            modifier
+                                .focus_group(Some(
+                                    controller.with(|controller| controller.popup_group),
+                                ))
+                                .focus_requester(
+                                    controller.with(|controller| controller.popup_focus),
+                                )
+                                .on_focus_changed(move |_: FocusState| {
+                                    sync_tooltip_focus(controller, true)
+                                })
+                                .push_keyboard_input(TooltipRestoreInput { controller })
+                                .push_pointer_final_input(TooltipRestoreInput { controller })
+                                .push_pointer_preview_input(TooltipPointer {
+                                    controller,
+                                    popup: true,
+                                })
+                        };
+                        let panel = tooltip_panel(message.clone())
+                            .modifier(modifier)
+                            .variant_optional(variant)
+                            .headline_optional(headline.clone())
+                            .action_label_optional(action_label.clone());
+                        if !closing && action_label.is_some() {
+                            panel.on_action(move || {
+                                controller.with_mut(TooltipController::dismiss);
+                                if let Some(on_action) = on_action {
+                                    on_action.call();
+                                }
+                            });
+                        }
+                        if let Some(actions) = &actions {
+                            panel.actions_shared(actions.clone());
                         }
                     });
-                }
-                if let Some(actions) = &actions {
-                    panel.actions_shared(actions.clone());
-                }
-            });
+                });
         });
 }
 

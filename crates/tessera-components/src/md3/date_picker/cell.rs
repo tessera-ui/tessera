@@ -5,13 +5,20 @@ use tessera_foundation::modifier::{
 };
 use tessera_ui::{
     CallbackWith, Color, ComputedData, Constraint, Dp, FocusRequester, LayoutResult,
-    MeasurementError, Modifier, Px, PxPosition, PxSize, State,
+    MeasurementError, Modifier, Px, PxPosition, PxSize, State, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    remember, tessera, use_context,
+    remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     md3::{
         surface::{record_focus_indicator, resolve_visual_interaction},
         text::text,
@@ -49,6 +56,102 @@ impl CalendarRangePosition {
             end: matches!(self, Self::Isolated | Self::End),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CellMotionTarget {
+    fill: Color,
+    outline: Color,
+    content: Color,
+    state_alpha: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CellMotion {
+    fill: ColorMotion,
+    outline: ColorMotion,
+    content: ColorMotion,
+    state_alpha: Scalar,
+    target: CellMotionTarget,
+}
+
+impl CellMotion {
+    fn new(target: CellMotionTarget) -> Self {
+        Self {
+            fill: ColorMotion::new(target.fill),
+            outline: ColorMotion::new(target.outline),
+            content: ColorMotion::new(target.content),
+            state_alpha: Scalar::new(target.state_alpha),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: CellMotionTarget) {
+        *self = Self::new(target);
+    }
+}
+
+impl Motion for CellMotion {
+    type Target = CellMotionTarget;
+
+    fn is_settled_at(&self, target: &CellMotionTarget) -> bool {
+        !self.fill.is_animating()
+            && !self.outline.is_animating()
+            && !self.content.is_animating()
+            && !self.state_alpha.is_animating()
+            && self.target == *target
+            && self.fill.value() == target.fill
+            && self.outline.value() == target.outline
+            && self.content.value() == target.content
+            && self.state_alpha.value == target.state_alpha
+    }
+
+    fn retarget(&mut self, target: CellMotionTarget, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.fill
+            .retarget(target.fill, Spec::FastEffects, now, false);
+        self.outline
+            .retarget(target.outline, Spec::FastEffects, now, false);
+        self.content
+            .retarget(target.content, Spec::FastEffects, now, false);
+        self.state_alpha
+            .retarget(target.state_alpha, Spec::FastEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.fill.advance(now);
+        self.outline.advance(now);
+        self.content.advance(now);
+        self.state_alpha.advance(now);
+        self.fill.is_animating()
+            || self.outline.is_animating()
+            || self.content.is_animating()
+            || self.state_alpha.is_animating()
+    }
+}
+
+fn target_state_alpha(
+    interaction: State<InteractionState>,
+    presentation_state: Option<InteractionVisualState>,
+    enabled: bool,
+    focus_visible: bool,
+) -> f64 {
+    let visual = resolve_visual_interaction(
+        interaction.get(),
+        presentation_state,
+        enabled,
+        Some(focus_visible),
+    );
+    f64::from(
+        visual
+            .state_layer_alpha()
+            .max(if !enabled && focus_visible {
+                MaterialAlpha::FOCUSED
+            } else {
+                0.0
+            }),
+    )
 }
 
 /// # date_picker_day
@@ -118,6 +221,7 @@ pub fn date_picker_day(
     let interaction = remember(InteractionState::new);
     let internal_focus = remember(FocusRequester::new).get();
     let focus = focus_requester.unwrap_or(internal_focus);
+    let focus_visible = focus.is_focus_visible();
     let color = if selected {
         scheme.on_primary
     } else if in_range.unwrap_or(false) {
@@ -134,20 +238,47 @@ pub fn date_picker_day(
     } else {
         color.with_alpha(MaterialAlpha::DISABLED_CONTENT)
     };
-    let visual = CalendarCellVisual {
-        shape: Shape::Ellipse,
+    let target = CellMotionTarget {
         fill: if selected {
             scheme.primary
         } else {
-            Color::TRANSPARENT
+            scheme.primary.with_alpha(0.0)
         },
-        outline: (!selected && is_today).then_some(scheme.primary),
-        content_color: color,
+        outline: if !selected && is_today {
+            scheme.primary
+        } else {
+            scheme.primary.with_alpha(0.0)
+        },
+        content: color,
+        state_alpha: target_state_alpha(interaction, presentation_state, enabled, focus_visible),
+    };
+    let snap = !enabled || presentation_state.is_some();
+    let was_snap = remember(|| snap);
+    let motion = remember(|| CellMotion::new(target));
+    if snap || was_snap.get() {
+        if !motion.with(|m| m.is_settled_at(&target)) {
+            motion.with_mut(|m| m.snap(target));
+        }
+    } else {
+        launch(target, animate_to(motion, target));
+    }
+    if was_snap.get() != snap {
+        was_snap.set(snap);
+    }
+    let motion = motion.get();
+    let animated_outline = motion.outline.value();
+    let animated_content = motion.content.value();
+    let visual = CalendarCellVisual {
+        shape: Shape::Ellipse,
+        fill: motion.fill.value(),
+        outline: (animated_outline.a > 0.001).then_some(animated_outline),
+        content_color: animated_content,
+        state_alpha: motion.state_alpha.value.clamp(0.0, 1.0) as f32,
         focus_color: scheme.secondary,
         interaction,
         presentation_state,
         enabled,
-        focus_visible: focus.is_focus_visible(),
+        focus_visible,
     };
     let range_band = range_position.map(CalendarRangePosition::band);
     let label =
@@ -190,7 +321,7 @@ pub fn date_picker_day(
             visual.focus_visible,
             label.clone(),
             theme.typography.body_large,
-            color,
+            animated_content,
         );
     });
 }
@@ -253,6 +384,7 @@ pub fn date_picker_year(
     let interaction = remember(InteractionState::new);
     let internal_focus = remember(FocusRequester::new).get();
     let focus = focus_requester.unwrap_or(internal_focus);
+    let focus_visible = focus.is_focus_visible();
     let color = if !enabled {
         scheme
             .on_surface
@@ -264,20 +396,47 @@ pub fn date_picker_year(
     } else {
         scheme.on_surface_variant
     };
-    let visual = CalendarCellVisual {
-        shape: Shape::CAPSULE,
+    let target = CellMotionTarget {
         fill: if selected {
             scheme.primary
         } else {
-            Color::TRANSPARENT
+            scheme.primary.with_alpha(0.0)
         },
-        outline: (!selected && today).then_some(scheme.primary),
-        content_color: color,
+        outline: if !selected && today {
+            scheme.primary
+        } else {
+            scheme.primary.with_alpha(0.0)
+        },
+        content: color,
+        state_alpha: target_state_alpha(interaction, presentation_state, enabled, focus_visible),
+    };
+    let snap = !enabled || presentation_state.is_some();
+    let was_snap = remember(|| snap);
+    let motion = remember(|| CellMotion::new(target));
+    if snap || was_snap.get() {
+        if !motion.with(|m| m.is_settled_at(&target)) {
+            motion.with_mut(|m| m.snap(target));
+        }
+    } else {
+        launch(target, animate_to(motion, target));
+    }
+    if was_snap.get() != snap {
+        was_snap.set(snap);
+    }
+    let motion = motion.get();
+    let animated_outline = motion.outline.value();
+    let animated_content = motion.content.value();
+    let visual = CalendarCellVisual {
+        shape: Shape::CAPSULE,
+        fill: motion.fill.value(),
+        outline: (animated_outline.a > 0.001).then_some(animated_outline),
+        content_color: animated_content,
+        state_alpha: motion.state_alpha.value.clamp(0.0, 1.0) as f32,
         focus_color: scheme.secondary,
         interaction,
         presentation_state,
         enabled,
-        focus_visible: focus.is_focus_visible(),
+        focus_visible,
     };
     let label = label_formatter.map_or_else(|| year.to_string(), |formatter| formatter.call(year));
     layout(Stack)
@@ -322,7 +481,7 @@ pub fn date_picker_year(
                                     ..Default::default()
                                 }))
                                 .style(theme.typography.body_large)
-                                .color(color);
+                                .color(animated_content);
                         });
                 });
         });
@@ -416,6 +575,7 @@ struct CalendarCellVisual {
     fill: Color,
     outline: Option<Color>,
     content_color: Color,
+    state_alpha: f32,
     focus_color: Color,
     interaction: State<InteractionState>,
     presentation_state: Option<InteractionVisualState>,
@@ -436,16 +596,9 @@ impl tessera_ui::DrawModifierNode for CalendarCellVisual {
             self.enabled,
             Some(self.focus_visible),
         );
-        let alpha = visual
-            .state_layer_alpha()
-            .max(if !self.enabled && self.focus_visible {
-                MaterialAlpha::FOCUSED
-            } else {
-                0.0
-            });
         let fill = self
             .fill
-            .blend_over(self.content_color.with_alpha(1.0), alpha);
+            .blend_over(self.content_color.with_alpha(1.0), self.state_alpha);
         if self.outline.is_some() || fill.a > 0.0 {
             let bounds = ctx
                 .render_input
@@ -457,7 +610,7 @@ impl tessera_ui::DrawModifierNode for CalendarCellVisual {
                 .resolve_for_size(PxSize::new(bounds.width, bounds.height))
             {
                 ResolvedShape::Ellipse => match self.outline {
-                    Some(color) if alpha > 0.0 => ShapeCommand::FilledOutlinedEllipse {
+                    Some(color) if fill.a > 0.0 => ShapeCommand::FilledOutlinedEllipse {
                         color: fill,
                         border_color: color,
                         border_width: Dp(1.0).to_pixels_f32(),

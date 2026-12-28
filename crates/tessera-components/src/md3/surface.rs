@@ -12,7 +12,7 @@ use tessera_ui::{
     FocusProperties, FocusRequester, LayoutResult, MeasurementError, Modifier, PointerInput,
     PointerInputModifierNode, Px, PxPosition, PxSize, RenderSlot, SemanticsModifierNode, State,
     accesskit::{Role, Toggled},
-    launch_once,
+    launch, launch_once,
     layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
     provide_context, remember, tessera, use_context,
@@ -20,7 +20,10 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::run_frames,
+    animation::{
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     md3::{
         modifier::{ModifierExt as _, ShadowArgs},
         ripple_state::{RippleAnimation, RippleSpec, RippleState},
@@ -566,6 +569,7 @@ struct SurfaceLayout {
     args: SurfaceResolvedArgs,
     interaction_state: Option<State<InteractionState>>,
     ripple_state: Option<State<RippleState>>,
+    state_layer_alpha: Option<State<Scalar>>,
     scheme: MaterialColorScheme,
     absolute_tonal_elevation: Dp,
     ripple: Option<RippleAnimation>,
@@ -576,8 +580,6 @@ impl SurfaceLayout {
     fn has_foreground(&self) -> bool {
         !matches!(self.args.style, SurfaceStyle::Filled { .. })
             || (self.args.show_state_layer
-                && (self.interaction_state.is_some() || self.args.presentation_state.is_some()))
-            || (self.args.show_focus_indicator
                 && (self.interaction_state.is_some() || self.args.presentation_state.is_some()))
             || (self.args.show_ripple
                 && (self.args.on_click.is_some()
@@ -592,6 +594,7 @@ impl PartialEq for SurfaceLayout {
         self.args == other.args
             && self.interaction_state == other.interaction_state
             && self.ripple_state == other.ripple_state
+            && self.state_layer_alpha == other.state_layer_alpha
             && self.ripple == other.ripple
             && self.focus_visible == other.focus_visible
             && self.scheme == other.scheme
@@ -880,7 +883,10 @@ impl tessera_ui::DrawModifierNode for SurfaceForeground {
             policy.focus_visible,
         );
         let alpha = if policy.args.enabled && policy.args.show_state_layer {
-            visual.state_layer_alpha()
+            policy
+                .state_layer_alpha
+                .map(|state| state.get().value as f32)
+                .unwrap_or_else(|| visual.state_layer_alpha())
         } else {
             0.0
         };
@@ -924,13 +930,37 @@ impl tessera_ui::DrawModifierNode for SurfaceForeground {
                 apply_state_layer_to_style(&style, policy.args.ripple_color.with_alpha(1.0), alpha);
             record_surface_style(ctx.render_input, &policy.args, &style, ripple);
         }
-        if policy.args.show_focus_indicator
-            && visual.is_focused()
-            && (!live.is_focused() || policy.focus_visible == Some(true))
-        {
+        content.draw(ctx.render_input);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SurfaceFocusIndicator(State<SurfaceLayout>);
+
+impl tessera_ui::DrawModifierNode for SurfaceFocusIndicator {
+    fn draw(
+        &self,
+        ctx: &mut tessera_ui::DrawModifierContext<'_, '_>,
+        content: &mut dyn tessera_ui::DrawModifierContent,
+    ) {
+        content.draw(ctx.render_input);
+        let policy = self.0.get();
+        if !policy.args.show_focus_indicator {
+            return;
+        }
+        let live = policy
+            .interaction_state
+            .map(|state| state.get())
+            .unwrap_or_default();
+        let visual = resolve_visual_interaction(
+            live,
+            policy.args.presentation_state,
+            policy.args.enabled,
+            policy.focus_visible,
+        );
+        if visual.is_focused() && (!live.is_focused() || policy.focus_visible == Some(true)) {
             record_focus_indicator(ctx.render_input, policy.args.shape, policy.scheme.secondary);
         }
-        content.draw(ctx.render_input);
     }
 }
 
@@ -1047,14 +1077,62 @@ fn surface_content(
     let clickable = surface.on_click.is_some() || surface.on_long_click.is_some();
     let interactive = surface.enabled && clickable;
 
+    let live_interaction = interaction_state
+        .map(|state| state.get())
+        .unwrap_or_default();
     let mut ripple = None;
     if surface.show_ripple
         && let Some(ripple_state) = ripple_state
     {
+        if interaction_state.is_some()
+            && !live_interaction.is_pressed()
+            && ripple_state.with(RippleState::is_pressed)
+        {
+            ripple_state.with_mut(RippleState::release);
+        }
         ripple = ripple_state.with(RippleState::animation);
         if ripple.is_some() {
             launch_once(run_frames(ripple_state, RippleState::advance));
         }
+    }
+
+    let visual = resolve_visual_interaction(
+        live_interaction,
+        surface.presentation_state,
+        surface.enabled,
+        focus_visible,
+    );
+    let target_state_alpha = if surface.enabled && surface.show_state_layer {
+        f64::from(visual.state_layer_alpha())
+    } else {
+        0.0
+    };
+    let state_layer_alpha = remember(|| Scalar::with_tolerance(target_state_alpha, 0.001));
+    let snap_state_layer =
+        !surface.enabled || !surface.show_state_layer || surface.presentation_state.is_some();
+    if snap_state_layer {
+        if state_layer_alpha
+            .with(|scalar| scalar.value != target_state_alpha || scalar.is_animating())
+        {
+            state_layer_alpha.with_mut(|scalar| scalar.snap(target_state_alpha));
+        }
+    } else {
+        launch(target_state_alpha.to_bits(), async move {
+            if state_layer_alpha
+                .with(|scalar| scalar.value == target_state_alpha && !scalar.is_animating())
+            {
+                return;
+            }
+            let mut target = Some(target_state_alpha);
+            run_frames(state_layer_alpha, move |scalar, now| {
+                if let Some(target) = target.take() {
+                    scalar.retarget(target, Spec::FastEffects, now);
+                }
+                scalar.advance(now);
+                scalar.is_animating()
+            })
+            .await;
+        });
     }
 
     let layout_args = surface.clone();
@@ -1077,6 +1155,7 @@ fn surface_content(
         args: layout_args,
         interaction_state,
         ripple_state,
+        state_layer_alpha: Some(state_layer_alpha),
         scheme,
         absolute_tonal_elevation,
         ripple,
@@ -1092,38 +1171,41 @@ fn surface_content(
     if live.with(|value| value != &current) {
         live.set(current);
     }
-    layout(Stack).modifier(modifier).child(move || {
-        let policy = live.get();
-        let modifier = if policy.args.clip_content {
-            Modifier::new().clip_shape(policy.args.shape)
-        } else {
-            Modifier::new()
-        };
-        tessera_ui::layout::layout(policy.clone())
-            .modifier(modifier)
-            .draw(policy)
-            .child(move || {
-                let (absolute_tonal_elevation, content_color, child) = context.get();
-                provide_context(
-                    AbsoluteTonalElevation {
-                        current: absolute_tonal_elevation,
-                    },
-                    || {
-                        provide_context(
-                            ContentColor {
-                                current: content_color,
-                            },
-                            || {
-                                if let Some(child) = child.as_ref() {
-                                    child.render();
-                                }
-                            },
-                        );
-                    },
-                );
-                surface_foreground().paint(live);
-            });
-    });
+    layout(Stack)
+        .modifier(modifier)
+        .draw(SurfaceFocusIndicator(live))
+        .child(move || {
+            let policy = live.get();
+            let modifier = if policy.args.clip_content {
+                Modifier::new().clip_shape(policy.args.shape)
+            } else {
+                Modifier::new()
+            };
+            tessera_ui::layout::layout(policy.clone())
+                .modifier(modifier)
+                .draw(policy)
+                .child(move || {
+                    let (absolute_tonal_elevation, content_color, child) = context.get();
+                    provide_context(
+                        AbsoluteTonalElevation {
+                            current: absolute_tonal_elevation,
+                        },
+                        || {
+                            provide_context(
+                                ContentColor {
+                                    current: content_color,
+                                },
+                                || {
+                                    if let Some(child) = child.as_ref() {
+                                        child.render();
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    surface_foreground().paint(live);
+                });
+        });
 }
 
 /// # surface
@@ -1676,6 +1758,7 @@ mod tests {
             },
             interaction_state: None,
             ripple_state: None,
+            state_layer_alpha: None,
             ripple: None,
             focus_visible: None,
             scheme: MaterialColorScheme::default(),

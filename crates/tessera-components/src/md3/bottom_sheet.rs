@@ -19,7 +19,7 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
     remember, remember_with_key,
-    system_back::SystemBackEvent,
+    system_back::{BackSwipeEdge, SystemBackEvent},
     tessera,
     time::Instant,
     use_context, visual_layer,
@@ -34,6 +34,7 @@ use crate::{
         sheet_drag::SheetDrag,
         visibility_motion::{
             BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+            back_scrim_alpha,
         },
     },
     column::column,
@@ -148,13 +149,23 @@ impl BottomSheetController {
     /// Selects the expanded height without opening a closed sheet.
     pub fn expand(&mut self) {
         self.expansion = BottomSheetExpansion::Expanded;
-        self.resize.snap(1.0);
+        if self.is_open {
+            self.resize.request_retarget(1.0, Spec::Spatial);
+            self.requests = self.requests.wrapping_add(1);
+        } else {
+            self.resize.snap(1.0);
+        }
     }
 
     /// Selects the partial height without opening a closed sheet.
     pub fn partially_expand(&mut self) {
         self.expansion = BottomSheetExpansion::PartiallyExpanded;
-        self.resize.snap(0.0);
+        if self.is_open {
+            self.resize.request_retarget(0.0, Spec::Spatial);
+            self.requests = self.requests.wrapping_add(1);
+        } else {
+            self.resize.snap(0.0);
+        }
     }
 
     /// Switches between partial and expanded heights without changing
@@ -216,14 +227,38 @@ impl BottomSheetController {
         )
     }
 
-    fn snapshot(&self) -> (bool, VisibilitySample, f32, f64, (f32, f32)) {
+    fn snapshot(
+        &self,
+    ) -> (
+        bool,
+        VisibilitySample,
+        f32,
+        f64,
+        (f32, f32),
+        BackPreviewSample,
+        f32,
+    ) {
         let back = self.back.sample();
+        let drag_offset = self.drag_offset();
+        let extent_px = Dp(if self.drag.extent() > 0.0 {
+            self.drag.extent()
+        } else {
+            320.0
+        })
+        .to_pixels_f32();
+        let drag_dim = if extent_px > 1.0 {
+            (1.0 - (drag_offset.max(0.0) / extent_px)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         (
             self.is_open,
             self.motion.sample(),
-            self.drag_offset(),
+            drag_offset,
             self.resize_fraction(),
             self.back_scales(back),
+            back,
+            drag_dim,
         )
     }
 
@@ -727,11 +762,13 @@ fn bottom_sheet_content_wrapper(
     controller: Option<State<BottomSheetController>>,
     back_scale_x: Option<f32>,
     back_scale_y: Option<f32>,
+    back_translation: Option<PxPosition>,
     on_close: Option<Callback>,
 ) {
     let on_close = on_close.unwrap_or_default();
-    let back_scale_x = back_scale_x.unwrap_or(1.0);
-    let back_scale_y = back_scale_y.unwrap_or(1.0);
+    let back_scale_x = back_scale_x.unwrap_or(1.0).max(0.01);
+    let back_scale_y = back_scale_y.unwrap_or(1.0).max(0.01);
+    let back_translation = back_translation.unwrap_or(PxPosition::ZERO);
     let controller = controller.expect("bottom_sheet_content_wrapper requires controller");
     let bottom_sheet_content =
         bottom_sheet_content.expect("bottom_sheet_content_wrapper requires sheet content");
@@ -754,6 +791,7 @@ fn bottom_sheet_content_wrapper(
         .scale_x(back_scale_x)
         .scale_y(back_scale_y)
         .pivot([0.5, 1.0])
+        .translation(back_translation)
         .child(move || {
             let bottom_sheet_content = bottom_sheet_content;
             let nested_scroll_connection = nested_scroll_connection.clone();
@@ -877,8 +915,15 @@ pub fn bottom_sheet(
     };
     let partial_height = partial_height.filter(|height| height.0.is_finite());
     let bottom_sheet_content = bottom_sheet_content.unwrap_or_else(RenderSlot::empty);
-    let (is_open, visibility, drag_offset, resize_fraction, (back_scale_x, back_scale_y)) =
-        controller.with(BottomSheetController::snapshot);
+    let (
+        is_open,
+        visibility,
+        drag_offset,
+        resize_fraction,
+        (back_scale_x, back_scale_y),
+        back,
+        drag_dim,
+    ) = controller.with(BottomSheetController::snapshot);
     // Separate anchor feedback keeps dismissal state out of measurement
     // dependencies.
     let resize_range = remember_with_key(controller, || None::<Dp>);
@@ -896,14 +941,21 @@ pub fn bottom_sheet(
     } else {
         1.0 - visibility.position
     };
+    let edge_dir = match back.edge {
+        BackSwipeEdge::Left => 1.0,
+        BackSwipeEdge::Right => -1.0,
+    };
+    let back_translation =
+        PxPosition::from_f32_xy(Dp(8.0).to_pixels_f32() * back.progress * edge_dir, 0.0);
 
     if show_bottom_sheet {
+        let scrim_alpha = back_scrim_alpha(visibility.opacity * drag_dim * 0.32, back.progress);
         let scrim = use_context::<MaterialTheme>()
             .expect("MaterialTheme must be provided")
             .get()
             .color_scheme
             .scrim
-            .with_alpha(visibility.opacity * 0.32);
+            .with_alpha(scrim_alpha);
         popup(WindowOrigin)
             .modal(true)
             .dismiss_on_outside_press(false)
@@ -944,6 +996,7 @@ pub fn bottom_sheet(
                         .controller(controller)
                         .back_scale_x(back_scale_x)
                         .back_scale_y(back_scale_y)
+                        .back_translation(back_translation)
                         .on_close_shared(on_close_request);
                 });
             });

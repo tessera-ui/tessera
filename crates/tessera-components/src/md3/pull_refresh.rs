@@ -10,15 +10,18 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::Alignment,
-    animation::run_frames,
+    animation::{
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     boxed::boxed,
     md3::{
-        progress::circular_progress_indicator,
+        progress::{circular_progress_indicator, circular_progress_indicator_rotated},
         surface::surface,
         theme::{MaterialTheme, content_color_for},
     },
@@ -51,14 +54,28 @@ const INDICATOR_SMOOTHING: f32 = 0.2;
 const INDICATOR_FADE_START_PROGRESS: f32 = 0.05;
 const INDICATOR_FADE_END_PROGRESS: f32 = 0.25;
 
+fn pull_alpha(progress: f32) -> f32 {
+    if progress <= INDICATOR_FADE_START_PROGRESS {
+        0.0
+    } else if progress >= INDICATOR_FADE_END_PROGRESS {
+        1.0
+    } else {
+        (progress - INDICATOR_FADE_START_PROGRESS)
+            / (INDICATOR_FADE_END_PROGRESS - INDICATOR_FADE_START_PROGRESS)
+    }
+}
+
 /// Tracks pull-to-refresh state and indicator position.
 pub struct PullRefreshController {
     refreshing: bool,
+    dismissing: bool,
     position: f32,
     target_position: f32,
     distance_pulled: f32,
     threshold: f32,
     refreshing_offset: f32,
+    dismiss_scale: Scalar,
+    dismiss_alpha: Scalar,
     last_frame: Option<Instant>,
 }
 
@@ -73,11 +90,14 @@ impl PullRefreshController {
     pub fn new() -> Self {
         Self {
             refreshing: false,
+            dismissing: false,
             position: 0.0,
             target_position: 0.0,
             distance_pulled: 0.0,
             threshold: PullRefreshDefaults::REFRESH_THRESHOLD.to_pixels_f32(),
             refreshing_offset: PullRefreshDefaults::REFRESHING_OFFSET.to_pixels_f32(),
+            dismiss_scale: Scalar::new(0.01),
+            dismiss_alpha: Scalar::new(0.0),
             last_frame: None,
         }
     }
@@ -111,12 +131,19 @@ impl PullRefreshController {
         }
         self.refreshing = refreshing;
         self.distance_pulled = 0.0;
-        let target = if refreshing {
-            self.refreshing_offset
+        if refreshing {
+            self.dismissing = false;
+            self.dismiss_scale.snap(1.0);
+            self.dismiss_alpha.snap(1.0);
+            self.set_target_position(self.refreshing_offset);
         } else {
-            0.0
-        };
-        self.set_target_position(target);
+            self.dismissing = true;
+            self.dismiss_scale.snap(1.0);
+            self.dismiss_alpha.snap(1.0);
+            self.dismiss_scale.request_retarget(0.01, Spec::FastSpatial);
+            self.dismiss_alpha.request_retarget(0.0, Spec::FastEffects);
+            self.set_target_position(0.0);
+        }
     }
 
     fn set_threshold(&mut self, threshold: f32) {
@@ -142,6 +169,10 @@ impl PullRefreshController {
         let new_offset = (self.distance_pulled + pull_delta).max(0.0);
         let consumed = new_offset - self.distance_pulled;
         self.distance_pulled = new_offset;
+        self.dismissing = false;
+        let progress = self.progress().clamp(0.0, 1.0);
+        self.dismiss_scale.snap(f64::from(0.5 + 0.5 * progress));
+        self.dismiss_alpha.snap(f64::from(pull_alpha(progress)));
         let position = self.calculate_indicator_position();
         self.position = position;
         self.target_position = position;
@@ -166,7 +197,18 @@ impl PullRefreshController {
         }
     }
 
+    fn update_dismiss(&mut self, now: Instant) -> bool {
+        self.dismiss_scale.advance(now);
+        self.dismiss_alpha.advance(now);
+        let active = self.dismiss_scale.is_animating() || self.dismiss_alpha.is_animating();
+        if self.dismissing && !active {
+            self.dismissing = false;
+        }
+        active
+    }
+
     fn update_position(&mut self, now: Instant, smoothing: f32) -> bool {
+        let dismiss_active = self.update_dismiss(now);
         let delta_time = self.last_frame.map_or(0.016, |last| {
             now.saturating_duration_since(last).as_secs_f32()
         });
@@ -178,7 +220,7 @@ impl PullRefreshController {
                 self.position = self.target_position;
                 return true;
             }
-            return false;
+            return dismiss_active;
         }
 
         let dt = delta_time.clamp(0.0, 0.25);
@@ -191,7 +233,7 @@ impl PullRefreshController {
 
         let old_position = self.position;
         self.position += diff * movement_factor;
-        (self.position - old_position).abs() > f32::EPSILON
+        (self.position - old_position).abs() > f32::EPSILON || dismiss_active
     }
 
     fn adjusted_distance_pulled(&self) -> f32 {
@@ -216,6 +258,9 @@ impl PullRefreshController {
 
     fn has_pending_animation_frame(&self) -> bool {
         (self.target_position - self.position).abs() > f32::EPSILON
+            || self.dismissing
+            || self.dismiss_scale.is_animating()
+            || self.dismiss_alpha.is_animating()
     }
 }
 
@@ -279,55 +324,71 @@ pub fn pull_refresh_indicator(
         Some(value) => value,
         None => remember(PullRefreshController::new),
     };
-    let refreshing = controller.with(|s| s.refreshing());
-    let progress = controller.with(|s| s.progress()).clamp(0.0, 1.0);
-    let indicator_alpha = if refreshing {
-        1.0
-    } else if progress <= INDICATOR_FADE_START_PROGRESS {
-        0.0
-    } else if progress >= INDICATOR_FADE_END_PROGRESS {
-        1.0
+    if controller
+        .with(|s| s.dismissing || s.dismiss_scale.is_animating() || s.dismiss_alpha.is_animating())
+    {
+        launch_once(run_frames(
+            controller,
+            PullRefreshController::update_dismiss,
+        ));
+    }
+    let (refreshing, dismissing, progress, dismiss_scale, dismiss_alpha) = controller.with(|s| {
+        (
+            s.refreshing(),
+            s.dismissing,
+            s.progress().clamp(0.0, 1.0),
+            (s.dismiss_scale.value as f32).max(0.01),
+            s.dismiss_alpha.value.clamp(0.0, 1.0) as f32,
+        )
+    });
+    let (indicator_alpha, indicator_scale) = if refreshing {
+        (1.0, 1.0)
+    } else if dismissing {
+        (dismiss_alpha, dismiss_scale)
     } else {
-        (progress - INDICATOR_FADE_START_PROGRESS)
-            / (INDICATOR_FADE_END_PROGRESS - INDICATOR_FADE_START_PROGRESS)
+        (pull_alpha(progress), (0.5 + 0.5 * progress).max(0.01))
     };
 
-    if indicator_alpha <= 0.0 {
+    if !refreshing && !dismissing && indicator_alpha <= 0.0 {
         return;
     }
 
     let indicator_size = size.unwrap_or(PullRefreshDefaults::INDICATOR_SIZE);
     let indicator_modifier = modifier
         .unwrap_or_default()
-        .size(indicator_size, indicator_size)
-        .alpha(indicator_alpha);
+        .size(indicator_size, indicator_size);
     let content_size = Dp(indicator_size.0 * INDICATOR_CONTENT_SCALE as f64);
 
-    surface()
-        .modifier(indicator_modifier)
-        .shape(Shape::Ellipse)
-        .style(background_color.into())
-        .elevation(elevation.unwrap_or(PullRefreshDefaults::INDICATOR_ELEVATION))
-        .content_alignment(Alignment::Center)
+    visual_layer()
+        .scale(indicator_scale.max(0.01))
+        .opacity(indicator_alpha)
         .child(move || {
-            if !refreshing {
-                circular_progress_indicator()
-                    .diameter(content_size)
-                    .stroke_width(
-                        stroke_width.unwrap_or(PullRefreshDefaults::INDICATOR_STROKE_WIDTH),
-                    )
-                    .color(content_color)
-                    .track_color(track_color.unwrap_or(Color::TRANSPARENT))
-                    .progress(progress);
-            } else {
-                circular_progress_indicator()
-                    .diameter(content_size)
-                    .stroke_width(
-                        stroke_width.unwrap_or(PullRefreshDefaults::INDICATOR_STROKE_WIDTH),
-                    )
-                    .color(content_color)
-                    .track_color(track_color.unwrap_or(Color::TRANSPARENT));
-            }
+            let indicator_modifier = indicator_modifier.clone();
+            surface()
+                .modifier(indicator_modifier)
+                .shape(Shape::Ellipse)
+                .style(background_color.into())
+                .elevation(elevation.unwrap_or(PullRefreshDefaults::INDICATOR_ELEVATION))
+                .content_alignment(Alignment::Center)
+                .child(move || {
+                    if refreshing || dismissing {
+                        circular_progress_indicator()
+                            .diameter(content_size)
+                            .stroke_width(
+                                stroke_width.unwrap_or(PullRefreshDefaults::INDICATOR_STROKE_WIDTH),
+                            )
+                            .color(content_color)
+                            .track_color(track_color.unwrap_or(Color::TRANSPARENT));
+                    } else {
+                        circular_progress_indicator_rotated(progress, progress * 180.0)
+                            .diameter(content_size)
+                            .stroke_width(
+                                stroke_width.unwrap_or(PullRefreshDefaults::INDICATOR_STROKE_WIDTH),
+                            )
+                            .color(content_color)
+                            .track_color(track_color.unwrap_or(Color::TRANSPARENT));
+                    }
+                });
         });
 }
 
@@ -596,3 +657,39 @@ fn indicator_offset_dp(controller: State<PullRefreshController>, indicator_size:
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "pull_refresh_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod motion_tests {
+    use crate::animation::test_instant as at;
+
+    use super::{INDICATOR_SMOOTHING, PullRefreshController};
+
+    #[test]
+    fn dismiss_animates_scale_and_alpha_through_intermediate_frames() {
+        let mut controller = PullRefreshController::new();
+        controller.set_refreshing(true);
+        assert!(controller.refreshing());
+        assert!(!controller.dismissing);
+        assert_eq!(controller.dismiss_scale.value, 1.0);
+        assert_eq!(controller.dismiss_alpha.value, 1.0);
+
+        controller.set_refreshing(false);
+        assert!(!controller.refreshing());
+        assert!(controller.dismissing);
+        assert!(controller.has_pending_animation_frame());
+
+        assert!(controller.update_position(at(0), INDICATOR_SMOOTHING));
+        assert!(controller.dismissing);
+
+        assert!(controller.update_position(at(40_000_000), INDICATOR_SMOOTHING));
+        assert!(controller.dismissing);
+        assert!(controller.dismiss_scale.value > 0.01 && controller.dismiss_scale.value < 1.0);
+        assert!(controller.dismiss_alpha.value > 0.0 && controller.dismiss_alpha.value < 1.0);
+
+        controller.update_position(at(500_000_000), INDICATOR_SMOOTHING);
+        assert!(!controller.dismissing);
+        assert_eq!(controller.dismiss_scale.value, 0.01);
+        assert_eq!(controller.dismiss_alpha.value, 0.0);
+        assert!(!controller.has_pending_animation_frame());
+    }
+}

@@ -5,11 +5,31 @@
 //! Layer top/bottom bars, floating buttons, and snackbars above app content.
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{
-    Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
-    RenderSlot, WindowInsets, layout::MeasureScope, tessera, use_context,
+    Color, ComputedData, Constraint, Dp, LayoutCoordinates, LayoutResult, MeasurementError,
+    Modifier, Px, PxPosition, RenderSlot, State, WindowInsets, launch_once,
+    layout::{MeasureScope, Stack},
+    modifier::FocusModifierExt as _,
+    remember, tessera, use_context,
 };
 
-use crate::{alignment::Alignment, md3::theme::MaterialTheme, modifier::ModifierExt as _};
+use crate::{
+    alignment::Alignment,
+    animation::{
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
+    md3::theme::MaterialTheme,
+    modifier::ModifierExt as _,
+};
+
+const FAB_SNACKBAR_GAP: Dp = Dp(16.0);
+
+fn is_bottom_aligned(alignment: Alignment) -> bool {
+    matches!(
+        alignment,
+        Alignment::BottomStart | Alignment::BottomCenter | Alignment::BottomEnd
+    )
+}
 
 fn center_axis(container: Px, child: Px) -> Px {
     (container - child) / 2
@@ -50,6 +70,8 @@ struct ScaffoldLayout {
     has_bottom_bar: bool,
     has_fab: bool,
     has_snackbar: bool,
+    dodge_initialized: bool,
+    dodge_offset: f32,
 }
 
 impl ScaffoldLayout {
@@ -175,9 +197,11 @@ impl tessera_ui::LayoutPolicy for ScaffoldLayout {
         }
 
         let bottom_reserved = bottom_bar_size.height;
+        let mut snackbar_height = Px::ZERO;
 
         if let Some(child) = snackbar {
             let size = child.measure(input, &unconstrained_children)?.size();
+            snackbar_height = size.height;
             let (x, mut y) = compute_overlay_offset(
                 self.snackbar_alignment,
                 final_width,
@@ -185,10 +209,7 @@ impl tessera_ui::LayoutPolicy for ScaffoldLayout {
                 size.width,
                 size.height,
             );
-            if matches!(
-                self.snackbar_alignment,
-                Alignment::BottomStart | Alignment::BottomCenter | Alignment::BottomEnd
-            ) {
+            if is_bottom_aligned(self.snackbar_alignment) {
                 y -= bottom_reserved;
             }
             let offset_x: Px = self.snackbar_offset[0].into();
@@ -205,11 +226,16 @@ impl tessera_ui::LayoutPolicy for ScaffoldLayout {
                 size.width,
                 size.height,
             );
-            if matches!(
-                self.fab_alignment,
-                Alignment::BottomStart | Alignment::BottomCenter | Alignment::BottomEnd
-            ) {
+            if is_bottom_aligned(self.fab_alignment) {
                 y -= bottom_reserved;
+                let dodge = if self.dodge_initialized {
+                    self.dodge_offset
+                } else if is_bottom_aligned(self.snackbar_alignment) && snackbar_height > Px::ZERO {
+                    snackbar_height.to_f32() + FAB_SNACKBAR_GAP.to_pixels_f32()
+                } else {
+                    0.0
+                };
+                y -= Px::new(dodge.max(0.0).round() as i32);
             }
             let offset_x: Px = self.fab_offset[0].into();
             let offset_y: Px = self.fab_offset[1].into();
@@ -311,6 +337,45 @@ pub fn scaffold(
     let floating_action_button_offset = floating_action_button_offset.unwrap_or([Dp(0.0), Dp(0.0)]);
     let snackbar_alignment = snackbar_alignment.unwrap_or(Alignment::BottomCenter);
     let snackbar_offset = snackbar_offset.unwrap_or([Dp(0.0), Dp(0.0)]);
+    let has_fab = floating_action_button.is_some();
+    let has_snackbar = snackbar_host.is_some();
+    let dodge_active = has_fab
+        && has_snackbar
+        && is_bottom_aligned(fab_alignment)
+        && is_bottom_aligned(snackbar_alignment);
+    let observed_snackbar_height = remember(|| None::<f32>);
+    let dodge_initialized = remember(|| !dodge_active);
+    let dodge_motion = remember(|| Scalar::new(0.0));
+    let last_target = remember(|| 0.0_f64);
+    let target_opt = if dodge_active {
+        observed_snackbar_height.get().map(|height| {
+            if height > 0.0 {
+                f64::from(height + FAB_SNACKBAR_GAP.to_pixels_f32())
+            } else {
+                0.0
+            }
+        })
+    } else {
+        Some(0.0)
+    };
+    if let Some(target) = target_opt {
+        if !dodge_initialized.get() {
+            dodge_initialized.set(true);
+            last_target.set(target);
+            dodge_motion.with_mut(|motion| motion.snap(target));
+        } else if (last_target.get() - target).abs() > 0.5 {
+            last_target.set(target);
+            dodge_motion.with_mut(|motion| motion.request_retarget(target, Spec::Spatial));
+        }
+    }
+    if dodge_motion.with(Scalar::is_animating) {
+        launch_once(run_frames(dodge_motion, |motion, now| {
+            motion.advance(now);
+            motion.is_animating()
+        }));
+    }
+    let dodge_is_initialized = dodge_initialized.get();
+    let dodge_offset = dodge_motion.with(|motion| (motion.value as f32).max(0.0));
 
     tessera_ui::layout::layout(ScaffoldLayout {
         content_padding,
@@ -321,8 +386,10 @@ pub fn scaffold(
         has_content: content.is_some(),
         has_top_bar: top_bar.is_some(),
         has_bottom_bar: bottom_bar.is_some(),
-        has_fab: floating_action_button.is_some(),
-        has_snackbar: snackbar_host.is_some(),
+        has_fab,
+        has_snackbar,
+        dodge_initialized: dodge_is_initialized,
+        dodge_offset,
     })
     .modifier(modifier)
     .child(move || {
@@ -336,7 +403,7 @@ pub fn scaffold(
             top_bar.render();
         }
         if let Some(snackbar_host) = snackbar_host {
-            snackbar_host.render();
+            scaffold_snackbar_slot(observed_snackbar_height, snackbar_host);
         }
         if let Some(floating_action_button) = floating_action_button {
             floating_action_button.render();
@@ -344,13 +411,26 @@ pub fn scaffold(
     });
 }
 
+#[tessera]
+fn scaffold_snackbar_slot(observed_height: State<Option<f32>>, content: RenderSlot) {
+    tessera_ui::layout::layout(Stack)
+        .modifier(
+            Modifier::new().on_layout_coordinates(move |coords: LayoutCoordinates| {
+                observed_height.set_if_changed(Some(coords.local_size.height.to_f32()));
+            }),
+        )
+        .child(content);
+}
+
 #[cfg(test)]
 mod tests {
     use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
     use tessera_ui::{
         ComputedData, Dp, Insets, LayoutResult, MeasurementError, Modifier, NoopDrawModifier, Px,
-        WindowInsets, layout::MeasureScope, tessera,
+        State, WindowInsets, layout::MeasureScope, remember, tessera, testing::TestProbe,
     };
+
+    use crate::alignment::Alignment;
 
     use super::scaffold;
 
@@ -438,5 +518,84 @@ mod tests {
         layout.node("scaffold_top").rect(0, 10, 100, 10);
         layout.node("scaffold_content").rect(0, 20, 20, 8);
         layout.node("scaffold_bottom").rect(0, 61, 100, 12);
+    }
+
+    #[tessera]
+    fn scaffold_dodge_case(
+        initial_height: i32,
+        snackbar_alignment: Alignment,
+        probe: TestProbe<Option<State<i32>>>,
+    ) {
+        let snackbar_height = remember(|| initial_height);
+        probe.set(Some(snackbar_height));
+        scaffold()
+            .modifier(Modifier::new().constrain(
+                Some(tessera_ui::AxisConstraint::exact(Px::new(300))),
+                Some(tessera_ui::AxisConstraint::exact(Px::new(400))),
+            ))
+            .snackbar_alignment(snackbar_alignment)
+            .snackbar_host(move || {
+                let height = snackbar_height.get();
+                if height > 0 {
+                    fixed_test_box()
+                        .tag("scaffold_snackbar".to_string())
+                        .width(200)
+                        .height(height);
+                }
+            })
+            .floating_action_button(|| {
+                fixed_test_box()
+                    .tag("scaffold_fab".to_string())
+                    .width(56)
+                    .height(56);
+            });
+    }
+
+    #[test]
+    fn scaffold_snaps_initial_fab_dodge_and_animates_snackbar_transitions() {
+        let probe = TestProbe::default();
+        let mut initial = tessera_ui::testing::UiTest::new()
+            .viewport(300, 400)
+            .content(|| scaffold_dodge_case(72, Alignment::BottomCenter, probe.clone()));
+        let frame0 = initial.frame();
+        assert_eq!(
+            frame0.node("scaffold_fab").bounds().y,
+            Px(400 - 56 - 72 - 16)
+        );
+
+        let dynamic_probe = TestProbe::default();
+        let mut dynamic = tessera_ui::testing::UiTest::new()
+            .viewport(300, 400)
+            .content(|| scaffold_dodge_case(0, Alignment::BottomCenter, dynamic_probe.clone()));
+        let resting = dynamic.frame();
+        assert_eq!(resting.node("scaffold_fab").bounds().y, Px(400 - 56));
+        let snackbar_height = dynamic_probe.get().expect("snackbar height state");
+        snackbar_height.set(72);
+        dynamic.frames(6);
+        let mid_y = dynamic
+            .inspect_components()
+            .tagged("scaffold_fab")
+            .bounds()
+            .expect("fab mid bounds")
+            .y;
+        assert!(mid_y < (400 - 56) as f32 && mid_y > (400 - 56 - 72 - 16) as f32);
+        dynamic.frames(50);
+        let dodged = dynamic.frame();
+        assert_eq!(
+            dodged.node("scaffold_fab").bounds().y,
+            Px(400 - 56 - 72 - 16)
+        );
+
+        snackbar_height.set(0);
+        dynamic.frames(50);
+        let restored = dynamic.frame();
+        assert_eq!(restored.node("scaffold_fab").bounds().y, Px(400 - 56));
+
+        let top_probe = TestProbe::default();
+        let top = tessera_ui::testing::UiTest::new()
+            .viewport(300, 400)
+            .content(|| scaffold_dodge_case(72, Alignment::TopCenter, top_probe.clone()))
+            .frame();
+        assert_eq!(top.node("scaffold_fab").bounds().y, Px(400 - 56));
     }
 }

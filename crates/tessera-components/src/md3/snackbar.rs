@@ -8,19 +8,24 @@ use std::{collections::VecDeque, time::Duration};
 
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
-    Callback, Color, Dp, FocusRestorationTarget, FocusScopeNode, Modifier, RenderSlotWith, State,
+    Callback, Color, Dp, FocusProperties, FocusRestorationTarget, FocusScopeNode, Modifier,
+    RenderSlotWith, State,
     accesskit::{Live, Role},
-    focus, launch_once,
+    focus, launch, launch_once,
     layout::{Stack, layout},
     modifier::FocusModifierExt as _,
     provide_context, remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
     alignment::Alignment,
-    animation::{Delay, run_frames},
+    animation::{
+        Delay,
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     md3::{
         button::button,
         icon_button::{IconButtonVariant, icon_button},
@@ -213,6 +218,7 @@ pub struct SnackbarHostController {
     queue: VecDeque<SnackbarRecord>,
     current: Option<SnackbarRecord>,
     timeout: Option<Delay>,
+    generation: u64,
     next_id: u64,
     last_result: Option<SnackbarResult>,
 }
@@ -224,6 +230,7 @@ impl SnackbarHostController {
             queue: VecDeque::new(),
             current: None,
             timeout: None,
+            generation: 0,
             next_id: 1,
             last_result: None,
         }
@@ -287,6 +294,7 @@ impl SnackbarHostController {
             .as_ref()
             .and_then(|current| current.resolved.duration.timeout())
             .map(|duration| Delay::new(None, duration));
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -436,6 +444,63 @@ pub fn snackbar(
     on_action: Option<Callback>,
     on_dismiss: Option<Callback>,
 ) {
+    snackbar_inner(SnackbarRenderArgs {
+        modifier,
+        message,
+        action_label,
+        with_dismiss_action,
+        action_on_new_line,
+        shape,
+        container_color,
+        content_color,
+        action_color,
+        dismiss_action_color,
+        dismiss_action_label,
+        content_padding,
+        on_action,
+        on_dismiss,
+        interactive: true,
+    });
+}
+
+#[derive(Clone, PartialEq)]
+struct SnackbarRenderArgs {
+    modifier: Option<Modifier>,
+    message: Option<String>,
+    action_label: Option<String>,
+    with_dismiss_action: Option<bool>,
+    action_on_new_line: Option<bool>,
+    shape: Option<Shape>,
+    container_color: Option<Color>,
+    content_color: Option<Color>,
+    action_color: Option<Color>,
+    dismiss_action_color: Option<Color>,
+    dismiss_action_label: Option<String>,
+    content_padding: Option<Padding>,
+    on_action: Option<Callback>,
+    on_dismiss: Option<Callback>,
+    interactive: bool,
+}
+
+#[tessera]
+fn snackbar_inner(args: SnackbarRenderArgs) {
+    let SnackbarRenderArgs {
+        modifier,
+        message,
+        action_label,
+        with_dismiss_action,
+        action_on_new_line,
+        shape,
+        container_color,
+        content_color,
+        action_color,
+        dismiss_action_color,
+        dismiss_action_label,
+        content_padding,
+        on_action,
+        on_dismiss,
+        interactive,
+    } = args;
     let modifier = modifier.unwrap_or_default();
     let message = message.unwrap_or_default();
     let with_dismiss_action = with_dismiss_action.unwrap_or(false);
@@ -456,17 +521,25 @@ pub fn snackbar(
     let action_on_new_line = action_on_new_line && has_action;
     let modifier = modifier.size_in(None, Some(SnackbarDefaults::MAX_WIDTH), None, None);
     let on_action = if has_action {
-        Some(on_action.unwrap_or_default())
+        Some(if interactive {
+            on_action.unwrap_or_default()
+        } else {
+            Callback::default()
+        })
     } else {
         None
     };
     let show_dismiss_action = with_dismiss_action || on_dismiss.is_some();
     let on_dismiss = if show_dismiss_action {
-        Some(on_dismiss.unwrap_or_default())
+        Some(if interactive {
+            on_dismiss.unwrap_or_default()
+        } else {
+            Callback::default()
+        })
     } else {
         None
     };
-    let modifier = if let Some(on_dismiss) = on_dismiss {
+    let modifier = if interactive && let Some(on_dismiss) = on_dismiss {
         with_keyboard_input(modifier, move |input: tessera_ui::KeyboardInput<'_>| {
             input
                 .keyboard_events
@@ -485,7 +558,7 @@ pub fn snackbar(
         } else {
             Alignment::CenterStart
         })
-        .block_input(true)
+        .block_input(interactive)
         .content_color(content_color)
         .elevation(SnackbarDefaults::CONTAINER_ELEVATION)
         .child(move || {
@@ -552,6 +625,44 @@ fn dismiss_key(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SnackbarMotion {
+    scale: Scalar,
+    opacity: Scalar,
+}
+
+impl SnackbarMotion {
+    fn new(visible: bool) -> Self {
+        let (scale, opacity) = if visible { (1.0, 1.0) } else { (0.88, 0.0) };
+        Self {
+            scale: Scalar::new(scale),
+            opacity: Scalar::new(opacity),
+        }
+    }
+
+    fn start_enter(&mut self) {
+        self.scale.snap(0.88);
+        self.scale.request_retarget(1.0, Spec::FastSpatial);
+        self.opacity.snap(0.0);
+        self.opacity.request_retarget(1.0, Spec::FastEffects);
+    }
+
+    fn reset_hidden(&mut self) {
+        self.scale.snap(0.88);
+        self.opacity.snap(0.0);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.scale.is_animating() || self.opacity.is_animating()
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scale.advance(now);
+        self.opacity.advance(now);
+        self.is_animating()
+    }
+}
+
 /// # snackbar_host
 ///
 /// Display queued snackbars driven by a [`SnackbarHostController`].
@@ -605,15 +716,57 @@ pub fn snackbar_host(
         None => remember(SnackbarHostController::default),
     };
     let snackbar_slot = snackbar;
-    let record = state.with(|host| host.current.clone());
-    if state.with(|host| host.timeout.is_some()) {
-        launch_once(run_frames(state, SnackbarHostController::advance));
+    let (record, generation, has_timeout) = state.with(|host| {
+        (
+            host.current.clone(),
+            host.generation,
+            host.timeout.is_some(),
+        )
+    });
+    if has_timeout {
+        launch(
+            generation,
+            run_frames(state, SnackbarHostController::advance),
+        );
     }
     let scope = remember(FocusScopeNode::new).get();
     let showing = remember(|| false);
+    let last_id = remember(|| record.as_ref().map(|current| current.id));
+    let last_data = remember(|| {
+        record
+            .clone()
+            .map(|current| SnackbarData::new(current, state))
+    });
+    let enter_motion = remember(|| SnackbarMotion::new(record.is_some()));
+    let exiting = remember(|| None::<(SnackbarData, Scalar, Scalar)>);
     let origin = remember(|| None::<FocusRestorationTarget>);
     let pending_restore = remember(|| None::<FocusRestorationTarget>);
     let visible = record.is_some();
+    let current_id = record.as_ref().map(|current| current.id);
+    let data = record.map(|record| SnackbarData::new(record, state));
+    if last_id.get() != current_id {
+        match (&data, current_id) {
+            (Some(next_data), Some(next_id)) => {
+                exiting.set(None);
+                enter_motion.with_mut(SnackbarMotion::start_enter);
+                last_id.set(Some(next_id));
+                last_data.set(Some(next_data.clone()));
+            }
+            (None, _) => {
+                let (scale_val, opacity_val) =
+                    enter_motion.with(|motion| (motion.scale.value, motion.opacity.value));
+                let mut exit_scale = Scalar::new(scale_val);
+                exit_scale.request_retarget(0.92, Spec::FastEffects);
+                let mut exit_opacity = Scalar::new(opacity_val);
+                exit_opacity.request_retarget(0.0, Spec::FastEffects);
+                let prev_data = last_data.with_mut(Option::take);
+                exiting.set(prev_data.map(|data| (data, exit_scale, exit_opacity)));
+                enter_motion.with_mut(SnackbarMotion::reset_hidden);
+                last_id.set(None);
+            }
+            _ => unreachable!(),
+        }
+    }
     if visible != showing.get() {
         if visible {
             origin.set(focus::save_focus());
@@ -626,6 +779,25 @@ pub fn snackbar_host(
         }
         showing.set(visible);
     }
+    if enter_motion.with(SnackbarMotion::is_animating) {
+        launch_once(run_frames(enter_motion, SnackbarMotion::advance));
+    }
+    let has_exiting = exiting.with(Option::is_some);
+    if has_exiting {
+        launch_once(run_frames(exiting, |slot, now| {
+            let Some((_, scale, opacity)) = slot.as_mut() else {
+                return false;
+            };
+            scale.advance(now);
+            opacity.advance(now);
+            if scale.is_animating() || opacity.is_animating() {
+                true
+            } else {
+                *slot = None;
+                false
+            }
+        }));
+    }
     let mut modifier = modifier.focus_scope(Some(scope));
     if pending_restore.get().is_some() {
         modifier = modifier.on_globally_positioned(move |_| {
@@ -634,48 +806,113 @@ pub fn snackbar_host(
             }
         });
     }
-    let data = record.map(|record| SnackbarData::new(record, state));
+    let (enter_scale, enter_opacity) = enter_motion.with(|motion| {
+        (
+            (motion.scale.value as f32).max(0.01),
+            motion.opacity.value.clamp(0.0, 1.0) as f32,
+        )
+    });
+    let exit_sample = exiting.with(|slot| {
+        slot.as_ref().map(|(data, scale, opacity)| {
+            (
+                data.clone(),
+                (scale.value as f32).max(0.01),
+                opacity.value.clamp(0.0, 1.0) as f32,
+            )
+        })
+    });
     layout(Stack).modifier(modifier).child(move || {
-        let Some(data) = data.clone() else {
-            return;
-        };
-        if let Some(snackbar_slot) = snackbar_slot {
-            snackbar_slot.render(data.clone());
-        } else {
-            layout(Stack)
-                .modifier(Modifier::new().padding(SnackbarDefaults::HOST_PADDING))
+        if let Some(data) = data.clone() {
+            visual_layer()
+                .scale(enter_scale)
+                .pivot([0.5, 1.0])
+                .opacity(enter_opacity)
                 .child(move || {
-                    snackbar_from_data().data(data.clone());
+                    let data = data.clone();
+                    if let Some(snackbar_slot) = snackbar_slot {
+                        snackbar_slot.render(data);
+                    } else {
+                        layout(Stack)
+                            .modifier(Modifier::new().padding(SnackbarDefaults::HOST_PADDING))
+                            .child(move || {
+                                snackbar_from_data(data.clone(), true);
+                            });
+                    }
+                });
+        } else if let Some((exit_data, exit_scale, exit_opacity)) = exit_sample.clone() {
+            visual_layer()
+                .scale(exit_scale)
+                .pivot([0.5, 1.0])
+                .opacity(exit_opacity)
+                .child(move || {
+                    let exit_data = exit_data.clone();
+                    layout(Stack)
+                        .modifier(
+                            Modifier::new()
+                                .clear_and_set_semantics(SemanticsArgs {
+                                    hidden: true,
+                                    ..Default::default()
+                                })
+                                .focus_group(None)
+                                .focus_properties(FocusProperties {
+                                    can_focus: false,
+                                    can_request_focus: false,
+                                    skip_traversal: true,
+                                    ..Default::default()
+                                }),
+                        )
+                        .child(move || {
+                            let exit_data = exit_data.clone();
+                            if let Some(snackbar_slot) = snackbar_slot {
+                                snackbar_slot.render(exit_data);
+                            } else {
+                                layout(Stack)
+                                    .modifier(
+                                        Modifier::new().padding(SnackbarDefaults::HOST_PADDING),
+                                    )
+                                    .child(move || {
+                                        snackbar_from_data(exit_data.clone(), false);
+                                    });
+                            }
+                        });
                 });
         }
     });
 }
 
 #[tessera]
-fn snackbar_from_data(data: Option<SnackbarData>) {
-    let Some(data) = data else {
-        return;
-    };
+fn snackbar_from_data(data: SnackbarData, interactive: bool) {
     let current = remember(|| data.clone());
     if current.get() != data {
         current.set(data.clone());
     }
-    let on_action = if data.action_label.is_some() {
+    let on_action = if interactive && data.action_label.is_some() {
         Some(Callback::new(move || current.get().perform_action()))
     } else {
         None
     };
-    let on_dismiss = if data.with_dismiss_action {
+    let on_dismiss = if interactive && data.with_dismiss_action {
         Some(Callback::new(move || current.get().dismiss()))
     } else {
         None
     };
-    snackbar()
-        .message(data.message)
-        .with_dismiss_action(data.with_dismiss_action)
-        .action_label_optional(data.action_label)
-        .on_action_optional(on_action)
-        .on_dismiss_optional(on_dismiss);
+    snackbar_inner(SnackbarRenderArgs {
+        modifier: None,
+        message: Some(data.message),
+        action_label: data.action_label,
+        with_dismiss_action: Some(data.with_dismiss_action),
+        action_on_new_line: None,
+        shape: None,
+        container_color: None,
+        content_color: None,
+        action_color: None,
+        dismiss_action_color: None,
+        dismiss_action_label: None,
+        content_padding: None,
+        on_action,
+        on_dismiss,
+        interactive,
+    });
 }
 
 #[cfg(test)]

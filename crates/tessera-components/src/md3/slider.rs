@@ -12,12 +12,19 @@ use tessera_ui::{
     ComputedData, Constraint, Dp, FocusProperties, FocusRequester, LayoutResult, MeasurementError,
     Modifier, PointerInput, PointerInputModifierNode, Px, PxPosition, SemanticsModifierNode, State,
     accesskit::{Action, Role},
+    launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
+    animation::{
+        Motion, animate_to,
+        material_motion::{Scalar, Spec},
+    },
     image_vector::TintMode,
     md3::{
         icon::icon,
@@ -56,6 +63,57 @@ const ACCESSIBILITY_STEP: f32 = 0.05;
 const MIN_TOUCH_TARGET: Dp = Dp(40.0);
 const HANDLE_GAP: Dp = Dp(6.0);
 const STOP_INDICATOR_DIAMETER: Dp = Dp(4.0);
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliderScalarMotion {
+    scalar: Scalar,
+    target: f64,
+    spec: Spec,
+}
+
+impl SliderScalarMotion {
+    fn new(value: f64, spec: Spec) -> Self {
+        Self {
+            scalar: Scalar::new(value),
+            target: value,
+            spec,
+        }
+    }
+
+    fn snap(&mut self, value: f64) {
+        self.scalar.snap(value);
+        self.target = value;
+    }
+
+    fn value(&self) -> f64 {
+        self.scalar.value
+    }
+}
+
+impl Motion for SliderScalarMotion {
+    type Target = f64;
+
+    fn is_settled_at(&self, target: &f64) -> bool {
+        !self.scalar.is_animating() && self.target == *target && self.scalar.value == *target
+    }
+
+    fn retarget(&mut self, target: f64, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.scalar.retarget(target, self.spec, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scalar.advance(now);
+        self.scalar.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliderValueSource {
+    direct_drag: State<bool>,
+    pending_smooth: State<bool>,
+}
 
 /// The physical axis used by a slider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,6 +325,7 @@ fn apply_range_thumb_pointer_modifier(
 struct SliderPointerModifierNode {
     controller: State<SliderController>,
     args: State<SliderConfig>,
+    value_source: SliderValueSource,
 }
 
 impl PointerInputModifierNode for SliderPointerModifierNode {
@@ -291,6 +350,15 @@ impl SliderPointerModifierNode {
         released: bool,
     ) {
         let args = self.args.get();
+        if pressed || dragged {
+            if dragged && args.steps == 0 {
+                self.value_source.direct_drag.set(true);
+                self.value_source.pending_smooth.set(false);
+            } else {
+                self.value_source.direct_drag.set(false);
+                self.value_source.pending_smooth.set(true);
+            }
+        }
         let visual = self
             .controller
             .with(|controller| controller.visual_state(&args));
@@ -313,6 +381,9 @@ impl SliderPointerModifierNode {
             dragged,
             released,
         );
+        if released {
+            self.value_source.direct_drag.set(false);
+        }
     }
 
     async fn detect(self, mut scope: tessera_ui::PointerInputScope) {
@@ -365,6 +436,9 @@ impl SliderPointerModifierNode {
                 if self.controller.is_alive() {
                     self.controller.with_mut(|state| state.is_dragging = false);
                 }
+                if self.value_source.direct_drag.is_alive() {
+                    self.value_source.direct_drag.set(false);
+                }
             },
         )
         .await;
@@ -374,6 +448,7 @@ impl SliderPointerModifierNode {
 struct SliderPointerBuild {
     controller: State<SliderController>,
     args: SliderConfig,
+    value_source: SliderValueSource,
 }
 
 impl tessera_ui::BuildModifierNode for SliderPointerBuild {
@@ -385,6 +460,7 @@ impl tessera_ui::BuildModifierNode for SliderPointerBuild {
         let node = SliderPointerModifierNode {
             controller: self.controller,
             args,
+            value_source: self.value_source,
         };
         Some(
             Modifier::new()
@@ -425,12 +501,16 @@ fn apply_slider_pointer_modifier(
     clamped_value: f32,
     keyboard_value: State<f32>,
     space_held: State<bool>,
+    value_source: SliderValueSource,
+    interactive_on_change: CallbackWith<f32>,
 ) -> Modifier {
     let modifier = if !args.disabled {
         base.hover_cursor_icon(tessera_ui::winit::window::CursorIcon::Pointer)
     } else {
         base
     };
+    let mut semantics_args = args.clone();
+    semantics_args.on_change = interactive_on_change;
     modifier
         .push_keyboard_input(SliderKeyboardModifierNode {
             axis: args.axis,
@@ -438,19 +518,25 @@ fn apply_slider_pointer_modifier(
             steps: args.steps,
             disabled: args.disabled,
             space_held,
-            on_change: args.on_change,
+            on_change: interactive_on_change,
         })
         .push_semantics(SliderSemanticsModifierNode {
-            args: args.clone(),
+            args: semantics_args,
             clamped_value,
         })
-        .push_build(SliderPointerBuild { controller, args })
+        .push_build(SliderPointerBuild {
+            controller,
+            args,
+            value_source,
+        })
 }
 
 #[derive(Clone)]
 struct RangeSliderPointerModifierNode {
     state: State<RangeSliderInteraction>,
     args: State<RangeSliderConfig>,
+    start_source: SliderValueSource,
+    end_source: SliderValueSource,
 }
 
 impl PointerInputModifierNode for RangeSliderPointerModifierNode {
@@ -475,6 +561,13 @@ impl RangeSliderPointerModifierNode {
         released: bool,
     ) {
         let args = self.args.get();
+        if pressed || dragged {
+            let direct = dragged && args.steps == 0;
+            for source in [self.start_source, self.end_source] {
+                source.direct_drag.set(direct);
+                source.pending_smooth.set(!direct);
+            }
+        }
         let resolved_layout = range_slider_layout(&args, args.axis.main_length(size));
         let base_handle_width = args.thumb_diameter.to_px();
         let pressed_handle_width = Px((base_handle_width.0 / 2).max(1));
@@ -508,6 +601,10 @@ impl RangeSliderPointerModifierNode {
             dragged,
             released,
         );
+        if released {
+            self.start_source.direct_drag.set(false);
+            self.end_source.direct_drag.set(false);
+        }
     }
 
     async fn detect(self, mut scope: tessera_ui::PointerInputScope) {
@@ -560,6 +657,12 @@ impl RangeSliderPointerModifierNode {
                 if self.state.is_alive() {
                     self.state.with_mut(|state| state.cancel_drag());
                 }
+                if self.start_source.direct_drag.is_alive() {
+                    self.start_source.direct_drag.set(false);
+                }
+                if self.end_source.direct_drag.is_alive() {
+                    self.end_source.direct_drag.set(false);
+                }
             },
         )
         .await;
@@ -569,6 +672,8 @@ impl RangeSliderPointerModifierNode {
 struct RangeSliderPointerBuild {
     state: State<RangeSliderInteraction>,
     args: RangeSliderConfig,
+    start_source: SliderValueSource,
+    end_source: SliderValueSource,
 }
 
 impl tessera_ui::BuildModifierNode for RangeSliderPointerBuild {
@@ -580,6 +685,8 @@ impl tessera_ui::BuildModifierNode for RangeSliderPointerBuild {
         let node = RangeSliderPointerModifierNode {
             state: self.state,
             args,
+            start_source: self.start_source,
+            end_source: self.end_source,
         };
         Some(
             Modifier::new()
@@ -621,6 +728,8 @@ fn apply_range_slider_pointer_modifier(
     args: RangeSliderConfig,
     start_value: f32,
     end_value: f32,
+    start_source: SliderValueSource,
+    end_source: SliderValueSource,
 ) -> Modifier {
     let modifier = if !args.disabled {
         base.hover_cursor_icon(tessera_ui::winit::window::CursorIcon::Pointer)
@@ -633,7 +742,12 @@ fn apply_range_slider_pointer_modifier(
             start_value,
             end_value,
         })
-        .push_build(RangeSliderPointerBuild { state, args })
+        .push_build(RangeSliderPointerBuild {
+            state,
+            args,
+            start_source,
+            end_source,
+        })
 }
 
 struct RangeSliderMeasureArgs {
@@ -1512,14 +1626,68 @@ fn slider_content(args: Option<SliderConfig>) {
     if space_held.get() && !controller.with(|c| c.is_focused()) {
         space_held.set(false);
     }
+    let value_source = SliderValueSource {
+        direct_drag: remember(|| false),
+        pending_smooth: remember(|| false),
+    };
+    let last_value = remember(|| clamped_value);
+    let value_motion =
+        remember(|| SliderScalarMotion::new(f64::from(clamped_value), Spec::StandardSpatial));
+    let snap_state = args.disabled || args.presentation_state.is_some();
+    let was_snap = remember(|| snap_state);
     let visual = controller.with(|c| c.visual_state(&args));
     let base_handle_width = args.thumb_diameter.to_px();
     let pressed_handle_width = Px((base_handle_width.0 / 2).max(1));
-    let handle_width = if visual.is_dragged() || visual.is_pressed() || visual.is_focused() {
+    let target_handle_width = if visual.is_dragged() || visual.is_pressed() || visual.is_focused() {
         pressed_handle_width
     } else {
         base_handle_width
     };
+    let handle_width_motion =
+        remember(|| SliderScalarMotion::new(target_handle_width.0 as f64, Spec::FastSpatial));
+    if snap_state || was_snap.get() {
+        if !handle_width_motion.with(|m| Motion::is_settled_at(m, &(target_handle_width.0 as f64)))
+        {
+            handle_width_motion.with_mut(|m| m.snap(target_handle_width.0 as f64));
+        }
+    } else {
+        launch(
+            target_handle_width.0,
+            animate_to(handle_width_motion, target_handle_width.0 as f64),
+        );
+    }
+    if was_snap.get() != snap_state {
+        was_snap.set(snap_state);
+    }
+    let handle_width = Px(handle_width_motion
+        .with(|m| m.value().round() as i32)
+        .max(1));
+    let direct_snap = snap_state || value_source.direct_drag.get();
+    let value_changed = last_value.get().to_bits() != clamped_value.to_bits();
+    let pending_smooth = value_source.pending_smooth.get();
+    if pending_smooth {
+        value_source.pending_smooth.set(false);
+    }
+    if direct_snap || (value_changed && !pending_smooth) {
+        if !value_motion.with(|m| Motion::is_settled_at(m, &f64::from(clamped_value))) {
+            value_motion.with_mut(|m| m.snap(f64::from(clamped_value)));
+        }
+    } else {
+        launch(
+            clamped_value.to_bits(),
+            animate_to(value_motion, f64::from(clamped_value)),
+        );
+    }
+    if value_changed {
+        last_value.set(clamped_value);
+    }
+    let visual_value = (value_motion.with(SliderScalarMotion::value) as f32).clamp(0.0, 1.0);
+    let on_change = args.on_change;
+    let interactive_on_change = CallbackWith::new(move |next: f32| {
+        value_source.direct_drag.set(false);
+        value_source.pending_smooth.set(true);
+        on_change.call(next);
+    });
     let modifier = apply_slider_pointer_modifier(
         args.modifier.clone().then(
             FocusTargetModifier {
@@ -1533,6 +1701,8 @@ fn slider_content(args: Option<SliderConfig>) {
         clamped_value,
         keyboard_value,
         space_held,
+        value_source,
+        interactive_on_change,
     );
 
     let indicator = args.value_indicator.indicator(
@@ -1547,7 +1717,7 @@ fn slider_content(args: Option<SliderConfig>) {
     let next = (
         args.clone(),
         initial_width,
-        clamped_value,
+        visual_value,
         handle_width,
         indicator,
         visual.is_focused()
@@ -1560,13 +1730,13 @@ fn slider_content(args: Option<SliderConfig>) {
     }
     tessera_ui::layout::layout(Slider {
         args: args.clone(),
-        clamped_value,
+        clamped_value: visual_value,
         handle_width,
         has_inset_icon: args.inset_icon.is_some(),
     })
     .modifier(modifier)
     .child(move || {
-        let (args, initial_width, clamped_value, handle_width, indicator, focused) =
+        let (args, initial_width, visual_value, handle_width, indicator, focused) =
             render_data.get();
         let slider_layout = slider_layout_with_handle_width(&args, initial_width, handle_width);
         let scheme = use_context::<MaterialTheme>()
@@ -1612,7 +1782,7 @@ fn slider_content(args: Option<SliderConfig>) {
 
         if args.steps > 0 {
             for fraction in tick_fractions(args.steps) {
-                let is_active = fraction <= clamped_value;
+                let is_active = fraction <= visual_value;
                 let color = if is_active {
                     colors.active_tick
                 } else {
@@ -1966,14 +2136,68 @@ fn centered_slider_content(args: Option<SliderConfig>) {
     if space_held.get() && !controller.with(|c| c.is_focused()) {
         space_held.set(false);
     }
+    let value_source = SliderValueSource {
+        direct_drag: remember(|| false),
+        pending_smooth: remember(|| false),
+    };
+    let last_value = remember(|| clamped_value);
+    let value_motion =
+        remember(|| SliderScalarMotion::new(f64::from(clamped_value), Spec::StandardSpatial));
+    let snap_state = args.disabled || args.presentation_state.is_some();
+    let was_snap = remember(|| snap_state);
     let visual = controller.with(|c| c.visual_state(&args));
     let base_handle_width = args.thumb_diameter.to_px();
     let pressed_handle_width = Px((base_handle_width.0 / 2).max(1));
-    let handle_width = if visual.is_dragged() || visual.is_pressed() || visual.is_focused() {
+    let target_handle_width = if visual.is_dragged() || visual.is_pressed() || visual.is_focused() {
         pressed_handle_width
     } else {
         base_handle_width
     };
+    let handle_width_motion =
+        remember(|| SliderScalarMotion::new(target_handle_width.0 as f64, Spec::FastSpatial));
+    if snap_state || was_snap.get() {
+        if !handle_width_motion.with(|m| Motion::is_settled_at(m, &(target_handle_width.0 as f64)))
+        {
+            handle_width_motion.with_mut(|m| m.snap(target_handle_width.0 as f64));
+        }
+    } else {
+        launch(
+            target_handle_width.0,
+            animate_to(handle_width_motion, target_handle_width.0 as f64),
+        );
+    }
+    if was_snap.get() != snap_state {
+        was_snap.set(snap_state);
+    }
+    let handle_width = Px(handle_width_motion
+        .with(|m| m.value().round() as i32)
+        .max(1));
+    let direct_snap = snap_state || value_source.direct_drag.get();
+    let value_changed = last_value.get().to_bits() != clamped_value.to_bits();
+    let pending_smooth = value_source.pending_smooth.get();
+    if pending_smooth {
+        value_source.pending_smooth.set(false);
+    }
+    if direct_snap || (value_changed && !pending_smooth) {
+        if !value_motion.with(|m| Motion::is_settled_at(m, &f64::from(clamped_value))) {
+            value_motion.with_mut(|m| m.snap(f64::from(clamped_value)));
+        }
+    } else {
+        launch(
+            clamped_value.to_bits(),
+            animate_to(value_motion, f64::from(clamped_value)),
+        );
+    }
+    if value_changed {
+        last_value.set(clamped_value);
+    }
+    let visual_value = (value_motion.with(SliderScalarMotion::value) as f32).clamp(0.0, 1.0);
+    let on_change = args.on_change;
+    let interactive_on_change = CallbackWith::new(move |next: f32| {
+        value_source.direct_drag.set(false);
+        value_source.pending_smooth.set(true);
+        on_change.call(next);
+    });
     let modifier = apply_slider_pointer_modifier(
         args.modifier.clone().then(
             FocusTargetModifier {
@@ -1987,6 +2211,8 @@ fn centered_slider_content(args: Option<SliderConfig>) {
         clamped_value,
         keyboard_value,
         space_held,
+        value_source,
+        interactive_on_change,
     );
 
     let indicator = args.value_indicator.indicator(
@@ -2001,7 +2227,7 @@ fn centered_slider_content(args: Option<SliderConfig>) {
     let next = (
         args.clone(),
         initial_width,
-        clamped_value,
+        visual_value,
         handle_width,
         indicator,
         visual.is_focused()
@@ -2014,12 +2240,12 @@ fn centered_slider_content(args: Option<SliderConfig>) {
     }
     tessera_ui::layout::layout(CenteredSlider {
         args: args.clone(),
-        clamped_value,
+        clamped_value: visual_value,
         handle_width,
     })
     .modifier(modifier)
     .child(move || {
-        let (args, initial_width, clamped_value, handle_width, indicator, focused) =
+        let (args, initial_width, visual_value, handle_width, indicator, focused) =
             render_data.get();
         let centered_layout = CenteredSliderLayout {
             base: slider_layout_with_handle_width(&args, initial_width, handle_width),
@@ -2031,8 +2257,8 @@ fn centered_slider_content(args: Option<SliderConfig>) {
 
         split_tracks().layout(centered_layout.base).colors(colors);
         if args.steps > 0 {
-            let active_start = clamped_value.min(0.5);
-            let active_end = clamped_value.max(0.5);
+            let active_start = visual_value.min(0.5);
+            let active_end = visual_value.max(0.5);
             for fraction in tick_fractions(args.steps) {
                 let is_active = fraction >= active_start && fraction <= active_end;
                 let color = if is_active {
@@ -2417,6 +2643,22 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
         end_space_held.set(false);
     }
 
+    let start_source = SliderValueSource {
+        direct_drag: remember(|| false),
+        pending_smooth: remember(|| false),
+    };
+    let end_source = SliderValueSource {
+        direct_drag: remember(|| false),
+        pending_smooth: remember(|| false),
+    };
+    let last_start = remember(|| start);
+    let last_end = remember(|| end);
+    let start_value_motion =
+        remember(|| SliderScalarMotion::new(f64::from(start), Spec::StandardSpatial));
+    let end_value_motion =
+        remember(|| SliderScalarMotion::new(f64::from(end), Spec::StandardSpatial));
+    let snap_state = args.disabled;
+    let was_snap = remember(|| snap_state);
     let base_handle_width = args.thumb_diameter.to_px();
     let pressed_handle_width = Px((base_handle_width.0 / 2).max(1));
     let (start_interacting, end_interacting) = state.with(|s| {
@@ -2425,25 +2667,96 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
             s.is_dragging_end || s.focus_end.is_focused(),
         )
     });
-    let start_handle_width = if start_interacting {
+    let target_start_handle_width = if start_interacting {
         pressed_handle_width
     } else {
         base_handle_width
     };
-    let end_handle_width = if end_interacting {
+    let target_end_handle_width = if end_interacting {
         pressed_handle_width
     } else {
         base_handle_width
     };
+    let start_handle_width_motion =
+        remember(|| SliderScalarMotion::new(target_start_handle_width.0 as f64, Spec::FastSpatial));
+    let end_handle_width_motion =
+        remember(|| SliderScalarMotion::new(target_end_handle_width.0 as f64, Spec::FastSpatial));
+    if snap_state || was_snap.get() {
+        if !start_handle_width_motion
+            .with(|m| Motion::is_settled_at(m, &(target_start_handle_width.0 as f64)))
+        {
+            start_handle_width_motion.with_mut(|m| m.snap(target_start_handle_width.0 as f64));
+        }
+        if !end_handle_width_motion
+            .with(|m| Motion::is_settled_at(m, &(target_end_handle_width.0 as f64)))
+        {
+            end_handle_width_motion.with_mut(|m| m.snap(target_end_handle_width.0 as f64));
+        }
+    } else {
+        launch(
+            target_start_handle_width.0,
+            animate_to(
+                start_handle_width_motion,
+                target_start_handle_width.0 as f64,
+            ),
+        );
+        launch(
+            target_end_handle_width.0,
+            animate_to(end_handle_width_motion, target_end_handle_width.0 as f64),
+        );
+    }
+    if was_snap.get() != snap_state {
+        was_snap.set(snap_state);
+    }
+    let start_handle_width = Px(start_handle_width_motion
+        .with(|m| m.value().round() as i32)
+        .max(1));
+    let end_handle_width = Px(end_handle_width_motion
+        .with(|m| m.value().round() as i32)
+        .max(1));
 
-    let modifier =
-        apply_range_slider_pointer_modifier(args.modifier.clone(), state, args.clone(), start, end);
+    for (value, last_value, value_motion, source) in [
+        (start, last_start, start_value_motion, start_source),
+        (end, last_end, end_value_motion, end_source),
+    ] {
+        let direct_snap = snap_state || source.direct_drag.get();
+        let value_changed = last_value.get().to_bits() != value.to_bits();
+        let pending_smooth = source.pending_smooth.get();
+        if pending_smooth {
+            source.pending_smooth.set(false);
+        }
+        if direct_snap || (value_changed && !pending_smooth) {
+            if !value_motion.with(|m| Motion::is_settled_at(m, &f64::from(value))) {
+                value_motion.with_mut(|m| m.snap(f64::from(value)));
+            }
+        } else {
+            launch(value.to_bits(), animate_to(value_motion, f64::from(value)));
+        }
+        if value_changed {
+            last_value.set(value);
+        }
+    }
+    let visual_start = (start_value_motion.with(SliderScalarMotion::value) as f32).clamp(0.0, 1.0);
+    let visual_end =
+        (end_value_motion.with(SliderScalarMotion::value) as f32).clamp(visual_start, 1.0);
+
+    let modifier = apply_range_slider_pointer_modifier(
+        args.modifier.clone(),
+        state,
+        args.clone(),
+        start,
+        end,
+        start_source,
+        end_source,
+    );
 
     let next = (
         args.clone(),
         range_layout,
         start,
         end,
+        visual_start,
+        visual_end,
         start_handle_width,
         end_handle_width,
         start_interacting,
@@ -2456,8 +2769,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
     tessera_ui::layout::layout(RangeSlider {
         args: args.clone(),
         slider,
-        start,
-        end,
+        start: visual_start,
+        end: visual_end,
         start_handle_width,
         end_handle_width,
     })
@@ -2468,6 +2781,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
             range_layout,
             start,
             end,
+            visual_start,
+            visual_end,
             start_handle_width,
             end_handle_width,
             start_interacting,
@@ -2481,7 +2796,7 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
         split_tracks().layout(range_layout.base).colors(colors);
         if args.steps > 0 {
             for fraction in tick_fractions(args.steps) {
-                let is_active = fraction >= start && fraction <= end;
+                let is_active = fraction >= visual_start && fraction <= visual_end;
                 let color = if is_active {
                     colors.active_tick
                 } else {
@@ -2522,6 +2837,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
                 keyboard_model: SliderKeyboardModel::Start(keyboard_values),
                 space_held: start_space_held,
                 on_change: CallbackWith::new(move |new_start: f32| {
+                    start_source.direct_drag.set(false);
+                    start_source.pending_smooth.set(true);
                     let on_change = render_data.with(|(args, ..)| args.on_change);
                     if keyboard_values.get().0 != new_start {
                         keyboard_values.with_mut(|value| value.0 = new_start.min(value.1));
@@ -2569,6 +2886,8 @@ fn range_slider_content(state: State<RangeSliderInteraction>, args: Option<Range
                 keyboard_model: SliderKeyboardModel::End(keyboard_values),
                 space_held: end_space_held,
                 on_change: CallbackWith::new(move |new_end: f32| {
+                    end_source.direct_drag.set(false);
+                    end_source.pending_smooth.set(true);
                     let on_change = render_data.with(|(args, ..)| args.on_change);
                     if keyboard_values.get().1 != new_end {
                         keyboard_values.with_mut(|value| value.1 = new_end.max(value.0));

@@ -230,7 +230,7 @@ fn check_appearance() {
                 selected,
                 ..Settings::default()
             });
-            renderer.frames(3);
+            renderer.frames(10);
             let priority = node(&renderer, "Priority", Role::MenuItemRadio);
             assert_eq!(
                 priority.toggled(),

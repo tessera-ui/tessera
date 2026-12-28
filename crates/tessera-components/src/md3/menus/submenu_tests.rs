@@ -126,7 +126,7 @@ fn click_point(renderer: &mut UiTest, point: PxPosition) {
     renderer.pointer_press(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
     renderer.frames(1);
     renderer.pointer_release(MOUSE_POINTER_ID, point, PressKeyEventType::Left);
-    renderer.frames(4);
+    renderer.frames(10);
 }
 
 #[track_caller]

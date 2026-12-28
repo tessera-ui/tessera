@@ -10,13 +10,18 @@ use tessera_ui::{
     Color, ComputedData, Constraint, Dp, LayoutResult, MeasurementError, Modifier,
     ParentConstraint, Px, PxPosition, State,
     accesskit::Role,
-    launch_once,
+    launch, launch_once,
     layout::{MeasureScope, Stack, layout},
-    remember, tessera, use_context, with_frame_time,
+    remember, tessera,
+    time::Instant,
+    use_context, with_frame_time,
 };
 
 use crate::{
-    animation::cubic_bezier_easing,
+    animation::{
+        Motion, animate_to, cubic_bezier_easing,
+        material_motion::{Scalar, Spec},
+    },
     md3::{surface::surface, theme::MaterialTheme},
     pipelines::progress_arc::command::{ProgressArcCap, ProgressArcCommand},
     shape_def::Shape,
@@ -194,9 +199,53 @@ impl tessera_ui::LayoutPolicy for LinearProgressLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct DeterminateProgressMotion {
+    progress: Scalar,
+    target: f64,
+}
+
+impl DeterminateProgressMotion {
+    fn new(value: f32) -> Self {
+        let target = f64::from(value);
+        Self {
+            progress: Scalar::new(target),
+            target,
+        }
+    }
+
+    fn snap(&mut self, value: f32) {
+        *self = Self::new(value);
+    }
+
+    fn value(&self) -> f32 {
+        (self.progress.value as f32).clamp(0.0, 1.0)
+    }
+}
+
+impl Motion for DeterminateProgressMotion {
+    type Target = f64;
+
+    fn is_settled_at(&self, target: &f64) -> bool {
+        !self.progress.is_animating() && self.target == *target && self.progress.value == *target
+    }
+
+    fn retarget(&mut self, target: f64, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.progress.retarget(target, Spec::SlowEffects, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.progress.advance(now);
+        self.progress.is_animating()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct CircularProgressLayout {
     progress: Option<f32>,
+    rotation_degrees: f32,
     diameter: Dp,
     stroke_width: Dp,
     color: Color,
@@ -249,7 +298,7 @@ impl tessera_ui::DrawModifierNode for CircularProgressLayout {
             } else {
                 progress.clamp(0.0, 1.0)
             };
-            (270.0, progress * 360.0)
+            (270.0 + self.rotation_degrees, progress * 360.0)
         } else {
             let elapsed_ms = self.elapsed.get().as_secs_f32() * 1000.0;
             let cycle_ms = elapsed_ms % 6000.0;
@@ -514,6 +563,31 @@ pub fn linear_progress_indicator(
     let draw_stop_indicator = draw_stop_indicator.unwrap_or(true);
 
     layout(Stack).modifier(modifier).child(move || {
+        let normalized_progress = progress.map(|progress| {
+            if progress.is_nan() {
+                0.0
+            } else {
+                progress.clamp(0.0, 1.0)
+            }
+        });
+        let progress_motion =
+            remember(|| DeterminateProgressMotion::new(normalized_progress.unwrap_or(0.0)));
+        let was_determinate = remember(|| normalized_progress.is_some());
+        if let Some(target) = normalized_progress {
+            if !was_determinate.get() {
+                progress_motion.with_mut(|motion| motion.snap(target));
+                was_determinate.set(true);
+            } else {
+                launch(
+                    target.to_bits(),
+                    animate_to(progress_motion, f64::from(target)),
+                );
+            }
+        } else if was_determinate.get() {
+            was_determinate.set(false);
+        }
+        let visual_progress =
+            normalized_progress.map(|_| progress_motion.with(DeterminateProgressMotion::value));
         let elapsed = remember(|| Duration::ZERO);
         let should_receive_frames = remember(|| progress.is_none());
         should_receive_frames.set(progress.is_none());
@@ -534,12 +608,7 @@ pub fn linear_progress_indicator(
             description: accessibility_description.clone(),
             ..Default::default()
         };
-        if let Some(progress) = progress {
-            let progress = if progress.is_nan() {
-                0.0
-            } else {
-                progress.clamp(0.0, 1.0)
-            };
+        if let Some(progress) = normalized_progress {
             semantics.numeric_range = Some((0.0, 1.0));
             semantics.numeric_value = Some(progress as f64);
         }
@@ -556,7 +625,7 @@ pub fn linear_progress_indicator(
         };
 
         tessera_ui::layout::layout(LinearProgressLayout {
-            progress,
+            progress: visual_progress,
             stroke_cap,
             gap_size,
             draw_stop_indicator,
@@ -690,6 +759,31 @@ pub fn circular_progress_indicator(
     let track_color = track_color.unwrap_or(scheme.secondary_container);
     let stroke_cap = stroke_cap.unwrap_or_default();
     let gap_size = gap_size.unwrap_or(ProgressIndicatorDefaults::CIRCULAR_INDICATOR_TRACK_GAP_SIZE);
+    let normalized_progress = progress.map(|progress| {
+        if progress.is_nan() {
+            0.0
+        } else {
+            progress.clamp(0.0, 1.0)
+        }
+    });
+    let progress_motion =
+        remember(|| DeterminateProgressMotion::new(normalized_progress.unwrap_or(0.0)));
+    let was_determinate = remember(|| normalized_progress.is_some());
+    if let Some(target) = normalized_progress {
+        if !was_determinate.get() {
+            progress_motion.with_mut(|motion| motion.snap(target));
+            was_determinate.set(true);
+        } else {
+            launch(
+                target.to_bits(),
+                animate_to(progress_motion, f64::from(target)),
+            );
+        }
+    } else if was_determinate.get() {
+        was_determinate.set(false);
+    }
+    let visual_progress =
+        normalized_progress.map(|_| progress_motion.with(DeterminateProgressMotion::value));
     let elapsed = remember(|| Duration::ZERO);
     let should_receive_frames = remember(|| progress.is_none());
     should_receive_frames.set(progress.is_none());
@@ -704,18 +798,67 @@ pub fn circular_progress_indicator(
         description: accessibility_description.clone(),
         ..Default::default()
     };
-    if let Some(progress) = progress {
-        let progress = if progress.is_nan() {
-            0.0
-        } else {
-            progress.clamp(0.0, 1.0)
-        };
+    if let Some(progress) = normalized_progress {
         semantics.numeric_range = Some((0.0, 1.0));
         semantics.numeric_value = Some(progress as f64);
     }
 
     let policy = CircularProgressLayout {
-        progress,
+        progress: visual_progress,
+        rotation_degrees: 0.0,
+        diameter,
+        stroke_width,
+        color,
+        track_color,
+        stroke_cap,
+        gap_size,
+        elapsed,
+    };
+    tessera_ui::layout::layout(policy.clone())
+        .modifier(Modifier::new().clear_and_set_semantics(semantics))
+        .draw(policy);
+}
+
+#[tessera]
+pub(crate) fn circular_progress_indicator_rotated(
+    progress: f32,
+    rotation_degrees: f32,
+    diameter: Option<Dp>,
+    stroke_width: Option<Dp>,
+    color: Option<Color>,
+    track_color: Option<Color>,
+    stroke_cap: Option<ProgressStrokeCap>,
+    gap_size: Option<Dp>,
+    #[prop(into)] accessibility_label: Option<String>,
+    #[prop(into)] accessibility_description: Option<String>,
+) {
+    let scheme = use_context::<MaterialTheme>()
+        .expect("MaterialTheme must be provided")
+        .get()
+        .color_scheme;
+    let diameter = diameter.unwrap_or(ProgressIndicatorDefaults::CIRCULAR_INDICATOR_DIAMETER);
+    let stroke_width = stroke_width.unwrap_or(ProgressIndicatorDefaults::CIRCULAR_STROKE_WIDTH);
+    let color = color.unwrap_or(scheme.primary);
+    let track_color = track_color.unwrap_or(scheme.secondary_container);
+    let stroke_cap = stroke_cap.unwrap_or_default();
+    let gap_size = gap_size.unwrap_or(ProgressIndicatorDefaults::CIRCULAR_INDICATOR_TRACK_GAP_SIZE);
+    let progress = if progress.is_nan() {
+        0.0
+    } else {
+        progress.clamp(0.0, 1.0)
+    };
+    let elapsed = remember(|| Duration::ZERO);
+    let semantics = SemanticsArgs {
+        role: Some(Role::ProgressIndicator),
+        label: accessibility_label,
+        description: accessibility_description,
+        numeric_range: Some((0.0, 1.0)),
+        numeric_value: Some(progress as f64),
+        ..Default::default()
+    };
+    let policy = CircularProgressLayout {
+        progress: Some(progress),
+        rotation_degrees,
         diameter,
         stroke_width,
         color,

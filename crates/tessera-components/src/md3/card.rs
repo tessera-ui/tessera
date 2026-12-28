@@ -6,12 +6,15 @@
 
 use tessera_foundation::modifier::InteractionState;
 use tessera_ui::{
-    Callback, Color, Dp, FocusRequester, Modifier, RenderSlot, State, accesskit::Role, launch_once,
-    remember, tessera, time::Instant, use_context,
+    Callback, Color, Dp, FocusRequester, Modifier, RenderSlot, State, accesskit::Role, launch,
+    launch_once, remember, tessera, time::Instant, use_context,
 };
 
 use crate::{
-    animation::{Animatable, run_frames},
+    animation::{
+        Animatable, Motion, animate_to, color_motion::ColorMotion, material_motion::Spec,
+        run_frames,
+    },
     md3::{
         surface::{SurfaceStyle, surface},
         theme::{ContentColor, MaterialAlpha, MaterialTheme, content_color_for},
@@ -58,7 +61,7 @@ impl CardElevationSpring {
     }
 
     fn set_target(&mut self, target: Dp) {
-        if self.spring.target() != target.0 as f32 {
+        if self.spring.target() != target.0 as f32 && !self.is_animating() {
             self.last_frame = None;
         }
         self.spring.set_target(target.0 as f32);
@@ -69,11 +72,10 @@ impl CardElevationSpring {
     }
 
     fn tick(&mut self, now: Instant) -> bool {
-        let dt = if let Some(last_frame) = self.last_frame {
-            now.saturating_duration_since(last_frame).as_secs_f32()
-        } else {
-            1.0 / 60.0
-        };
+        let dt = self
+            .last_frame
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
         self.last_frame = Some(now);
         self.spring.tick(dt);
         self.is_animating()
@@ -85,6 +87,63 @@ impl CardElevationSpring {
 
     fn value_dp(&self) -> Dp {
         Dp(self.spring.value() as f64)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CardColorsTarget {
+    colors: [Color; 3],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CardColorsMotion {
+    channels: [ColorMotion; 3],
+    target: CardColorsTarget,
+}
+
+impl CardColorsMotion {
+    fn new(target: CardColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: CardColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 3] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for CardColorsMotion {
+    type Target = CardColorsTarget;
+
+    fn is_settled_at(&self, target: &CardColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: CardColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
     }
 }
 
@@ -454,12 +513,34 @@ pub fn card(
         elevation.default_elevation()
     };
 
-    let container_color = colors.container_color(enabled);
-    let content_color = colors.content_color(enabled);
+    let target_container_color = colors.container_color(enabled);
+    let target_content_color = colors.content_color(enabled);
+    let target_border_color = border
+        .map(|border| border.color)
+        .unwrap_or(target_container_color);
+    let colors_target = CardColorsTarget {
+        colors: [
+            target_container_color,
+            target_content_color,
+            target_border_color,
+        ],
+        enabled,
+    };
+    let colors_motion = remember(|| CardColorsMotion::new(colors_target));
+    let snap_colors = !enabled || colors_motion.with(|motion| motion.target.enabled != enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [container_color, content_color, border_color] =
+        colors_motion.with(CardColorsMotion::value);
     let style = match border {
         Some(border) => SurfaceStyle::FilledOutlined {
             fill_color: container_color,
-            border_color: border.color,
+            border_color,
             border_width: border.width,
         },
         None => SurfaceStyle::Filled {

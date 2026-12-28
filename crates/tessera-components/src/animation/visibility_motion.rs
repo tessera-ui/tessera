@@ -5,6 +5,7 @@
 //! Preserve position and velocity while surfaces open, close and reverse.
 
 use tessera_ui::{
+    Dp, PxPosition,
     system_back::{
         BackSwipeEdge, SystemBackEvent, back_gesture_touch_delta, predictive_back_progress,
     },
@@ -16,6 +17,74 @@ use super::{
     material_motion::{Scalar, Spec},
 };
 
+pub(crate) const BACK_SCRIM_MAX_DIM_REDUCTION: f32 = 0.35;
+
+pub(crate) fn back_scrim_alpha(base_alpha: f32, back_progress: f32) -> f32 {
+    base_alpha * (1.0 - BACK_SCRIM_MAX_DIM_REDUCTION * back_progress.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MainContainerBackPose {
+    pub scale: f32,
+    pub translation: PxPosition,
+    pub corner_radius_progress: f32,
+}
+
+impl Default for MainContainerBackPose {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            translation: PxPosition::ZERO,
+            corner_radius_progress: 0.0,
+        }
+    }
+}
+
+pub(crate) fn main_container_back_pose(
+    back: BackPreviewSample,
+    container_size_px: Option<(f32, f32)>,
+    window_size_px: Option<(f32, f32)>,
+) -> MainContainerBackPose {
+    let progress = back.progress.clamp(0.0, 1.0);
+    if progress <= 0.0 && back.touch_dy.abs() <= 0.5 {
+        return MainContainerBackPose::default();
+    }
+    let min_gap = Dp(24.0).to_pixels_f32();
+    let max_shrink = match (container_size_px, window_size_px) {
+        (Some((container_w, _)), Some((window_w, _))) if container_w > 1.0 && window_w > 1.0 => {
+            let max_width = (window_w - min_gap * 2.0).max(container_w * 0.85);
+            let gap_shrink = (1.0 - (max_width / container_w)).clamp(0.0, 0.15);
+            gap_shrink.max(0.10)
+        }
+        _ => 0.10,
+    };
+    let scale = (1.0 - max_shrink * progress).max(0.01);
+    let max_dx = match (container_size_px, window_size_px) {
+        (Some((container_w, _)), Some((window_w, _))) if container_w > 1.0 && window_w > 1.0 => {
+            let scaled_w = container_w * (1.0 - max_shrink);
+            let available = ((window_w - scaled_w) * 0.5 - min_gap).max(0.0);
+            available
+                .min(Dp(28.0).to_pixels_f32())
+                .max(Dp(16.0).to_pixels_f32())
+        }
+        _ => Dp(20.0).to_pixels_f32(),
+    };
+    let direction = match back.edge {
+        BackSwipeEdge::Left => 1.0,
+        BackSwipeEdge::Right => -1.0,
+    };
+    let dx = max_dx * progress * direction;
+    let y_range = Dp(240.0).to_pixels_f32().max(1.0);
+    let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
+    let eased_y = 1.0 - (1.0 - y_ratio).powi(3);
+    let dy = Dp(28.0).to_pixels_f32() * progress * eased_y * back.touch_dy.signum();
+    MainContainerBackPose {
+        scale,
+        translation: PxPosition::from_f32_xy(dx, dy),
+        corner_radius_progress: progress,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct VisibilityMotion {
     position: Scalar,
@@ -26,6 +95,7 @@ pub(crate) struct VisibilityMotion {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VisibilitySample {
     pub position: f32,
+    pub spatial: f32,
     pub opacity: f32,
     pub active: bool,
 }
@@ -86,6 +156,7 @@ impl VisibilityMotion {
     pub fn sample(&self) -> VisibilitySample {
         VisibilitySample {
             position: self.position.value.clamp(0.0, 1.0) as f32,
+            spatial: self.position.value as f32,
             opacity: self.opacity.value.clamp(0.0, 1.0) as f32,
             active: self.position.is_animating() || self.opacity.is_animating(),
         }
@@ -159,14 +230,14 @@ impl BackPreviewMotion {
 
     pub fn on_close(&mut self) {
         self.in_gesture = false;
-        if self.progress.value > 0.0 || self.touch_dy.value.abs() > 0.5 {
+        let progress = self.progress.value;
+        let dy = self.touch_dy.value;
+        if progress > 0.0 || dy.abs() > 0.5 {
+            self.progress.snap(progress);
+            self.touch_dy.snap(dy);
             self.holding_exit = true;
-            self.progress.snap(self.progress.value);
-            self.touch_dy.snap(self.touch_dy.value);
         } else {
-            self.holding_exit = false;
-            self.progress.snap(0.0);
-            self.touch_dy.snap(0.0);
+            self.reset();
         }
     }
 
@@ -204,8 +275,9 @@ impl BackPreviewMotion {
                     if let Some(delta) = back_gesture_touch_delta() {
                         self.touch_dy.snap(f64::from(delta.y));
                     }
-                    self.holding_exit =
-                        self.progress.value > 0.0 || self.touch_dy.value.abs() > 0.5;
+                    self.holding_exit = false;
+                    self.progress.request_retarget(0.0, Spec::Spatial);
+                    self.touch_dy.request_retarget(0.0, Spec::Spatial);
                 }
             }
         }
@@ -239,9 +311,11 @@ impl Default for BackPreviewMotion {
 
 #[cfg(test)]
 mod tests {
+    use tessera_ui::system_back::{BackSwipeEdge, SystemBackEvent};
+
     use crate::animation::{Motion, test_instant as at};
 
-    use super::VisibilityMotion;
+    use super::{BackPreviewMotion, VisibilityMotion, back_scrim_alpha, main_container_back_pose};
 
     #[test]
     fn reversal_samples_current_values_and_preserves_incoming_velocities() {
@@ -250,6 +324,7 @@ mod tests {
         motion.advance(at(100_000_000));
         let before = motion.sample();
         assert!((before.position - 0.65983106).abs() < 0.000001);
+        assert!((before.spatial - 0.65983106).abs() < 0.000001);
         assert!((before.opacity - 0.9084218).abs() < 0.000001);
         motion.retarget(false, at(100_000_000));
         let after = motion.sample();
@@ -291,5 +366,61 @@ mod tests {
             (0.0, 0.0, false)
         );
         assert!(motion.is_settled_at(&false));
+    }
+
+    #[test]
+    fn committed_back_springs_back_when_kept_open_and_holds_pose_when_closed() {
+        let mut rejected = BackPreviewMotion::new();
+        rejected.preview_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+        rejected.preview_back(SystemBackEvent::Progress {
+            progress: 0.7,
+            edge: BackSwipeEdge::Left,
+        });
+        let peak = rejected.sample().progress;
+        assert!(peak > 0.7);
+        rejected.preview_back(SystemBackEvent::Committed);
+        assert!(rejected.is_animating());
+        assert_eq!(rejected.sample().progress, peak);
+        rejected.advance(at(0));
+        rejected.advance(at(100_000_000));
+        let mid = rejected.sample().progress;
+        assert!(mid > 0.0 && mid < peak);
+        assert!(!rejected.advance(at(2_000_000_000)));
+        assert_eq!(rejected.sample().progress, 0.0);
+        assert_eq!(rejected.sample().touch_dy, 0.0);
+
+        let mut accepted = BackPreviewMotion::new();
+        accepted.preview_back(SystemBackEvent::Started(BackSwipeEdge::Right));
+        accepted.preview_back(SystemBackEvent::Progress {
+            progress: 0.6,
+            edge: BackSwipeEdge::Right,
+        });
+        let committed_progress = accepted.sample().progress;
+        accepted.preview_back(SystemBackEvent::Committed);
+        accepted.on_close();
+        assert!(!accepted.is_animating());
+        assert_eq!(accepted.sample().progress, committed_progress);
+        accepted.on_open();
+        assert!(accepted.is_animating());
+        accepted.advance(at(0));
+        accepted.advance(at(2_000_000_000));
+        assert_eq!(accepted.sample().progress, 0.0);
+    }
+
+    #[test]
+    fn container_back_helpers_modulate_scrim_and_scale() {
+        let mut motion = BackPreviewMotion::new();
+        motion.preview_back(SystemBackEvent::Started(BackSwipeEdge::Left));
+        motion.preview_back(SystemBackEvent::Progress {
+            progress: 1.0,
+            edge: BackSwipeEdge::Left,
+        });
+        let sample = motion.sample();
+        let pose = main_container_back_pose(sample, Some((320.0, 240.0)), Some((400.0, 800.0)));
+        assert!(pose.scale < 0.91 && pose.scale > 0.80);
+        assert!(pose.translation.x > 0.0);
+        assert_eq!(pose.corner_radius_progress, 1.0);
+        assert!((back_scrim_alpha(0.32, 1.0) - 0.32 * 0.65).abs() < 1.0e-6);
+        assert_eq!(back_scrim_alpha(0.32, 0.0), 0.32);
     }
 }

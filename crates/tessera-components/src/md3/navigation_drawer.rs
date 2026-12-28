@@ -6,21 +6,28 @@
 
 use tessera_foundation::modifier::{InteractionState, ModifierExt as _, Padding, SelectableArgs};
 use tessera_ui::{
-    Callback, CursorEventContent, Dp, FocusRequester, Modifier, PointerEventPass,
-    PointerInputScope, PressKeyEventType, RenderSlot, State,
+    AxisConstraint, Callback, Color, ComputedData, Constraint, CursorEventContent, Dp,
+    FocusRequester, LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerInputScope,
+    PressKeyEventType, Px, PxPosition, RenderSlot, State,
     accesskit::Role,
-    layout::{Stack, layout},
+    launch,
+    layout::{MeasureScope, Stack, layout},
     modifier::FocusModifierExt as _,
-    provide_context, remember, tessera, use_context,
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
     alignment::CrossAxisAlignment,
+    animation::{
+        Motion, SelectionAnimation, animate_to, color_motion::ColorMotion, material_motion::Spec,
+    },
     column::column,
     md3::{
         ripple_state::{RippleSpec, RippleState},
         side_sheet::{SideSheetController, SideSheetPosition, modal_side_sheet},
-        surface::surface,
+        surface::{SurfaceStyle, surface},
         text::text,
         theme::MaterialTheme,
     },
@@ -28,6 +35,74 @@ use crate::{
     shape_def::{RoundedCorner, Shape},
     spacer::spacer,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InModalDrawerSheet(bool);
+
+#[derive(Clone, Copy, PartialEq)]
+struct DrawerColorMotion(ColorMotion);
+
+impl DrawerColorMotion {
+    fn new(color: Color) -> Self {
+        Self(ColorMotion::new(color))
+    }
+
+    fn value(&self) -> Color {
+        self.0.value()
+    }
+}
+
+impl Motion for DrawerColorMotion {
+    type Target = Color;
+
+    fn is_settled_at(&self, color: &Color) -> bool {
+        !self.0.is_animating() && self.0.value() == *color
+    }
+
+    fn retarget(&mut self, color: Color, now: Instant) {
+        self.0.advance(now);
+        self.0.retarget(color, Spec::FastEffects, now, false);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.0.advance(now);
+        self.0.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DrawerItemLayout {
+    pill_fraction: f32,
+}
+
+impl tessera_ui::LayoutPolicy for DrawerItemLayout {
+    fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let children = input.children();
+        let parent = *input.parent_constraint().as_ref();
+        let width = parent.width.resolve_max().unwrap_or(Px::ZERO);
+        let height = parent.height.clamp(Dp(56.0).to_px());
+        let pill_width =
+            Px((width.to_f32() * self.pill_fraction.max(0.0)).round() as i32).min(width);
+        let pill_size = children[0].measure(
+            input,
+            &Constraint::new(
+                AxisConstraint::exact(pill_width),
+                AxisConstraint::exact(height),
+            ),
+        )?;
+        let _ = children[1].measure(
+            input,
+            &Constraint::new(AxisConstraint::exact(width), AxisConstraint::exact(height)),
+        )?;
+        let mut result = LayoutResult::new(ComputedData { width, height });
+        result.place_child(
+            children[0],
+            PxPosition::new((width - pill_size.width) / 2, Px::ZERO),
+        );
+        result.place_child(children[1], PxPosition::ZERO);
+        Ok(result)
+    }
+}
 
 /// Presentation of a navigation drawer surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,9 +161,27 @@ pub fn navigation_drawer(
         .expect("MaterialTheme must be provided")
         .get()
         .color_scheme;
+    let in_modal_sheet = use_context::<InModalDrawerSheet>().is_some_and(|flag| flag.get().0);
     let modal = style.unwrap_or_default() == NavigationDrawerStyle::Modal;
     let round = RoundedCorner::manual(Dp(16.0), 2.0);
     let square = RoundedCorner::manual(Dp(0.0), 2.0);
+    let container_color = if in_modal_sheet {
+        Color::TRANSPARENT
+    } else if modal {
+        scheme.surface_container_low
+    } else {
+        scheme.surface
+    };
+    let shape = if in_modal_sheet {
+        Shape::RECTANGLE
+    } else {
+        Shape::RoundedRectangle {
+            top_left: square,
+            top_right: round,
+            bottom_right: round,
+            bottom_left: square,
+        }
+    };
     surface()
         .modifier(
             modifier
@@ -96,21 +189,13 @@ pub fn navigation_drawer(
                 .width(Dp(360.0))
                 .focus_group(None),
         )
-        .style(
-            (if modal {
-                scheme.surface_container_low
-            } else {
-                scheme.surface
-            })
-            .into(),
-        )
-        .shape(Shape::RoundedRectangle {
-            top_left: square,
-            top_right: round,
-            bottom_right: round,
-            bottom_left: square,
+        .style(container_color.into())
+        .shape(shape)
+        .elevation(if modal && !in_modal_sheet {
+            Dp(1.0)
+        } else {
+            Dp(0.0)
         })
-        .elevation(if modal { Dp(1.0) } else { Dp(0.0) })
         .block_input(false)
         .accessibility_role(Role::Navigation)
         .accessibility_label_optional(accessibility_label)
@@ -159,16 +244,28 @@ pub fn navigation_drawer_item(
     let selected = selected.unwrap_or(false);
     let enabled = enabled.unwrap_or(true);
     let label = label.unwrap_or_default();
-    let foreground = if selected {
+    let selection_animation = remember(|| SelectionAnimation::new(selected));
+    launch(selected, animate_to(selection_animation, selected));
+    let pill_fraction = selection_animation.with(SelectionAnimation::progress);
+    let pill_alpha = selection_animation.with(SelectionAnimation::effects_progress);
+
+    let target_foreground = if !enabled {
+        scheme.on_surface.with_alpha(0.38)
+    } else if selected {
         scheme.on_secondary_container
     } else {
         scheme.on_surface_variant
     };
-    let foreground = if enabled {
-        foreground
-    } else {
-        scheme.on_surface.with_alpha(0.38)
-    };
+    let color_motion = remember(|| DrawerColorMotion::new(target_foreground));
+    if !enabled && color_motion.with(|m| !m.is_settled_at(&target_foreground)) {
+        color_motion.set(DrawerColorMotion::new(target_foreground));
+    }
+    launch(
+        target_foreground,
+        animate_to(color_motion, target_foreground),
+    );
+    let foreground = color_motion.with(DrawerColorMotion::value);
+
     let interaction = remember(InteractionState::new);
     let ripple = remember(RippleState::new);
     let focus = remember(FocusRequester::new).get();
@@ -208,16 +305,10 @@ pub fn navigation_drawer_item(
             ),
             ..Default::default()
         });
+    let pill_color = scheme.secondary_container.with_alpha(pill_alpha);
     surface()
         .modifier(modifier)
-        .style(
-            (if selected {
-                scheme.secondary_container
-            } else {
-                tessera_ui::Color::TRANSPARENT
-            })
-            .into(),
-        )
+        .style(Color::TRANSPARENT.into())
         .content_color(foreground)
         .shape(Shape::CAPSULE)
         .enabled(enabled)
@@ -229,30 +320,40 @@ pub fn navigation_drawer_item(
         .ripple_color(foreground)
         .child(move || {
             let label = label.clone();
-            row()
-                .modifier(Modifier::new().fill_max_size().padding(Padding::new(
-                    Dp(16.0),
-                    Dp::ZERO,
-                    Dp(24.0),
-                    Dp::ZERO,
-                )))
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .children(move || {
-                    if let Some(icon) = &icon {
-                        icon.render();
-                        spacer().modifier(Modifier::new().width(Dp(12.0)));
-                    }
-                    text(label.clone())
-                        .style(theme.typography.label_large)
-                        .color(foreground);
-                    spacer().modifier(Modifier::new().weight(1.0));
-                    if let Some(badge) = &badge {
-                        spacer().modifier(Modifier::new().width(Dp(12.0)));
-                        provide_context(theme.typography.label_large, || {
-                            badge.render();
-                        });
-                    }
-                });
+            layout(DrawerItemLayout { pill_fraction }).child(move || {
+                surface()
+                    .style(SurfaceStyle::Filled { color: pill_color })
+                    .shape(Shape::CAPSULE)
+                    .show_state_layer(false)
+                    .show_ripple(false)
+                    .block_input(false)
+                    .child(|| {});
+                let label = label.clone();
+                row()
+                    .modifier(Modifier::new().fill_max_size().padding(Padding::new(
+                        Dp(16.0),
+                        Dp::ZERO,
+                        Dp(24.0),
+                        Dp::ZERO,
+                    )))
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .children(move || {
+                        if let Some(icon) = &icon {
+                            icon.render();
+                            spacer().modifier(Modifier::new().width(Dp(12.0)));
+                        }
+                        text(label.clone())
+                            .style(theme.typography.label_large)
+                            .color(foreground);
+                        spacer().modifier(Modifier::new().weight(1.0));
+                        if let Some(badge) = &badge {
+                            spacer().modifier(Modifier::new().width(Dp(12.0)));
+                            provide_context(theme.typography.label_large, || {
+                                badge.render();
+                            });
+                        }
+                    });
+            });
         });
 }
 
@@ -401,10 +502,12 @@ pub fn modal_navigation_drawer(
             .accessibility_label_optional(label.clone())
             .on_close_request_optional(on_close_request)
             .side_sheet_content(move || {
-                navigation_drawer()
-                    .modifier(Modifier::new().fill_max_height())
-                    .style(NavigationDrawerStyle::Modal)
-                    .content_shared(drawer_content);
+                provide_context(InModalDrawerSheet(true), move || {
+                    navigation_drawer()
+                        .modifier(Modifier::new().fill_max_height())
+                        .style(NavigationDrawerStyle::Modal)
+                        .content_shared(drawer_content);
+                });
             });
     });
 }

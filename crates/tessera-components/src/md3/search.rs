@@ -4,21 +4,28 @@
 //!
 //! Use to collect search queries and show suggestions or results as the user
 //! types.
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    CallbackWith, Color, CursorEventContent, Dp, KeyboardInput, KeyboardInputModifierNode,
-    Modifier, PointerInput, PointerInputModifierNode, PressKeyEventType, PxPosition, RenderSlot,
-    State, focus, launch_once,
-    layout::{Stack, layout},
-    modifier::ModifierCapabilityExt as _,
+    CallbackWith, Color, ComputedData, CursorEventContent, Dp, KeyboardInput,
+    KeyboardInputModifierNode, LayoutCoordinates, LayoutPolicy, LayoutResult, MeasurementError,
+    Modifier, PointerInput, PointerInputModifierNode, PressKeyEventType, Px, PxPosition,
+    RenderSlot, State, focus, launch, launch_once,
+    layout::{MeasureScope, Stack, layout},
+    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember,
-    system_back::{BackSwipeEdge, SystemBackEvent, system_back_handler},
+    system_back::{SystemBackEvent, system_back_handler},
     tessera, use_context, visual_layer, winit,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::{run_frames, visibility_motion::BackPreviewMotion},
+    animation::{
+        Motion as _, animate_to, run_frames,
+        shape_motion::ShapeMotion,
+        visibility_motion::{
+            BackPreviewMotion, MainContainerBackPose, VisibilityMotion, main_container_back_pose,
+        },
+    },
     boxed::boxed,
     column::column,
     md3::{
@@ -675,12 +682,15 @@ fn search_bar_inner(
     let is_active = controller.with(SearchBarController::is_active);
     let was_active = remember(|| is_active);
     let back_motion = remember(BackPreviewMotion::new);
+    let expand_motion = remember(|| VisibilityMotion::new(is_active, true));
+    let container_size = remember(|| None::<(f32, f32)>);
     if was_active.get() != is_active {
         was_active.set(is_active);
+        expand_motion.with_mut(|motion| motion.request(is_active));
         if is_active {
             back_motion.with_mut(BackPreviewMotion::on_open);
         } else {
-            back_motion.with_mut(BackPreviewMotion::reset);
+            back_motion.with_mut(BackPreviewMotion::on_close);
         }
     }
 
@@ -693,10 +703,32 @@ fn search_bar_inner(
         }
     });
 
+    let expand_sample = expand_motion.with(VisibilityMotion::sample);
+    if expand_sample.active {
+        launch_once(run_frames(expand_motion, |motion, now| motion.advance(now)));
+    }
     let back = back_motion.with(BackPreviewMotion::sample);
-    if is_active && back.active {
+    if back.active {
         launch_once(run_frames(back_motion, BackPreviewMotion::advance));
     }
+    if !is_active
+        && !expand_sample.active
+        && (back.progress > 0.0 || back.touch_dy.abs() > 0.5 || back.active)
+    {
+        back_motion.with_mut(BackPreviewMotion::reset);
+    }
+
+    let target_field_shape = if matches!(kind, SearchBarLayoutKind::FullScreen) && is_active {
+        Shape::RECTANGLE
+    } else {
+        shape
+    };
+    let field_shape_motion = remember(|| ShapeMotion::new(target_field_shape));
+    launch(
+        target_field_shape,
+        animate_to(field_shape_motion, target_field_shape),
+    );
+    let field_shape = field_shape_motion.with(|motion| motion.shape());
 
     sync_query(&controller, &input_controller, &synced_query);
 
@@ -708,6 +740,12 @@ fn search_bar_inner(
         on_search,
     };
     let modifier = Modifier::new()
+        .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+            container_size.set_if_changed(Some((
+                coordinates.local_size.width.to_f32(),
+                coordinates.local_size.height.to_f32(),
+            )));
+        })
         .push_pointer_preview_input(interaction)
         .push_keyboard_preview_input(interaction);
 
@@ -723,30 +761,21 @@ fn search_bar_inner(
         content,
     };
 
-    let previewing_back = is_active && (back.progress > 0.0 || back.touch_dy.abs() > 0.5);
-    let back_scale = if previewing_back {
-        1.0 - 0.10 * back.progress
-    } else {
-        1.0
-    };
-    let back_translation = if previewing_back {
-        let direction = match back.edge {
-            BackSwipeEdge::Left => 1.0,
-            BackSwipeEdge::Right => -1.0,
+    let show_results = is_active || expand_sample.active;
+    let previewing_back = show_results && (back.progress > 0.0 || back.touch_dy.abs() > 0.5);
+    let back_pose = if previewing_back {
+        let measured = container_size.get();
+        let window_size = if matches!(kind, SearchBarLayoutKind::FullScreen) {
+            measured
+        } else {
+            None
         };
-        let dx = Dp(16.0).to_pixels_f32() * back.progress * direction;
-        let y_range = Dp(240.0).to_pixels_f32().max(1.0);
-        let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
-        let dy = Dp(24.0).to_pixels_f32()
-            * back.progress
-            * (1.0 - (1.0 - y_ratio).powi(2))
-            * back.touch_dy.signum();
-        PxPosition::from_f32_xy(dx, dy)
+        main_container_back_pose(back, measured, window_size)
     } else {
-        PxPosition::ZERO
+        MainContainerBackPose::default()
     };
     let back_corner_radius = if previewing_back && matches!(kind, SearchBarLayoutKind::FullScreen) {
-        Dp(28.0 * f64::from(back.progress))
+        Dp(28.0 * f64::from(back_pose.corner_radius_progress))
     } else {
         Dp::ZERO
     };
@@ -763,7 +792,7 @@ fn search_bar_inner(
                 placeholder: placeholder.clone(),
                 leading_icon,
                 trailing_icon,
-                shape,
+                shape: field_shape,
                 colors,
                 controller,
                 input_controller,
@@ -771,65 +800,124 @@ fn search_bar_inner(
                 on_query_change,
             });
 
-            if controller.with(|c| c.is_active()) {
-                if matches!(kind, SearchBarLayoutKind::Docked) {
-                    spacer().modifier(Modifier::new().height(dropdown_gap));
-                }
-
-                let shape = match results_surface_args.kind {
+            if show_results {
+                let reveal_modifier = if is_active {
+                    Modifier::new().clip_to_bounds()
+                } else {
+                    Modifier::new()
+                        .clip_to_bounds()
+                        .clear_and_set_semantics(SemanticsArgs {
+                            hidden: true,
+                            ..Default::default()
+                        })
+                };
+                let results_kind = results_surface_args.kind;
+                let results_shape = match results_kind {
                     SearchBarLayoutKind::FullScreen => Shape::RECTANGLE,
                     SearchBarLayoutKind::Docked => results_surface_args.dropdown_shape,
                 };
-
-                let modifier = match results_surface_args.kind {
+                let results_modifier = match results_kind {
                     SearchBarLayoutKind::FullScreen => {
                         Modifier::new().fill_max_width().fill_max_height()
                     }
                     SearchBarLayoutKind::Docked => Modifier::new().fill_max_width(),
                 };
-
                 let content = results_surface_args.content;
+                let container_color = results_surface_args.container_color;
                 let divider_color = results_surface_args.divider_color;
                 let show_divider = results_surface_args.show_divider;
+                let tonal_elevation = results_surface_args.tonal_elevation;
+                let shadow_elevation = results_surface_args.shadow_elevation;
                 let content_padding = results_surface_args.content_padding;
+                let reveal_fraction = expand_sample.position;
+                let reveal_opacity = expand_sample.opacity;
 
-                surface()
-                    .style(results_surface_args.container_color.into())
-                    .shape(shape)
-                    .modifier(modifier)
-                    .tonal_elevation(results_surface_args.tonal_elevation)
-                    .block_input(true)
-                    .elevation(results_surface_args.shadow_elevation)
-                    .child(move || {
+                search_vertical_reveal(
+                    reveal_fraction,
+                    reveal_modifier,
+                    RenderSlot::new(move || {
                         let content = content;
-                        column().children(move || {
-                            if show_divider {
-                                horizontal_divider().color(divider_color);
-                            }
+                        let results_modifier = results_modifier.clone();
+                        visual_layer().opacity(reveal_opacity).child(move || {
                             let content = content;
-                            layout(Stack)
-                                .modifier(Modifier::new().padding_all(content_padding))
-                                .child(move || {
-                                    content.render();
-                                });
+                            let results_modifier = results_modifier.clone();
+                            column().children(move || {
+                                if matches!(results_kind, SearchBarLayoutKind::Docked) {
+                                    spacer().modifier(Modifier::new().height(dropdown_gap));
+                                }
+                                surface()
+                                    .style(container_color.into())
+                                    .shape(results_shape)
+                                    .modifier(results_modifier.clone())
+                                    .tonal_elevation(tonal_elevation)
+                                    .block_input(is_active)
+                                    .elevation(shadow_elevation)
+                                    .child(move || {
+                                        let content = content;
+                                        column().children(move || {
+                                            if show_divider {
+                                                horizontal_divider().color(divider_color);
+                                            }
+                                            let content = content;
+                                            boxed()
+                                                .modifier(
+                                                    Modifier::new().padding_all(content_padding),
+                                                )
+                                                .children(move || {
+                                                    content.render();
+                                                });
+                                        });
+                                    });
+                            });
                         });
-                    });
+                    }),
+                );
             }
         });
     });
 
     layout(Stack).modifier(modifier).child(move || {
-        if previewing_back {
-            visual_layer()
-                .scale(back_scale)
-                .pivot([0.5, 0.5])
-                .translation(back_translation)
-                .corner_radius(back_corner_radius)
-                .child_shared(body);
-        } else {
-            body.render();
-        }
+        visual_layer()
+            .scale(back_pose.scale.max(0.01))
+            .pivot([0.5, 0.5])
+            .translation(back_pose.translation)
+            .corner_radius(back_corner_radius)
+            .child_shared(body);
     });
+}
+
+#[tessera]
+fn search_vertical_reveal(fraction: f32, modifier: Modifier, content: RenderSlot) {
+    layout(VerticalRevealLayout { fraction })
+        .modifier(modifier)
+        .child(content);
+}
+
+#[derive(Clone, PartialEq)]
+struct VerticalRevealLayout {
+    fraction: f32,
+}
+
+impl LayoutPolicy for VerticalRevealLayout {
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let constraint = *scope.parent_constraint().as_ref();
+        let mut result = LayoutResult::new(ComputedData::ZERO);
+        let fraction = self.fraction.clamp(0.0, 1.0);
+        for child in scope.children() {
+            let size = child.measure(scope, &constraint)?.size();
+            let height = if fraction >= 1.0 {
+                size.height
+            } else {
+                Px::new((size.height.to_f32() * fraction).round() as i32)
+            };
+            result.size = ComputedData {
+                width: size.width,
+                height,
+            };
+            result.place_child(child, PxPosition::ZERO);
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Clone, PartialEq)]

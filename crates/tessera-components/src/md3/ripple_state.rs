@@ -51,30 +51,49 @@ pub struct RippleAnimation {
 #[derive(Clone, PartialEq, Copy, Debug)]
 struct RippleAnimationState {
     start: Instant,
+    release_at: Option<Instant>,
+    pending_release: bool,
+    expand_progress: f32,
+    fade_in_progress: f32,
+    fade_out_progress: f32,
     progress: f32,
-    center: [f32; 2],
+    origin: [f32; 2],
     max_radius: f32,
 }
 
 impl RippleAnimationState {
-    fn new(center: [f32; 2], max_radius: f32, start: Instant) -> Self {
+    const EXPAND_DURATION: Duration = Duration::from_millis(225);
+    const FADE_IN_DURATION: Duration = Duration::from_millis(75);
+    const MIN_EXPAND_BEFORE_FADE: Duration = Duration::from_millis(150);
+    const FADE_OUT_DURATION: Duration = Duration::from_millis(150);
+
+    fn new(origin: [f32; 2], max_radius: f32, start: Instant) -> Self {
         Self {
             start,
+            release_at: None,
+            pending_release: false,
+            expand_progress: 0.0,
+            fade_in_progress: 0.0,
+            fade_out_progress: 0.0,
             progress: 0.0,
-            center,
+            origin,
             max_radius,
         }
     }
 
     fn snapshot(self) -> RippleAnimation {
-        let progress = self.progress;
-        let eased = ease_out_cubic(progress);
+        let eased = ease_out_cubic(self.expand_progress);
         let radius = self.max_radius * eased;
-        let alpha = MaterialAlpha::PRESSED * (1.0 - progress);
+        let drift = 0.3 * eased;
+        let center = [
+            self.origin[0] + (0.5 - self.origin[0]) * drift,
+            self.origin[1] + (0.5 - self.origin[1]) * drift,
+        ];
+        let alpha = MaterialAlpha::PRESSED * self.fade_in_progress * (1.0 - self.fade_out_progress);
 
         RippleAnimation {
-            progress,
-            center: self.center,
+            progress: self.progress,
+            center,
             radius,
             alpha,
         }
@@ -102,7 +121,7 @@ impl Default for RippleState {
 }
 
 impl RippleState {
-    /// The default duration of the ripple animation.
+    /// The default duration of a quick-tap ripple animation.
     pub const ANIMATION_DURATION: Duration = Duration::from_millis(300);
 
     /// Creates a new `RippleState` with default values.
@@ -132,6 +151,7 @@ impl RippleState {
     /// state.start_animation([0.5, 0.5], tessera_ui::time::Instant::now());
     /// ```
     pub fn start_animation(&mut self, click_pos: [f32; 2], timestamp: Instant) {
+        self.is_pressed = true;
         self.animation = Some(RippleAnimationState::new(
             [click_pos[0].clamp(0.0, 1.0), click_pos[1].clamp(0.0, 1.0)],
             1.0,
@@ -158,10 +178,12 @@ impl RippleState {
             max_distance_to_corners(center, size) / min_dimension
         };
 
+        self.is_pressed = true;
         self.animation = Some(RippleAnimationState::new(center, max_radius, timestamp));
     }
 
-    /// Marks the ripple as no longer pressed.
+    /// Marks the ripple as no longer pressed and begins the release fade once
+    /// the minimum expansion has completed.
     pub fn release(&mut self) {
         self.set_pressed(false);
     }
@@ -169,6 +191,12 @@ impl RippleState {
     /// Sets whether the component is pressed.
     pub fn set_pressed(&mut self, pressed: bool) {
         self.is_pressed = pressed;
+        if !pressed
+            && let Some(state) = &mut self.animation
+            && state.release_at.is_none()
+        {
+            state.pending_release = true;
+        }
     }
 
     // Drops a ripple whose frame task stops with its removed owner.
@@ -188,11 +216,38 @@ impl RippleState {
             return false;
         };
         let elapsed = now.saturating_duration_since(state.start);
-        state.progress = elapsed.as_secs_f32() / Self::ANIMATION_DURATION.as_secs_f32();
-        if state.progress >= 1.0 {
-            self.animation = None;
-            return false;
+        state.expand_progress = (elapsed.as_secs_f32()
+            / RippleAnimationState::EXPAND_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+        state.fade_in_progress = (elapsed.as_secs_f32()
+            / RippleAnimationState::FADE_IN_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0);
+
+        if state.pending_release && state.release_at.is_none() {
+            state.pending_release = false;
+            let min_fade_start = state.start + RippleAnimationState::MIN_EXPAND_BEFORE_FADE;
+            state.release_at = Some(now.max(min_fade_start));
         }
+
+        if let Some(release_at) = state.release_at {
+            if now >= release_at {
+                let fade_elapsed = now.saturating_duration_since(release_at);
+                state.fade_out_progress = (fade_elapsed.as_secs_f32()
+                    / RippleAnimationState::FADE_OUT_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+                if state.fade_out_progress >= 1.0 {
+                    self.animation = None;
+                    return false;
+                }
+            } else {
+                state.fade_out_progress = 0.0;
+            }
+        } else {
+            state.fade_out_progress = 0.0;
+        }
+
+        state.progress =
+            (state.expand_progress * 0.5 + state.fade_out_progress * 0.5).clamp(0.0, 0.9999);
         true
     }
 

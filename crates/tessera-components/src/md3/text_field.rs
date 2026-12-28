@@ -20,14 +20,22 @@ use tessera_ui::{
     Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, ImeRequest, KeyboardInput,
     KeyboardInputModifierNode, LayoutResult, MOUSE_POINTER_ID, MeasurementError, Modifier,
     PointerEventPass, PointerWait, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot, State,
+    launch,
     layout::{MeasureScope, PlacementResult, PlacementScope, layout},
     modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    provide_context, remember, scaled_box, tessera, use_context, winit,
+    provide_context, remember, scaled_box, tessera,
+    time::Instant,
+    use_context, visual_layer, winit,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::{
+        Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+    },
     boxed::boxed,
     column::column,
     md3::{
@@ -2858,78 +2866,48 @@ fn outline_slice(kind: OutlineSliceKind, color: Color, width: Dp, shape: Shape) 
         });
 }
 
-const LABEL_FLOAT_DURATION_SECS: f32 = 0.15;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LabelFloatMotion {
-    value: f32,
-    origin: f32,
-    target: f32,
-    start: Option<tessera_ui::time::Instant>,
-    duration: std::time::Duration,
-    active: bool,
+    scalar: Scalar,
+    target: bool,
 }
 
 impl LabelFloatMotion {
     fn settled(floating: bool) -> Self {
         let value = if floating { 1.0 } else { 0.0 };
         Self {
-            value,
-            origin: value,
-            target: value,
-            start: None,
-            duration: std::time::Duration::ZERO,
-            active: false,
+            scalar: Scalar::new(value),
+            target: floating,
         }
     }
 
     fn snap(&mut self, floating: bool) {
         *self = Self::settled(floating);
     }
+
+    fn value(&self) -> f32 {
+        self.scalar.value as f32
+    }
 }
 
-impl crate::animation::Motion for LabelFloatMotion {
+impl Motion for LabelFloatMotion {
     type Target = bool;
 
     fn is_settled_at(&self, floating: &bool) -> bool {
         let target = if *floating { 1.0 } else { 0.0 };
-        !self.active && (self.value - target).abs() <= f32::EPSILON
+        !self.scalar.is_animating() && self.target == *floating && self.scalar.value == target
     }
 
-    fn retarget(&mut self, floating: bool, now: tessera_ui::time::Instant) {
+    fn retarget(&mut self, floating: bool, now: Instant) {
         self.advance(now);
+        self.target = floating;
         let target = if floating { 1.0 } else { 0.0 };
-        let distance = (target - self.value).abs();
-        if distance <= 1.0e-4 {
-            self.snap(floating);
-            return;
-        }
-        self.origin = self.value;
-        self.target = target;
-        self.start = Some(now);
-        self.duration = std::time::Duration::from_secs_f32(LABEL_FLOAT_DURATION_SECS * distance);
-        self.active = true;
+        self.scalar.retarget(target, Spec::StandardSpatial, now);
     }
 
-    fn advance(&mut self, now: tessera_ui::time::Instant) -> bool {
-        if !self.active {
-            return false;
-        }
-        let Some(start) = self.start else {
-            self.active = false;
-            return false;
-        };
-        let elapsed = now.saturating_duration_since(start);
-        if self.duration.is_zero() || elapsed >= self.duration {
-            self.value = self.target;
-            self.origin = self.target;
-            self.active = false;
-            return false;
-        }
-        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        let eased = crate::animation::easing(progress);
-        self.value = self.origin + (self.target - self.origin) * eased;
-        true
+    fn advance(&mut self, now: Instant) -> bool {
+        self.scalar.advance(now);
+        self.scalar.is_animating()
     }
 }
 
@@ -3072,6 +3050,11 @@ struct FieldContentData {
     focused: bool,
     empty: bool,
     float_progress: f32,
+    label_color: Color,
+    indicator_baseline_color: Color,
+    indicator_color: Color,
+    indicator_thickness: Dp,
+    indicator_expand: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3182,6 +3165,110 @@ fn blend_touch_press_overlay(base: Color, overlay: Color, alpha: f32) -> Color {
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct FieldChromeTarget {
+    border_color: Color,
+    border_width: f64,
+    label_color: Color,
+    indicator_baseline_color: Color,
+    indicator_color: Color,
+    indicator_thickness: f64,
+    indicator_expand: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FieldChromeMotion {
+    border_color: ColorMotion,
+    border_width: Scalar,
+    label_color: ColorMotion,
+    indicator_baseline_color: ColorMotion,
+    indicator_color: ColorMotion,
+    indicator_thickness: Scalar,
+    indicator_expand: Scalar,
+    target: FieldChromeTarget,
+}
+
+impl FieldChromeMotion {
+    fn new(target: FieldChromeTarget) -> Self {
+        Self {
+            border_color: ColorMotion::new(target.border_color),
+            border_width: Scalar::new(target.border_width),
+            label_color: ColorMotion::new(target.label_color),
+            indicator_baseline_color: ColorMotion::new(target.indicator_baseline_color),
+            indicator_color: ColorMotion::new(target.indicator_color),
+            indicator_thickness: Scalar::new(target.indicator_thickness),
+            indicator_expand: Scalar::new(target.indicator_expand),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: FieldChromeTarget) {
+        *self = Self::new(target);
+    }
+}
+
+impl Motion for FieldChromeMotion {
+    type Target = FieldChromeTarget;
+
+    fn is_settled_at(&self, target: &FieldChromeTarget) -> bool {
+        !self.border_color.is_animating()
+            && !self.border_width.is_animating()
+            && !self.label_color.is_animating()
+            && !self.indicator_baseline_color.is_animating()
+            && !self.indicator_color.is_animating()
+            && !self.indicator_thickness.is_animating()
+            && !self.indicator_expand.is_animating()
+            && self.target == *target
+            && self.border_color.value() == target.border_color
+            && self.border_width.value == target.border_width
+            && self.label_color.value() == target.label_color
+            && self.indicator_baseline_color.value() == target.indicator_baseline_color
+            && self.indicator_color.value() == target.indicator_color
+            && self.indicator_thickness.value == target.indicator_thickness
+            && self.indicator_expand.value == target.indicator_expand
+    }
+
+    fn retarget(&mut self, target: FieldChromeTarget, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.border_color
+            .retarget(target.border_color, Spec::FastEffects, now, false);
+        self.border_width
+            .retarget(target.border_width, Spec::FastEffects, now);
+        self.label_color
+            .retarget(target.label_color, Spec::FastEffects, now, false);
+        self.indicator_baseline_color.retarget(
+            target.indicator_baseline_color,
+            Spec::FastEffects,
+            now,
+            false,
+        );
+        self.indicator_color
+            .retarget(target.indicator_color, Spec::FastEffects, now, false);
+        self.indicator_thickness
+            .retarget(target.indicator_thickness, Spec::FastEffects, now);
+        self.indicator_expand
+            .retarget(target.indicator_expand, Spec::FastSpatial, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.border_color.advance(now);
+        self.border_width.advance(now);
+        self.label_color.advance(now);
+        self.indicator_baseline_color.advance(now);
+        self.indicator_color.advance(now);
+        self.indicator_thickness.advance(now);
+        self.indicator_expand.advance(now);
+        self.border_color.is_animating()
+            || self.border_width.is_animating()
+            || self.label_color.is_animating()
+            || self.indicator_baseline_color.is_animating()
+            || self.indicator_color.is_animating()
+            || self.indicator_thickness.is_animating()
+            || self.indicator_expand.is_animating()
+    }
+}
+
 #[tessera]
 fn text_field_content(
     args: Option<TextFieldProps>,
@@ -3200,7 +3287,7 @@ fn text_field_content(
     let focused = visual_focus(&editor, controller);
     let empty = editor_content_len(&controller) == 0;
     let surface_args = create_surface_args(&editor, &controller, &theme.color_scheme);
-    let border = match surface_args.style {
+    let target_border = match surface_args.style {
         SurfaceStyle::FilledOutlined {
             border_color,
             border_width,
@@ -3243,25 +3330,57 @@ fn text_field_content(
     let has_presentation_override = args.presentation_state.is_some();
     let was_presentation_override = remember(|| has_presentation_override);
     let float_motion = remember(|| LabelFloatMotion::settled(floating));
-    if args.label.is_none()
-        || !args.enabled
-        || has_presentation_override
-        || was_presentation_override.get()
-    {
-        if !float_motion.with(|m| crate::animation::Motion::is_settled_at(m, &floating)) {
+    let snap_chrome = !args.enabled || has_presentation_override || was_presentation_override.get();
+    if args.label.is_none() || snap_chrome {
+        if !float_motion.with(|m| m.is_settled_at(&floating)) {
             float_motion.with_mut(|m| m.snap(floating));
         }
     } else {
-        tessera_ui::launch(
-            floating,
-            crate::animation::animate_to(float_motion, floating),
-        );
+        launch(floating, animate_to(float_motion, floating));
+    }
+    let target_label_color =
+        resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
+    let (target_indicator_baseline_color, _) =
+        resolve_indicator_style(&theme.color_scheme, false, args.is_error, args.enabled);
+    let (target_indicator_color, target_indicator_thickness) =
+        resolve_indicator_style(&theme.color_scheme, focused, args.is_error, args.enabled);
+    let chrome_target = FieldChromeTarget {
+        border_color: target_border
+            .map_or(theme.color_scheme.outline.with_alpha(0.0), |(color, _)| {
+                color
+            }),
+        border_width: target_border.map_or(0.0, |(_, width)| width.0),
+        label_color: target_label_color,
+        indicator_baseline_color: target_indicator_baseline_color,
+        indicator_color: target_indicator_color,
+        indicator_thickness: target_indicator_thickness.0,
+        indicator_expand: if focused && args.enabled { 1.0 } else { 0.0 },
+    };
+    let chrome_motion = remember(|| FieldChromeMotion::new(chrome_target));
+    if snap_chrome {
+        if !chrome_motion.with(|m| m.is_settled_at(&chrome_target)) {
+            chrome_motion.with_mut(|m| m.snap(chrome_target));
+        }
+    } else {
+        launch(chrome_target, animate_to(chrome_motion, chrome_target));
     }
     if was_presentation_override.get() != has_presentation_override {
         was_presentation_override.set(has_presentation_override);
     }
+    let chrome = chrome_motion.get();
+    let border = target_border.map(|_| {
+        (
+            chrome.border_color.value(),
+            Dp(chrome.border_width.value.max(0.0)),
+        )
+    });
+    let label_color = chrome.label_color.value();
+    let indicator_baseline_color = chrome.indicator_baseline_color.value();
+    let indicator_color = chrome.indicator_color.value();
+    let indicator_thickness = Dp(chrome.indicator_thickness.value.max(0.0));
+    let indicator_expand = chrome.indicator_expand.value.clamp(0.0, 1.0) as f32;
     let float_progress = if args.label.is_some() {
-        float_motion.with(|m| m.value)
+        float_motion.with(LabelFloatMotion::value)
     } else {
         0.0
     };
@@ -3304,8 +3423,6 @@ fn text_field_content(
     } else {
         ((float_progress - 0.2) / 0.8).clamp(0.0, 1.0)
     };
-    let label_color =
-        resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
     let shape = args.shape;
     let next = FieldContentData {
         args: args.clone(),
@@ -3314,6 +3431,11 @@ fn text_field_content(
         focused,
         empty,
         float_progress,
+        label_color,
+        indicator_baseline_color,
+        indicator_color,
+        indicator_thickness,
+        indicator_expand,
     };
     let data = remember(|| next.clone());
     if data.with(|current| current != &next) {
@@ -3370,11 +3492,17 @@ fn text_field_body(
         focused,
         empty,
         float_progress,
+        ..
     } = data.get();
     let outlined = resolve_border_width(&args, focused).0 > 0.0;
     let floating = args.label.is_some() && (focused || !empty);
     let show_animated_label = floating || float_progress > 0.0;
-    let affixes = args.label.is_none() || floating;
+    let affix_alpha = if args.label.is_some() {
+        ((float_progress - 0.35) / 0.65).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let affixes = args.label.is_none() || affix_alpha > 0.0;
     let padding = args.padding;
     let horizontal_padding = args.horizontal_padding.unwrap_or(padding);
     let icon_inset = Dp(36.0 + TextFieldDefaults::ICON_TEXT_PADDING.0);
@@ -3444,7 +3572,9 @@ fn text_field_body(
                 .children(move || {
                     let prefix = data.with(|d| d.args.prefix);
                     if affixes && let Some(prefix) = prefix {
-                        text_field_slot(prefix, decoration);
+                        visual_layer().opacity(affix_alpha).child(move || {
+                            text_field_slot(prefix, decoration);
+                        });
                         spacer().modifier(
                             Modifier::new().width(TextFieldDefaults::PREFIX_SUFFIX_PADDING),
                         );
@@ -3459,6 +3589,8 @@ fn text_field_body(
                                 focused,
                                 empty,
                                 float_progress,
+                                label_color,
+                                ..
                             } = data.get();
                             editor.field_geometry = Some(geometry);
                             editor.modifier = Modifier::new().fill_max_size();
@@ -3493,12 +3625,7 @@ fn text_field_body(
                             if !show_animated_label && let Some(label) = args.label {
                                 field_decoration(
                                     label,
-                                    resolve_label_color(
-                                        &theme.color_scheme,
-                                        focused,
-                                        args.is_error,
-                                        args.enabled,
-                                    ),
+                                    label_color,
                                     label_resting_text_style(&theme),
                                     true,
                                 );
@@ -3509,14 +3636,20 @@ fn text_field_body(
                         spacer().modifier(
                             Modifier::new().width(TextFieldDefaults::PREFIX_SUFFIX_PADDING),
                         );
-                        text_field_slot(suffix, decoration);
+                        visual_layer().opacity(affix_alpha).child(move || {
+                            text_field_slot(suffix, decoration);
+                        });
                     }
                 });
             let FieldContentData {
                 args,
                 theme,
-                focused,
                 float_progress,
+                label_color,
+                indicator_baseline_color,
+                indicator_color,
+                indicator_thickness,
+                indicator_expand,
                 ..
             } = data.get();
             if let Some(content) = args.leading_icon {
@@ -3554,8 +3687,6 @@ fn text_field_body(
                 && !outlined
                 && let Some(label) = args.label.clone()
             {
-                let color =
-                    resolve_label_color(&theme.color_scheme, focused, args.is_error, args.enabled);
                 let label_y = if float_progress >= 1.0 {
                     TextFieldDefaults::FLOATING_LABEL_Y_OFFSET
                 } else {
@@ -3565,20 +3696,32 @@ fn text_field_body(
                 };
                 text(label)
                     .style(animated_label_style)
-                    .color(color)
+                    .color(label_color)
                     .modifier(Modifier::new().offset(left, label_y));
             }
             if args.show_indicator && !outlined {
-                let (color, thickness) = resolve_indicator_style(
-                    &theme.color_scheme,
-                    focused,
-                    args.is_error,
-                    args.enabled,
-                );
-                horizontal_divider()
-                    .modifier(Modifier::new().align(Alignment::BottomStart))
-                    .thickness(thickness)
-                    .color(color);
+                boxed()
+                    .alignment(Alignment::BottomCenter)
+                    .modifier(
+                        Modifier::new()
+                            .align(Alignment::BottomStart)
+                            .fill_max_width(),
+                    )
+                    .children(move || {
+                        horizontal_divider()
+                            .thickness(TextFieldDefaults::INDICATOR_THICKNESS)
+                            .color(indicator_baseline_color);
+                        if indicator_expand > 0.01 {
+                            visual_layer()
+                                .scale_x(indicator_expand.clamp(0.01, 1.0))
+                                .pivot([0.5, 1.0])
+                                .child(move || {
+                                    horizontal_divider()
+                                        .thickness(indicator_thickness)
+                                        .color(indicator_color);
+                                });
+                        }
+                    });
             }
         });
     });
@@ -3905,14 +4048,66 @@ fn text_field_container(
         });
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SupportingColorMotion {
+    color: ColorMotion,
+    target: Color,
+}
+
+impl SupportingColorMotion {
+    fn new(color: Color) -> Self {
+        Self {
+            color: ColorMotion::new(color),
+            target: color,
+        }
+    }
+
+    fn snap(&mut self, color: Color) {
+        *self = Self::new(color);
+    }
+}
+
+impl Motion for SupportingColorMotion {
+    type Target = Color;
+
+    fn is_settled_at(&self, target: &Color) -> bool {
+        !self.color.is_animating() && self.target == *target && self.color.value() == *target
+    }
+
+    fn retarget(&mut self, target: Color, now: Instant) {
+        self.advance(now);
+        self.target = target;
+        self.color.retarget(target, Spec::FastEffects, now, false);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.color.advance(now);
+        self.color.is_animating()
+    }
+}
+
 #[tessera]
 fn text_field_supporting_row(
     supporting_text: Option<String>,
     counter_text: Option<String>,
     color: Color,
+    snap: bool,
     style: TextStyle,
     horizontal_padding: Dp,
 ) {
+    let was_snap = remember(|| snap);
+    let motion = remember(|| SupportingColorMotion::new(color));
+    if snap || was_snap.get() {
+        if !motion.with(|m| m.is_settled_at(&color)) {
+            motion.with_mut(|m| m.snap(color));
+        }
+    } else {
+        launch(color, animate_to(motion, color));
+    }
+    if was_snap.get() != snap {
+        was_snap.set(snap);
+    }
+    let color = motion.with(|m| m.color.value());
     row()
         .modifier(Modifier::new().fill_max_width().padding(Padding::new(
             horizontal_padding,
@@ -4697,9 +4892,14 @@ pub fn text_field(
                     read_only,
                 )
                 .input_transform_optional(input_transform);
-                text_field_supporting_row(supporting_color, supporting_style, supporting_padding)
-                    .supporting_text_optional(supporting_message.clone())
-                    .counter_text_optional(counter_text.clone());
+                text_field_supporting_row(
+                    supporting_color,
+                    !enabled || render_args.presentation_state.is_some(),
+                    supporting_style,
+                    supporting_padding,
+                )
+                .supporting_text_optional(supporting_message.clone())
+                .counter_text_optional(counter_text.clone());
             });
     } else {
         layout(TextFieldLayout { multiline })
@@ -6331,20 +6531,25 @@ mod presentation_behavior_tests {
         assert!(motion.is_settled_at(&false));
         motion.retarget(true, at(0));
         assert!(motion.advance(at(75_000_000)));
-        let mid = motion.value;
+        let mid = motion.value();
         assert!(
-            (mid - 0.5).abs() < 0.05,
-            "midpoint of 150ms cubic ease-in-out should be near 0.5, got {mid}"
+            (0.5..0.8).contains(&mid),
+            "StandardSpatial float progress at 75ms should be between 0.5 and 0.8, got {mid}"
         );
 
         motion.retarget(false, at(75_000_000));
         assert_eq!(
-            motion.value, mid,
+            motion.value(),
+            mid,
             "reversing target mid-flight must preserve current position"
         );
+        assert!(
+            motion.scalar.velocity > 0.0,
+            "reversing target mid-flight must preserve positive velocity"
+        );
         assert!(motion.advance(at(110_000_000)));
-        assert!(motion.value < mid && motion.value > 0.0);
-        assert!(!motion.advance(at(160_000_000)));
+        assert!(motion.value() < mid && motion.value() > 0.0);
+        assert!(!motion.advance(at(500_000_000)));
         assert!(motion.is_settled_at(&false));
     }
 

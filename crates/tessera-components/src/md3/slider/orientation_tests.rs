@@ -792,6 +792,7 @@ fn check_color_states_and_markers(
                             if !disabled {
                                 let (x, y) = point(309, 39);
                                 click(renderer, x as f64, y as f64);
+                                renderer.frames(20);
                                 let focused = renderer.read_pixels();
                                 let (x, y) = point(307, 39);
                                 assert_eq!(

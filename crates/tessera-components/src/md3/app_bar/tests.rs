@@ -253,7 +253,7 @@ fn check_bar() {
         );
     }
     settings.with_mut(|values| values.changed_colors = true);
-    renderer.frames(5);
+    renderer.frames(20);
     icon_color(&renderer, "Back", [255, 0, 0]);
     icon_color(&renderer, "Action 0", [0, 0, 255]);
     click(&mut renderer, "Back");

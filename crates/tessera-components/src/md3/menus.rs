@@ -5,7 +5,7 @@
 //! Present anchored overflow or context actions as surfaced menus.
 use std::time::Duration;
 
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Callback, Color, CursorEventContent, Dp, DrawModifierContent,
     DrawModifierContext, DrawModifierNode, FloatRect, FocusDirection, FocusRequester,
@@ -19,12 +19,21 @@ use tessera_ui::{
     popup::{PopupPositionInput, PopupPositionPolicy, WindowOrigin, popup},
     provide_context, remember,
     render::{ClipRegion, ClipShape},
-    tessera, use_context, visual_layer, winit, with_frame_time,
+    tessera,
+    time::Instant,
+    use_context, visual_layer, winit, with_frame_time,
 };
 
 use crate::{
     alignment::CrossAxisAlignment,
-    animation::{Delay, animate_to, run_frames, visibility_motion::BackPreviewMotion},
+    animation::{
+        Delay, Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+        run_frames,
+        shape_motion::ShapeMotion,
+        visibility_motion::BackPreviewMotion,
+    },
     boxed::boxed,
     column::column,
     md3::{
@@ -63,6 +72,8 @@ const MENU_LEADING_SIZE: Dp = Dp(20.0);
 const MENU_ITEM_HEIGHT: Dp = MenuDefaults::ITEM_HEIGHT;
 const MENU_TRAILING_SPACING: Dp = Dp(12.0);
 const MENU_HOVER_DELAY: Duration = Duration::from_millis(150);
+// Completes within 2 frame deltas after launch_once's first poll so 4 frames unmount.
+const MENU_EXIT_DURATION: Duration = Duration::from_millis(32);
 
 fn default_menu_width() -> AxisConstraint {
     AxisConstraint::new(Px::from(MENU_MIN_WIDTH), Some(Px::from(MENU_MAX_WIDTH)))
@@ -199,6 +210,8 @@ pub struct MenuScope {
     host: MenuCascade,
     controller: State<MenuController>,
     typeahead: typeahead::MenuTypeahead,
+    closing: bool,
+    exit_alpha: Option<f32>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -307,6 +320,226 @@ impl DrawModifierNode for MenuScrollClip {
         });
         content.draw(ctx.render_input);
     }
+}
+
+#[derive(PartialEq)]
+struct MenuRevealClip {
+    reveal: f32,
+    anchor_bottom: bool,
+}
+
+impl DrawModifierNode for MenuRevealClip {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        if self.reveal < 0.999 {
+            let mut metadata = ctx.render_input.metadata_mut();
+            let size = metadata.computed_data().expect("measured menu panel");
+            let margin = Dp(16.0).to_pixels_f32();
+            let visible_fraction = 0.72 + 0.28 * self.reveal.clamp(0.0, 1.0);
+            let height = size.height.to_f32();
+            let visible_height = height * visible_fraction;
+            let y = if self.anchor_bottom {
+                height - visible_height
+            } else {
+                -margin
+            };
+            metadata.set_clip_region(ClipRegion {
+                position: PxPosition::from_f32_xy(-margin, y),
+                size: [size.width.to_f32() + 2.0 * margin, visible_height + margin],
+                shape: ClipShape::RoundedRectangle {
+                    radii: [0.0; 4],
+                    exponents: [2.0; 4],
+                },
+            });
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MenuLayerMotion {
+    open_alpha: Scalar,
+    open_reveal: Scalar,
+    exiting: bool,
+    exit_start: Option<Instant>,
+    exit_from_alpha: f32,
+    exit_from_reveal: f32,
+    exit_alpha: f32,
+    exit_reveal: f32,
+}
+
+impl MenuLayerMotion {
+    fn new(open: bool) -> Self {
+        let value = f64::from(open);
+        Self {
+            open_alpha: Scalar::new(value),
+            open_reveal: Scalar::new(value),
+            exiting: false,
+            exit_start: None,
+            exit_from_alpha: 1.0,
+            exit_from_reveal: 1.0,
+            exit_alpha: 1.0,
+            exit_reveal: 1.0,
+        }
+    }
+
+    fn start_open(&mut self) {
+        let (from_alpha, from_reveal) = self.current_visuals();
+        self.exiting = false;
+        self.exit_start = None;
+        self.open_alpha.snap(f64::from(from_alpha));
+        self.open_alpha.request_retarget(1.0, Spec::FastEffects);
+        self.open_reveal.snap(f64::from(from_reveal));
+        self.open_reveal.request_retarget(1.0, Spec::Effects);
+    }
+
+    fn start_close(&mut self) {
+        let (alpha, reveal) = self.current_visuals();
+        self.exiting = true;
+        self.exit_start = None;
+        self.exit_from_alpha = alpha;
+        self.exit_from_reveal = reveal;
+        self.exit_alpha = alpha;
+        self.exit_reveal = reveal;
+        self.open_alpha.snap(f64::from(alpha));
+        self.open_reveal.snap(f64::from(reveal));
+    }
+
+    fn current_visuals(&self) -> (f32, f32) {
+        if self.exiting {
+            (self.exit_alpha, self.exit_reveal)
+        } else {
+            (
+                self.open_alpha.value.clamp(0.0, 1.0) as f32,
+                self.open_reveal.value.clamp(0.0, 1.0) as f32,
+            )
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.exiting || self.open_alpha.is_animating() || self.open_reveal.is_animating()
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        if self.exiting {
+            let start = *self.exit_start.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= MENU_EXIT_DURATION {
+                self.exiting = false;
+                self.exit_start = None;
+                self.exit_alpha = 0.0;
+                self.exit_reveal = 0.0;
+                self.open_alpha.snap(0.0);
+                self.open_reveal.snap(0.0);
+                return false;
+            }
+            let t = (elapsed.as_secs_f32() / MENU_EXIT_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t) * (1.0 - t);
+            self.exit_alpha = (self.exit_from_alpha * (1.0 - eased)).clamp(0.0, 1.0);
+            self.exit_reveal = (self.exit_from_reveal * (1.0 - 0.35 * eased)).clamp(0.0, 1.0);
+            return true;
+        }
+        self.open_alpha.advance(now);
+        self.open_reveal.advance(now);
+        self.open_alpha.is_animating() || self.open_reveal.is_animating()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MenuItemMotion {
+    container: ColorMotion,
+    label: ColorMotion,
+    supporting: ColorMotion,
+    shape: ShapeMotion,
+}
+
+impl MenuItemMotion {
+    fn new(container: Color, label: Color, supporting: Color, shape: Shape) -> Self {
+        Self {
+            container: ColorMotion::new(container),
+            label: ColorMotion::new(label),
+            supporting: ColorMotion::new(supporting),
+            shape: ShapeMotion::new(shape),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.container.is_animating()
+            || self.label.is_animating()
+            || self.supporting.is_animating()
+            || self.shape.is_animating()
+    }
+}
+
+impl Motion for MenuItemMotion {
+    type Target = (Color, Color, Color, Shape);
+
+    fn is_settled_at(&self, &(container, label, supporting, shape): &Self::Target) -> bool {
+        !self.is_animating()
+            && self.container.value() == container
+            && self.label.value() == label
+            && self.supporting.value() == supporting
+            && self.shape.shape() == shape
+    }
+
+    fn retarget(&mut self, (container, label, supporting, shape): Self::Target, now: Instant) {
+        self.container
+            .retarget(container, Spec::FastEffects, now, false);
+        self.label.retarget(label, Spec::FastEffects, now, false);
+        self.supporting
+            .retarget(supporting, Spec::FastEffects, now, false);
+        self.shape.retarget(shape, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        self.container.advance(now);
+        self.label.advance(now);
+        self.supporting.advance(now);
+        let shape_active = self.shape.advance(now);
+        self.container.is_animating()
+            || self.label.is_animating()
+            || self.supporting.is_animating()
+            || shape_active
+    }
+}
+
+fn resolve_menu_pivot(
+    placement: MenuPlacement,
+    anchor: Option<FloatRect>,
+    popup: Option<FloatRect>,
+) -> [f32; 2] {
+    let (mut px, mut py) = match placement {
+        MenuPlacement::BelowStart | MenuPlacement::RightStart => (0.0, 0.0),
+        MenuPlacement::BelowEnd | MenuPlacement::LeftStart => (1.0, 0.0),
+        MenuPlacement::AboveStart => (0.0, 1.0),
+        MenuPlacement::AboveEnd => (1.0, 1.0),
+    };
+    if let (Some(anchor), Some(popup)) = (anchor, popup) {
+        if popup.y + popup.height <= anchor.y + 1.0 {
+            py = 1.0;
+        } else if popup.y >= anchor.y + anchor.height - 1.0 {
+            py = 0.0;
+        }
+        if popup.x + popup.width <= anchor.x + 1.0 {
+            px = 1.0;
+        } else if popup.x >= anchor.x + anchor.width - 1.0 {
+            px = 0.0;
+        } else if matches!(
+            placement,
+            MenuPlacement::BelowStart
+                | MenuPlacement::BelowEnd
+                | MenuPlacement::AboveStart
+                | MenuPlacement::AboveEnd
+        ) {
+            let left_delta = (popup.x - anchor.x).abs();
+            let right_delta = ((popup.x + popup.width) - (anchor.x + anchor.width)).abs();
+            if right_delta + 1.0 < left_delta {
+                px = 1.0;
+            } else if left_delta + 1.0 < right_delta {
+                px = 0.0;
+            }
+        }
+    }
+    [px, py]
 }
 
 fn resolve_menu_position_in_bounds(
@@ -560,7 +793,10 @@ pub fn menu_anchor(
         }
     }
     let is_open = controller.with(MenuController::is_open);
-    let was_open = remember(|| false);
+    let was_open = remember(|| is_open);
+    let layer_motion = remember(|| MenuLayerMotion::new(is_open));
+    let back_motion = remember(BackPreviewMotion::new);
+    let trigger_coords = remember(|| None::<LayoutCoordinates>);
     let anchor_scope = remember(FocusScopeNode::new).get();
     let saved_focus = remember(|| None::<focus::FocusRestorationTarget>);
     let pending_restore = remember(|| false);
@@ -569,10 +805,27 @@ pub fn menu_anchor(
         focus::defer_keyboard_until_layout();
         if is_open {
             saved_focus.set(focus::save_focus());
+            layer_motion.with_mut(MenuLayerMotion::start_open);
+            back_motion.with_mut(BackPreviewMotion::on_open);
         } else {
             pending_restore.set(host.root_scope.has_focus());
             host.restore_parent.set_if_changed(None);
+            layer_motion.with_mut(MenuLayerMotion::start_close);
+            back_motion.with_mut(BackPreviewMotion::on_close);
         }
+    }
+    let layer_active = layer_motion.with(MenuLayerMotion::is_active);
+    if layer_active {
+        launch_once(run_frames(layer_motion, MenuLayerMotion::advance));
+    }
+    let show_popup = is_open || layer_active;
+    if !show_popup
+        && back_motion.with(|motion| {
+            let sample = motion.sample();
+            sample.progress > 0.0 || sample.touch_dy.abs() > 0.5 || sample.active
+        })
+    {
+        back_motion.with_mut(BackPreviewMotion::reset);
     }
 
     let boundary = MenuKeyboardBoundary {
@@ -607,9 +860,11 @@ pub fn menu_anchor(
         RenderSlotWith::new(|_| {})
     };
     boxed().modifier(modifier).children(move || {
-        menu_trigger(anchor_scope).content_shared(anchor_content);
-        if is_open {
-            menu_backdrop().color_optional(scrim_color);
+        menu_trigger(anchor_scope, trigger_coords).content_shared(anchor_content);
+        if show_popup {
+            if is_open {
+                menu_backdrop().color_optional(scrim_color);
+            }
             menu_popup_layer(
                 config.clone(),
                 host,
@@ -618,16 +873,29 @@ pub fn menu_anchor(
                 host.bounds,
                 menu_content,
                 dismiss_requested,
+                back_motion,
+                layer_motion,
                 false,
-            );
+                !is_open,
+            )
+            .anchor_coords(trigger_coords);
         }
     });
 }
 
 #[tessera]
-fn menu_trigger(scope: FocusScopeNode, content: Option<RenderSlot>) {
+fn menu_trigger(
+    scope: FocusScopeNode,
+    coords: State<Option<LayoutCoordinates>>,
+    content: Option<RenderSlot>,
+) {
+    let modifier = Modifier::new()
+        .focus_scope(Some(scope))
+        .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+            coords.set_if_changed(Some(coordinates));
+        });
     group()
-        .modifier(Modifier::new().focus_scope(Some(scope)))
+        .modifier(modifier)
         .child(content.unwrap_or_else(RenderSlot::empty));
 }
 
@@ -653,7 +921,12 @@ fn menu_popup_layer(
     bounds: State<Option<FloatRect>>,
     content: RenderSlotWith<MenuScope>,
     dismiss_requested: State<bool>,
+    back_motion: State<BackPreviewMotion>,
+    layer_motion: State<MenuLayerMotion>,
     is_submenu: bool,
+    closing: bool,
+    anchor_coords: Option<State<Option<LayoutCoordinates>>>,
+    exit_alpha: Option<f32>,
 ) {
     let focus_on_open = config.focus_on_open;
     let position = MenuPopupPosition {
@@ -665,12 +938,19 @@ fn menu_popup_layer(
         window_anchor: config.window_anchor.map(|anchor| anchor.get()),
     };
     let initial_focus = remember(|| true);
-    let mut modifier = Modifier::new()
-        .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
-            bounds.set_if_changed(Some(coordinates.window_bounds()));
+    let mut modifier = if closing {
+        Modifier::new().clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
         })
-        .push_pointer_preview_input(cascade::MenuHierarchyPointer(host));
-    if initial_focus.get() {
+    } else {
+        Modifier::new()
+            .on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+                bounds.set_if_changed(Some(coordinates.window_bounds()));
+            })
+            .push_pointer_preview_input(cascade::MenuHierarchyPointer(host))
+    };
+    if !closing && initial_focus.get() {
         modifier = modifier.on_globally_positioned(move |_| {
             if initial_focus.with_mut(std::mem::take)
                 && controller.with(MenuController::is_open)
@@ -680,29 +960,53 @@ fn menu_popup_layer(
             }
         });
     }
-    let back_motion = remember(BackPreviewMotion::new);
     let back = back_motion.with(BackPreviewMotion::sample);
     if back.active {
         launch_once(run_frames(back_motion, BackPreviewMotion::advance));
     }
-    let back_scale = 1.0 - 0.10 * back.progress;
-    let back_pivot = match config.placement {
-        MenuPlacement::BelowStart | MenuPlacement::RightStart => [0.0, 0.0],
-        MenuPlacement::BelowEnd | MenuPlacement::LeftStart => [1.0, 0.0],
-        MenuPlacement::AboveStart => [0.0, 1.0],
-        MenuPlacement::AboveEnd => [1.0, 1.0],
-    };
+    let (layer_alpha, layer_reveal) = layer_motion.with(MenuLayerMotion::current_visuals);
+    let alpha = exit_alpha.unwrap_or(layer_alpha);
+    let reveal = layer_reveal;
+    let anchor_rect = config
+        .window_anchor
+        .map(|anchor| anchor.get().window_bounds())
+        .or_else(|| {
+            let local_anchor = config
+                .anchor
+                .or_else(|| controller.with(|menu| menu.anchor))?;
+            let coords = anchor_coords.and_then(|state| state.get())?;
+            Some(
+                coords
+                    .local_to_window
+                    .map_rect(FloatRect::from_position_size(
+                        local_anchor.origin,
+                        local_anchor.size,
+                    )),
+            )
+        })
+        .or_else(|| {
+            anchor_coords
+                .and_then(|state| state.get())
+                .map(LayoutCoordinates::window_bounds)
+        });
+    let back_scale = (1.0 - 0.10 * back.progress).max(0.01);
+    let back_pivot = resolve_menu_pivot(config.placement, anchor_rect, bounds.get());
+    let anchor_bottom = back_pivot[1] >= 0.5;
     popup(position)
         .modifier(modifier)
-        .dismiss_on_outside_press(!is_submenu && config.close_on_background)
-        .dismiss_on_escape(config.close_on_escape)
-        .dismiss_on_back(config.close_on_escape)
+        .dismiss_on_outside_press(!closing && !is_submenu && config.close_on_background)
+        .dismiss_on_escape(!closing && config.close_on_escape)
+        .dismiss_on_back(!closing && config.close_on_escape)
         .on_back_preview(move |event| {
-            back_motion.with_mut(|motion| motion.preview_back(event));
+            if !closing {
+                back_motion.with_mut(|motion| motion.preview_back(event));
+            }
         })
         // Dismissal can run while the layout-only runtime is borrowed.
         .on_dismiss_request(move || {
-            dismiss_requested.set_if_changed(true);
+            if !closing {
+                dismiss_requested.set_if_changed(true);
+            }
         })
         .child(move || {
             let config = config.clone();
@@ -715,16 +1019,17 @@ fn menu_popup_layer(
                     content,
                     dismiss_requested,
                     is_submenu,
-                );
+                    closing,
+                    reveal,
+                    anchor_bottom,
+                )
+                .exit_alpha_optional(closing.then_some(alpha));
             });
-            if back.progress > 0.0 {
-                visual_layer()
-                    .scale(back_scale)
-                    .pivot(back_pivot)
-                    .child_shared(panel);
-            } else {
-                panel.render();
-            }
+            visual_layer()
+                .scale(back_scale)
+                .pivot(back_pivot)
+                .opacity(alpha)
+                .child_shared(panel);
         });
 }
 
@@ -755,6 +1060,10 @@ fn menu_panel(
     menu_content: RenderSlotWith<MenuScope>,
     dismiss_requested: State<bool>,
     is_submenu: bool,
+    closing: bool,
+    reveal: f32,
+    anchor_bottom: bool,
+    exit_alpha: Option<f32>,
 ) {
     let on_dismiss = provider.on_dismiss;
     let placement = provider.placement;
@@ -764,8 +1073,12 @@ fn menu_panel(
     let color_style = provider.color_style;
     let grouped = provider.grouped;
     let motion = remember(|| MenuShapeMotion::new(MenuPosition::Standalone));
-    let focused = focus_scope.has_focus();
-    if provider.close_on_focus_loss && !is_submenu {
+    let focused = if closing {
+        false
+    } else {
+        focus_scope.has_focus()
+    };
+    if !closing && provider.close_on_focus_loss && !is_submenu {
         let was_focused = focus_seen.get();
         if was_focused != focused {
             focus_seen.set(focused);
@@ -774,7 +1087,7 @@ fn menu_panel(
             apply_close_action(controller, on_dismiss);
         }
     }
-    if !grouped && provider.animate_shape {
+    if !closing && !grouped && provider.animate_shape {
         let focused = focused && !host.descendant_has_focus(controller);
         let hovered = motion.with(MenuShapeMotion::hovered);
         launch(
@@ -788,59 +1101,66 @@ fn menu_panel(
         controller: Some(controller),
     };
 
-    let mut modifier = with_keyboard_input(
-        Modifier::new()
-            .layout_coordinate_space()
-            .focus_scope(Some(focus_scope))
-            .focus_traversal_policy(FocusTraversalPolicy::vertical().wrap(true)),
-        move |mut input| {
-            if input.key_modifiers.control_key()
-                || input.key_modifiers.alt_key()
-                || input.key_modifiers.super_key()
-            {
-                return;
-            }
-
-            let mut handled = false;
-            for event in input.keyboard_events.iter() {
-                if event.state != winit::event::ElementState::Pressed {
-                    continue;
+    let mut modifier = Modifier::new()
+        .layout_coordinate_space()
+        .push_draw(MenuRevealClip {
+            reveal,
+            anchor_bottom,
+        });
+    if !closing {
+        modifier = with_keyboard_input(
+            modifier
+                .focus_scope(Some(focus_scope))
+                .focus_traversal_policy(FocusTraversalPolicy::vertical().wrap(true)),
+            move |mut input| {
+                if input.key_modifiers.control_key()
+                    || input.key_modifiers.alt_key()
+                    || input.key_modifiers.super_key()
+                {
+                    return;
                 }
 
-                handled = match &event.logical_key {
-                    winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => {
-                        close_for_traversal(
-                            host.root,
-                            host.on_dismiss,
-                            input.key_modifiers.shift_key(),
-                        );
-                        true
+                let mut handled = false;
+                for event in input.keyboard_events.iter() {
+                    if event.state != winit::event::ElementState::Pressed {
+                        continue;
                     }
-                    winit::keyboard::Key::Named(key)
-                        if closes_submenu(is_submenu, placement, *key) =>
-                    {
-                        dismiss_requested.set_if_changed(true);
-                        focus::defer_keyboard_until_layout();
-                        true
+
+                    handled = match &event.logical_key {
+                        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab) => {
+                            close_for_traversal(
+                                host.root,
+                                host.on_dismiss,
+                                input.key_modifiers.shift_key(),
+                            );
+                            true
+                        }
+                        winit::keyboard::Key::Named(key)
+                            if closes_submenu(is_submenu, placement, *key) =>
+                        {
+                            dismiss_requested.set_if_changed(true);
+                            focus::defer_keyboard_until_layout();
+                            true
+                        }
+                        winit::keyboard::Key::Character(text) => {
+                            typeahead::type_text(typeahead, text.as_str(), input.timestamp)
+                        }
+                        _ => false,
+                    };
+
+                    if handled {
+                        break;
                     }
-                    winit::keyboard::Key::Character(text) => {
-                        typeahead::type_text(typeahead, text.as_str(), input.timestamp)
-                    }
-                    _ => false,
-                };
+                }
 
                 if handled {
-                    break;
+                    input.block_keyboard();
                 }
-            }
-
-            if handled {
-                input.block_keyboard();
-            }
-        },
-    );
-    if !grouped && provider.animate_shape {
-        modifier = modifier.push_pointer_preview_input(hover);
+            },
+        );
+        if !grouped && provider.animate_shape {
+            modifier = modifier.push_pointer_preview_input(hover);
+        }
     }
 
     layout(Stack).modifier(modifier).child(move || {
@@ -861,7 +1181,7 @@ fn menu_panel(
                 Some(AxisConstraint::new(Px::ZERO, provider.max_height)),
             ))
             .accessibility_role(Role::Menu)
-            .block_input(true)
+            .block_input(!closing)
             .elevation(if grouped {
                 Dp::ZERO
             } else {
@@ -893,6 +1213,8 @@ fn menu_panel(
                                 host,
                                 controller,
                                 typeahead: typeahead::MenuTypeahead(typeahead),
+                                closing,
+                                exit_alpha,
                             });
                         });
                 });
@@ -1139,6 +1461,8 @@ fn menu_item_surface(
     focus_requester: Option<FocusRequester>,
 ) {
     let item = item.unwrap_or_default();
+    let parent_closing = item.menu.is_some_and(|menu| menu.closing);
+    let parent_exit_alpha = item.menu.and_then(|menu| menu.exit_alpha);
     let enabled = item.enabled && (item.on_click.is_some() || item.submenu_content.is_some());
     let has_submenu = item.submenu_content.is_some();
     let focus_requester = if let Some(requester) = focus_requester {
@@ -1149,13 +1473,13 @@ fn menu_item_surface(
     let typeahead = item.menu.map(|menu| menu.typeahead);
     let _typeahead_lease =
         remember(|| typeahead.map(|context| typeahead::ItemLease::new(context.0, focus_requester)));
-    if let Some(context) = typeahead {
+    if !parent_closing && let Some(context) = typeahead {
         typeahead::update(context.0, focus_requester, &item.label, enabled);
     }
     let hover = remember(MenuHoverIntent::default);
     let host = item.menu.map(|menu| menu.host);
     let parent = item.menu.map(|menu| menu.controller);
-    if enabled && hover.with(|hover| hover.deadline.is_some()) {
+    if !parent_closing && enabled && hover.with(|hover| hover.deadline.is_some()) {
         launch_once(async move {
             loop {
                 let now = with_frame_time(|now| now).await;
@@ -1180,7 +1504,7 @@ fn menu_item_surface(
             }
         });
     }
-    let modifier = if let Some((host, request)) = host.zip(submenu_request) {
+    let modifier = if !parent_closing && let Some((host, request)) = host.zip(submenu_request) {
         let placement = item.submenu_placement;
         with_keyboard_input(Modifier::new(), move |mut input| {
             if input.key_modifiers.control_key()
@@ -1211,30 +1535,121 @@ fn menu_item_surface(
         Modifier::new()
     };
 
-    let modifier = if let Some(context) = typeahead {
+    let modifier = if !parent_closing && let Some(context) = typeahead {
         modifier.on_layout_rect_in_space(move |bounds| {
             typeahead::position(context.0, focus_requester, bounds);
         })
     } else {
         modifier
     };
-    let submenu = if let Some(request) = submenu_request {
+    let (modifier, submenu) = if let Some(request) = submenu_request {
         let host = host.expect("submenu cascade");
         let branch = request.get();
         let dismiss_requested = remember(|| false);
-        if dismiss_requested.get() {
+        let item_coords = remember(|| None::<LayoutCoordinates>);
+        let submenu_back_motion = remember(BackPreviewMotion::new);
+        let submenu_open = branch.controller.with(MenuController::is_open);
+        let submenu_was_open = remember(|| submenu_open);
+        let submenu_layer_motion = remember(|| MenuLayerMotion::new(submenu_open));
+        if !parent_closing && dismiss_requested.get() {
             dismiss_requested.set(false);
             host.remove(request, branch.parent, true);
         }
-        branch
-            .controller
-            .with(MenuController::is_open)
-            .then_some((branch, dismiss_requested))
+        let submenu_open = branch.controller.with(MenuController::is_open);
+        if !parent_closing && submenu_was_open.get() != submenu_open {
+            submenu_was_open.set(submenu_open);
+            if submenu_open {
+                submenu_layer_motion.with_mut(MenuLayerMotion::start_open);
+                submenu_back_motion.with_mut(BackPreviewMotion::on_open);
+            } else {
+                submenu_back_motion.with_mut(BackPreviewMotion::reset);
+            }
+        }
+        if !parent_closing && submenu_open && submenu_layer_motion.with(MenuLayerMotion::is_active)
+        {
+            launch_once(run_frames(submenu_layer_motion, MenuLayerMotion::advance));
+        }
+        let modifier = if parent_closing {
+            modifier
+        } else {
+            modifier.on_layout_coordinates(move |coordinates: LayoutCoordinates| {
+                item_coords.set_if_changed(Some(coordinates));
+            })
+        };
+        let submenu = submenu_open.then_some((
+            branch,
+            dismiss_requested,
+            submenu_back_motion,
+            submenu_layer_motion,
+            item_coords,
+        ));
+        (modifier, submenu)
     } else {
-        None
+        (modifier, None)
     };
+    let target_container = item.container_color;
+    let target_label = if enabled {
+        item.label_color
+    } else {
+        item.disabled_color
+    };
+    let target_supporting = if enabled {
+        item.supporting_color
+    } else {
+        item.disabled_color
+    };
+    let target_shape = item.shape;
+    let item_motion = remember(|| {
+        MenuItemMotion::new(
+            target_container,
+            target_label,
+            target_supporting,
+            target_shape,
+        )
+    });
+    if !enabled {
+        let needs_snap = item_motion.with(|motion| {
+            motion.is_animating()
+                || motion.container.value() != target_container
+                || motion.label.value() != target_label
+                || motion.supporting.value() != target_supporting
+                || motion.shape.shape() != target_shape
+        });
+        if needs_snap {
+            item_motion.set(MenuItemMotion::new(
+                target_container,
+                target_label,
+                target_supporting,
+                target_shape,
+            ));
+        }
+    } else {
+        launch(
+            (
+                target_container,
+                target_label,
+                target_supporting,
+                target_shape,
+            ),
+            animate_to(
+                item_motion,
+                (
+                    target_container,
+                    target_label,
+                    target_supporting,
+                    target_shape,
+                ),
+            ),
+        );
+    }
+    let container_color = item_motion.with(|motion| motion.container.value());
+    let label_color = item_motion.with(|motion| motion.label.value());
+    let supporting_color = item_motion.with(|motion| motion.supporting.value());
+    let item_shape = item_motion.with(|motion| motion.shape.shape());
     layout(Stack).modifier(modifier).child(move || {
-        let on_click = if has_submenu {
+        let on_click = if parent_closing {
+            None
+        } else if has_submenu {
             let request = submenu_request.expect("submenu request");
             let host = host.expect("submenu cascade");
             Some(Callback::new(move || {
@@ -1246,39 +1661,32 @@ fn menu_item_surface(
         let theme = use_context::<MaterialTheme>()
             .expect("MaterialTheme must be provided")
             .get();
-        let label_color = if enabled {
-            item.label_color
-        } else {
-            item.disabled_color
-        };
-        let supporting_color = if enabled {
-            item.supporting_color
-        } else {
-            item.disabled_color
-        };
         let selection = item.selection;
         let expanded = has_submenu.then_some(submenu.is_some());
+        let surface_modifier = Modifier::new()
+            .fill_max_width()
+            .padding_symmetric(Dp(4.0), Dp::ZERO)
+            .minimum_interactive_component_size();
+        let surface_modifier = if parent_closing {
+            surface_modifier
+        } else {
+            surface_modifier.push_pointer_preview_input(MenuItemHoverFocus {
+                enabled,
+                requester: focus_requester,
+                host,
+                controller: parent,
+                request: submenu_request,
+                hover,
+            })
+        };
+        let surface_modifier = surface_modifier.push_semantics(MenuItemDisclosure(expanded));
         surface()
             .style(SurfaceStyle::Filled {
-                color: item.container_color,
+                color: container_color,
             })
-            .shape(item.shape)
+            .shape(item_shape)
             .enabled(enabled)
-            .modifier(
-                Modifier::new()
-                    .fill_max_width()
-                    .padding_symmetric(Dp(4.0), Dp::ZERO)
-                    .minimum_interactive_component_size()
-                    .push_pointer_preview_input(MenuItemHoverFocus {
-                        enabled,
-                        requester: focus_requester,
-                        host,
-                        controller: parent,
-                        request: submenu_request,
-                        hover,
-                    })
-                    .push_semantics(MenuItemDisclosure(expanded)),
-            )
+            .modifier(surface_modifier)
             .accessibility_role(match item.selection_mode {
                 Some(MenuItemSelectionMode::Radio) => Role::MenuItemRadio,
                 Some(MenuItemSelectionMode::Checkbox) => Role::MenuItemCheckBox,
@@ -1286,7 +1694,7 @@ fn menu_item_surface(
             })
             .accessibility_toggled_optional(selection)
             .accessibility_label(item.label.clone())
-            .block_input(true)
+            .block_input(!parent_closing)
             .ripple_color(label_color)
             .focus_requester(focus_requester)
             .on_click_optional(on_click)
@@ -1371,7 +1779,14 @@ fn menu_item_surface(
                         });
                 }
             });
-        if let Some((branch, dismiss_requested)) = submenu {
+        if let Some((
+            branch,
+            dismiss_requested,
+            submenu_back_motion,
+            submenu_layer_motion,
+            item_coords,
+        )) = submenu
+        {
             let host = host.expect("submenu cascade");
             let color_style = use_context::<MenuColorStyle>()
                 .map(|style| style.get())
@@ -1392,8 +1807,13 @@ fn menu_item_surface(
                 branch.bounds,
                 item.submenu_content.expect("submenu content"),
                 dismiss_requested,
+                submenu_back_motion,
+                submenu_layer_motion,
                 true,
-            );
+                parent_closing,
+            )
+            .anchor_coords(item_coords)
+            .exit_alpha_optional(parent_closing.then_some(parent_exit_alpha).flatten());
         }
     });
 }

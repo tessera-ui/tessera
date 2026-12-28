@@ -154,6 +154,12 @@ fn check_handle() {
         controller.with(BottomSheetController::expansion),
         BottomSheetExpansion::Expanded
     );
+    let expanding = bounds(&renderer, "Resizable sheet").height();
+    assert!(
+        expanding > 240.0 && expanding < 568.0,
+        "expansion must animate through intermediate heights: {expanding}"
+    );
+    renderer.frames(40);
     assert_eq!(bounds(&renderer, "Resizable sheet").height(), 568.0);
     assert!(controller.with(BottomSheetController::is_open));
     assert_eq!(observed.get().closes, 0);
@@ -170,6 +176,12 @@ fn check_handle() {
         controller.with(BottomSheetController::expansion),
         BottomSheetExpansion::PartiallyExpanded
     );
+    let collapsing = bounds(&renderer, "Resizable sheet").height();
+    assert!(
+        collapsing > 240.0 && collapsing < 568.0,
+        "collapse must animate through intermediate heights: {collapsing}"
+    );
+    renderer.frames(40);
     assert_eq!(bounds(&renderer, "Resizable sheet").height(), 240.0);
     assert_eq!(renderer.accessibility_snapshot().unwrap().focus, handle_id);
     let handle = bounds(&renderer, "Drag handle");
@@ -370,7 +382,7 @@ fn gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded() {
             assert_eq!(bounds(&renderer, "Resizable sheet").height(), 168.0);
             let controller = observed.get().controller.unwrap();
             controller.with_mut(BottomSheetController::expand);
-            renderer.frames(4);
+            renderer.frames(40);
             assert_eq!(bounds(&renderer, "Resizable sheet").height(), 568.0);
             for (width, expected_width, expected_left, expected_top) in [
                 (640, 640.0, 0.0, 72.0),
@@ -389,7 +401,7 @@ fn gpu_bottom_sheet_natural_height_and_small_viewport_remain_bounded() {
             }
             renderer.resize(400, 640);
             controller.with_mut(BottomSheetController::partially_expand);
-            renderer.frames(4);
+            renderer.frames(40);
             assert_eq!(bounds(&renderer, "Resizable sheet").height(), 168.0);
             renderer.resize(400, 100);
             renderer.frames(8);
@@ -453,8 +465,8 @@ fn bottom_sheet_predictive_back_scales_around_bottom_center_with_standard_curve(
     renderer.frames(1);
     let full = bounds(&renderer, "Resizable sheet");
 
-    assert!((full.x0 - 24.0).abs() < 0.5, "got {full:?}");
-    assert!((full.x1 - 376.0).abs() < 0.5, "got {full:?}");
+    assert!((full.x0 - 32.0).abs() < 0.5, "got {full:?}");
+    assert!((full.x1 - 384.0).abs() < 0.5, "got {full:?}");
     assert!(
         (full.y1 - 640.0).abs() < 0.5,
         "bottom must stay pinned: {full:?}"
@@ -554,4 +566,114 @@ fn bottom_sheet_body_drags_anywhere_preserves_button_taps_and_continues_release_
         next_y0 > release_y0,
         "dismissal must continue downward immediately after release: release_y0={release_y0}, next_y0={next_y0}"
     );
+}
+
+#[tessera]
+fn non_dismissible_fixture(observed: TestProbe<FixtureHandles>) {
+    let controller = remember(|| BottomSheetController::new(true));
+    observed.with_mut(|handles| handles.controller = Some(controller));
+    material_theme().child(move || {
+        let observed = observed.clone();
+        surface()
+            .modifier(Modifier::new().fill_max_size())
+            .child(|| {});
+        bottom_sheet(controller)
+            .partial_height_optional(observed.get().partial)
+            .accessibility_label("Locked sheet")
+            .on_close_request(move || {
+                observed.with_mut(|handles| handles.closes += 1);
+            })
+            .bottom_sheet_content(|| {
+                spacer().modifier(Modifier::new().height(Dp(120.0)));
+            });
+    });
+}
+
+#[test]
+fn non_dismissible_bottom_sheet_springs_back_after_committed_system_back() {
+    let observed = TestProbe::new(FixtureHandles {
+        partial: Some(Dp(240.0)),
+        ..Default::default()
+    });
+    let mut renderer = UiTest::new()
+        .viewport(400, 640)
+        .frame_step(Duration::from_millis(16))
+        .content(|| non_dismissible_fixture(observed.clone()));
+    renderer.frames(8);
+    let controller = observed.get().controller.expect("mounted controller");
+    let initial = bounds(&renderer, "Locked sheet");
+    assert_eq!(
+        (initial.x0, initial.x1, initial.y0, initial.y1),
+        (0.0, 400.0, 400.0, 640.0)
+    );
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Started(
+        tessera_ui::system_back::BackSwipeEdge::Left,
+    ));
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Progress {
+        progress: 0.8,
+        edge: tessera_ui::system_back::BackSwipeEdge::Left,
+    });
+    renderer.frames(1);
+    let preview = bounds(&renderer, "Locked sheet");
+    assert!(
+        preview.width() < initial.width() - 20.0 && preview.height() < initial.height() - 10.0,
+        "preview must shrink: initial={initial:?}, preview={preview:?}"
+    );
+
+    renderer.dispatch_system_back(tessera_ui::system_back::SystemBackEvent::Committed);
+    assert_eq!(observed.get().closes, 1);
+    assert!(renderer.run(|| controller.with(BottomSheetController::is_open)));
+    renderer.frames(4);
+    let springing = bounds(&renderer, "Locked sheet");
+    assert!(
+        springing.width() > preview.width() && springing.width() < initial.width(),
+        "width must spring back through intermediate bounds: preview={preview:?}, springing={springing:?}, initial={initial:?}"
+    );
+    assert!(
+        springing.height() > preview.height() && springing.height() < initial.height(),
+        "height must spring back through intermediate bounds: preview={preview:?}, springing={springing:?}, initial={initial:?}"
+    );
+
+    renderer.frames(40);
+    let restored = bounds(&renderer, "Locked sheet");
+    assert!((restored.x0 - initial.x0).abs() < 0.5);
+    assert!((restored.x1 - initial.x1).abs() < 0.5);
+    assert!((restored.y0 - initial.y0).abs() < 0.5);
+    assert!((restored.y1 - initial.y1).abs() < 0.5);
+}
+
+#[test]
+fn bottom_sheet_toggle_expansion_animates_through_intermediate_heights() {
+    let observed = TestProbe::new(FixtureHandles {
+        partial: Some(Dp(240.0)),
+        ..Default::default()
+    });
+    let mut renderer = UiTest::new()
+        .viewport(400, 640)
+        .frame_step(Duration::from_millis(16))
+        .content(|| fixture(observed.clone()));
+    renderer.frames(8);
+    let controller = observed.get().controller.expect("mounted controller");
+    assert_eq!(bounds(&renderer, "Resizable sheet").height(), 240.0);
+
+    controller.with_mut(BottomSheetController::toggle_expansion);
+    renderer.frames(5);
+    let mid_expand = bounds(&renderer, "Resizable sheet").height();
+    assert!(
+        mid_expand > 250.0 && mid_expand < 558.0,
+        "expanding must animate through intermediate heights: {mid_expand}"
+    );
+    renderer.frames(40);
+    assert_eq!(bounds(&renderer, "Resizable sheet").height(), 568.0);
+
+    controller.with_mut(BottomSheetController::toggle_expansion);
+    renderer.frames(5);
+    let mid_collapse = bounds(&renderer, "Resizable sheet").height();
+    assert!(
+        mid_collapse > 250.0 && mid_collapse < 558.0,
+        "collapsing must animate through intermediate heights: {mid_collapse}"
+    );
+    renderer.frames(40);
+    assert_eq!(bounds(&renderer, "Resizable sheet").height(), 240.0);
 }

@@ -167,7 +167,7 @@ fn check_shadows() {
                 (Dp(80.0), Dp(40.0)),
             ));
         });
-        renderer.frames(6);
+        renderer.frames(20);
         let pixels = renderer.read_pixels();
         let panel = bounds(&renderer, Role::Menu, None);
         let first = if is_grouped {
@@ -220,7 +220,7 @@ fn check_shadows() {
             (Dp(80.0), Dp(40.0)),
         ));
     });
-    renderer.frames(6);
+    renderer.frames(25);
     let panel = bounds(&renderer, Role::Menu, None);
     assert_eq!(
         panel.y1 - panel.y0,
@@ -305,7 +305,7 @@ fn check_corner_shadows() {
                 (Dp(80.0), Dp(40.0)),
             ));
         });
-    renderer.frames(8);
+    renderer.frames(25);
     let rects = vec![
         bounds(&renderer, Role::Group, Some("First group")),
         bounds(&renderer, Role::Group, Some("Last group")),

@@ -15,7 +15,12 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::{Animatable, FrameDelta, Motion, animate_to},
+    animation::{
+        Animatable, FrameDelta, Motion, animate_to,
+        color_motion::ColorMotion,
+        material_motion::{Scalar, Spec},
+        run_frames,
+    },
     boxed::boxed,
     md3::{
         surface::{RipplePresentation, SurfaceStyle, surface},
@@ -236,8 +241,8 @@ impl Motion for IconButtonMotion {
 impl IconButtonMotion {
     fn new(target: IconButtonCorner) -> Self {
         Self {
-            fraction: Animatable::spring(target.fraction, 40.0, 1.0),
-            radius: Animatable::spring(target.radius, 40.0, 1.0),
+            fraction: Animatable::spring(target.fraction, 800.0_f32.sqrt(), 1.0),
+            radius: Animatable::spring(target.radius, 800.0_f32.sqrt(), 1.0),
             target,
             delta: FrameDelta::default(),
         }
@@ -248,12 +253,12 @@ impl IconButtonMotion {
     }
 
     fn shape(&self) -> Shape {
-        let fraction = self.fraction.value();
+        let fraction = self.fraction.value().clamp(0.0, 0.5);
         // Capsule ends stay circular; ordinary corners use the shared
         // superellipse curvature, smoothly interpolated during a morph.
         let corner = RoundedCorner::relative(
             fraction,
-            Dp(self.radius.value() as f64),
+            Dp(self.radius.value().max(0.0) as f64),
             3.0 - fraction * 2.0,
         );
         Shape::RoundedRectangle {
@@ -262,6 +267,63 @@ impl IconButtonMotion {
             bottom_right: corner,
             bottom_left: corner,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct IconButtonColorsTarget {
+    colors: [Color; 3],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct IconButtonColorsMotion {
+    channels: [ColorMotion; 3],
+    target: IconButtonColorsTarget,
+}
+
+impl IconButtonColorsMotion {
+    fn new(target: IconButtonColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: IconButtonColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 3] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for IconButtonColorsMotion {
+    type Target = IconButtonColorsTarget;
+
+    fn is_settled_at(&self, target: &IconButtonColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: IconButtonColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
     }
 }
 
@@ -463,23 +525,71 @@ pub fn icon_button(
         None
     };
     let defaults = resolve_colors(&scheme, variant, selected, enabled, inherited);
-    let container = if enabled {
+    let target_container = if enabled {
         color.unwrap_or(defaults.container)
     } else {
         defaults.container
     };
-    let content = if enabled {
+    let target_content = if enabled {
         content_color
             .or_else(|| color.and_then(|color| content_color_for(color, &scheme)))
             .unwrap_or(defaults.content)
     } else {
         defaults.content
     };
-    let style = if let Some(border_color) = defaults.border {
+    let fallback_border = {
+        let base = inherited.unwrap_or(scheme.outline_variant);
+        if enabled { base } else { base.with_alpha(0.38) }
+    };
+    let target_border = defaults.border.unwrap_or(fallback_border);
+    let colors_target = IconButtonColorsTarget {
+        colors: [target_container, target_content, target_border],
+        enabled,
+    };
+    let colors_motion = remember(|| IconButtonColorsMotion::new(colors_target));
+    let snap_colors = !enabled
+        || presentation_state.is_some()
+        || colors_motion.with(|motion| motion.target.enabled != enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [container, content, border_color] = colors_motion.with(IconButtonColorsMotion::value);
+    let target_outline = if defaults.border.is_some() {
+        f64::from(size.outline_width().0 as f32)
+    } else {
+        0.0
+    };
+    let outline = remember(|| Scalar::with_tolerance(target_outline, 0.005));
+    if snap_colors {
+        if outline.with(|scalar| scalar.value != target_outline || scalar.is_animating()) {
+            outline.with_mut(|scalar| scalar.snap(target_outline));
+        }
+    } else {
+        launch(target_outline.to_bits(), async move {
+            if outline.with(|scalar| scalar.value == target_outline && !scalar.is_animating()) {
+                return;
+            }
+            let mut target = Some(target_outline);
+            run_frames(outline, move |scalar, now| {
+                if let Some(target) = target.take() {
+                    scalar.retarget(target, Spec::FastSpatial, now);
+                }
+                scalar.advance(now);
+                scalar.is_animating()
+            })
+            .await;
+        });
+    }
+    let border_width = Dp(outline.with(|scalar| scalar.value).max(0.0));
+    let style = if border_width.0 > 0.0 && border_color.a > 0.0 {
         SurfaceStyle::FilledOutlined {
             fill_color: container,
             border_color,
-            border_width: size.outline_width(),
+            border_width,
         }
     } else {
         SurfaceStyle::Filled { color: container }
@@ -495,7 +605,7 @@ pub fn icon_button(
         .presentation_state_optional(presentation_state)
         .presentation_ripple_optional(presentation_ripple)
         .show_focus_indicator(true)
-        .ripple_color(content)
+        .ripple_color(target_content)
         .accessibility_role(Role::Button)
         .accessibility_toggled_optional(
             selected.map(|value| if value { Toggled::True } else { Toggled::False }),

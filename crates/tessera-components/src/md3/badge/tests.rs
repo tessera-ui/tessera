@@ -279,7 +279,7 @@ fn check_density(scale: f64, expected: [i64; 5]) {
                 large_text,
                 ..Default::default()
             });
-            renderer.frames(5);
+            renderer.frames(10);
             assert_eq!(rect(&renderer, "group"), group);
             let badge = rect(&renderer, "badge");
             assert_eq!(badge[0] - group[0], anchor / 2);

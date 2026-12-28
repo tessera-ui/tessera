@@ -1,6 +1,6 @@
 use tessera_foundation::modifier::{InteractionState, ModifierExt as _};
 use tessera_ui::{
-    AccessibilityActionHandler, AccessibilityNode, Dp, FocusRequester, LayoutResult,
+    AccessibilityActionHandler, AccessibilityNode, Color, Dp, FocusRequester, LayoutResult,
     MeasurementError, Modifier, PxPosition, RenderSlot, SemanticsModifierNode, State,
     accesskit::{HasPopup, Role},
     launch,
@@ -13,7 +13,10 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::{Animatable, FrameDelta, Motion, animate_to},
+    animation::{
+        Animatable, FrameDelta, Motion, animate_to, color_motion::ColorMotion,
+        material_motion::Spec,
+    },
     md3::{
         icon::{IconRotation, IconSize},
         surface::{SurfaceStyle, surface},
@@ -110,6 +113,63 @@ impl SplitMotion {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct SplitColorsTarget {
+    colors: [Color; 3],
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SplitColorsMotion {
+    channels: [ColorMotion; 3],
+    target: SplitColorsTarget,
+}
+
+impl SplitColorsMotion {
+    fn new(target: SplitColorsTarget) -> Self {
+        Self {
+            channels: target.colors.map(ColorMotion::new),
+            target,
+        }
+    }
+
+    fn snap(&mut self, target: SplitColorsTarget) {
+        *self = Self::new(target);
+    }
+
+    fn is_animating(&self) -> bool {
+        self.channels.iter().any(ColorMotion::is_animating)
+    }
+
+    fn value(&self) -> [Color; 3] {
+        self.channels.map(|motion| motion.value())
+    }
+}
+
+impl Motion for SplitColorsMotion {
+    type Target = SplitColorsTarget;
+
+    fn is_settled_at(&self, target: &SplitColorsTarget) -> bool {
+        self.target == *target && !self.is_animating()
+    }
+
+    fn retarget(&mut self, target: SplitColorsTarget, now: Instant) {
+        self.advance(now);
+        let snap = !target.enabled || self.target.enabled != target.enabled;
+        for (channel, color) in self.channels.iter_mut().zip(target.colors) {
+            channel.retarget(color, Spec::FastEffects, now, snap);
+        }
+        self.target = target;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        for channel in &mut self.channels {
+            channel.advance(now);
+        }
+        self.is_animating()
+    }
+}
+
 struct DisclosureSemantics(Option<bool>);
 
 impl SemanticsModifierNode for DisclosureSemantics {
@@ -193,25 +253,39 @@ pub(super) fn split_button_item(
     let motion = remember(|| SplitMotion::new(target));
     let motion_target = (target, shape.is_some());
     launch(motion_target, animate_to(motion, motion_target));
-    let content_color = args.colors.content_color(enabled);
-    let overlay = content_color.with_alpha(1.0);
-    let container = args.colors.container_color(enabled);
-    let border = args.colors.border_color(enabled);
-    let container = if checked {
-        container.blend_over(overlay, 0.1)
+    let target_content_color = args.colors.content_color(enabled);
+    let overlay = target_content_color.with_alpha(1.0);
+    let target_container = args.colors.container_color(enabled);
+    let target_border = args.colors.border_color(enabled);
+    let target_container = if checked {
+        target_container.blend_over(overlay, 0.1)
     } else {
-        container
+        target_container
     };
-    let border = if checked {
-        border.blend_over(overlay, 0.1)
+    let target_border = if checked {
+        target_border.blend_over(overlay, 0.1)
     } else {
-        border
+        target_border
     };
-    let content_color = if checked {
-        content_color.blend_over(overlay, 0.1)
+    let target_content_color = if checked {
+        target_content_color.blend_over(overlay, 0.1)
     } else {
-        content_color
+        target_content_color
     };
+    let colors_target = SplitColorsTarget {
+        colors: [target_container, target_content_color, target_border],
+        enabled,
+    };
+    let colors_motion = remember(|| SplitColorsMotion::new(colors_target));
+    let snap_colors = !enabled || colors_motion.with(|motion| motion.target.enabled != enabled);
+    if snap_colors {
+        if !colors_motion.with(|motion| motion.is_settled_at(&colors_target)) {
+            colors_motion.with_mut(|motion| motion.snap(colors_target));
+        }
+    } else {
+        launch(colors_target, animate_to(colors_motion, colors_target));
+    }
+    let [container, content_color, border] = colors_motion.with(SplitColorsMotion::value);
     let style = if args.border_width.0 > 0.0 {
         SurfaceStyle::FilledOutlined {
             fill_color: container,

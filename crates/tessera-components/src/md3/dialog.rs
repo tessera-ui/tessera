@@ -17,7 +17,7 @@ use tessera_ui::{
     modifier::FocusModifierExt as _,
     popup::{WindowOrigin, popup},
     provide_context, remember,
-    system_back::{BackSwipeEdge, SystemBackEvent},
+    system_back::SystemBackEvent,
     tessera,
     time::Instant,
     use_context, visual_layer,
@@ -29,13 +29,16 @@ use crate::{
         Motion, run_frames,
         visibility_motion::{
             BackPreviewMotion, BackPreviewSample, VisibilityMotion, VisibilitySample,
+            back_scrim_alpha, main_container_back_pose,
         },
     },
     boxed::boxed,
     column::column,
     flow_row::flow_row,
     md3::{
-        app_bar::top_app_bar,
+        app_bar::{
+            AppBarScrollBehavior, AppBarScrollController, app_bar_scroll_provider, top_app_bar,
+        },
         button::button,
         icon_button::{IconButtonColorStyle, icon_button},
         material_icons::filled,
@@ -74,7 +77,7 @@ pub struct DialogController {
     is_open: bool,
     motion: VisibilityMotion,
     back: BackPreviewMotion,
-    requests: u32,
+    requests: u64,
 }
 
 impl DialogController {
@@ -82,7 +85,7 @@ impl DialogController {
     pub fn new(initial_open: bool) -> Self {
         Self {
             is_open: initial_open,
-            motion: VisibilityMotion::new(initial_open, false),
+            motion: VisibilityMotion::new(initial_open, true),
             back: BackPreviewMotion::new(),
             requests: 0,
         }
@@ -154,13 +157,19 @@ fn dialog_content_wrapper(
     padding: Option<Dp>,
     content: Option<RenderSlot>,
     full_screen: Option<bool>,
+    controller: Option<State<DialogController>>,
+    container_size: Option<State<Option<(f32, f32)>>>,
+    window_size: Option<State<Option<(f32, f32)>>>,
 ) {
     let full_screen = full_screen.unwrap_or(false);
     let alpha = alpha.unwrap_or(1.0);
-    let back_scale = back_scale.unwrap_or(1.0);
+    let back_scale = back_scale.unwrap_or(1.0).max(0.01);
     let back_translation = back_translation.unwrap_or(PxPosition::ZERO);
     let back_corner_radius = back_corner_radius.unwrap_or(Dp::ZERO);
     let padding = padding.unwrap_or(Dp(24.0));
+    let controller = controller.expect("dialog_content_wrapper requires controller");
+    let container_size = container_size.expect("dialog_content_wrapper requires container_size");
+    let window_size = window_size.expect("dialog_content_wrapper requires window_size");
     let modifier = Modifier::new()
         .focus_group(None)
         .focus_traversal_policy(
@@ -183,7 +192,20 @@ fn dialog_content_wrapper(
             let content = content;
             let modifier = modifier.clone();
             boxed()
-                .modifier(Modifier::new().fill_max_size())
+                .modifier(Modifier::new().fill_max_size().on_layout_coordinates(
+                    move |coordinates: tessera_ui::LayoutCoordinates| {
+                        if controller.with(|c| c.back.sample().progress > 0.0) {
+                            return;
+                        }
+                        let size = (
+                            coordinates.local_size.width.to_f32(),
+                            coordinates.local_size.height.to_f32(),
+                        );
+                        if window_size.get() != Some(size) {
+                            window_size.set(Some(size));
+                        }
+                    },
+                ))
                 .alignment(Alignment::Center)
                 .children(move || {
                     let content = content;
@@ -205,12 +227,27 @@ fn dialog_content_wrapper(
                                 .corner_radius(back_corner_radius)
                                 .child(move || {
                                     let content = content;
+                                    let surface_modifier = if full_screen {
+                                        modifier.clone().width(Dp(560.0)).fill_max_height()
+                                    } else {
+                                        modifier.clone()
+                                    }
+                                    .on_layout_coordinates(
+                                        move |coordinates: tessera_ui::LayoutCoordinates| {
+                                            if controller.with(|c| c.back.sample().progress > 0.0) {
+                                                return;
+                                            }
+                                            let size = (
+                                                coordinates.local_size.width.to_f32(),
+                                                coordinates.local_size.height.to_f32(),
+                                            );
+                                            if container_size.get() != Some(size) {
+                                                container_size.set(Some(size));
+                                            }
+                                        },
+                                    );
                                     surface()
-                                        .modifier(if full_screen {
-                                            modifier.clone().width(Dp(560.0)).fill_max_height()
-                                        } else {
-                                            modifier.clone()
-                                        })
+                                        .modifier(surface_modifier)
                                         .style(
                                             use_context::<MaterialTheme>()
                                                 .expect("MaterialTheme must be provided")
@@ -346,6 +383,8 @@ pub fn dialog(
     } else {
         remember(|| DialogController::new(true))
     };
+    let container_size = remember(|| None::<(f32, f32)>);
+    let window_size = remember(|| None::<(f32, f32)>);
     let full_screen = full_screen.unwrap_or(false);
     let padding = padding.unwrap_or(if full_screen { Dp::ZERO } else { Dp(24.0) });
     let (is_open, visibility, back) = controller.with(DialogController::snapshot);
@@ -360,22 +399,30 @@ pub fn dialog(
         return;
     }
     let alpha = visibility.opacity;
-    let scrim_alpha = alpha * 0.32;
-    let back_scale = 1.0 - 0.10 * back.progress;
-    let direction = match back.edge {
-        BackSwipeEdge::Left => 1.0,
-        BackSwipeEdge::Right => -1.0,
+    let scrim_alpha = back_scrim_alpha(alpha * 0.32, back.progress);
+    let back_pose = main_container_back_pose(back, container_size.get(), window_size.get());
+    let enter_exit_scale = if is_open {
+        0.88 + 0.12 * visibility.spatial
+    } else {
+        0.92 + 0.08 * visibility.position
     };
-    let back_dx = Dp(16.0).to_pixels_f32() * back.progress * direction;
-    let y_range = Dp(240.0).to_pixels_f32().max(1.0);
-    let y_ratio = (back.touch_dy.abs() / y_range).min(1.0);
-    let back_dy = Dp(24.0).to_pixels_f32()
-        * back.progress
-        * (1.0 - (1.0 - y_ratio).powi(2))
-        * back.touch_dy.signum();
-    let back_translation = PxPosition::from_f32_xy(back_dx, back_dy);
-    let back_corner_radius = if full_screen && back.progress > 0.0 {
-        Dp(28.0 * f64::from((back.progress * 5.0).clamp(0.0, 1.0)))
+    let total_scale = (enter_exit_scale * back_pose.scale).max(0.01);
+    let enter_exit_dy = if full_screen {
+        let progress = if is_open {
+            visibility.spatial
+        } else {
+            visibility.position
+        };
+        (1.0 - progress) * Dp(32.0).to_pixels_f32()
+    } else {
+        0.0
+    };
+    let back_translation = PxPosition::from_f32_xy(
+        back_pose.translation.x,
+        back_pose.translation.y + enter_exit_dy,
+    );
+    let back_corner_radius = if full_screen {
+        Dp(28.0 * f64::from(back_pose.corner_radius_progress))
     } else {
         Dp::ZERO
     };
@@ -419,11 +466,14 @@ pub fn dialog(
                 .accessibility_description_optional(accessibility_description)
                 .role(role.unwrap_or_default())
                 .alpha(alpha)
-                .back_scale(back_scale)
+                .back_scale(total_scale)
                 .back_translation(back_translation)
                 .back_corner_radius(back_corner_radius)
                 .padding(padding)
                 .full_screen(full_screen)
+                .controller(controller)
+                .container_size(container_size)
+                .window_size(window_size)
                 .content_optional(content);
         });
 }
@@ -484,6 +534,7 @@ pub fn full_screen_dialog(
     let confirm_label = confirm_label.unwrap_or_else(|| I18N.text("md3-save"));
     let content = content.unwrap_or_else(RenderSlot::empty);
     let scroll = remember(ScrollableController::new);
+    let app_bar_scroll = remember(AppBarScrollController::default);
     let scheme = use_context::<MaterialTheme>()
         .expect("MaterialTheme must be provided")
         .get()
@@ -496,44 +547,53 @@ pub fn full_screen_dialog(
         .child(move || {
             let title = title.clone();
             let confirm_label = confirm_label.clone();
-            column()
-                .modifier(Modifier::new().fill_max_size())
-                .children(move || {
-                    let bar = top_app_bar()
-                        .title(title.clone())
-                        .container_color(scheme.surface_container_high)
-                        .navigation_icon(move || {
-                            icon_button()
-                                .standard()
-                                .color_style(IconButtonColorStyle::Inherited)
-                                .icon(filled::CLOSE_SVG)
-                                .accessibility_label(I18N.text("md3-close-dialog"))
-                                .on_click_shared(on_close);
-                        });
-                    if let Some(on_confirm) = on_confirm {
-                        let confirm_label = confirm_label.clone();
-                        bar.action(move || {
-                            let confirm_label = confirm_label.clone();
-                            button()
-                                .text()
-                                .content_color(scheme.primary)
-                                .ripple_color(scheme.primary)
-                                .accessibility_label(confirm_label.clone())
-                                .on_click_shared(on_confirm)
-                                .child(move || {
-                                    text(confirm_label.clone());
-                                });
-                        });
-                    }
+            app_bar_scroll_provider()
+                .controller(app_bar_scroll)
+                .behavior(AppBarScrollBehavior::Pinned)
+                .scroll_controller(scroll)
+                .child(move || {
+                    let title = title.clone();
+                    let confirm_label = confirm_label.clone();
                     column()
-                        .modifier(
-                            Modifier::new()
-                                .fill_max_width()
-                                .weight(1.0)
-                                .vertical_scroll(scroll)
-                                .padding_all(Dp(24.0)),
-                        )
-                        .children_shared(content);
+                        .modifier(Modifier::new().fill_max_size())
+                        .children(move || {
+                            let bar = top_app_bar()
+                                .title(title.clone())
+                                .scroll_controller(app_bar_scroll)
+                                .container_color(scheme.surface_container_high)
+                                .navigation_icon(move || {
+                                    icon_button()
+                                        .standard()
+                                        .color_style(IconButtonColorStyle::Inherited)
+                                        .icon(filled::CLOSE_SVG)
+                                        .accessibility_label(I18N.text("md3-close-dialog"))
+                                        .on_click_shared(on_close);
+                                });
+                            if let Some(on_confirm) = on_confirm {
+                                let confirm_label = confirm_label.clone();
+                                bar.action(move || {
+                                    let confirm_label = confirm_label.clone();
+                                    button()
+                                        .text()
+                                        .content_color(scheme.primary)
+                                        .ripple_color(scheme.primary)
+                                        .accessibility_label(confirm_label.clone())
+                                        .on_click_shared(on_confirm)
+                                        .child(move || {
+                                            text(confirm_label.clone());
+                                        });
+                                });
+                            }
+                            column()
+                                .modifier(
+                                    Modifier::new()
+                                        .fill_max_width()
+                                        .weight(1.0)
+                                        .vertical_scroll(scroll)
+                                        .padding_all(Dp(24.0)),
+                                )
+                                .children_shared(content);
+                        });
                 });
         });
 }
