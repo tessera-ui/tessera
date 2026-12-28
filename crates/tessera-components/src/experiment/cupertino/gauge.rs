@@ -21,9 +21,9 @@ use crate::{
     alignment::{Alignment, CrossAxisAlignment},
     boxed::boxed,
     column::column,
-    pipelines::{
-        perceptual_fill::{DialShape, PerceptualDialCommand, PerceptualFillCommand},
-        progress_arc::command::{ProgressArcCap, ProgressArcCommand},
+    pipelines::perceptual_fill::{
+        DialShape, PerceptualDialCommand, PerceptualFillCommand, PerceptualGradient,
+        PerceptualGradientAxis,
     },
     row::row,
     spacer::spacer,
@@ -198,110 +198,37 @@ impl DrawModifierNode for CapacityFill {
                         outline_width: if self.outline { Dp(0.5) } else { Dp::ZERO },
                         snap_to_pixels: self.snap_to_pixels,
                         path: None,
+                        gradient: None,
                     });
                 }
                 FillBrush::Gradient(stops) => {
-                    let denom = width.max(1.0);
-                    let r_px = self
-                        .radius
-                        .to_pixels_f32()
-                        .min(fill_width * 0.5)
-                        .min(height * 0.5);
-                    let cap_span = 2.0 * r_px + 2.0;
-                    if fill_width <= cap_span + 1.0 {
-                        let color = sample_gradient(stops, (fill_width * 0.5) / denom);
-                        fragment.push_draw_command(PerceptualFillCommand {
-                            color,
-                            radii: [self.radius; 2],
-                            insets: [
-                                Dp::ZERO,
-                                Dp::from_pixels_f32(width - fill_width),
-                                Dp::ZERO,
-                                Dp::ZERO,
-                            ],
-                            clip_radius: if self.snap_to_pixels {
-                                None
-                            } else {
-                                Some(self.radius)
-                            },
-                            edge_smoothness: 1.0,
-                            stroke: None,
-                            line: None,
-                            outline_width: Dp::ZERO,
-                            snap_to_pixels: self.snap_to_pixels,
-                            path: None,
-                        });
-                    } else {
-                        let left_color = sample_gradient(stops, (r_px * 0.5) / denom);
-                        fragment.push_draw_command(PerceptualFillCommand {
-                            color: left_color,
-                            radii: [self.radius; 2],
-                            insets: [
-                                Dp::ZERO,
-                                Dp::from_pixels_f32(width - cap_span),
-                                Dp::ZERO,
-                                Dp::ZERO,
-                            ],
-                            clip_radius: None,
-                            edge_smoothness: 1.0,
-                            stroke: None,
-                            line: None,
-                            outline_width: Dp::ZERO,
-                            snap_to_pixels: self.snap_to_pixels,
-                            path: None,
-                        });
-                        let right_color = sample_gradient(stops, (fill_width - r_px * 0.5) / denom);
-                        fragment.push_draw_command(PerceptualFillCommand {
-                            color: right_color,
-                            radii: [self.radius; 2],
-                            insets: [
-                                Dp::ZERO,
-                                Dp::from_pixels_f32(width - fill_width),
-                                Dp::ZERO,
-                                Dp::from_pixels_f32(fill_width - cap_span),
-                            ],
-                            clip_radius: None,
-                            edge_smoothness: 1.0,
-                            stroke: None,
-                            line: None,
-                            outline_width: Dp::ZERO,
-                            snap_to_pixels: self.snap_to_pixels,
-                            path: None,
-                        });
-                        let mid_start = (r_px + 1.0).floor();
-                        let mid_end = (fill_width - r_px - 1.0).ceil();
-                        if mid_end > mid_start {
-                            let span = mid_end - mid_start;
-                            let steps = (span.round() as usize).clamp(1, 32);
-                            for idx in 0..steps {
-                                let x0 = mid_start + (span * idx as f32 / steps as f32).round();
-                                let x1 =
-                                    mid_start + (span * (idx + 1) as f32 / steps as f32).round();
-                                if x1 <= x0 {
-                                    continue;
-                                }
-                                let center = (x0 + x1) * 0.5;
-                                let color = sample_gradient(stops, center / denom);
-                                fragment.push_draw_command(PerceptualFillCommand {
-                                    color,
-                                    radii: [Dp::ZERO; 2],
-                                    insets: [
-                                        Dp::ZERO,
-                                        Dp::from_pixels_f32((width - x1).max(0.0)),
-                                        Dp::ZERO,
-                                        Dp::from_pixels_f32(x0),
-                                    ],
-                                    clip_radius: None,
-                                    edge_smoothness: 1.0,
-                                    stroke: None,
-                                    line: None,
-                                    outline_width: Dp::ZERO,
-                                    snap_to_pixels: self.snap_to_pixels,
-                                    path: None,
-                                });
-                            }
-                        }
-                    }
+                    let (packed, count) = pack_gradient_stops(stops);
+                    fragment.push_draw_command(PerceptualFillCommand {
+                        color: stops.first().copied().unwrap_or(Color::TRANSPARENT),
+                        radii: [self.radius; 2],
+                        insets: [
+                            Dp::ZERO,
+                            Dp::from_pixels_f32(width - fill_width),
+                            Dp::ZERO,
+                            Dp::ZERO,
+                        ],
+                        clip_radius: if self.snap_to_pixels {
+                            None
+                        } else {
+                            Some(self.radius)
+                        },
+                        edge_smoothness: 1.0,
+                        stroke: None,
+                        line: None,
+                        outline_width: if self.outline { Dp(0.5) } else { Dp::ZERO },
+                        snap_to_pixels: self.snap_to_pixels,
+                        path: None,
+                        gradient: Some(PerceptualGradient {
+                            axis: PerceptualGradientAxis::HorizontalOuter,
+                            count,
+                            stops: packed,
+                        }),
+                    });
                 }
             }
         }
@@ -868,12 +795,10 @@ fn gauge_label(content: String, style: TextStyle, color: Color) {
 fn capacity_bar(fraction: f64, brush: FillBrush, theme: CupertinoTheme, touch: bool) {
     if touch {
         let track = theme.secondary_system_fill();
-        layout(CapacityLayout(Dp(16.0)))
-            .modifier(Modifier::new().clip_to_bounds())
-            .child(move || {
-                capacity_fill(FillBrush::Solid(track), Dp(8.0), false, false);
-                capacity_fill(brush.clone(), Dp(8.0), false, false).fraction(fraction);
-            });
+        layout(CapacityLayout(Dp(16.0))).child(move || {
+            capacity_fill(FillBrush::Solid(track), Dp(8.0), false, false);
+            capacity_fill(brush.clone(), Dp(8.0), false, false).fraction(fraction);
+        });
         return;
     }
     let track = if theme.appearance == Appearance::Dark {
@@ -881,18 +806,16 @@ fn capacity_bar(fraction: f64, brush: FillBrush, theme: CupertinoTheme, touch: b
     } else {
         Color::BLACK.with_alpha(0.07)
     };
-    layout(CapacityLayout(Dp(16.0)))
-        .modifier(Modifier::new().clip_to_bounds())
-        .child(move || {
-            capacity_fill(FillBrush::Solid(track), Dp(2.25), false, true);
-            capacity_fill(brush.clone(), Dp(2.25), false, true).fraction(fraction);
-            capacity_fill(
-                FillBrush::Solid(Color::BLACK.with_alpha(0.13)),
-                Dp(2.25),
-                true,
-                true,
-            );
-        });
+    layout(CapacityLayout(Dp(16.0))).child(move || {
+        capacity_fill(FillBrush::Solid(track), Dp(2.25), false, true);
+        capacity_fill(brush.clone(), Dp(2.25), false, true).fraction(fraction);
+        capacity_fill(
+            FillBrush::Solid(Color::BLACK.with_alpha(0.13)),
+            Dp(2.25),
+            true,
+            true,
+        );
+    });
 }
 
 #[tessera]
@@ -902,12 +825,10 @@ fn accessory_capacity_bar(fraction: f64, brush: FillBrush, track: Color, touch: 
     } else {
         (Dp(6.0), Dp(3.0))
     };
-    layout(CapacityLayout(height))
-        .modifier(Modifier::new().clip_to_bounds())
-        .child(move || {
-            capacity_fill(FillBrush::Solid(track), radius, false, false);
-            capacity_fill(brush.clone(), radius, false, false).fraction(fraction);
-        });
+    layout(CapacityLayout(height)).child(move || {
+        capacity_fill(FillBrush::Solid(track), radius, false, false);
+        capacity_fill(brush.clone(), radius, false, false).fraction(fraction);
+    });
 }
 
 #[tessera]
@@ -923,12 +844,31 @@ fn accessory_linear_dial_bar(fraction: f64, brush: FillBrush, halo: Color) {
 
 const DIAL_STROKE: f64 = 5.5;
 
+fn pack_gradient_stops(stops: &[Color]) -> ([Color; 7], u8) {
+    let mut packed = [Color::TRANSPARENT; 7];
+    if stops.is_empty() {
+        return (packed, 0);
+    }
+    if stops.len() <= 7 {
+        for (slot, &stop) in packed.iter_mut().zip(stops.iter()) {
+            *slot = stop;
+        }
+        (packed, stops.len() as u8)
+    } else {
+        for (idx, slot) in packed.iter_mut().enumerate() {
+            *slot = sample_gradient(stops, idx as f32 / 6.0);
+        }
+        (packed, 7)
+    }
+}
+
 fn dial(color: Color, shape: DialShape, marker: [Dp; 4]) -> PerceptualDialCommand {
     PerceptualDialCommand {
         color,
         shape,
         stroke: Dp(DIAL_STROKE),
         marker,
+        gradient: None,
     }
 }
 
@@ -964,32 +904,24 @@ impl DrawModifierNode for LinearDial {
                     ));
                 }
                 FillBrush::Gradient(stops) => {
-                    let steps = (width_px.round() as usize).clamp(2, 24);
-                    for idx in 0..steps {
-                        let x0 = (width_px * idx as f32 / steps as f32).round();
-                        let x1 = (width_px * (idx + 1) as f32 / steps as f32).round();
-                        if x1 <= x0 {
-                            continue;
-                        }
-                        let t = ((x0 + x1) * 0.5 / width_px.max(1.0)).clamp(0.0, 1.0);
-                        fragment.push_draw_command(PerceptualFillCommand {
-                            color: sample_gradient(stops, t),
-                            radii: [Dp::ZERO; 2],
-                            insets: [
-                                Dp::ZERO,
-                                Dp::from_pixels_f32((width_px - x1).max(0.0)),
-                                Dp::ZERO,
-                                Dp::from_pixels_f32(x0),
-                            ],
-                            clip_radius: Some(Dp(radius)),
-                            edge_smoothness: 1.0,
-                            stroke: None,
-                            line: None,
-                            outline_width: Dp::ZERO,
-                            snap_to_pixels: false,
-                            path: None,
-                        });
-                    }
+                    let (packed, count) = pack_gradient_stops(stops);
+                    fragment.push_draw_command(PerceptualFillCommand {
+                        color: stops.first().copied().unwrap_or(Color::TRANSPARENT),
+                        radii: [Dp(radius); 2],
+                        insets: [Dp::ZERO; 4],
+                        clip_radius: None,
+                        edge_smoothness: 1.0,
+                        stroke: None,
+                        line: None,
+                        outline_width: Dp::ZERO,
+                        snap_to_pixels: false,
+                        path: None,
+                        gradient: Some(PerceptualGradient {
+                            axis: PerceptualGradientAxis::HorizontalOuter,
+                            count,
+                            stops: packed,
+                        }),
+                    });
                     let center_x = radius + (width - height).max(0.0) * self.fraction;
                     let halo_r = radius + 1.5;
                     let halo_left = (center_x - halo_r).max(0.0);
@@ -1005,6 +937,7 @@ impl DrawModifierNode for LinearDial {
                         outline_width: Dp::ZERO,
                         snap_to_pixels: false,
                         path: None,
+                        gradient: None,
                     });
                     let dot_left = (center_x - radius).max(0.0);
                     let dot_right = (width - (center_x + radius)).max(0.0);
@@ -1019,6 +952,7 @@ impl DrawModifierNode for LinearDial {
                         outline_width: Dp::ZERO,
                         snap_to_pixels: false,
                         path: None,
+                        gradient: None,
                     });
                 }
             }
@@ -1062,19 +996,17 @@ impl DrawModifierNode for CircularDial {
                     ));
                 }
                 FillBrush::Gradient(stops) => {
-                    const SEGMENTS: usize = 18;
-                    let step = 270.0 / SEGMENTS as f32;
-                    for idx in 0..SEGMENTS {
-                        let t = (idx as f32 + 0.5) / SEGMENTS as f32;
-                        fragment.push_draw_command(dial(
-                            sample_gradient(stops, t),
-                            DialShape::Arc {
-                                start: 135.0 + step * idx as f32,
-                                sweep: step,
-                            },
-                            [mx, my, cut, Dp::ZERO],
-                        ));
-                    }
+                    let (packed, count) = pack_gradient_stops(stops);
+                    fragment.push_draw_command(PerceptualDialCommand {
+                        color: stops.first().copied().unwrap_or(Color::TRANSPARENT),
+                        shape: DialShape::Arc {
+                            start: 135.0,
+                            sweep: 270.0,
+                        },
+                        stroke: Dp(DIAL_STROKE),
+                        marker: [mx, my, cut, Dp::ZERO],
+                        gradient: Some((packed, count, 0.0, 1.0)),
+                    });
                     let marker_deg = 135.0 + (270.0 * self.fraction) as f32;
                     fragment.push_draw_command(dial(
                         sample_gradient(stops, self.fraction as f32),
@@ -1121,21 +1053,17 @@ impl DrawModifierNode for CapacityRing {
                     ));
                 }
                 FillBrush::Gradient(stops) => {
-                    let stroke_px = Dp(DIAL_STROKE).to_pixels_f32();
-                    let segments = ((total_sweep / 12.0).ceil() as usize).clamp(1, 24);
-                    let step = total_sweep / segments as f32;
-                    for idx in 0..segments {
-                        let start = 270.0 + step * idx as f32;
-                        let mid_fraction =
-                            ((idx as f32 + 0.5) / segments as f32) * (self.fraction as f32);
-                        fragment.push_draw_command(ProgressArcCommand {
-                            color: sample_gradient(stops, mid_fraction),
-                            stroke_width_px: stroke_px,
-                            start_angle_degrees: start,
-                            sweep_angle_degrees: step,
-                            cap: ProgressArcCap::Round,
-                        });
-                    }
+                    let (packed, count) = pack_gradient_stops(stops);
+                    fragment.push_draw_command(PerceptualDialCommand {
+                        color: stops.first().copied().unwrap_or(Color::TRANSPARENT),
+                        shape: DialShape::Arc {
+                            start: 270.0,
+                            sweep: total_sweep,
+                        },
+                        stroke: Dp(DIAL_STROKE),
+                        marker: [Dp::ZERO; 4],
+                        gradient: Some((packed, count, 0.0, self.fraction as f32)),
+                    });
                 }
             }
         }

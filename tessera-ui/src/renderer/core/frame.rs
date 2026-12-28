@@ -724,14 +724,21 @@ impl RenderCore {
             Px(texture_size.height as i32),
         );
         let damage = graph.damage_since(self.previous_graph.as_ref());
+        let has_damage =
+            damage.is_some_and(|damage| damage.width > Px::ZERO && damage.height > Px::ZERO);
         let local_graph = damage
+            .filter(|_| has_damage)
             .and_then(|damage| damage.intersection(&target_rect))
             .and_then(|damage| graph.for_damage(damage));
-        let damage = damage.filter(|_| {
-            local_graph
-                .as_ref()
-                .is_none_or(RenderGraph::supports_partial_redraw)
-        });
+        let damage = if has_damage {
+            damage.filter(|_| {
+                local_graph
+                    .as_ref()
+                    .is_none_or(RenderGraph::supports_partial_redraw)
+            })
+        } else {
+            damage
+        };
         let full_redraw = damage.is_none();
         let damage = damage
             .unwrap_or(target_rect)

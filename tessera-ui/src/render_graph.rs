@@ -70,10 +70,14 @@ impl DrawGeometry {
         self.local_to_window.map_rect(FloatRect {
             x: -padding.left.to_f32(),
             y: -padding.top.to_f32(),
-            width: self.local_size.width.to_f32() + padding.left.to_f32() + padding.right.to_f32(),
-            height: self.local_size.height.to_f32()
+            width: (self.local_size.width.to_f32()
+                + padding.left.to_f32()
+                + padding.right.to_f32())
+            .max(0.0),
+            height: (self.local_size.height.to_f32()
                 + padding.top.to_f32()
-                + padding.bottom.to_f32(),
+                + padding.bottom.to_f32())
+            .max(0.0),
         })
     }
 }
@@ -841,11 +845,11 @@ impl RenderGraph {
 
     pub(crate) fn damage_since(&self, previous: Option<&Self>) -> Option<PxRect> {
         let previous = previous?;
-        if !self.data.supports_partial_redraw() || !previous.data.supports_partial_redraw() {
-            return None;
-        }
         if Arc::ptr_eq(&self.data, &previous.data) {
             return Some(PxRect::ZERO);
+        }
+        if !self.data.supports_partial_redraw() || !previous.data.supports_partial_redraw() {
+            return None;
         }
         if self
             .previous
@@ -1121,7 +1125,17 @@ impl RenderGraphBuilder {
 fn partial_redraw_safe(command: &Command) -> bool {
     match command {
         Command::Draw(command) => {
-            command.sample_region().is_none() && command.supports_partial_redraw()
+            command.supports_partial_redraw()
+                && match (command.sample_region(), command.draw_region()) {
+                    (None, _) => true,
+                    (Some(SampleRegion::PaddedLocal(sp)), DrawRegion::PaddedLocal(dp)) => {
+                        sp.top <= dp.top
+                            && sp.right <= dp.right
+                            && sp.bottom <= dp.bottom
+                            && sp.left <= dp.left
+                    }
+                    _ => false,
+                }
         }
         Command::Compute(_) => false,
         Command::PlatformView(_) => false,
@@ -1657,6 +1671,11 @@ mod tests {
             None,
             "background effects need full replay"
         );
+        assert_eq!(
+            sampled.damage_since(Some(&sampled)),
+            Some(PxRect::ZERO),
+            "unchanged graph skips redraw even with background effects"
+        );
         let removed = RenderGraphBuilder::new()
             .finish()
             .with_damage(Some(damage), Some(&sampled));
@@ -1794,7 +1813,7 @@ mod tests {
 
         let ordered = order_ops(ops);
         assert_eq!(probe_id(&ordered[0]), 1);
-        assert_eq!(probe_id(&ordered[1]), 2);
+        assert_eq!(probe_id(ordered.last().expect("non-empty ops")), 2);
     }
 
     #[test]
@@ -1856,5 +1875,21 @@ mod tests {
         assert_eq!(probe_id(&ordered[1]), 7);
         assert_eq!(probe_id(&ordered[2]), 8);
         assert!(matches!(ordered[0].command, Command::ClipPush(_)));
+    }
+
+    #[test]
+    fn disjoint_background_and_sampled_foreground_pairs_batch_into_two_waves() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let mut ops = Vec::new();
+        for i in 0..4usize {
+            let x = (i as i32) * 50;
+            ops.push(draw_op(i as u32, i * 2, x, 0, 20, 20));
+            ops.push(padded_sample_op(10 + i as u32, i * 2 + 1, x, 0, 20, 20, 0));
+        }
+
+        let ordered = order_ops(ops);
+        let ids: Vec<_> = ordered.iter().map(probe_id).collect();
+        assert_eq!(ids, [0, 1, 2, 3, 10, 11, 12, 13]);
     }
 }

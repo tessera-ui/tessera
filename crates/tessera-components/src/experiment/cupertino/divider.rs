@@ -99,6 +99,7 @@ impl DrawModifierNode for DividerDraw {
                             width: Dp(1.0),
                             offset: if vertical { Dp::ZERO } else { Dp(-1.0) },
                         }),
+                        gradient: None,
                     });
             }
         }

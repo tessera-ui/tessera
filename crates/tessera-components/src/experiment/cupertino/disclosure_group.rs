@@ -113,6 +113,7 @@ impl DrawModifierNode for HeaderChevron {
                     width: Dp(1.5),
                     points,
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }

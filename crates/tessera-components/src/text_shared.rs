@@ -258,6 +258,7 @@ impl tessera_ui::DrawModifierNode for TextDraw {
                             line: None,
                             outline_width: Dp::ZERO,
                             snap_to_pixels: false,
+                            gradient: None,
                         });
                 }
             }

@@ -24,7 +24,7 @@ use tessera_ui::{
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, ScrollDeltaUnit, State,
     focus::FocusRevealRequest,
     launch,
-    layout::{MeasureScope, Stack, layout},
+    layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
     winit::{
@@ -36,7 +36,9 @@ use tessera_ui::{
 use crate::{
     animation::{Delay, animate_to, run_frames},
     column::column,
-    pipelines::perceptual_fill::PerceptualFillCommand,
+    pipelines::perceptual_fill::{
+        PerceptualFillCommand, PerceptualGradient, PerceptualGradientAxis,
+    },
     row::row,
 };
 
@@ -57,7 +59,6 @@ const INERTIA_DECAY: f32 = 3.5;
 const MIN_FLING_SPEED: f32 = 40.0;
 const STOP_FLING_SPEED: f32 = 8.0;
 const SOFT_EDGE: f64 = 24.0;
-const SOFT_EDGE_BANDS: usize = 12;
 
 fn rubber_band(excess: f32, extent: f32) -> f32 {
     if extent <= 0.0 {
@@ -146,6 +147,40 @@ impl PartialEq for ScrollLayout {
 }
 
 impl LayoutPolicy for ScrollLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.axes == other.axes && Rc::ptr_eq(&self.extents, &other.extents)
+    }
+
+    fn place(
+        &self,
+        scope: &PlacementScope<'_>,
+        _inner: &PlacementResult,
+    ) -> Option<PlacementResult> {
+        let viewport = scope.size();
+        let children = scope.children();
+        let content = children
+            .first()
+            .map_or(ComputedData::ZERO, |child| child.size());
+        let extents = Extents {
+            content: (content.width.to_f32(), content.height.to_f32()),
+            viewport: (viewport.width.to_f32(), viewport.height.to_f32()),
+        };
+        self.extents.set(extents);
+        let (max_x, max_y) = extents.max_offset();
+        let x = -(self.offset.0.clamp(0.0, max_x) + rubber_band(self.stretch.0, extents.viewport.0))
+            .round() as i32;
+        let y = -(self.offset.1.clamp(0.0, max_y) + rubber_band(self.stretch.1, extents.viewport.1))
+            .round() as i32;
+        let mut result = LayoutResult::new(viewport);
+        if let Some(child) = children.first() {
+            result.place_child(*child, PxPosition::new(Px(x), Px(y)));
+        }
+        if let Some(overlay) = children.get(1) {
+            result.place_child(*overlay, PxPosition::ZERO);
+        }
+        Some(result.into_placement_result())
+    }
+
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
         let free = |scrolls: bool, axis: AxisConstraint| {
@@ -300,6 +335,7 @@ fn thumb(color: Color, insets: [Dp; 4]) -> PerceptualFillCommand {
         line: None,
         edge_smoothness: 1.0,
         stroke: None,
+        gradient: None,
     }
 }
 
@@ -327,23 +363,26 @@ impl DrawModifierNode for Scrollers {
                     )
                 });
             } else {
-                let band = SOFT_EDGE / SOFT_EDGE_BANDS as f64;
-                for index in 0..SOFT_EDGE_BANDS {
-                    let alpha = 0.85 * (1.0 - index as f32 / SOFT_EDGE_BANDS as f32);
-                    let top = band * index as f64;
-                    fragment.push_draw_command(PerceptualFillCommand {
-                        radii: [Dp::ZERO; 2],
-                        ..thumb(
-                            background.with_alpha(alpha),
-                            [
-                                Dp(top),
-                                Dp::ZERO,
-                                Dp((height - top - band).max(0.0)),
-                                Dp::ZERO,
-                            ],
-                        )
-                    });
-                }
+                let mut stops = [Color::TRANSPARENT; 7];
+                stops[0] = background.with_alpha(0.85);
+                stops[1] = background.with_alpha(0.0);
+                fragment.push_draw_command(PerceptualFillCommand {
+                    radii: [Dp::ZERO; 2],
+                    gradient: Some(PerceptualGradient {
+                        axis: PerceptualGradientAxis::VerticalRect,
+                        count: 2,
+                        stops,
+                    }),
+                    ..thumb(
+                        stops[0],
+                        [
+                            Dp::ZERO,
+                            Dp::ZERO,
+                            Dp((height - SOFT_EDGE).max(0.0)),
+                            Dp::ZERO,
+                        ],
+                    )
+                });
             }
         }
         if self.color.a <= 0.0 {
@@ -449,9 +488,8 @@ pub fn scroll_view(
         if count == 0 {
             return;
         }
-        shown.set(Eased::new(1.0, SCROLLER_FADE));
-        let mut hold = Delay::new(None, SCROLLER_HOLD);
-        run_frames(shown, move |_, now| !hold.elapsed(now)).await;
+        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
+        wait_delay(SCROLLER_HOLD).await;
         animate_to(shown, 0.0).await;
     });
 
@@ -460,8 +498,7 @@ pub fn scroll_view(
         if pulls == 0 {
             return;
         }
-        let mut hold = Delay::new(None, STRETCH_HOLD);
-        run_frames(stretch, move |_, now| !hold.elapsed(now)).await;
+        wait_delay(STRETCH_HOLD).await;
         let mut last = None;
         run_frames(stretch, move |current_stretch, now| {
             if dragging.is_alive() && dragging.get() {
@@ -489,9 +526,11 @@ pub fn scroll_view(
         if fling_id == 0 || fling_velocity.is_zero() {
             return;
         }
+        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
+        let mut moved = false;
         let mut inertia = ExponentialInertia::new(0.0, 0.0, fling_velocity, INERTIA_DECAY);
         let mut last = None;
-        run_frames(offset, move |current_offset, now| {
+        run_frames(offset, |current_offset, now| {
             if dragging.is_alive() && dragging.get() {
                 return false;
             }
@@ -525,13 +564,14 @@ pub fn scroll_view(
             }
             if (next_x, next_y) != *current_offset {
                 *current_offset = (next_x, next_y);
-                if activity.is_alive() {
-                    activity.set(activity.get() + 1);
-                }
+                moved = true;
             }
             inertia.velocity_x.hypot(inertia.velocity_y) >= STOP_FLING_SPEED
         })
         .await;
+        if moved && activity.is_alive() {
+            activity.set(activity.get() + 1);
+        }
     });
 
     let theme = match use_context::<CupertinoTheme>() {
@@ -792,5 +832,14 @@ fn reveal(offset: f32, start: f32, length: f32, viewport: f32, extent: f32) -> f
         offset + (start + length - viewport - extent)
     } else {
         offset
+    }
+}
+
+async fn wait_delay(duration: Duration) {
+    let mut delay = Delay::new(None, duration);
+    loop {
+        if tessera_ui::with_frame_time(|now| delay.elapsed(now)).await {
+            break;
+        }
     }
 }

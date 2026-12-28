@@ -515,6 +515,7 @@ fn fill(color: Color, radius: Dp, insets: [Dp; 4]) -> PerceptualFillCommand {
         line: None,
         edge_smoothness: 1.0,
         stroke: None,
+        gradient: None,
     }
 }
 

@@ -370,6 +370,7 @@ impl DrawModifierNode for SegmentFocusRing {
             line: None,
             outline_width: Dp(4.0),
             snap_to_pixels: false,
+            gradient: None,
         });
         // Expand only this paint operation, not the segment's input or layout bounds.
         let op = &mut fragment.ops_mut()[index as usize];
@@ -475,6 +476,7 @@ impl DrawModifierNode for SegmentFill {
                 1.0
             },
             stroke,
+            gradient: None,
         });
         if paint_trailing {
             // Place the divider before either neighbor's focus ring, without
@@ -715,6 +717,7 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
                     line: None,
                     edge_smoothness: 1.0,
                     stroke: None,
+                    gradient: None,
                 });
                 let fill_op = &mut fragment.ops_mut()[fill_index as usize];
                 fill_op.position_override = Some(PxPosition::new(left, inset_px));

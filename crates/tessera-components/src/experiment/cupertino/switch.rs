@@ -328,6 +328,7 @@ impl DrawModifierNode for Fill {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         content.draw(context.render_input);
     }

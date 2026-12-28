@@ -394,6 +394,7 @@ impl DrawModifierNode for HalfFill {
                     width: self.stroke_w,
                     points,
                 }),
+                gradient: None,
             });
         let y = if self.up { 1.0 } else { 0.0 };
         context
@@ -416,6 +417,7 @@ impl DrawModifierNode for HalfFill {
                     width: Dp(1.0),
                     points: [[0.175, y], [0.5, y], [0.825, y]],
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -450,6 +452,7 @@ impl DrawModifierNode for TouchCapsuleChrome {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         if let (Some(divider_color), Some(size)) = (self.divider, size) {
             let width = Dp::from_pixels_f32(size.width.to_f32()).0;
@@ -471,6 +474,7 @@ impl DrawModifierNode for TouchCapsuleChrome {
                         line: None,
                         edge_smoothness: 1.0,
                         stroke: None,
+                        gradient: None,
                     });
             }
         }
@@ -518,6 +522,7 @@ impl DrawModifierNode for TouchHalfGlyph {
                 width: self.stroke_w,
                 points: [[0.5 - dx, 0.5], [0.5, 0.5], [0.5 + dx, 0.5]],
             }),
+            gradient: None,
         });
         if self.plus {
             fragment.push_draw_command(PerceptualFillCommand {
@@ -536,6 +541,7 @@ impl DrawModifierNode for TouchHalfGlyph {
                     width: self.stroke_w,
                     points: [[0.5, 0.5 - dy], [0.5, 0.5], [0.5, 0.5 + dy]],
                 }),
+                gradient: None,
             });
         }
         content.draw(context.render_input);
@@ -814,12 +820,15 @@ fn stepper_control_core(
             radius: Dp(metrics.radius),
         });
     }
+    if up_t > 0.0 || down_t > 0.0 {
+        control_modifier = control_modifier.clip_shape(shape);
+    }
     layout(StepperLayout {
         horizontal: metrics.horizontal,
         width: Dp(metrics.width),
         height: Dp(metrics.height),
     })
-    .modifier(control_modifier.clip_shape(shape))
+    .modifier(control_modifier)
     .child(move || {
         if metrics.horizontal {
             touch_stepper_half(

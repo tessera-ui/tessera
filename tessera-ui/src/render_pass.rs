@@ -47,23 +47,22 @@ impl<'a> RenderPassGraph<'a> {
                     {
                         continue;
                     }
-                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
+                    flush_compute_pass(
+                        &mut passes,
+                        &computes,
+                        &mut compute_start,
+                        &mut draw_builder,
+                    );
 
                     let sampling_rect = cmd
                         .sample_region()
                         .map(|region| extract_sampling_rect(Some(region), geometry, texture_size));
                     let reads_scene = sampling_rect.is_some();
-                    if (draw_builder.reads_scene != reads_scene && draws.len() > draw_builder.start)
-                        || should_start_new_pass(
-                            draw_builder.last_draw_reads_scene,
-                            sampling_rect,
-                            &draw_builder.sampling_rects,
-                        )
-                    {
+                    if should_start_new_pass(&draw_builder, reads_scene, sampling_rect) {
                         flush_draw_pass(&mut passes, &draws, &mut draw_builder);
                     }
                     draw_builder.reads_scene |= reads_scene;
-                    draw_builder.last_draw_reads_scene = Some(reads_scene);
+                    draw_builder.draw_rects.push(draw_rect);
                     if let Some(rect) = sampling_rect {
                         draw_builder.sampling_rects.push(rect);
                     }
@@ -87,11 +86,21 @@ impl<'a> RenderPassGraph<'a> {
                     });
                 }
                 Command::PlatformView(_) => {
-                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
+                    flush_compute_pass(
+                        &mut passes,
+                        &computes,
+                        &mut compute_start,
+                        &mut draw_builder,
+                    );
                     flush_draw_pass(&mut passes, &draws, &mut draw_builder);
                 }
                 Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => {
-                    flush_compute_pass(&mut passes, &computes, &mut compute_start);
+                    flush_compute_pass(
+                        &mut passes,
+                        &computes,
+                        &mut compute_start,
+                        &mut draw_builder,
+                    );
                     let clip = match command {
                         Command::ClipPush(rect) => ClipOps::Push(*rect),
                         Command::ShapeClipPush(region) => ClipOps::ShapePush {
@@ -107,7 +116,12 @@ impl<'a> RenderPassGraph<'a> {
         }
 
         flush_draw_pass(&mut passes, &draws, &mut draw_builder);
-        flush_compute_pass(&mut passes, &computes, &mut compute_start);
+        flush_compute_pass(
+            &mut passes,
+            &computes,
+            &mut compute_start,
+            &mut draw_builder,
+        );
 
         Self {
             passes,
@@ -172,8 +186,9 @@ pub(crate) enum RenderPassPlan {
 struct DrawPassBuilder {
     start: usize,
     sampling_rects: SmallVec<[PxRect; 16]>,
+    draw_rects: SmallVec<[PxRect; 16]>,
     reads_scene: bool,
-    last_draw_reads_scene: Option<bool>,
+    after_compute: bool,
 }
 
 pub(crate) struct ComputePlanItem<'a> {
@@ -478,24 +493,147 @@ mod tests {
             PxRect::new(Px(0), Px(0), Px(15), Px(8))
         );
     }
+
+    #[derive(Clone)]
+    struct ProbeCompute;
+
+    impl ComputeCommand for ProbeCompute {
+        fn barrier(&self) -> SampleRegion {
+            SampleRegion::Global
+        }
+    }
+
+    #[test]
+    fn non_conflicting_unsampled_draws_share_reads_scene_pass() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        let ops = [
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 1, 20),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 50),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 1);
+        assert!(matches!(
+            &plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sampled_draw_overlapping_earlier_unsampled_draw_starts_new_pass() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        let ops = [
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 1, 20),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 20),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 2);
+        assert!(matches!(
+            &plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &plan.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn compute_output_pass_flushes_before_unsampled_draw() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        let ops = [
+            op(Command::Compute(std::sync::Arc::new(ProbeCompute)), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 2, 20),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 3);
+        assert!(matches!(plan.passes()[0], RenderPassPlan::Compute(_)));
+        assert!(matches!(
+            &plan.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &plan.passes()[2],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                ..
+            }
+        ));
+    }
 }
 
 fn should_start_new_pass(
-    last_draw_reads_scene: Option<bool>,
+    builder: &DrawPassBuilder,
+    reads_scene: bool,
     next_sampling_rect: Option<PxRect>,
-    sampling_rects_in_pass: &[PxRect],
 ) -> bool {
-    let (Some(last_draw_reads_scene), Some(next_sampling_rect)) =
-        (last_draw_reads_scene, next_sampling_rect)
-    else {
+    if builder.draw_rects.is_empty() {
+        return false;
+    }
+    if builder.after_compute {
+        return !reads_scene
+            || next_sampling_rect.is_some_and(|next| {
+                !builder
+                    .sampling_rects
+                    .iter()
+                    .all(|rect| rect.is_orthogonal(&next))
+                    || !builder
+                        .draw_rects
+                        .iter()
+                        .all(|rect| rect.is_orthogonal(&next))
+            });
+    }
+    if !builder.reads_scene && reads_scene {
+        return true;
+    }
+    if builder.reads_scene && !reads_scene {
+        return false;
+    }
+    let Some(next) = next_sampling_rect else {
         return false;
     };
     // A sampling draw must see earlier draws, and sampled regions in one pass
     // must not overlap.
-    !last_draw_reads_scene
-        || !sampling_rects_in_pass
+    !builder
+        .sampling_rects
+        .iter()
+        .all(|rect| rect.is_orthogonal(&next))
+        || !builder
+            .draw_rects
             .iter()
-            .all(|rect| rect.is_orthogonal(&next_sampling_rect))
+            .all(|rect| rect.is_orthogonal(&next))
 }
 
 fn flush_draw_pass(
@@ -511,17 +649,20 @@ fn flush_draw_pass(
         builder.start = draws.len();
     }
     builder.sampling_rects.clear();
+    builder.draw_rects.clear();
     builder.reads_scene = false;
-    builder.last_draw_reads_scene = None;
+    builder.after_compute = false;
 }
 
 fn flush_compute_pass(
     passes: &mut Vec<RenderPassPlan>,
     computes: &[ComputePlanItem<'_>],
     start: &mut usize,
+    builder: &mut DrawPassBuilder,
 ) {
     if computes.len() > *start {
         passes.push(RenderPassPlan::Compute(*start..computes.len()));
         *start = computes.len();
+        builder.after_compute = true;
     }
 }

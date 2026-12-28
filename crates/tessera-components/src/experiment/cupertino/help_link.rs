@@ -128,6 +128,7 @@ impl DrawModifierNode for HelpBackground {
                 line: None,
                 outline_width: Dp::ZERO,
                 snap_to_pixels: false,
+                gradient: None,
             });
         content.draw(context.render_input);
     }

@@ -870,6 +870,7 @@ impl DrawModifierNode for CautionTriangleDraw {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
             fragment.push_draw_command(PerceptualFillCommand {
                 outline_width: Dp::ZERO,
@@ -882,6 +883,7 @@ impl DrawModifierNode for CautionTriangleDraw {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         }
         content.draw(context.render_input);
@@ -1765,6 +1767,7 @@ impl DrawModifierNode for InspectorLeadingBorder {
                     width: Dp(1.0),
                     offset: Dp::ZERO,
                 }),
+                gradient: None,
             });
     }
 }

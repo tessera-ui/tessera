@@ -383,6 +383,7 @@ impl DrawModifierNode for Chevron {
                     width: Dp(1.5),
                     points: self.points,
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -496,6 +497,7 @@ impl DrawModifierNode for ButtonBackground {
                 line: None,
                 edge_smoothness: 1.0,
                 stroke: None,
+                gradient: None,
             });
         content.draw(context.render_input);
     }

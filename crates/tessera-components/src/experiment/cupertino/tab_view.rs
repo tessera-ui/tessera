@@ -353,6 +353,7 @@ impl DrawModifierNode for TrailingBorder {
                     width: Dp(1.0),
                     offset: Dp::ZERO,
                 }),
+                gradient: None,
             });
     }
 }

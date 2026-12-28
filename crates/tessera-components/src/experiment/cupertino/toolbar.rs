@@ -879,6 +879,7 @@ impl DrawModifierNode for BackChevron {
                         [11.0 / 18.0, 15.0 / 18.0],
                     ],
                 }),
+                gradient: None,
             });
         content.draw(context.render_input);
     }
@@ -909,6 +910,7 @@ impl DrawModifierNode for AppearanceGlyph {
                 edge_smoothness: 1.0,
                 line: None,
                 stroke: None,
+                gradient: None,
             });
             fragment.push_draw_command(PerceptualFillCommand {
                 outline_width: Dp::ZERO,
@@ -921,6 +923,7 @@ impl DrawModifierNode for AppearanceGlyph {
                 edge_smoothness: 1.0,
                 line: None,
                 stroke: None,
+                gradient: None,
             });
         }
         content.draw(context.render_input);
@@ -946,6 +949,7 @@ fn fill_pill(color: Color, insets: [Dp; 4], radius: Dp) -> PerceptualFillCommand
         edge_smoothness: 1.0,
         line: None,
         stroke: None,
+        gradient: None,
     }
 }
 

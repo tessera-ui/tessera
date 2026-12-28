@@ -996,6 +996,7 @@ impl DrawModifierNode for ChevronGlyph {
                     width: Dp(1.8),
                     points,
                 }),
+                gradient: None,
             });
         content.draw(ctx.render_input);
     }

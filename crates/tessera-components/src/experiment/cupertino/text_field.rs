@@ -78,6 +78,7 @@ impl DrawModifierNode for FieldFocusRing {
             line: None,
             outline_width: Dp(3.5),
             snap_to_pixels: false,
+            gradient: None,
         });
         let op = &mut fragment.ops_mut()[index as usize];
         op.position_override = Some(PxPosition::new(-outset, -outset));
@@ -1126,6 +1127,7 @@ fn decoration(color: Color, area: [Dp; 4]) -> PerceptualFillCommand {
         line: None,
         edge_smoothness: 1.0,
         stroke: None,
+        gradient: None,
     }
 }
 
