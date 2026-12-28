@@ -909,13 +909,15 @@ mod tests {
 
     #[test]
     fn web_templates_fill_scene_host_and_canvas() {
-        let blank_template = include_str!("../../templates/blank/gen/web/index.html.hbs");
-        assert_eq!(INDEX_TEMPLATE, blank_template);
-        assert!(INDEX_TEMPLATE.contains(
+        let index_template = INDEX_TEMPLATE.replace("\r\n", "\n");
+        let blank_template =
+            include_str!("../../templates/blank/gen/web/index.html.hbs").replace("\r\n", "\n");
+        assert_eq!(index_template, blank_template);
+        assert!(index_template.contains(
             "[data-tessera-scene] {\n        width: 100%;\n        height: 100%;\n      }"
         ));
         assert!(
-            INDEX_TEMPLATE.contains("width: 100%;\n        height: 100%;\n        outline: none;")
+            index_template.contains("width: 100%;\n        height: 100%;\n        outline: none;")
         );
     }
 
