@@ -1886,6 +1886,10 @@ pub(crate) fn tick_frame_clock() {
     });
 }
 
+pub(crate) fn tick_frame_clock_with_cursor(cursor: &crate::cursor::CursorState) {
+    crate::pointer_input::with_pending_frame_pointer_events(cursor, tick_frame_clock);
+}
+
 pub(crate) fn frame_time() -> Instant {
     with_frame_clock_tracker(|tracker| tracker.current_frame_time).unwrap_or_else(Instant::now)
 }

@@ -239,6 +239,109 @@ impl PointerEventQueue {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PendingPointerSampleKind {
+    Moved { dragged: bool },
+    Released,
+    Cancelled,
+    Scroll,
+}
+
+#[derive(Clone, Copy)]
+struct PendingPointerSample {
+    pointer_id: PointerId,
+    kind: PendingPointerSampleKind,
+    position: Option<crate::PxPosition>,
+}
+
+#[derive(Default)]
+struct PendingFramePointerSamples {
+    samples: RefCell<Vec<PendingPointerSample>>,
+}
+
+pub(crate) fn with_pending_frame_pointer_events<R>(
+    cursor: &crate::cursor::CursorState,
+    f: impl FnOnce() -> R,
+) -> R {
+    let queued = cursor.queued_events();
+    if queued.is_empty() {
+        return f();
+    }
+    let resource = crate::local_runtime_resource::<PendingFramePointerSamples>();
+    {
+        let mut samples = resource.samples.borrow_mut();
+        samples.clear();
+        for change in queued {
+            let kind = match change.content {
+                CursorEventContent::Pressed(_) => continue,
+                CursorEventContent::Moved(_) => PendingPointerSampleKind::Moved {
+                    dragged: change.gesture_state == crate::GestureState::Dragged,
+                },
+                CursorEventContent::Released(_) => PendingPointerSampleKind::Released,
+                CursorEventContent::Cancelled(_) => PendingPointerSampleKind::Cancelled,
+                CursorEventContent::Scroll(_) => PendingPointerSampleKind::Scroll,
+            };
+            samples.push(PendingPointerSample {
+                pointer_id: change.pointer_id,
+                kind,
+                position: change.position(),
+            });
+        }
+    }
+    struct ClearGuard(Rc<PendingFramePointerSamples>);
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            self.0.samples.borrow_mut().clear();
+        }
+    }
+    let _guard = ClearGuard(resource);
+    f()
+}
+
+fn has_pending_long_press_cancellation(
+    pointer_id: PointerId,
+    start: Option<crate::PxPosition>,
+    slop: f32,
+) -> bool {
+    let resource = crate::local_runtime_resource::<PendingFramePointerSamples>();
+    resource
+        .samples
+        .borrow()
+        .iter()
+        .filter(|sample| sample.pointer_id == pointer_id)
+        .any(|sample| match sample.kind {
+            PendingPointerSampleKind::Released
+            | PendingPointerSampleKind::Cancelled
+            | PendingPointerSampleKind::Scroll
+            | PendingPointerSampleKind::Moved { dragged: true } => true,
+            PendingPointerSampleKind::Moved { dragged: false } => start
+                .zip(sample.position)
+                .is_some_and(|(origin, point)| origin.distance_to(point) > slop),
+        })
+}
+
+fn has_pending_pressed_pointer_interrupt(queue: &PointerEventQueue) -> bool {
+    let pressed = queue.pressed.borrow();
+    if pressed.is_empty() {
+        return false;
+    }
+    let resource = crate::local_runtime_resource::<PendingFramePointerSamples>();
+    let samples = resource.samples.borrow();
+    if samples.is_empty() {
+        return false;
+    }
+    samples.iter().any(|sample| {
+        pressed.iter().any(|(id, _)| *id == sample.pointer_id)
+            && matches!(
+                sample.kind,
+                PendingPointerSampleKind::Released
+                    | PendingPointerSampleKind::Cancelled
+                    | PendingPointerSampleKind::Scroll
+                    | PendingPointerSampleKind::Moved { dragged: true }
+            )
+    })
+}
+
 /// A node-local asynchronous pointer event scope.
 ///
 /// The scope is created by [`Modifier::pointer_input`] or
@@ -266,13 +369,21 @@ impl PointerInputScope {
     /// arrives first. Use it while a gesture keeps acting without new input,
     /// such as auto-scrolling a drag selection held past an edge.
     pub async fn await_pointer_event_or_frame(&mut self, pass: PointerEventPass) -> PointerWait {
-        let event = AwaitPointerEvent {
+        let mut event: Pin<Box<dyn Future<Output = PointerEvent>>> = Box::pin(AwaitPointerEvent {
             queue: self.queue.clone(),
             pass,
-        };
-        match select(Box::pin(event), next_frame()).await {
-            Either::Left((event, _)) => PointerWait::Event(event),
-            Either::Right((now, _)) => PointerWait::Frame(now),
+        });
+        loop {
+            match select(event, next_frame()).await {
+                Either::Left((event, _)) => return PointerWait::Event(event),
+                Either::Right((now, next_event)) => {
+                    if has_pending_pressed_pointer_interrupt(&self.queue) {
+                        event = next_event;
+                        continue;
+                    }
+                    return PointerWait::Frame(now);
+                }
+            }
         }
     }
 
@@ -464,7 +575,12 @@ impl PointerInputScope {
                     });
                 }
                 Either::Right((now, next_event)) => {
-                    if now.saturating_duration_since(down.change.timestamp) >= timeout {
+                    if !has_pending_long_press_cancellation(
+                        down.change.pointer_id,
+                        down.position,
+                        slop,
+                    ) && now.saturating_duration_since(down.change.timestamp) >= timeout
+                    {
                         return LongPressResult::Triggered { position };
                     }
                     event = next_event;

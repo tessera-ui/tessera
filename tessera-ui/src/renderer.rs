@@ -58,7 +58,7 @@ use crate::{
         prune_persistent_focus_handles, release_retired_replay_snapshots,
         reset_build_invalidations, reset_focus_read_dependencies, reset_frame_clock,
         reset_layout_dirty_tracking, reset_render_slot_read_dependencies,
-        reset_state_read_dependencies, take_layout_dirty_nodes, tick_frame_clock,
+        reset_state_read_dependencies, take_layout_dirty_nodes, tick_frame_clock_with_cursor,
     },
     thread_utils,
     time::Instant,
@@ -1240,7 +1240,7 @@ where
         begin_frame_build_invalidations();
         // Tick frame-nanos receivers before build so their state writes are
         // consumed by the current recomposition pass.
-        tick_frame_clock();
+        tick_frame_clock_with_cursor(args.cursor_state);
         // notify the windowing system before rendering
         // this will help winit to properly schedule and make assumptions about
         // its internal state
