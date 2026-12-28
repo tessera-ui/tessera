@@ -130,6 +130,10 @@ impl LiquidGlassCommand {
 }
 
 impl DrawCommand for LiquidGlassCommand {
+    fn supports_partial_redraw(&self) -> bool {
+        true
+    }
+
     fn draw_region(&self) -> DrawRegion {
         let padding = self.field_padding() + self.material.shadow_offset.abs();
         DrawRegion::PaddedLocal(PaddingRect::uniform(Px(

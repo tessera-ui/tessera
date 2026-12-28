@@ -729,6 +729,7 @@ struct RenderGraphData {
 struct FlatRenderGraph {
     ops: Vec<RenderGraphOp>,
     partial_redraw: bool,
+    unchanged_skip_safe: bool,
 }
 
 impl RenderGraphData {
@@ -747,6 +748,12 @@ impl RenderGraphData {
         self.flat
             .get()
             .map_or(self.scene.is_some(), |flat| flat.partial_redraw)
+    }
+
+    fn supports_unchanged_skip(&self) -> bool {
+        self.flat
+            .get()
+            .map_or(self.scene.is_some(), |flat| flat.unchanged_skip_safe)
     }
 }
 
@@ -845,7 +852,7 @@ impl RenderGraph {
 
     pub(crate) fn damage_since(&self, previous: Option<&Self>) -> Option<PxRect> {
         let previous = previous?;
-        if Arc::ptr_eq(&self.data, &previous.data) {
+        if Arc::ptr_eq(&self.data, &previous.data) && self.data.supports_unchanged_skip() {
             return Some(PxRect::ZERO);
         }
         if !self.data.supports_partial_redraw() || !previous.data.supports_partial_redraw() {
@@ -1115,9 +1122,11 @@ impl RenderGraphBuilder {
 
     fn into_flat(self) -> FlatRenderGraph {
         let partial_redraw = self.ops.iter().all(|op| partial_redraw_safe(&op.command));
+        let unchanged_skip_safe = self.ops.iter().all(|op| unchanged_skip_safe(&op.command));
         FlatRenderGraph {
             ops: self.ops,
             partial_redraw,
+            unchanged_skip_safe,
         }
     }
 }
@@ -1137,6 +1146,15 @@ fn partial_redraw_safe(command: &Command) -> bool {
                     _ => false,
                 }
         }
+        Command::Compute(_) => false,
+        Command::PlatformView(_) => false,
+        _ => true,
+    }
+}
+
+fn unchanged_skip_safe(command: &Command) -> bool {
+    match command {
+        Command::Draw(command) => command.supports_partial_redraw(),
         Command::Compute(_) => false,
         Command::PlatformView(_) => false,
         _ => true,
@@ -1693,6 +1711,11 @@ mod tests {
             unknown.damage_since(Some(&first)),
             None,
             "custom commands must explicitly opt in"
+        );
+        assert_eq!(
+            unknown.damage_since(Some(&unknown)),
+            None,
+            "custom commands without opt-in must still redraw when unchanged"
         );
         fragment.clear();
         fragment.push_compute_command(Filter);
