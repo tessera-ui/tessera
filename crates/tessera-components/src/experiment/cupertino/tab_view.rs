@@ -669,8 +669,9 @@ fn sidebar_tab_column(
 const TAB_TRAVEL_SPRING: (f32, f32) = (16.0, 0.82);
 const TAB_SCRUB_SPRING: (f32, f32) = (26.0, 0.92);
 const TAB_FLIGHT_LIFT_SPRING: (f32, f32) = (22.0, 0.88);
-const FLOATING_TAB_LENS_GROW_W: f32 = 28.0;
-const FLOATING_TAB_LENS_GROW_H: f32 = 22.0;
+const FLOATING_TAB_LENS_GROW_W: f32 = 18.0;
+const FLOATING_TAB_LENS_GROW_H: f32 = 16.0;
+const FLOATING_TAB_LENS_EDGE_OVERHANG: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct TabScrubPress {
@@ -878,17 +879,140 @@ impl Motion for TabLensMotion {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct FloatingTabLensDraw {
-    pub dark: bool,
+/// Geometry specification for a lifted refractive capsule lens sliding across equal-width slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FloatingLensSpec {
     pub position: f32,
     pub lift: f32,
     pub count: usize,
     pub grow_w: f32,
     pub grow_h: f32,
+    pub edge_overhang: f32,
+    pub inset: f32,
 }
 
-impl DrawModifierNode for FloatingTabLensDraw {
+impl FloatingLensSpec {
+    pub(super) fn rect_dp(self, width_dp: f32, height_dp: f32) -> Option<[f32; 4]> {
+        let lift = self.lift.clamp(0.0, 1.0);
+        if self.count == 0 || lift <= 0.001 || width_dp <= 0.0 || height_dp <= 0.0 {
+            return None;
+        }
+        let slot_w = width_dp / self.count as f32;
+        let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+        let base_w = (slot_w - self.inset * 2.0).max(0.0);
+        let base_h = (height_dp - self.inset * 2.0).max(0.0);
+        let grow_w = self.grow_w * lift;
+        let grow_h = self.grow_h * lift;
+        let lens_w = base_w + grow_w;
+        let lens_h = base_h + grow_h;
+        let ideal_x = slot_w * clamped + self.inset - grow_w * 0.5;
+        let overhang = self.edge_overhang * lift;
+        let min_x = -overhang;
+        let max_x = (width_dp - lens_w + overhang).max(min_x);
+        let lens_x = ideal_x.clamp(min_x, max_x);
+        let lens_y = self.inset - grow_h * 0.5;
+        Some([lens_x, lens_y, lens_w, lens_h])
+    }
+}
+
+/// Lays out a base slot container at child 0 and places an optional non-expanding foreground lens
+/// sibling at child 1 without altering the container's reported size.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FloatingLensOverlayLayout {
+    pub spec: FloatingLensSpec,
+}
+
+impl LayoutPolicy for FloatingLensOverlayLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let children = scope.children();
+        let Some(&base) = children.first() else {
+            return Ok(LayoutResult::new(ComputedData::min_from_constraint(
+                scope.parent_constraint().as_ref(),
+            )));
+        };
+        let base_size = base
+            .measure(scope, scope.parent_constraint().as_ref())?
+            .size();
+        let mut result = LayoutResult::new(base_size);
+        result.place_child(base, PxPosition::ZERO);
+        if let Some(&overlay) = children.get(1) {
+            let scale = Dp(1.0).to_pixels_f32();
+            if let Some([lx, ly, lw, lh]) = self.spec.rect_dp(
+                base_size.width.to_f32() / scale,
+                base_size.height.to_f32() / scale,
+            ) {
+                let lens_w = Px((lw * scale).round() as i32).max(Px::ZERO);
+                let lens_h = Px((lh * scale).round() as i32).max(Px::ZERO);
+                overlay.measure(scope, &Constraint::exact(lens_w, lens_h))?;
+                result.place_child(
+                    overlay,
+                    PxPosition::from_f32_xy((lx * scale).round(), (ly * scale).round()),
+                );
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FloatingLensOverlayDraw {
+    opacity: f32,
+}
+
+impl DrawModifierNode for FloatingLensOverlayDraw {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let scale = Dp(1.0).to_pixels_f32();
+        if let Some(size) = ctx.render_input.metadata_mut().computed_data() {
+            let width_dp = size.width.to_f32() / scale;
+            let height_dp = size.height.to_f32() / scale;
+            if width_dp > 0.0 && height_dp > 0.0 && self.opacity > 0.001 {
+                ctx.render_input
+                    .metadata_mut()
+                    .fragment_mut()
+                    .push_draw_command(LiquidLensCommand {
+                        element: LiquidGlassElement {
+                            x: 0.0,
+                            y: 0.0,
+                            width: width_dp,
+                            height: height_dp,
+                            radius: width_dp.min(height_dp) * 0.5,
+                            tint: [0.0; 4],
+                        },
+                        pixels_per_point: scale,
+                        opacity: self.opacity.clamp(0.0, 1.0),
+                    });
+            }
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+/// Renders only the foreground refractive lens surface with pass-through input and semantics.
+#[tessera]
+pub(super) fn floating_lens_overlay(opacity: f32) {
+    spacer().modifier(
+        Modifier::new()
+            .fill_max_size()
+            .push_draw(FloatingLensOverlayDraw { opacity }),
+    );
+}
+
+/// Draws the resting recessed pill and lifted drop shadow behind floating capsule items.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FloatingTabPillDraw {
+    pub dark: bool,
+    pub spec: FloatingLensSpec,
+}
+
+impl DrawModifierNode for FloatingTabPillDraw {
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         let scale = Dp(1.0).to_pixels_f32();
         let Some(size) = ctx.render_input.metadata_mut().computed_data() else {
@@ -896,10 +1020,10 @@ impl DrawModifierNode for FloatingTabLensDraw {
             return;
         };
         let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
-        let lift = self.lift.clamp(0.0, 1.0);
-        if self.count > 0 && lift < 1.0 {
-            let slot_w = width / self.count as f32;
-            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+        let lift = self.spec.lift.clamp(0.0, 1.0);
+        if self.spec.count > 0 && lift < 1.0 {
+            let slot_w = width / self.spec.count as f32;
+            let clamped = self.spec.position.clamp(0.0, (self.spec.count - 1) as f32);
             let command = LiquidGlassCommand {
                 material: recessed_pill_material(self.dark),
                 elements: vec![LiquidGlassElement {
@@ -920,16 +1044,7 @@ impl DrawModifierNode for FloatingTabLensDraw {
                 .fragment_mut()
                 .push_draw_command(command);
         }
-        content.draw(ctx.render_input);
-        if self.count > 0 && lift > 0.001 {
-            let slot_w = width / self.count as f32;
-            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
-            let grow_w = self.grow_w * lift;
-            let grow_h = self.grow_h * lift;
-            let lens_w = slot_w + grow_w;
-            let lens_h = height + grow_h;
-            let lens_x = slot_w * clamped - grow_w * 0.5;
-            let lens_y = -grow_h * 0.5;
+        if let Some([lens_x, lens_y, lens_w, lens_h]) = self.spec.rect_dp(width, height) {
             let lens_size = PxSize::new(
                 Px((lens_w * scale).round() as i32).max(Px::ZERO),
                 Px((lens_h * scale).round() as i32).max(Px::ZERO),
@@ -938,40 +1053,22 @@ impl DrawModifierNode for FloatingTabLensDraw {
                 let mut metadata = ctx.render_input.metadata_mut();
                 let fragment = metadata.fragment_mut();
                 let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
-                    color: Color::BLACK.with_alpha((if self.dark { 0.28 } else { 0.16 }) * lift),
+                    color: Color::BLACK.with_alpha((if self.dark { 0.24 } else { 0.14 }) * lift),
                     shape: ResolvedShape::Rounded {
                         corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
                         corner_g2: [2.0; 4],
                     },
-                    smoothness: Dp(18.0).to_pixels_f32(),
+                    smoothness: Dp(12.0).to_pixels_f32(),
                 });
                 let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
                 shadow_op.position_override = Some(PxPosition::from_f32_xy(
                     (lens_x * scale).round(),
-                    ((lens_y + 3.0) * scale).round(),
+                    ((lens_y + 2.5) * scale).round(),
                 ));
                 shadow_op.size_override = Some(lens_size);
-
-                let lens_index = fragment.push_draw_command(LiquidLensCommand {
-                    element: LiquidGlassElement {
-                        x: 0.0,
-                        y: 0.0,
-                        width: lens_w,
-                        height: lens_h,
-                        radius: lens_w.min(lens_h) * 0.5,
-                        tint: [0.0; 4],
-                    },
-                    pixels_per_point: scale,
-                    opacity: lift,
-                });
-                let lens_op = &mut fragment.ops_mut()[lens_index as usize];
-                lens_op.position_override = Some(PxPosition::from_f32_xy(
-                    (lens_x * scale).round(),
-                    (lens_y * scale).round(),
-                ));
-                lens_op.size_override = Some(lens_size);
             }
         }
+        content.draw(ctx.render_input);
     }
 }
 
@@ -1051,6 +1148,15 @@ fn floating_tab_capsule(
     );
     let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
     let dark = theme.appearance == Appearance::Dark;
+    let spec = FloatingLensSpec {
+        position: animated_pos,
+        lift,
+        count,
+        grow_w: FLOATING_TAB_LENS_GROW_W,
+        grow_h: FLOATING_TAB_LENS_GROW_H,
+        edge_overhang: FLOATING_TAB_LENS_EDGE_OVERHANG,
+        inset: 0.0,
+    };
     glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))
@@ -1060,40 +1166,41 @@ fn floating_tab_capsule(
         .modifier(Modifier::new().fill_max_size())
         .child(move || {
             let items = items.clone();
-            row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .modifier(
-                    Modifier::new()
-                        .fill_max_size()
-                        .push_pointer_input(FloatingTabPointer {
-                            press,
-                            count,
-                            on_select,
-                        })
-                        .push_draw(FloatingTabLensDraw {
-                            dark,
-                            position: animated_pos,
-                            lift,
-                            count,
-                            grow_w: FLOATING_TAB_LENS_GROW_W,
-                            grow_h: FLOATING_TAB_LENS_GROW_H,
-                        }),
-                )
-                .children(move || {
-                    for (index, item) in items.iter().cloned().enumerate() {
-                        let active_weight =
-                            (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
-                        let tab_item = floating_tab_item(
-                            index,
-                            item,
-                            index == selection,
-                            active_weight,
-                            tint_color,
-                            theme,
-                        );
-                        if let Some(on_select) = on_select {
-                            tab_item.on_select_shared(on_select);
-                        }
+            layout(FloatingLensOverlayLayout { spec })
+                .modifier(Modifier::new().fill_max_size())
+                .child(move || {
+                    let items = items.clone();
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .modifier(
+                            Modifier::new()
+                                .fill_max_size()
+                                .push_pointer_input(FloatingTabPointer {
+                                    press,
+                                    count,
+                                    on_select,
+                                })
+                                .push_draw(FloatingTabPillDraw { dark, spec }),
+                        )
+                        .children(move || {
+                            for (index, item) in items.iter().cloned().enumerate() {
+                                let active_weight =
+                                    (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
+                                let tab_item = floating_tab_item(
+                                    index,
+                                    item,
+                                    index == selection,
+                                    active_weight,
+                                    tint_color,
+                                    theme,
+                                );
+                                if let Some(on_select) = on_select {
+                                    tab_item.on_select_shared(on_select);
+                                }
+                            }
+                        });
+                    if lift > 0.001 {
+                        floating_lens_overlay(lift);
                     }
                 });
         });

@@ -19,6 +19,7 @@ use super::{
 struct PreparedKey {
     command: usize,
     origin: [u32; 2],
+    scale: u32,
 }
 
 impl PreparedKey {
@@ -28,6 +29,7 @@ impl PreparedKey {
             // Equal groups in different draws must not share a backdrop chain.
             command: std::ptr::from_ref(command) as usize,
             origin: [origin.x.to_bits(), origin.y.to_bits()],
+            scale: geometry.local_to_window.scale().to_bits(),
         }
     }
 }
@@ -141,7 +143,7 @@ impl LiquidGlassPipeline {
     ) -> Prepared {
         let command = context.command;
         let geometry = context.geometry;
-        let scale = command.pixels_per_point;
+        let scale = command.pixels_per_point * geometry.local_to_window.scale();
         let origin = geometry.window_origin();
         let target = [context.target_size.width.0, context.target_size.height.0];
         let height = target[1] as f32;
@@ -273,7 +275,7 @@ impl LiquidGlassPipeline {
             );
         }
 
-        let mut glass = params::material_params(command);
+        let mut glass = params::material_params(command, scale);
         let field_padding = command.field_padding() + command.material.shadow_offset.abs();
         let pad = field_padding * scale;
         glass.origin_scale = Vec4::new(origin.x, origin.y, scale, command.opacity);

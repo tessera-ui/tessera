@@ -118,14 +118,15 @@ pub(crate) struct LiquidLensPipeline {
     displace: wgpu::RenderPipeline,
     background: wgpu::RenderPipeline,
     lens: wgpu::RenderPipeline,
-    prepared: HashMap<(usize, [u32; 2]), Prepared>,
+    prepared: HashMap<(usize, [u32; 2], u32), Prepared>,
 }
 
-fn key(command: &LiquidLensCommand, geometry: DrawGeometry) -> (usize, [u32; 2]) {
+fn key(command: &LiquidLensCommand, geometry: DrawGeometry) -> (usize, [u32; 2], u32) {
     let origin = geometry.window_origin();
     (
         std::ptr::from_ref(command) as usize,
         [origin.x.to_bits(), origin.y.to_bits()],
+        geometry.local_to_window.scale().to_bits(),
     )
 }
 
@@ -204,7 +205,7 @@ impl LiquidLensPipeline {
         context: &mut DrawPreparationContext<'_, LiquidLensCommand>,
     ) -> Prepared {
         let command = context.command.clone();
-        let scale = command.pixels_per_point;
+        let scale = command.pixels_per_point * context.geometry.local_to_window.scale();
         let origin = context.geometry.window_origin();
         let target = [context.target_size.width.0, context.target_size.height.0];
         let reach = REACH * scale;
@@ -247,7 +248,7 @@ impl LiquidLensPipeline {
         );
 
         let glass = command.glass();
-        let mut params = params::material_params(&glass);
+        let mut params = params::material_params(&glass, scale);
         params.origin_scale = Vec4::new(origin.x, origin.y, scale, command.opacity);
         params.target_scene = Vec4::new(target[0] as f32, target[1] as f32, x0 as f32, y0 as f32);
         params.draw_rect = Vec4::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32);

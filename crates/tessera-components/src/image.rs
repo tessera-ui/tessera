@@ -29,9 +29,18 @@ pub(crate) fn decode_raster(bytes: &[u8]) -> Result<ImageData, image::ImageError
 #[derive(Clone, PartialEq)]
 struct ImageLayout {
     painter: Painter,
+    tint: Color,
 }
 
 impl tessera_ui::LayoutPolicy for ImageLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self.painter == other.painter
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self.measure_eq(other)
+    }
+
     fn measure(&self, input: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let (intrinsic_width, intrinsic_height) = match &self.painter {
             Painter::Source(_) => (Px::ZERO, Px::ZERO),
@@ -61,7 +70,7 @@ impl tessera_ui::DrawModifierNode for ImageLayout {
             Painter::Raster(data) => {
                 let image_command = ImageCommand {
                     data: data.clone(),
-                    opacity: 1.0,
+                    opacity: self.tint.a.clamp(0.0, 1.0),
                 };
                 input
                     .metadata_mut()
@@ -71,7 +80,7 @@ impl tessera_ui::DrawModifierNode for ImageLayout {
             Painter::Vector(data) => {
                 let vector_command = ImageVectorCommand {
                     data: data.clone(),
-                    tint: Color::WHITE,
+                    tint: self.tint,
                     tint_mode: TintMode::Multiply,
                     rotation: 0.0,
                 };
@@ -98,6 +107,7 @@ impl tessera_ui::DrawModifierNode for ImageLayout {
 ///
 /// - `painter` - optional painter payload for vector or raster imagery.
 /// - `modifier` - node-local layout, drawing, and interaction modifiers.
+/// - `tint` - optional tint color multiplied with vector imagery (with its alpha applied as opacity to raster imagery).
 ///
 /// ## Examples
 ///
@@ -113,11 +123,18 @@ impl tessera_ui::DrawModifierNode for ImageLayout {
 /// # }
 /// ```
 #[tessera]
-pub fn image(#[prop(into)] painter: Option<Painter>, modifier: Option<Modifier>) {
+pub fn image(
+    #[prop(into)] painter: Option<Painter>,
+    modifier: Option<Modifier>,
+    tint: Option<Color>,
+) {
     let painter = painter
         .and_then(Painter::resolve)
         .unwrap_or_else(|| Painter::Raster(placeholder_image_data()));
-    let policy = ImageLayout { painter };
+    let policy = ImageLayout {
+        painter,
+        tint: tint.unwrap_or(Color::WHITE),
+    };
     tessera_ui::layout::layout(policy.clone())
         .draw(policy)
         .modifier(modifier.unwrap_or_default());
