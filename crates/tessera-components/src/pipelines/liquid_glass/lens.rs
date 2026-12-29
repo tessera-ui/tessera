@@ -138,7 +138,7 @@ impl LiquidLensPipeline {
     ) -> Self {
         let shared = Shared::new(gpu);
         Self {
-            copy: shared.compute(gpu, pipeline_cache, "cs_copy"),
+            copy: shared.compute_copy(gpu, pipeline_cache, "cs_copy"),
             displace: shared.render(gpu, pipeline_cache, ["vs_region", "fs_lens_displace"], None),
             background: shared.render(
                 gpu,
@@ -230,7 +230,7 @@ impl LiquidLensPipeline {
         let displaced = lease(context, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let body = lease(context, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let scene = [context.scene_rect.x.0, context.scene_rect.y.0];
-        self.shared.dispatch(
+        self.shared.dispatch_copy(
             context.graphics,
             context.encoder,
             &self.copy,

@@ -24,6 +24,7 @@ struct FilteredScene {
 
 struct RenderPassParams<'a, 'commands> {
     msaa_view: Option<&'a wgpu::TextureView>,
+    resolve_msaa: bool,
     stencil_view: &'a wgpu::TextureView,
     clipper: &'a mut super::clip::ShapeClipper,
     clear_target: bool,
@@ -868,7 +869,13 @@ impl RenderCore {
         let mut filtered_scene = None;
         let mut scene_written = !full_redraw || clear_before_sampling;
         let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
-        for pass in pass_graph.iter_passes() {
+        let mut passes = pass_graph.iter_passes().peekable();
+        while let Some(pass) = passes.next() {
+            let resolve_msaa = match passes.peek() {
+                None => true,
+                Some(RenderPassRef::Compute(_)) => true,
+                Some(RenderPassRef::Draw { reads_scene, .. }) => *reads_scene,
+            };
             let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
             Self::execute_render_pass(
                 &mut state,
@@ -876,6 +883,7 @@ impl RenderCore {
                 &mut filtered_scene,
                 &mut scene_written,
                 pass,
+                resolve_msaa,
                 &mut clip_stack,
                 damage,
             );
@@ -896,6 +904,7 @@ impl RenderCore {
                 );
             }
         }
+        drop(passes);
         drop(filtered_scene);
 
         RenderCore::blit_to_view(BlitParams {
@@ -1060,12 +1069,14 @@ impl RenderCore {
         Ok(pixels)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_render_pass(
         state: &mut RenderCoreFrameState<'_>,
         encoder: &mut wgpu::CommandEncoder,
         filtered_scene: &mut Option<FilteredScene>,
         scene_written: &mut bool,
         pass: RenderPassRef<'_, '_>,
+        resolve_msaa: bool,
         clip_stack: &mut SmallVec<[PxRect; 16]>,
         damage: PxRect,
     ) {
@@ -1098,6 +1109,7 @@ impl RenderCore {
                 };
                 render_current_pass(RenderPassParams {
                     msaa_view: state.targets.msaa_view.as_ref(),
+                    resolve_msaa,
                     stencil_view: &state.targets.stencil,
                     clipper: &mut state.pipelines.clipper,
                     clear_target: !*scene_written,
@@ -1440,6 +1452,7 @@ fn rects_overlap(a: PxRect, b: PxRect) -> bool {
 fn render_current_pass(params: RenderPassParams<'_, '_>) {
     let RenderPassParams {
         msaa_view,
+        resolve_msaa,
         stencil_view,
         clipper,
         clear_target,
@@ -1458,7 +1471,7 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
     } = params;
 
     let (view, resolve_target) = match msaa_view {
-        Some(msaa_view) => (msaa_view, Some(write_target)),
+        Some(msaa_view) => (msaa_view, resolve_msaa.then_some(write_target)),
         None => (write_target, None),
     };
     let load_ops = if clear_target {

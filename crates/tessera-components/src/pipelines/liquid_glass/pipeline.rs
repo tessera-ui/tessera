@@ -128,8 +128,8 @@ impl LiquidGlassPipeline {
                 ["vs_main", "fs_main"],
                 Some((config.format, sample_count)),
             ),
-            base: shared.compute(gpu, pipeline_cache, "cs_base"),
-            downsample: shared.compute(gpu, pipeline_cache, "cs_downsample"),
+            base: shared.compute_backdrop(gpu, pipeline_cache, "cs_base"),
+            downsample: shared.compute_backdrop(gpu, pipeline_cache, "cs_downsample"),
             shared,
             prepared: HashMap::new(),
         }
@@ -176,22 +176,29 @@ impl LiquidGlassPipeline {
             context.graphics.scratch_texture(ScratchTextureDescriptor {
                 width: size[0],
                 height: size[1],
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage,
                 sample_count: 1,
-                fit: ScratchFit::Exact,
+                fit: ScratchFit::Approx,
             })
         };
         let atlas = lease(
             context,
             atlas_size,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
         );
-        let scratch = lease(
-            context,
-            [layout.surface_size[0] as u32, layout.surface_size[1] as u32],
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        );
+        let scratch = (layout.levels > 1).then(|| {
+            lease(
+                context,
+                [
+                    (layout.surface_size[0] >> 1).max(1) as u32,
+                    (layout.surface_size[1] >> 1).max(1) as u32,
+                ],
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            )
+        });
         let scene = [context.scene_rect.x.0, context.scene_rect.y.0];
         let offset = layout.capture_offset();
         let region = IVec4::new(
@@ -202,11 +209,29 @@ impl LiquidGlassPipeline {
         );
         for level in 0..layout.levels {
             let rect = rects[level];
-            let (pipeline, source, source_rect) = if level == 0 {
-                (&self.base, context.scene_texture_view.clone(), [0, 0, 0, 0])
-            } else {
-                (&self.downsample, (*atlas).clone(), rects[level - 1])
-            };
+            if level == 0 {
+                let uniforms = BackdropParams {
+                    region,
+                    capture: IVec4::new(offset[0], offset[1], target[1], 0),
+                    scene: IVec4::new(scene[0], scene[1], 0, 0),
+                    levels: IVec4::ZERO,
+                    sizes: IVec4::new(0, 0, rect[2], rect[3]),
+                };
+                self.shared.dispatch_backdrop(
+                    context.graphics,
+                    context.encoder,
+                    &self.base,
+                    &uniforms,
+                    context.scene_texture_view,
+                    &atlas,
+                    [rect[2], rect[3]],
+                );
+                continue;
+            }
+            let scratch = scratch
+                .as_ref()
+                .expect("downsample scratch exists when levels > 1");
+            let source_rect = rects[level - 1];
             let uniforms = BackdropParams {
                 region,
                 capture: IVec4::new(offset[0], offset[1], target[1], i32::from(level == 1)),
@@ -214,13 +239,13 @@ impl LiquidGlassPipeline {
                 levels: IVec4::new(source_rect[0], source_rect[1], 0, 0),
                 sizes: IVec4::new(source_rect[2], source_rect[3], rect[2], rect[3]),
             };
-            self.shared.dispatch(
+            self.shared.dispatch_backdrop(
                 context.graphics,
                 context.encoder,
-                pipeline,
+                &self.downsample,
                 &uniforms,
-                &source,
-                &scratch,
+                &atlas,
+                scratch,
                 [rect[2], rect[3]],
             );
             context.encoder.copy_texture_to_texture(
