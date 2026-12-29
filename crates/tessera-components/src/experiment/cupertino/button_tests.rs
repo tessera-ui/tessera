@@ -889,3 +889,158 @@ fn glass_prominent_capsule_edges_are_smooth_at_1x_and_4x() {
         },
     );
 }
+
+fn color_bounds(
+    pixels: &[u8],
+    width: usize,
+    region: (usize, usize, usize, usize),
+    predicate: impl Fn(&[u8]) -> bool,
+) -> Option<(usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = region;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let idx = (y * width + x) * 4;
+            if predicate(&pixels[idx..idx + 4]) {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+#[tessera]
+fn pressed_button_symmetry_fixture(style: ButtonStyle) {
+    remember(|| {
+        crate::fonts::register_font_bytes(
+            Some("Roboto"),
+            include_bytes!("../../../assets/Roboto-Regular.ttf"),
+        )
+    });
+    cupertino_theme()
+        .idiom(CupertinoIdiom::Touch)
+        .child(move || {
+            boxed()
+                .alignment(Alignment::Center)
+                .modifier(
+                    Modifier::new()
+                        .fill_max_size()
+                        .background(srgb(244, 244, 245)),
+                )
+                .children(move || {
+                    button("Action")
+                        .style(style)
+                        .on_click(|| {})
+                        .modifier(tagged("target"));
+                });
+        });
+}
+
+fn check_pressed_button_symmetry(style: ButtonStyle, expect_grow: bool) {
+    let (vw, vh) = (320usize, 160usize);
+    let mut ui = UiTest::new()
+        .viewport(vw as u32, vh as u32)
+        .scale_factor(2.0)
+        .samples(4)
+        .rendered(crate::TesseraComponents)
+        .content(move || pressed_button_symmetry_fixture(style));
+    let frame = ui.frames(3);
+    let bounds = frame.node("target").bounds();
+    let center = PxPosition::from_f32_xy(
+        bounds.x.0 as f32 + bounds.width.0 as f32 * 0.5,
+        bounds.y.0 as f32 + bounds.height.0 as f32 * 0.5,
+    );
+    let search = (0, 0, vw - 1, vh - 1);
+    let is_blue = |p: &[u8]| p[2] > p[0].saturating_add(40);
+    let is_white_glyph = |p: &[u8]| p[0] > 210 && p[1] > 210 && p[2] > 210;
+
+    let measure = |pixels: &[u8]| {
+        let surf = color_bounds(pixels, vw, search, is_blue)
+            .unwrap_or_else(|| panic!("{style:?}: missing blue surface pixels"));
+        let glyph_region = (
+            surf.0 + 8,
+            surf.1 + 6,
+            surf.2.saturating_sub(8),
+            surf.3.saturating_sub(6),
+        );
+        let text = color_bounds(pixels, vw, glyph_region, is_white_glyph)
+            .unwrap_or_else(|| panic!("{style:?}: missing white glyph pixels inside {surf:?}"));
+        (surf, text)
+    };
+    let rect_center =
+        |b: (usize, usize, usize, usize)| ((b.0 + b.2) as f32 * 0.5, (b.1 + b.3) as f32 * 0.5);
+    let rect_size =
+        |b: (usize, usize, usize, usize)| ((b.2 - b.0 + 1) as f32, (b.3 - b.1 + 1) as f32);
+
+    let (rest_surf, rest_text) = measure(&ui.read_pixels());
+    ui.touch_start(1, center);
+    ui.frames(12);
+    let (held_surf, held_text) = measure(&ui.read_pixels());
+
+    let (rs_w, rs_h) = rect_size(rest_surf);
+    let (hs_w, hs_h) = rect_size(held_surf);
+    let (rt_w, rt_h) = rect_size(rest_text);
+    let (ht_w, ht_h) = rect_size(held_text);
+    let (rs_cx, rs_cy) = rect_center(rest_surf);
+    let (hs_cx, hs_cy) = rect_center(held_surf);
+    let (rt_cx, rt_cy) = rect_center(rest_text);
+    let (ht_cx, ht_cy) = rect_center(held_text);
+
+    if expect_grow {
+        assert!(
+            hs_w > rs_w * 1.08 && hs_h > rs_h * 1.08,
+            "{style:?} surface must grow on press: rest={rest_surf:?} ({rs_w}x{rs_h}), held={held_surf:?} ({hs_w}x{hs_h})"
+        );
+        assert!(
+            ht_w > rt_w * 1.08 && ht_h > rt_h * 1.08,
+            "{style:?} text must grow on press: rest={rest_text:?} ({rt_w}x{rt_h}), held={held_text:?} ({ht_w}x{ht_h})"
+        );
+        let d_left = rest_surf.0 as f32 - held_surf.0 as f32;
+        let d_right = held_surf.2 as f32 - rest_surf.2 as f32;
+        let d_top = rest_surf.1 as f32 - held_surf.1 as f32;
+        let d_bottom = held_surf.3 as f32 - rest_surf.3 as f32;
+        assert!(
+            (d_left - d_right).abs() <= 2.0 && (d_top - d_bottom).abs() <= 2.0,
+            "{style:?} surface growth must be symmetric: d_left={d_left}, d_right={d_right}, d_top={d_top}, d_bottom={d_bottom}"
+        );
+    } else {
+        assert!(
+            hs_w < rs_w && hs_h <= rs_h,
+            "{style:?} surface must shrink on press: rest={rest_surf:?}, held={held_surf:?}"
+        );
+        assert!(
+            ht_w <= rt_w && ht_h <= rt_h,
+            "{style:?} text must shrink on press: rest={rest_text:?}, held={held_text:?}"
+        );
+    }
+    assert!(
+        (hs_cx - rs_cx).abs() <= 1.5 && (hs_cy - rs_cy).abs() <= 1.5,
+        "{style:?} surface center drifted: rest=({rs_cx}, {rs_cy}), held=({hs_cx}, {hs_cy})"
+    );
+    assert!(
+        (ht_cx - rt_cx).abs() <= 1.5 && (ht_cy - rt_cy).abs() <= 1.5,
+        "{style:?} text center drifted: rest=({rt_cx}, {rt_cy}), held=({ht_cx}, {ht_cy})"
+    );
+
+    ui.touch_end(1);
+    ui.frames(60);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for pressed button scale symmetry checks"]
+fn pressed_glass_and_bordered_buttons_scale_symmetrically_around_center() {
+    crate::test_utils::run_isolated_test(
+        "experiment::cupertino::button::tests::pressed_glass_and_bordered_buttons_scale_symmetrically_around_center",
+        || {
+            check_pressed_button_symmetry(ButtonStyle::GlassProminent, true);
+            check_pressed_button_symmetry(ButtonStyle::BorderedProminent, false);
+        },
+    );
+}

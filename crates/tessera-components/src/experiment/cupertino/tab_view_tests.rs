@@ -10,7 +10,7 @@ use crate::column::column;
 
 use super::{
     super::{text::text, toolbar::ToolbarSymbol},
-    TabItem, TabViewStyle, tab_view,
+    FloatingLensSpec, TabItem, TabViewStyle, tab_view,
 };
 
 #[tessera]
@@ -371,9 +371,62 @@ fn check_floating_bar_liquid_lens() {
         &rest[row_start..row_end],
         "the held floating tab lens should protrude above the 62dp bar"
     );
+    let content_changed = ((b.y0.max(0.0) as usize)..(b.y1.min(873.0) as usize)).any(|y| {
+        let start = (y * 402 + b.x0.max(0.0) as usize) * 4;
+        let end = (y * 402 + b.x1.min(401.0) as usize) * 4;
+        held[start..end] != rest[start..end]
+    });
+    assert!(
+        content_changed,
+        "the foreground floating tab lens should refract pixels over the held tab content"
+    );
     ui.touch_end(4);
     ui.frames(75);
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[test]
+fn floating_lens_spec_clamps_edge_overhang_and_omits_at_rest() {
+    let base = FloatingLensSpec {
+        position: 0.0,
+        lift: 0.0,
+        count: 5,
+        grow_w: 18.0,
+        grow_h: 16.0,
+        edge_overhang: 8.0,
+        inset: 0.0,
+    };
+    assert_eq!(base.rect_dp(362.0, 54.0), None);
+
+    let left = FloatingLensSpec { lift: 1.0, ..base }
+        .rect_dp(362.0, 54.0)
+        .expect("left edge lens rect");
+    assert!((left[0] - (-8.0)).abs() < 1e-4, "left={left:?}");
+    assert!((left[1] - (-8.0)).abs() < 1e-4, "left={left:?}");
+    assert!((left[2] - (362.0 / 5.0 + 18.0)).abs() < 1e-4);
+    assert!((left[3] - 70.0).abs() < 1e-4);
+
+    let mid = FloatingLensSpec {
+        position: 2.0,
+        lift: 1.0,
+        ..base
+    }
+    .rect_dp(362.0, 54.0)
+    .expect("middle lens rect");
+    let slot_w = 362.0 / 5.0;
+    assert!((mid[0] - (slot_w * 2.0 - 9.0)).abs() < 1e-4, "mid={mid:?}");
+
+    let right = FloatingLensSpec {
+        position: 4.0,
+        lift: 1.0,
+        ..base
+    }
+    .rect_dp(362.0, 54.0)
+    .expect("right edge lens rect");
+    assert!(
+        (right[0] + right[2] - (362.0 + 8.0)).abs() < 1e-4,
+        "right={right:?}"
+    );
 }
 
 #[test]

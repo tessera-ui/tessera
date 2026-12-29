@@ -316,6 +316,129 @@ fn all_cupertino_symbols_render_visible_pixels() {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn count_distinct_ink_pixels(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    rect: (usize, usize, usize, usize),
+) -> usize {
+    let x0 = rect.0.min(width.saturating_sub(1));
+    let y0 = rect.1.min(height.saturating_sub(1));
+    let x1 = rect.2.min(width.saturating_sub(1));
+    let y1 = rect.3.min(height.saturating_sub(1));
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let idx = (y * width + x) * 4;
+            rs.push(pixels[idx]);
+            gs.push(pixels[idx + 1]);
+            bs.push(pixels[idx + 2]);
+        }
+    }
+    if rs.is_empty() {
+        return 0;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let (mr, mg, mb) = (i32::from(rs[mid]), i32::from(gs[mid]), i32::from(bs[mid]));
+    let mut count = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let idx = (y * width + x) * 4;
+            let dist = (i32::from(pixels[idx]) - mr).abs()
+                + (i32::from(pixels[idx + 1]) - mg).abs()
+                + (i32::from(pixels[idx + 2]) - mb).abs();
+            if dist >= 35 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native GPU adapter to verify compact floating tab icons stay visible during transitions"]
+fn compact_floating_tab_icons_stay_visible_during_press_and_switch() {
+    let (vw, vh) = (402usize, 480usize);
+    let session = tessera_ui::RuntimeSession::new();
+    let _session = session.enter();
+    let mut registry = tessera_ui::EntryRegistry::new();
+    registry.register_package(tessera_components::ComponentsPackage);
+    registry.register_package(crate::res::i18n());
+    registry.register_package(crate::pages::FONTS);
+    let mut ui = UiTest::new()
+        .viewport(vw as u32, vh as u32)
+        .scale_factor(1.0)
+        .samples(4)
+        .rendered(registry.finish())
+        .content(|| {
+            cupertino_showcase_preview(
+                ShowcaseScreen::LiquidGlass,
+                Appearance::Light,
+                CupertinoIdiom::Touch,
+            );
+        });
+    ui.frames(6);
+    for _ in 0..3 {
+        ui.frame();
+    }
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let mut tabs = Vec::new();
+    for label in ["Glass", "Settings", "Controls", "Inputs", "Catalog"] {
+        let (_, node) = snapshot
+            .nodes()
+            .iter()
+            .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, label))
+            .unwrap_or_else(|| panic!("missing tab {label}"));
+        let b = node.bounds().expect("tab bounds");
+        let icon_rect = (
+            (b.x0 as usize).saturating_add(12),
+            (b.y0 as usize).saturating_add(4),
+            (b.x1 as usize).saturating_sub(12),
+            (b.y0 + (b.y1 - b.y0) * 0.65) as usize,
+        );
+        let center =
+            PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        tabs.push((label, icon_rect, center));
+    }
+
+    let check_all_icons = |step: &str, pixels: &[u8]| {
+        for &(label, rect, _) in &tabs {
+            let ink = count_distinct_ink_pixels(pixels, vw, vh, rect);
+            assert!(
+                ink >= 12,
+                "tab icon {label} dropped out at {step}: only {ink} ink pixels in {rect:?}"
+            );
+        }
+    };
+
+    check_all_icons("rest", &ui.read_pixels());
+    ui.touch_start(7, tabs[0].2);
+    for frame in 0..4 {
+        ui.frame();
+        check_all_icons(&format!("press tab 0 frame {frame}"), &ui.read_pixels());
+    }
+    ui.touch_move(7, tabs[1].2);
+    for frame in 0..4 {
+        ui.frame();
+        check_all_icons(&format!("drag tab 1 frame {frame}"), &ui.read_pixels());
+    }
+    ui.touch_move(7, tabs[2].2);
+    for frame in 0..4 {
+        ui.frame();
+        check_all_icons(&format!("drag tab 2 frame {frame}"), &ui.read_pixels());
+    }
+    ui.touch_end(7);
+    ui.frames(75);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native GPU adapter for headless showcase renders"]
 fn render_all_seven_cupertino_showcase_screens_in_light_and_dark() {

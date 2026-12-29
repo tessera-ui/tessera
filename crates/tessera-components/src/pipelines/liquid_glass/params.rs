@@ -112,7 +112,7 @@ fn compression(amount: f32) -> f32 {
     }
 }
 
-pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
+pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> GlassParams {
     let m = command.material;
     let o = m.blur_opacity;
     let face = match m.face_rows {
@@ -165,8 +165,8 @@ pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
         blur_alpha: Vec4::new(o[0], o[0] - o[1], o[1] - o[2], o[2] - o[3]),
         blur_dist: Vec4::from_array(m.blur_distance),
         blur: Vec4::new(
-            m.blur_radius_px(command.pixels_per_point),
-            m.blur_fill_radius_px(command.pixels_per_point),
+            m.blur_radius_px(scale),
+            m.blur_fill_radius_px(scale),
             f32::from(u8::from(m.blur_fill_enabled())),
             m.shadow_opacity,
         ),
@@ -215,12 +215,7 @@ pub(super) fn material_params(command: &LiquidGlassCommand) -> GlassParams {
             m.vibrant[3][4],
         ),
         // The blur chain samples a half-resolution capture; y carries dark-mode tint blending.
-        sampling: Vec4::new(
-            command.pixels_per_point * 0.5,
-            f32::from(u8::from(command.dark)),
-            0.0,
-            0.0,
-        ),
+        sampling: Vec4::new(scale * 0.5, f32::from(u8::from(command.dark)), 0.0, 0.0),
         ..Default::default()
     }
 }

@@ -9,8 +9,8 @@ use tessera_ui::{
     ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
     DrawModifierNode, FloatRect, FocusRequester, FocusTraversalPolicy, GestureState, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, PointerEventPass, PointerId, PointerInput,
-    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, PxSize, SemanticsModifierNode,
-    State,
+    PointerInputModifierNode, PressKeyEventType, Px, PxPosition, PxSize, RenderSlot,
+    SemanticsModifierNode, State,
     accesskit::{Action as AxAction, Role, Toggled},
     key, launch,
     layout::{MeasureScope, layout},
@@ -24,7 +24,6 @@ use tessera_ui::{
 use crate::{
     animation::{Animatable, FrameDelta, Motion, animate_to},
     pipelines::{
-        liquid_glass::{LiquidGlassElement, lens::LiquidLensCommand},
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
         shape::command::ShapeCommand,
     },
@@ -34,6 +33,7 @@ use crate::{
 use super::{
     choice::ChoiceKeyboard,
     motion::{Eased, FOCUS_RING, LensLiftMotion, SELECTION, focus_ring, mix},
+    tab_view::{FloatingLensOverlayLayout, FloatingLensSpec, floating_lens_overlay},
     text::text,
     theme::{Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle, srgb},
 };
@@ -618,8 +618,9 @@ impl MomentaryPress {
 
 const CAPSULE_PILL_SPRING: (f32, f32) = (18.0, 0.82);
 const CAPSULE_PILL_FADE: Duration = Duration::from_millis(120);
-const CAPSULE_LENS_GROW_W: f32 = 10.0;
-const CAPSULE_LENS_GROW_H: f32 = 8.0;
+const CAPSULE_LENS_GROW_W: f32 = 8.0;
+const CAPSULE_LENS_GROW_H: f32 = 6.0;
+const CAPSULE_LENS_EDGE_OVERHANG: f32 = 2.0;
 
 fn capsule_pill_spring(value: f32) -> Animatable {
     Animatable::spring(value, CAPSULE_PILL_SPRING.0, CAPSULE_PILL_SPRING.1)
@@ -700,10 +701,8 @@ struct SlidingCapsulePillDraw {
     color: Color,
     radius: Dp,
     pill_inset: Dp,
-    position: f32,
-    count: usize,
+    spec: FloatingLensSpec,
     presence: f32,
-    lift: f32,
     dark: bool,
 }
 
@@ -714,14 +713,14 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
         content: &mut dyn DrawModifierContent,
     ) {
         let scale = Dp(1.0).to_pixels_f32();
-        let lift = self.lift.clamp(0.0, 1.0);
+        let lift = self.spec.lift.clamp(0.0, 1.0);
         let size = context.render_input.metadata_mut().computed_data();
-        if self.count > 0
+        if self.spec.count > 0
             && self.presence > 0.0
             && let Some(size) = size
         {
-            let slot_w = size.width.to_f32() / self.count as f32;
-            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+            let slot_w = size.width.to_f32() / self.spec.count as f32;
+            let clamped = self.spec.position.clamp(0.0, (self.spec.count - 1) as f32);
             let inset_px = self.pill_inset.to_px();
             let left = Px((slot_w * clamped).round() as i32) + inset_px;
             let pill_w = (Px(slot_w.round() as i32) - inset_px * 2).max(Px::ZERO);
@@ -760,70 +759,37 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
                 fill_op.position_override = Some(PxPosition::new(left, inset_px));
                 fill_op.size_override = Some(PxSize::new(pill_w, pill_h));
             }
-        }
-        content.draw(context.render_input);
-        if self.count > 0
-            && self.presence > 0.0
-            && lift > 0.001
-            && let Some(size) = size
-        {
-            let width_dp = size.width.to_f32() / scale;
-            let height_dp = size.height.to_f32() / scale;
-            let slot_w_dp = width_dp / self.count as f32;
-            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
-            let inset_dp = self.pill_inset.0 as f32;
-            let base_w_dp = (slot_w_dp - inset_dp * 2.0).max(0.0);
-            let base_h_dp = (height_dp - inset_dp * 2.0).max(0.0);
-            let grow_w = CAPSULE_LENS_GROW_W * lift;
-            let grow_h = CAPSULE_LENS_GROW_H * lift;
-            let lens_w = base_w_dp + grow_w;
-            let lens_h = base_h_dp + grow_h;
-            let lens_x = slot_w_dp * clamped + inset_dp - grow_w * 0.5;
-            let lens_y = inset_dp - grow_h * 0.5;
-            let lens_size = PxSize::new(
-                Px((lens_w * scale).round() as i32).max(Px::ZERO),
-                Px((lens_h * scale).round() as i32).max(Px::ZERO),
-            );
-            if lens_size.width > Px::ZERO && lens_size.height > Px::ZERO {
-                let lens_opacity = (lift * self.presence).clamp(0.0, 1.0);
-                let mut metadata = context.render_input.metadata_mut();
-                let fragment = metadata.fragment_mut();
-                let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
-                    color: Color::BLACK
-                        .with_alpha((if self.dark { 0.26 } else { 0.14 }) * lens_opacity),
-                    shape: ResolvedShape::Rounded {
-                        corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
-                        corner_g2: [2.0; 4],
-                    },
-                    smoothness: Dp(14.0).to_pixels_f32(),
-                });
-                let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
-                shadow_op.position_override = Some(PxPosition::from_f32_xy(
-                    (lens_x * scale).round(),
-                    ((lens_y + 2.5) * scale).round(),
-                ));
-                shadow_op.size_override = Some(lens_size);
-
-                let lens_index = fragment.push_draw_command(LiquidLensCommand {
-                    element: LiquidGlassElement {
-                        x: 0.0,
-                        y: 0.0,
-                        width: lens_w,
-                        height: lens_h,
-                        radius: lens_w.min(lens_h) * 0.5,
-                        tint: [0.0; 4],
-                    },
-                    pixels_per_point: scale,
-                    opacity: lens_opacity,
-                });
-                let lens_op = &mut fragment.ops_mut()[lens_index as usize];
-                lens_op.position_override = Some(PxPosition::from_f32_xy(
-                    (lens_x * scale).round(),
-                    (lens_y * scale).round(),
-                ));
-                lens_op.size_override = Some(lens_size);
+            if let Some([lens_x, lens_y, lens_w, lens_h]) = self
+                .spec
+                .rect_dp(size.width.to_f32() / scale, size.height.to_f32() / scale)
+            {
+                let lens_size = PxSize::new(
+                    Px((lens_w * scale).round() as i32).max(Px::ZERO),
+                    Px((lens_h * scale).round() as i32).max(Px::ZERO),
+                );
+                if lens_size.width > Px::ZERO && lens_size.height > Px::ZERO {
+                    let lens_opacity = (lift * self.presence).clamp(0.0, 1.0);
+                    let mut metadata = context.render_input.metadata_mut();
+                    let fragment = metadata.fragment_mut();
+                    let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
+                        color: Color::BLACK
+                            .with_alpha((if self.dark { 0.24 } else { 0.14 }) * lens_opacity),
+                        shape: ResolvedShape::Rounded {
+                            corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
+                            corner_g2: [2.0; 4],
+                        },
+                        smoothness: Dp(10.0).to_pixels_f32(),
+                    });
+                    let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
+                    shadow_op.position_override = Some(PxPosition::from_f32_xy(
+                        (lens_x * scale).round(),
+                        ((lens_y + 2.5) * scale).round(),
+                    ));
+                    shadow_op.size_override = Some(lens_size);
+                }
             }
         }
+        content.draw(context.render_input);
     }
 }
 
@@ -1141,6 +1107,13 @@ fn segment_item(
     });
 }
 
+#[tessera]
+fn segments_container(height: Dp, modifier: Modifier, content: RenderSlot) {
+    layout(SegmentsLayout { height })
+        .modifier(modifier)
+        .child(content);
+}
+
 /// The segmented style of [`picker`](super::picker::picker).
 #[tessera]
 pub(super) fn segmented_control(
@@ -1206,18 +1179,18 @@ pub(super) fn segmented_control(
             description: accessibility_description,
             disabled: !enabled,
             ..Default::default()
-        })
-        .push_draw(SegmentFill {
-            color: track_color,
-            divider: None,
-            joined: [false; 2],
-            accent: false,
-            trailing_divider: false,
-            radius: Dp(metrics.track_radius),
-            accent_radius: Dp(metrics.accent_radius),
-            pill_inset: Dp::ZERO,
-            shadow_alpha: 0.0,
         });
+    let track_fill = SegmentFill {
+        color: track_color,
+        divider: None,
+        joined: [false; 2],
+        accent: false,
+        trailing_divider: false,
+        radius: Dp(metrics.track_radius),
+        accent_radius: Dp(metrics.accent_radius),
+        pill_inset: Dp::ZERO,
+        shadow_alpha: 0.0,
+    };
     let selection_pointer = if choosing || multiple {
         let press = remember_with_key((segments.clone(), enabled), || None);
         let bounds = remember(Vec::new);
@@ -1265,6 +1238,8 @@ pub(super) fn segmented_control(
     let pill_held = sliding_pill && enabled && active && pointed.is_some();
     let lens_lift = remember(|| LensLiftMotion::new(pill_held));
     launch(pill_held, animate_to(lens_lift, pill_held));
+    let mut sliding_overlay = None;
+    let mut sliding_pill_draw = None;
     if sliding_pill {
         let (position, presence, position_idle) =
             pill_motion.with(|m| (m.position(), m.presence(), m.is_position_idle()));
@@ -1277,6 +1252,15 @@ pub(super) fn segmented_control(
                 .unwrap_or(0.0)
         };
         let lift = press_lift.max(flight_lift);
+        let spec = FloatingLensSpec {
+            position,
+            lift,
+            count: segment_count,
+            grow_w: CAPSULE_LENS_GROW_W,
+            grow_h: CAPSULE_LENS_GROW_H,
+            edge_overhang: CAPSULE_LENS_EDGE_OVERHANG,
+            inset: metrics.pill_inset as f32,
+        };
         if presence > 0.0 {
             let mut pill_color = if dark {
                 srgb(105, 105, 111)
@@ -1291,17 +1275,21 @@ pub(super) fn segmented_control(
             } else if !active {
                 pill_color = pill_color.with_alpha(0.75);
             }
-            modifier = modifier.push_draw(SlidingCapsulePillDraw {
+            sliding_pill_draw = Some(SlidingCapsulePillDraw {
                 color: pill_color,
                 radius: Dp(metrics.accent_radius),
                 pill_inset: Dp(metrics.pill_inset),
-                position,
-                count: segment_count,
+                spec,
                 presence,
-                lift,
                 dark,
             });
         }
+        let lens_opacity = if presence > 0.0 && lift > 0.001 {
+            Some((lift * presence).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        sliding_overlay = Some((spec, lens_opacity));
     }
     let mut momentary_presses = Vec::new();
     if tracking == SegmentTracking::Momentary {
@@ -1312,11 +1300,7 @@ pub(super) fn segmented_control(
             }));
         }
     }
-    layout(SegmentsLayout {
-        height: Dp(metrics.height),
-    })
-    .modifier(modifier)
-    .child(move || {
+    let segments_slot = RenderSlot::new(move || {
         let is_selected = |index| match tracking {
             SegmentTracking::SelectOne => selected == Some(index),
             SegmentTracking::SelectAny => selected_indices.contains(&index),
@@ -1365,4 +1349,24 @@ pub(super) fn segmented_control(
             });
         }
     });
+    if let Some((spec, lens_opacity)) = sliding_overlay {
+        let mut inner_modifier = Modifier::new().push_draw(track_fill);
+        if let Some(pill_draw) = sliding_pill_draw {
+            inner_modifier = inner_modifier.push_draw(pill_draw);
+        }
+        layout(FloatingLensOverlayLayout { spec })
+            .modifier(modifier)
+            .child(move || {
+                segments_container(Dp(metrics.height), inner_modifier.clone(), segments_slot);
+                if let Some(opacity) = lens_opacity {
+                    floating_lens_overlay(opacity);
+                }
+            });
+    } else {
+        layout(SegmentsLayout {
+            height: Dp(metrics.height),
+        })
+        .modifier(modifier.push_draw(track_fill))
+        .child(segments_slot);
+    }
 }

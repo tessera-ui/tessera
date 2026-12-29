@@ -768,27 +768,24 @@ pub(crate) fn cupertino_symbol(
             }
         },
     };
-    let [r, g, b, _] = color_to_srgba8(resolved_color);
-    let rgb24 = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    let alpha = resolved_color.a.clamp(0.0, 1.0);
     let (vb_w, vb_h, _) = symbol_svg_spec(symbol);
     let width = Dp(size.0 * f64::from(vb_w) / 24.0);
     let height = Dp(size.0 * f64::from(vb_h) / 24.0);
-    let painter: Painter = remember_with_key((symbol, rgb24), || {
-        Painter::from(cached_symbol_svg(symbol, rgb24))
+    let painter: Painter = remember_with_key(symbol, || {
+        Painter::from(cached_symbol_svg(symbol, 0x00FF_FFFF))
     })
     .get();
-    let mut icon_mod = modifier
+    let icon_mod = modifier
         .unwrap_or_default()
         .size(width, height)
         .clear_and_set_semantics(SemanticsArgs {
             hidden: true,
             ..Default::default()
         });
-    if alpha < 0.999 {
-        icon_mod = icon_mod.alpha(alpha);
-    }
-    image().painter(painter).modifier(icon_mod);
+    image()
+        .painter(painter)
+        .tint(resolved_color)
+        .modifier(icon_mod);
 }
 
 /// Renders a `26×26 dp` rounded-square settings badge holding a white symbol.

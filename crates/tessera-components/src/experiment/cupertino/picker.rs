@@ -39,8 +39,9 @@ use super::{
     radio_button::{radio_button, radio_group, radio_row_spacing},
     segmented_control::{Segment, segmented_control},
     tab_view::{
-        FloatingCapsuleItemSemantics, FloatingTabLensDraw, FloatingTabPointer, TabLensMotion,
-        TabLensTarget, TabScrubPress,
+        FloatingCapsuleItemSemantics, FloatingLensOverlayLayout, FloatingLensSpec,
+        FloatingTabPillDraw, FloatingTabPointer, TabLensMotion, TabLensTarget, TabScrubPress,
+        floating_lens_overlay,
     },
     text::text,
     theme::{AccentColor, Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle},
@@ -54,8 +55,9 @@ const POP_UP_PANEL_INSET: f64 = 5.0;
 const POP_UP_PANEL_RADIUS: f64 = 10.0;
 const POP_UP_MOTION: Duration = Duration::from_millis(160);
 const FLOATING_CAPSULE_HEIGHT: Dp = Dp(36.0);
-const FLOATING_CAPSULE_LENS_GROW_W: f32 = 18.0;
-const FLOATING_CAPSULE_LENS_GROW_H: f32 = 16.0;
+const FLOATING_CAPSULE_LENS_GROW_W: f32 = 12.0;
+const FLOATING_CAPSULE_LENS_GROW_H: f32 = 10.0;
+const FLOATING_CAPSULE_LENS_EDGE_OVERHANG: f32 = 5.0;
 
 /// Rounds its child's size up to whole points and centres the child, snapped to device pixels.
 #[derive(Clone, Copy, PartialEq)]
@@ -741,43 +743,54 @@ fn floating_capsule_picker(
         .accessibility_role(Role::RadioGroup)
         .accessibility_label_optional(accessibility_label)
         .modifier(container_modifier);
+    let spec = FloatingLensSpec {
+        position: animated_pos,
+        lift,
+        count,
+        grow_w: FLOATING_CAPSULE_LENS_GROW_W,
+        grow_h: FLOATING_CAPSULE_LENS_GROW_H,
+        edge_overhang: FLOATING_CAPSULE_LENS_EDGE_OVERHANG,
+        inset: 0.0,
+    };
     glass_builder.child(move || {
         let options = options.clone();
-        let mut inner_modifier = Modifier::new()
-            .fill_max_size()
-            .push_draw(FloatingTabLensDraw {
-                dark,
-                position: animated_pos,
-                lift,
-                count,
-                grow_w: FLOATING_CAPSULE_LENS_GROW_W,
-                grow_h: FLOATING_CAPSULE_LENS_GROW_H,
-            });
-        if enabled {
-            inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
-                press,
-                count,
-                on_select,
-            });
-        }
-        row()
-            .cross_axis_alignment(CrossAxisAlignment::Center)
-            .modifier(inner_modifier)
-            .children(move || {
-                for (index, label) in options.iter().cloned().enumerate() {
-                    let active_weight = (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
-                    let item = floating_capsule_item(
-                        index,
-                        label,
-                        index == selection,
-                        active_weight,
-                        enabled,
-                        tint_color,
-                        theme,
-                    );
-                    if let Some(on_select) = on_select {
-                        item.on_select_shared(on_select);
-                    }
+        layout(FloatingLensOverlayLayout { spec })
+            .modifier(Modifier::new().fill_max_size())
+            .child(move || {
+                let options = options.clone();
+                let mut inner_modifier = Modifier::new()
+                    .fill_max_size()
+                    .push_draw(FloatingTabPillDraw { dark, spec });
+                if enabled {
+                    inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
+                        press,
+                        count,
+                        on_select,
+                    });
+                }
+                row()
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .modifier(inner_modifier)
+                    .children(move || {
+                        for (index, label) in options.iter().cloned().enumerate() {
+                            let active_weight =
+                                (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
+                            let item = floating_capsule_item(
+                                index,
+                                label,
+                                index == selection,
+                                active_weight,
+                                enabled,
+                                tint_color,
+                                theme,
+                            );
+                            if let Some(on_select) = on_select {
+                                item.on_select_shared(on_select);
+                            }
+                        }
+                    });
+                if lift > 0.001 {
+                    floating_lens_overlay(lift);
                 }
             });
     });
