@@ -306,8 +306,15 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
 }
 
+struct GlassEval {
+    colour: vec4<f32>,
+    field: vec4<f32>,
+    aa: f32,
+    coverage: f32,
+};
+
 // Glass colour (premultiplied) over the destination, before the diffuse highlight.
-fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
+fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
     let ft = group_field_with_tint(p, params.field.y);
     let field = ft.field;
     let d = field.x;
@@ -315,8 +322,6 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
     let alpha = field.w;
     let aa = field_width(d);
     let coverage = clamp(0.5 - d / aa, 0.0, 1.0) * alpha;
-    let shadow_field = group_field(p - params.shadow.xy, params.field.y);
-    let ring_field = group_field(p - params.ring.xy, params.field.y);
 
     var highlight = 0.0;
     var rim_mask = 0.0;
@@ -341,9 +346,13 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
     }
 
     var ring = 0.0;
+    var ring_computed = false;
+    var ring_field = vec4(10000.0, 0.0, 0.0, 0.0);
     let ring_opacity = params.ring_clamp.x;
     let ring_mask = params.ring_clamp.y;
     if ring_opacity > 0.0 && (coverage > 0.0 || ring_mask < 1.0) {
+        ring_field = group_field(p - params.ring.xy, params.field.y);
+        ring_computed = true;
         let inv_r = 1.0 / max(params.ring.w, 1e-5);
         let a = inv_r * ring_field.x;
         let b = a + params.ring.z * inv_r;
@@ -352,13 +361,18 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
     }
 
     var shadow_amount = 0.0;
-    if coverage < 1.0 {
+    if coverage < 1.0 && params.blur.w > 0.0 {
+        let shadow_field = select(
+            group_field(p - params.shadow.xy, params.field.y),
+            ring_field,
+            ring_computed && all(params.shadow.xy == params.ring.xy),
+        );
         shadow_amount = params.blur.w * shadow_field.w * gauss_tail(shadow_field.x * params.shadow.z);
     }
     let shadow = shadow_amount * params.shadow_colour;
     let light_tint_rim = rim_mask > 1e-6 && ft.tint.a > 0.0 && params.sampling.y <= 0.5;
     if coverage == 0.0 && shadow_amount < 1e-6 && highlight < 1e-6 && ring < 1e-6 && !light_tint_rim {
-        return vec4(0.0);
+        return GlassEval(vec4(0.0), field, aa, coverage);
     }
 
     var body = vec4(0.0);
@@ -450,15 +464,14 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> vec4<f32> {
         }
         out = vec4(rgb2 - (1.0 - a) * fill, a);
     }
-    return out;
+    return GlassEval(out, field, aa, coverage);
 }
 
-fn diffuse_highlight(p: vec2<f32>, dst: vec4<f32>) -> vec4<f32> {
-    let field = group_field(p, params.field.z);
-    let inv_len = 1.0 / length(field.yz);
+fn diffuse_highlight_with_width(p: vec2<f32>, dst: vec4<f32>, field: vec4<f32>, base_aa: f32) -> vec4<f32> {
+    let inv_len = 1.0 / max(length(field.yz), 1e-4);
     let n = field.yz * inv_len;
     let depth = (-field.x - params.diffuse.w) * inv_len;
-    let fw = field_width(depth);
+    let fw = max(base_aa * inv_len, 1e-4);
     let k = dot(n, params.diffuse.xy);
     let inner = saturate_nan(depth / fw + 0.5);
     var bands = vec4(0.0);
@@ -499,6 +512,14 @@ fn diffuse_highlight(p: vec2<f32>, dst: vec4<f32>) -> vec4<f32> {
     return vec4(out.rgb, clamp(out.a, 0.0, 1.0));
 }
 
+fn diffuse_highlight(p: vec2<f32>, dst: vec4<f32>) -> vec4<f32> {
+    let field = group_field(p, params.field.z);
+    let inv_len = 1.0 / max(length(field.yz), 1e-4);
+    let depth = (-field.x - params.diffuse.w) * inv_len;
+    let fw = field_width(depth);
+    return diffuse_highlight_with_width(p, dst, field, fw / inv_len);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let px = in.position.xy;
@@ -507,13 +528,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let from_bottom = vec2(px.x, params.target_scene.y - px.y);
     let uv0 = (from_bottom - params.surface.xy) * 0.5;
 
+    let eval = glass_colour(px, p, uv0);
+    let needs_diffuse = eval.field.w > 0.0
+        && eval.field.x < 1.0
+        && -eval.field.x < params.diffuse_height.z + 2.0
+        && (params.diffuse_tone.x > 0.0 || params.diffuse_tone.y > 0.0);
+    if eval.colour.a == 0.0 && !needs_diffuse {
+        discard;
+    }
+
     let scene_pixel = vec2<i32>(floor(px - params.target_scene.zw));
     let stored = textureLoad(scene_texture, scene_pixel, 0);
     let dst0 = vec4(srgb_encode(stored.rgb), stored.a);
 
-    let glass = glass_colour(px, p, uv0);
+    let glass = eval.colour;
     let dst1 = glass + dst0 * (1.0 - glass.a);
-    let dst2 = diffuse_highlight(p, dst1);
+    var dst2 = dst1;
+    if needs_diffuse {
+        let diffuse_field = select(
+            group_field(p, params.field.z),
+            eval.field,
+            u32(params.field.w) == 1u,
+        );
+        dst2 = diffuse_highlight_with_width(p, dst1, diffuse_field, eval.aa);
+    }
     let result = mix(dst0, dst2, params.origin_scale.w);
     return vec4(srgb_decode(result.rgb), result.a);
 }
@@ -596,7 +634,7 @@ fn fs_lens_background(in: VertexOutput) -> @location(0) vec4<f32> {
     let pixel = region_pixel(in.position.xy);
     let p = (pixel.px - params.origin_scale.xy) / params.origin_scale.z;
     let dst = textureLoad(scene_texture, pixel.texel, 0);
-    let glass = glass_colour(pixel.px, p, vec2<f32>(pixel.texel) + 0.5);
+    let glass = glass_colour(pixel.px, p, vec2<f32>(pixel.texel) + 0.5).colour;
     return glass + dst * (1.0 - glass.a);
 }
 

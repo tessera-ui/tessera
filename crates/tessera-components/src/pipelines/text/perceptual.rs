@@ -32,10 +32,10 @@ const MASK_BYTES: u64 = 32 * 1024 * 1024;
 const GLYPH_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_FRAMES: u64 = 120;
 
-fn quantize_subpixel_64(pos: f32) -> (i32, u8) {
+fn quantize_subpixel_8(pos: f32) -> (i32, u8) {
     let floor = pos.floor();
-    let bin = ((pos - floor) * 64.0).round() as u8;
-    if bin >= 64 {
+    let bin = ((pos - floor) * 8.0).round() as u8;
+    if bin >= 8 {
         (floor as i32 + 1, 0)
     } else {
         (floor as i32, bin)
@@ -113,7 +113,7 @@ impl GlyphCache {
     ) -> Option<&RasterizedGlyph> {
         let cache_key = (key, revision);
         if !self.images.contains(&cache_key) {
-            let offset = (f32::from(key.x_bin) / 64.0, f32::from(key.y_bin) / 64.0);
+            let offset = (f32::from(key.x_bin) / 8.0, 0.0);
             let image = rasterizer::rasterize_glyph_unhinted(
                 font_data,
                 key.glyph_id,
@@ -245,6 +245,7 @@ pub(crate) struct PerceptualTextPipeline {
     masks: LruCache<MaskKey, Mask>,
     glyphs: GlyphCache,
     transparent: wgpu::TextureView,
+    empty_tint: wgpu::Buffer,
     scratch: InkPixels,
     bytes: u64,
     frame: u64,
@@ -360,12 +361,19 @@ impl PerceptualTextPipeline {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let empty_tint = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Empty text tint bounds"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         Self {
             pipeline,
             layout,
             masks: LruCache::new(NonZeroUsize::new(2048).expect("nonzero capacity")),
             glyphs: GlyphCache::new(),
             transparent,
+            empty_tint,
             scratch: InkPixels::new(0),
             bytes: 0,
             frame: 0,
@@ -388,7 +396,9 @@ impl PerceptualTextPipeline {
         queue: &wgpu::Queue,
     ) -> Option<(MaskKey, [f32; 2])> {
         let (base_x, bin_x, frac_x) = quantize_origin_8(origin.x);
-        let (base_y, bin_y, frac_y) = quantize_origin_8(origin.y);
+        let base_y = origin.y.round();
+        let bin_y = 0u8;
+        let frac_y = 0.0f32;
         let base = [base_x, base_y];
         let fraction = [frac_x, frac_y];
         let key = MaskKey {
@@ -470,8 +480,9 @@ impl PerceptualTextPipeline {
                 for glyph in glyph_run.positioned_glyphs() {
                     let raw_x = area_left + glyph.x * scale;
                     let raw_y = area_top + (glyph.y + baseline_delta) * scale;
-                    let (gx, x_bin) = quantize_subpixel_64(raw_x);
-                    let (gy, y_bin) = quantize_subpixel_64(raw_y);
+                    let (gx, x_bin) = quantize_subpixel_8(raw_x);
+                    let gy = raw_y.round() as i32;
+                    let y_bin = 0u8;
                     let glyph_key = PerceptualGlyphKey {
                         font_id: font_data.data.id(),
                         font_index: font_data.index,
@@ -617,6 +628,10 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
     }
 
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualTextCommand>) {
+        if context.commands.is_empty() {
+            return;
+        }
+        context.render_pass.set_pipeline(&self.pipeline);
         for (command, geometry) in context.commands {
             let origin = geometry.local_to_window.map_point(PxPosition::ZERO);
             let scale = geometry.local_to_window.scale();
@@ -637,27 +652,28 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
                 .map_or((Color::TRANSPARENT, &[][..]), |(color, rects)| {
                     (*color, rects.as_slice())
                 });
-            let tint_bounds: SmallVec<[[f32; 4]; 4]> = tint_rects
-                .iter()
-                .map(|r| {
-                    let min = geometry
-                        .local_to_window
-                        .map_point(PxPosition::new(r.x, r.y));
-                    let max = geometry
-                        .local_to_window
-                        .map_point(PxPosition::new(r.x + r.width, r.y + r.height));
-                    [min.x, min.y, max.x, max.y]
-                })
-                .collect();
-            let tint_bounds = if tint_bounds.is_empty() {
-                &[[0.0; 4]][..]
+            let tint_frame_buffer;
+            let tint_binding = if tint_rects.is_empty() {
+                self.empty_tint.as_entire_binding()
             } else {
-                &tint_bounds
+                let tint_bounds: SmallVec<[[f32; 4]; 4]> = tint_rects
+                    .iter()
+                    .map(|r| {
+                        let min = geometry
+                            .local_to_window
+                            .map_point(PxPosition::new(r.x, r.y));
+                        let max = geometry
+                            .local_to_window
+                            .map_point(PxPosition::new(r.x + r.width, r.y + r.height));
+                        [min.x, min.y, max.x, max.y]
+                    })
+                    .collect();
+                tint_frame_buffer = context.graphics.frame_buffer(
+                    wgpu::BufferUsages::STORAGE,
+                    bytemuck::cast_slice(&tint_bounds),
+                );
+                tint_frame_buffer.binding()
             };
-            let tint_buffer = context.graphics.frame_buffer(
-                wgpu::BufferUsages::STORAGE,
-                bytemuck::cast_slice(tint_bounds),
-            );
             let uniform = [
                 [
                     base[0],
@@ -713,11 +729,10 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: tint_buffer.binding(),
+                            resource: tint_binding,
                         },
                     ],
                 });
-            context.render_pass.set_pipeline(&self.pipeline);
             context.render_pass.set_bind_group(0, &bind_group, &[]);
             context.render_pass.draw(0..6, 0..1);
         }
@@ -748,16 +763,16 @@ mod tests {
     }
 
     #[test]
-    fn subpixel_64_quantization_preserves_fine_positions() {
+    fn subpixel_8_quantization_preserves_eighth_pixel_positions() {
         for (position, expected) in [
-            (0.1, 0.09375),
-            (0.9, 0.90625),
-            (-0.1, -0.09375),
-            (-0.9, -0.90625),
+            (0.1, 0.125),
+            (0.9, 0.875),
+            (-0.1, -0.125),
+            (-0.9, -0.875),
             (1.999, 2.0),
         ] {
-            let (base, bin) = quantize_subpixel_64(position);
-            assert_eq!(base as f32 + f32::from(bin) / 64.0, expected);
+            let (base, bin) = quantize_subpixel_8(position);
+            assert_eq!(base as f32 + f32::from(bin) / 8.0, expected);
         }
     }
 

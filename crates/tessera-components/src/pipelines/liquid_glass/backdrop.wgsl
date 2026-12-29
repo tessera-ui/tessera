@@ -18,7 +18,8 @@ struct BackdropParams {
 
 @group(0) @binding(0) var<uniform> backdrop: BackdropParams;
 @group(0) @binding(1) var source: texture_2d<f32>;
-@group(0) @binding(2) var destination: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var destination: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var source_sampler: sampler;
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3(0.0031308));
@@ -80,7 +81,7 @@ fn level_texel(texel: vec2<i32>, mirrored: bool) -> vec4<f32> {
 }
 
 // Level n > 0: the 13-tap kernel over 2x2 boxes of level n - 1. Level 1 reads level 0 with
-// mirror addressing over the capture region.
+// mirror addressing over the capture region; interior boxes use a single bilinear fetch.
 @compute @workgroup_size(8, 8)
 fn cs_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = vec2<i32>(id.xy);
@@ -88,28 +89,26 @@ fn cs_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let mirrored = backdrop.capture.w != 0;
+    let inv_src_tex = vec2(1.0) / vec2<f32>(textureDimensions(source));
+    let src_origin = backdrop.levels.xy;
+    let src_size = backdrop.sizes.xy;
+    let cap_min = backdrop.capture.xy;
+    let cap_max = cap_min + backdrop.region.zw;
     var colour = vec4(0.0);
     for (var i = 0; i < 13; i++) {
         let tap = TAPS[i];
         let corner = 2 * (texel + vec2<i32>(tap.xy));
-        let box = (level_texel(corner, mirrored) + level_texel(corner + vec2(1, 0), mirrored)
-            + level_texel(corner + vec2(0, 1), mirrored) + level_texel(corner + vec2(1, 1), mirrored)) * 0.25;
+        let in_src = all(corner >= vec2(0)) && all(corner + vec2(1) < src_size);
+        let in_cap = !mirrored || (all(corner >= cap_min) && all(corner + vec2(1) < cap_max));
+        var box: vec4<f32>;
+        if in_src && in_cap {
+            let uv = (vec2<f32>(src_origin + corner) + vec2(1.0)) * inv_src_tex;
+            box = textureSampleLevel(source, source_sampler, uv, 0.0);
+        } else {
+            box = (level_texel(corner, mirrored) + level_texel(corner + vec2(1, 0), mirrored)
+                + level_texel(corner + vec2(0, 1), mirrored) + level_texel(corner + vec2(1, 1), mirrored)) * 0.25;
+        }
         colour += tap.z * box;
     }
     textureStore(destination, texel, colour);
-}
-
-// Full-resolution copy of a region given by its top-left target pixel (`region.xy`) and size
-// (`sizes.zw`), stored with rows from the bottom up.
-@compute @workgroup_size(8, 8)
-fn cs_copy(@builtin(global_invocation_id) id: vec3<u32>) {
-    let texel = vec2<i32>(id.xy);
-    if any(texel >= backdrop.sizes.zw) {
-        return;
-    }
-    let pixel = vec2(backdrop.region.x + texel.x, backdrop.region.y + backdrop.sizes.w - 1 - texel.y)
-        - backdrop.scene.xy;
-    let size = vec2<i32>(textureDimensions(source));
-    let stored = textureLoad(source, clamp(pixel, vec2(0), size - 1), 0);
-    textureStore(destination, texel, vec4(srgb_encode(stored.rgb), stored.a));
 }

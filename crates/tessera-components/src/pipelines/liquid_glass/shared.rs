@@ -1,5 +1,6 @@
-use encase::{ShaderType, StorageBuffer, UniformBuffer, internal::WriteInto};
+use encase::{ShaderSize, ShaderType, StorageBuffer, UniformBuffer, internal::WriteInto};
 use glam::IVec4;
+use smallvec::{SmallVec, smallvec};
 use tessera_ui::{render::GraphicsDevice, wgpu};
 
 use super::params::{Elements, GlassParams};
@@ -21,6 +22,9 @@ pub(super) struct Shared {
     backdrop_shader: wgpu::ShaderModule,
     backdrop_layout: wgpu::BindGroupLayout,
     backdrop_pipeline_layout: wgpu::PipelineLayout,
+    copy_shader: wgpu::ShaderModule,
+    copy_layout: wgpu::BindGroupLayout,
+    copy_pipeline_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
 }
 
@@ -31,16 +35,18 @@ pub(super) struct GlassTextures<'a> {
     pub original: &'a wgpu::TextureView,
 }
 
-fn bytes<T: ShaderType + WriteInto>(value: &T, uniform: bool) -> Vec<u8> {
-    if uniform {
-        let mut content = UniformBuffer::new(Vec::<u8>::new());
-        content.write(value).expect("liquid glass uniforms");
-        content.into_inner()
-    } else {
-        let mut content = StorageBuffer::new(Vec::<u8>::new());
-        content.write(value).expect("liquid glass storage");
-        content.into_inner()
-    }
+fn uniform_bytes<T: ShaderSize + WriteInto>(value: &T) -> SmallVec<[u8; 640]> {
+    let mut content: SmallVec<[u8; 640]> = smallvec![0u8; T::SHADER_SIZE.get() as usize];
+    UniformBuffer::new(content.as_mut_slice())
+        .write(value)
+        .expect("liquid glass uniforms");
+    content
+}
+
+fn storage_bytes<T: ShaderType + WriteInto>(value: &T) -> Vec<u8> {
+    let mut content = StorageBuffer::new(Vec::<u8>::new());
+    content.write(value).expect("liquid glass storage");
+    content.into_inner()
 }
 
 impl Shared {
@@ -52,6 +58,10 @@ impl Shared {
         let backdrop_shader = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass backdrop"),
             source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()),
+        });
+        let copy_shader = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("liquid glass copy"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("copy.wgsl").into()),
         });
         let texture = |binding, visibility, filterable| wgpu::BindGroupLayoutEntry {
             binding,
@@ -106,6 +116,33 @@ impl Shared {
                     wgpu::ShaderStages::COMPUTE,
                     wgpu::BufferBindingType::Uniform,
                 ),
+                texture(1, wgpu::ShaderStages::COMPUTE, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let copy_layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquid glass copy layout"),
+            entries: &[
+                buffer(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    wgpu::BufferBindingType::Uniform,
+                ),
                 texture(1, wgpu::ShaderStages::COMPUTE, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
@@ -132,10 +169,13 @@ impl Shared {
                 "liquid glass backdrop pipeline layout",
                 &backdrop_layout,
             ),
+            copy_pipeline_layout: layout("liquid glass copy pipeline layout", &copy_layout),
             glass_shader,
             glass_layout,
             backdrop_shader,
             backdrop_layout,
+            copy_shader,
+            copy_layout,
             sampler: gpu.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("liquid glass sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -187,7 +227,7 @@ impl Shared {
         })
     }
 
-    pub fn compute(
+    pub fn compute_backdrop(
         &self,
         gpu: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
@@ -203,8 +243,24 @@ impl Shared {
         })
     }
 
+    pub fn compute_copy(
+        &self,
+        gpu: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        entry_point: &str,
+    ) -> wgpu::ComputePipeline {
+        gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(&self.copy_pipeline_layout),
+            module: &self.copy_shader,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
+    pub fn dispatch_backdrop(
         &self,
         graphics: &GraphicsDevice,
         encoder: &mut wgpu::CommandEncoder,
@@ -214,7 +270,7 @@ impl Shared {
         destination: &wgpu::TextureView,
         size: [i32; 2],
     ) {
-        let buffer = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &bytes(uniforms, true));
+        let buffer = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(uniforms));
         let bindings = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("liquid glass backdrop bindings"),
             layout: &self.backdrop_layout,
@@ -231,10 +287,57 @@ impl Shared {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(destination),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("liquid glass backdrop"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.dispatch_workgroups(
+            (size[0] as u32).div_ceil(8),
+            (size[1] as u32).div_ceil(8),
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_copy(
+        &self,
+        graphics: &GraphicsDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        uniforms: &BackdropParams,
+        source: &wgpu::TextureView,
+        destination: &wgpu::TextureView,
+        size: [i32; 2],
+    ) {
+        let buffer = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(uniforms));
+        let bindings = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("liquid glass copy bindings"),
+            layout: &self.copy_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(destination),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("liquid glass copy"),
             timestamp_writes: None,
         });
         pass.set_pipeline(pipeline);
@@ -253,8 +356,8 @@ impl Shared {
         elements: &Elements,
         textures: GlassTextures<'_>,
     ) -> wgpu::BindGroup {
-        let uniforms = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &bytes(params, true));
-        let elements = graphics.frame_buffer(wgpu::BufferUsages::STORAGE, &bytes(elements, false));
+        let uniforms = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(params));
+        let elements = graphics.frame_buffer(wgpu::BufferUsages::STORAGE, &storage_bytes(elements));
         let view = wgpu::BindingResource::TextureView;
         graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("liquid glass bindings"),
