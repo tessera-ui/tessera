@@ -315,11 +315,11 @@ mod tests {
     #[test]
     fn spring_samples_and_shape_schedule_match_the_reference_animation() {
         for (millis, expected) in [
-            (50, 0.184660926),
-            (100, 0.527367473),
-            (150, 0.826900542),
-            (200, 1.011090755),
-            (250, 1.086345792),
+            (50, 0.184_660_93),
+            (100, 0.527_367_5),
+            (150, 0.826_900_54),
+            (200, 1.011_090_8),
+            (250, 1.086_345_8),
         ] {
             assert!((spring_value(millis * 1_000_000) - expected).abs() < 0.000002);
         }
@@ -487,7 +487,7 @@ mod tests {
                     }
                 }
                 crossings.sort_by(f32::total_cmp);
-                for pair in crossings.chunks_exact(2) {
+                for pair in crossings.as_chunks::<2>().0 {
                     for x in 0..64 {
                         coverage[row * 64 + x] +=
                             (pair[1].min(x as f32 + 1.0) - pair[0].max(x as f32)).clamp(0.0, 1.0)
@@ -542,7 +542,9 @@ mod tests {
                         .unwrap();
                 }
                 let error: f32 = pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .zip(reference)
                     .map(|(pixel, expected)| (pixel[3] as f32 / 255.0 - expected).abs())
                     .sum();

@@ -558,8 +558,8 @@ pub fn floating_action_button_menu(
         enabled,
         alignment,
         colors,
-        open_label: open_label.unwrap_or_else(|| I18N.text("md3-open-actions").into()),
-        close_label: close_label.unwrap_or_else(|| I18N.text("md3-close-actions").into()),
+        open_label: open_label.unwrap_or_else(|| I18N.text("md3-open-actions")),
+        close_label: close_label.unwrap_or_else(|| I18N.text("md3-close-actions")),
         scrim_color: scrim_color.unwrap_or(Color::TRANSPARENT),
     };
     let data = remember(|| current.clone());
@@ -882,7 +882,7 @@ fn fab_menu_action(
                 .child(move || {
                     let item = data.with(|data| data.items[index].clone());
                     let style = use_context::<MaterialTheme>()
-                        .unwrap()
+                        .expect("MaterialTheme must be provided")
                         .get()
                         .typography
                         .title_medium;

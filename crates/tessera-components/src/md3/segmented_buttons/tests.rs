@@ -171,7 +171,7 @@ fn text_height(renderer: &UiTest, label: &str) -> f64 {
 }
 
 fn indicator_ink(renderer: &UiTest) -> usize {
-    let bounds = bounds(&renderer, "Indicator");
+    let bounds = bounds(renderer, "Indicator");
     let center_x = ((bounds.x0 + bounds.x1) / 2.0) as u32;
     let center_y = ((bounds.y0 + bounds.y1) / 2.0) as u32;
     let pixels = renderer.read_pixels();
@@ -209,7 +209,7 @@ fn check_segments_at_density(scale: f64) {
     let day = bounds(&renderer, "Single Day");
     let label = text_rect(&renderer, "Day");
     assert!(
-        (label[0] as f64 + label[2] as f64 / 2.0 - (day.x0 + day.x1) / 2.0).abs() <= 1.0,
+        (label[0] + label[2] / 2.0 - (day.x0 + day.x1) / 2.0).abs() <= 1.0,
         "labels without icons stay centered"
     );
     assert!(

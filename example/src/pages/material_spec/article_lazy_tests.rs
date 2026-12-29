@@ -18,7 +18,7 @@ fn find(
         .expect("published accessibility")
         .reading_order()
         .find(|(_, node)| {
-            crate::has_label(&node, label)
+            crate::has_label(node, label)
                 && role.is_none_or(|role| node.role() == role)
                 && !node.is_hidden()
                 && node.bounds().is_some()
@@ -186,7 +186,7 @@ fn text_field_route_compacts_navigation_and_reveals_retained_outlined_callouts_a
         assert!(
             snapshot.nodes.iter().any(|(_, node)| {
                 node.role() == Role::Note
-                    && crate::has_label(&node, label.as_str())
+                    && crate::has_label(node, label.as_str())
                     && node.bounds().is_some_and(|bounds| {
                         bounds.x0 >= panel.x0
                             && bounds.x1 <= panel.x1
@@ -463,7 +463,7 @@ fn real_buttons_route_retains_visited_native_state_reveals_cold_sections_and_pre
     let label = semantics
         .reading_order()
         .find(|(_, node)| {
-            crate::has_label(&node, "Label")
+            crate::has_label(node, "Label")
                 && node.role() == Role::Button
                 && node.bounds().is_some_and(|bounds| {
                     bounds.y0 >= heading.y1
@@ -933,7 +933,7 @@ fn app_mail_destination(renderer: &UiTest, label: &str) -> (NodeId, Node) {
     tree.subtree(dialog)
         .find(|(id, node)| {
             node.role() == Role::Tab
-                && crate::has_label(&node, label)
+                && crate::has_label(node, label)
                 && node_is_exposed(tree.nodes(), *id)
         })
         .map(|(id, node)| (id, node.clone()))
@@ -1256,7 +1256,7 @@ fn app_rail_destination(renderer: &UiTest, label: &str) -> (NodeId, Node) {
     tree.subtree(dialog)
         .find(|(id, node)| {
             node.role() == Role::Tab
-                && crate::has_label(&node, label)
+                && crate::has_label(node, label)
                 && node_is_exposed(tree.nodes(), *id)
         })
         .map(|(id, node)| (id, node.clone()))

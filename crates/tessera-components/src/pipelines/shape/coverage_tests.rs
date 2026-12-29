@@ -175,11 +175,7 @@ fn resized_scene_uses_logical_viewport_for_fractional_clips() {
                     let mut exact = create(width, height, sample_count);
                     exact.frames(2);
                     let expected = exact.read_pixels();
-                    assert!(
-                        expected
-                            .chunks_exact(4)
-                            .any(|pixel| pixel == [0, 0, 0, 255])
-                    );
+                    assert!(expected.as_chunks::<4>().0.contains(&[0, 0, 0, 255]));
                     assert_eq!(
                         resized.read_pixels(),
                         expected,

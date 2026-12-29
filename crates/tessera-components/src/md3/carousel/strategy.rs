@@ -305,6 +305,7 @@ impl Arrangement {
                 || (self.large > self.medium && self.medium > self.small))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fit(
         viewport: f32,
         spacing: f32,
@@ -350,6 +351,7 @@ impl Arrangement {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn best(
         viewport: f32,
         spacing: f32,

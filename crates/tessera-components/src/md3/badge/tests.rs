@@ -87,7 +87,10 @@ fn fixture(probe: tessera_ui::testing::TestProbe<Option<State<Settings>>>) {
     let palettes = remember(|| {
         [
             MaterialTheme::default(),
-            MaterialTheme::from_seed(Color::from_rgb(0.135633335, 0.080219820, 0.371237695), true),
+            MaterialTheme::from_seed(
+                Color::from_rgb(0.135_633_33, 0.080_219_82, 0.371_237_7),
+                true,
+            ),
         ]
     });
     probe.set(Some(settings));
@@ -259,8 +262,11 @@ fn check_density(scale: f64, expected: [i64; 5]) {
     );
     for dark in [false, true] {
         let scheme = if dark {
-            MaterialTheme::from_seed(Color::from_rgb(0.135633335, 0.080219820, 0.371237695), true)
-                .color_scheme
+            MaterialTheme::from_seed(
+                Color::from_rgb(0.135_633_33, 0.080_219_82, 0.371_237_7),
+                true,
+            )
+            .color_scheme
         } else {
             MaterialTheme::default().color_scheme
         };

@@ -115,6 +115,7 @@ fn async_pointer_context(down: &PointerDown, change: &PointerChange) -> PointerE
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn async_clickable_detector(
     mut scope: PointerInputScope,
     mut on_click: impl FnMut(),

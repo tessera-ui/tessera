@@ -430,7 +430,11 @@ fn check_pixels_and_motion() {
         let pixels = renderer.read_pixels();
         if width == 0.0 || height == 0.0 {
             assert!(
-                pixels.chunks_exact(4).all(|pixel| pixel == &pixels[..4]),
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel == &pixels[..4]),
                 "zero extent must leave no stroke or stop pixels"
             );
         }
@@ -637,7 +641,9 @@ fn check_circular_pixels_and_motion() {
         "half-alpha stroke"
     );
     assert!(
-        flat.chunks_exact(4)
+        flat.as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[0] >= 187 && p[1] >= 187 && p[2] >= 187),
         "tile boundaries and joined segments must blend once"
     );
@@ -646,7 +652,9 @@ fn check_circular_pixels_and_motion() {
     let fractional = renderer.read_pixels();
     assert!(
         fractional
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[0] >= 187 && p[1] >= 187 && p[2] >= 187),
         "fractional tile edges retain uniform alpha"
     );
@@ -740,7 +748,9 @@ fn check_circular_pixels_and_motion() {
     assert!(
         renderer
             .read_pixels()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3] == [255, 255, 255]),
         "zero bounds do not draw"
     );

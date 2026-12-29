@@ -512,7 +512,9 @@ mod tests {
             assert!(
                 renderer
                     .read_pixels()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[3] > 0)
             );
         }

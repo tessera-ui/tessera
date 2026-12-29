@@ -197,8 +197,10 @@ fn scaled_rect_identity_elliptical_caps_zero_and_fractional_clip() {
         assert!(
             renderer
                 .read_pixels()
-                .chunks_exact(4)
-                .all(|pixel| pixel == [255, 255, 255, 255]),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == [255, 255, 255, 255]),
             "zero scale produces no pixels"
         );
         drop(renderer);

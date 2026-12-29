@@ -188,7 +188,12 @@ fn equal_patch(actual: &[u8], expected: &[u8]) {
 
 fn equal_feedback_patch(actual: &[u8], expected: &[u8]) {
     assert_eq!(actual.len(), expected.len());
-    for (actual, expected) in actual.chunks_exact(4).zip(expected.chunks_exact(4)) {
+    for (actual, expected) in actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+    {
         // Ripple and state-layer passes add coverage at partially covered
         // edges.
         let tolerance = if expected[1] > 0 && expected[1] < 255 {
@@ -208,7 +213,9 @@ fn equal_feedback_patch(actual: &[u8], expected: &[u8]) {
 
 fn ink(patch: &[u8]) -> u64 {
     patch
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| u64::from(255 - pixel[1]))
         .sum()
 }

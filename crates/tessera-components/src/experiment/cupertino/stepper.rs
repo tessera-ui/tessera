@@ -726,6 +726,7 @@ fn stepper_label_slot(label: RenderSlot, color: Color) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn stepper_control_core(
     state: State<Value>,

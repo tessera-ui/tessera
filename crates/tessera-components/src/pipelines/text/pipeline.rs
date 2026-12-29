@@ -928,6 +928,7 @@ impl TextData {
 
     /// Shapes a rich-text paragraph with per-run colors and metadata.
     #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn shape_rich(
         runs: &[(String, Option<Color>, usize)],
         format: TextFormat,

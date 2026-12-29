@@ -723,7 +723,8 @@ pub(crate) fn symbol_svg_spec(symbol: CupertinoSymbol) -> (f32, f32, &'static st
 
 /// Builds and caches an opaque SVG document tinted with `rgb24` (sRGB `#rrggbb`).
 pub(crate) fn cached_symbol_svg(symbol: CupertinoSymbol, rgb24: u32) -> Arc<[u8]> {
-    static CACHE: OnceLock<Mutex<HashMap<(CupertinoSymbol, u32), Arc<[u8]>>>> = OnceLock::new();
+    type SymbolSvgCache = HashMap<(CupertinoSymbol, u32), Arc<[u8]>>;
+    static CACHE: OnceLock<Mutex<SymbolSvgCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
@@ -915,8 +916,8 @@ fn capped_pixel_size(width_dp: f32, height_dp: f32, max_dim: f32) -> (u32, u32, 
 }
 
 fn apple_continuous_rect_sdf(px: f32, py: f32, hw: f32, hh: f32, radius: f32) -> f32 {
-    const C0: f32 = 1.528_664_95;
-    const C1: f32 = -0.528_664_947;
+    const C0: f32 = 1.528_665;
+    const C1: f32 = -0.528_664_95;
     let ax = px.abs();
     let ay = py.abs();
     let r = radius.clamp(0.0, hw.min(hh).max(0.0));
@@ -1085,7 +1086,8 @@ pub(crate) fn mesh_gradient_image(colors: [[Color; 3]; 3]) -> ImageData {
 
 /// Generates and caches a resolution-independent opaque linear gradient image for GPU clipping.
 pub(crate) fn linear_gradient_image(stops: &[Color], start: [f32; 2], end: [f32; 2]) -> ImageData {
-    static CACHE: OnceLock<Mutex<HashMap<(Vec<u32>, [i32; 4]), ImageData>>> = OnceLock::new();
+    type LinearGradientCache = HashMap<(Vec<u32>, [i32; 4]), ImageData>;
+    static CACHE: OnceLock<Mutex<LinearGradientCache>> = OnceLock::new();
     let stop_key: Vec<u32> = stops
         .iter()
         .map(|&color| {
@@ -1128,8 +1130,8 @@ pub(crate) fn rounded_mesh_gradient_image(
     radius_dp: f32,
     colors: [[Color; 3]; 3],
 ) -> ImageData {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u32, [[u32; 3]; 3]), ImageData>>> =
-        OnceLock::new();
+    type RoundedMeshCache = HashMap<(u32, u32, u32, [[u32; 3]; 3]), ImageData>;
+    static CACHE: OnceLock<Mutex<RoundedMeshCache>> = OnceLock::new();
     let (width, height, eff_scale) = capped_pixel_size(width_dp, height_dp, 1280.0);
     let radius_px = (radius_dp * eff_scale).max(0.0);
     let radius_key = (radius_px * 10.0).round() as u32;
@@ -1169,8 +1171,8 @@ pub(crate) fn rounded_linear_gradient_image(
     start: [f32; 2],
     end: [f32; 2],
 ) -> ImageData {
-    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u32, Vec<u32>, [i32; 4]), ImageData>>> =
-        OnceLock::new();
+    type RoundedLinearCache = HashMap<(u32, u32, u32, Vec<u32>, [i32; 4]), ImageData>;
+    static CACHE: OnceLock<Mutex<RoundedLinearCache>> = OnceLock::new();
     let (width, height, eff_scale) = capped_pixel_size(width_dp, height_dp, 1280.0);
     let radius_px = (radius_dp * eff_scale).max(0.0);
     let radius_key = (radius_px * 10.0).round() as u32;

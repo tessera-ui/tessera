@@ -840,6 +840,7 @@ fn slider_value_accessory(slot: RenderSlot, color: Color) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn slider_track_core(
     state: State<Value>,

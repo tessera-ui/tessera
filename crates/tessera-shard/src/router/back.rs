@@ -242,8 +242,8 @@ impl LayoutPolicy for RouteDeckLayout {
         let mut final_width = tessera_ui::Px::ZERO;
         let mut final_height = tessera_ui::Px::ZERO;
         let mut measured = Vec::with_capacity(child_count);
-        for index in 0..child_count {
-            let child = children[index].measure(scope, &constraint)?;
+        for child in &children[..child_count] {
+            let child = child.measure(scope, &constraint)?;
             final_width = final_width.max(child.width);
             final_height = final_height.max(child.height);
             measured.push(child);
@@ -1105,11 +1105,10 @@ mod tests {
         );
     }
 
+    type ScrollProbe = TestProbe<Vec<(u8, i32, State<i32>)>>;
+
     #[shard]
-    fn stateful_scroll_page(
-        page_id: Option<u8>,
-        probe: Option<TestProbe<Vec<(u8, i32, State<i32>)>>>,
-    ) {
+    fn stateful_scroll_page(page_id: Option<u8>, probe: Option<ScrollProbe>) {
         let scroll_offset = remember(|| 0_i32);
         if let (Some(page_id), Some(probe)) = (page_id, probe) {
             probe.with_mut(|entries| entries.push((page_id, scroll_offset.get(), scroll_offset)));

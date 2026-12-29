@@ -1463,11 +1463,11 @@ impl EditorTouchScrollDriver {
                     .unwrap_or(ScrollDelta::ZERO);
                 let remaining = after_child - post;
 
-                if has_h_overflow || !(pre + child + post).is_zero() {
-                    if let Some(tracker) = &mut self.velocity_tracker {
-                        let win_vec = transform.map_vector(PxPosition::from_f32_xy(dx, 0.0));
-                        tracker.push_delta(timestamp, win_vec.x, 0.0);
-                    }
+                if (has_h_overflow || !(pre + child + post).is_zero())
+                    && let Some(tracker) = &mut self.velocity_tracker
+                {
+                    let win_vec = transform.map_vector(PxPosition::from_f32_xy(dx, 0.0));
+                    tracker.push_delta(timestamp, win_vec.x, 0.0);
                 }
                 remainder.delta_x = remaining.x;
                 remainder.delta_y = 0.0;
@@ -3914,7 +3914,7 @@ mod tests {
             let controller = remember(ScrollableController::new);
             output.set(Some(controller));
             material_theme()
-                .theme(|| MaterialTheme::default())
+                .theme(MaterialTheme::default)
                 .child(move || {
                     layout(tessera_ui::layout::Stack)
                         .modifier(
@@ -3939,7 +3939,7 @@ mod tests {
             let controller = remember(ScrollableController::new);
             output.set(Some(controller));
             material_theme()
-                .theme(|| MaterialTheme::default())
+                .theme(MaterialTheme::default)
                 .child(move || {
                     layout(tessera_ui::layout::Stack)
                         .modifier(
@@ -4020,7 +4020,7 @@ mod tests {
             let controller = remember(ScrollableController::new);
             output.set(Some(controller));
             material_theme()
-                .theme(|| MaterialTheme::default())
+                .theme(MaterialTheme::default)
                 .child(move || {
                     layout(tessera_ui::layout::Stack)
                         .modifier(

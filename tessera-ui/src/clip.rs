@@ -92,8 +92,8 @@ impl ClipRegion {
 
 /// Signed distance to a rounded rectangle with Apple-style G2 continuous corners.
 pub(crate) fn continuous_rounded_rect_sdf(point: [f32; 2], half: [f32; 2], radius: f32) -> f32 {
-    const C0: f32 = 1.528_664_95;
-    const C1: f32 = -0.528_664_947;
+    const C0: f32 = 1.528_665;
+    const C1: f32 = -0.528_664_95;
 
     let ap = [point[0].abs(), point[1].abs()];
     let r = radius.clamp(0.0, half[0].min(half[1]).max(0.0));

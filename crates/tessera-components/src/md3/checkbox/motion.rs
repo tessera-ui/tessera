@@ -72,7 +72,7 @@ mod tests {
         motion.advance(at(50_000_000));
         let (fill, _, icon) = motion.value();
         assert!((fill.a - 0.59399415).abs() < 0.00001);
-        assert!((icon.r - 0.20957839).abs() < 0.0001);
+        assert!((icon.r - 0.209_578_4).abs() < 0.0001);
         let disabled = Colors {
             fill: Color::BLUE,
             border: Color::BLUE,

@@ -29,6 +29,7 @@ pub(crate) enum SubpixelBin {
 }
 
 impl SubpixelBin {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(pos: f32) -> (i32, Self) {
         let trunc = pos as i32;
         let fract = pos - trunc as f32;
@@ -94,6 +95,7 @@ pub(crate) struct GlyphCacheKey {
 }
 
 impl GlyphCacheKey {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         font_data: &FontData,
         glyph_id: u32,
@@ -296,7 +298,7 @@ fn sample_stops(stops: &[(f32, Color)], t: f32) -> Color {
 
 fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(premul.len());
-    for px in premul.chunks_exact(4) {
+    for px in premul.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -671,7 +673,12 @@ fn decode_png_to_pixmap(data: &[u8]) -> Option<Pixmap> {
     let dst = pixmap.data_mut();
     match info.color_type {
         png::ColorType::Rgba => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(4)) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<4>().0)
+            {
                 let a = f32::from(s[3]) / 255.0;
                 d[0] = (f32::from(s[0]) * a).round() as u8;
                 d[1] = (f32::from(s[1]) * a).round() as u8;
@@ -680,7 +687,12 @@ fn decode_png_to_pixmap(data: &[u8]) -> Option<Pixmap> {
             }
         }
         png::ColorType::Rgb => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(3)) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<3>().0)
+            {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -688,7 +700,12 @@ fn decode_png_to_pixmap(data: &[u8]) -> Option<Pixmap> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(2)) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<2>().0)
+            {
                 let a = f32::from(s[1]) / 255.0;
                 let g = (f32::from(s[0]) * a).round() as u8;
                 d[0] = g;
@@ -698,7 +715,7 @@ fn decode_png_to_pixmap(data: &[u8]) -> Option<Pixmap> {
             }
         }
         png::ColorType::Grayscale => {
-            for (d, &g) in dst.chunks_exact_mut(4).zip(bytes.iter()) {
+            for (d, &g) in dst.as_chunks_mut::<4>().0.iter_mut().zip(bytes.iter()) {
                 d[0] = g;
                 d[1] = g;
                 d[2] = g;

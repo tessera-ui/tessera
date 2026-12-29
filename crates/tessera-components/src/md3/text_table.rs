@@ -247,6 +247,7 @@ pub fn text_table(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn table_row(
     cells: Vec<TextTableCell>,

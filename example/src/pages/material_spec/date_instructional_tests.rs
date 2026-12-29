@@ -479,7 +479,7 @@ fn article_target(renderer: &UiTest, label: &str, role: Option<Role>) -> Node {
         .nodes
         .into_iter()
         .find(|(_, node)| {
-            crate::has_label(&node, label)
+            crate::has_label(node, label)
                 && role.is_none_or(|role| node.role() == role)
                 && !node.is_hidden()
                 && node.bounds().is_some()
@@ -513,7 +513,7 @@ fn reveal_article_target(renderer: &mut UiTest, label: &str, role: Option<Role>)
             .nodes
             .into_iter()
             .find(|(_, node)| {
-                crate::has_label(&node, label)
+                crate::has_label(node, label)
                     && role.is_none_or(|role| node.role() == role)
                     && !node.is_hidden()
                     && node.bounds().is_some()
@@ -690,7 +690,7 @@ fn assert_article_modal(
     let (dialog_id, dialog_node) = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.role() == Role::Dialog && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Dialog && crate::has_label(node, label))
         .unwrap_or_else(|| {
             if let Some(directory) = std::env::var_os("TESSERA_MENU_QA_DIR") {
                 std::fs::write(
@@ -798,7 +798,7 @@ fn real_date_article_routes_instructional_dialogs_above_scrolled_content_and_kee
     for _ in 0..90 {
         let tree = renderer.accessibility_snapshot().unwrap();
         if tree.nodes.iter().any(|(_, node)| {
-            crate::has_label(&node, "Open Date pickers specifications") && !node.is_hidden()
+            crate::has_label(node, "Open Date pickers specifications") && !node.is_hidden()
         }) && !tree
             .nodes
             .iter()

@@ -210,6 +210,7 @@ fn range_handle_center_x(
     raw.clamp(start_x, (component_width - gap - end_half).max(start_x))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_slider_state(
     cursor: Option<PxPosition>,
     size: ComputedData,
@@ -399,6 +400,7 @@ pub(super) struct RangeSliderHandleWidths {
     pub end: Px,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_range_slider_state(
     cursor: Option<PxPosition>,
     size: ComputedData,

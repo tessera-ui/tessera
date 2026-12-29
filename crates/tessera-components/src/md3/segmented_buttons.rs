@@ -635,9 +635,7 @@ pub fn single_choice_segmented_button_row(
                 .single_tab_stop(true),
         );
     layout(Stack).modifier(modifier).child(move || {
-        let content = content;
         tessera_ui::layout::layout(layout_policy.clone()).child(move || {
-            let content = content;
             if let Some(content) = content {
                 content.render(SegmentedButtonSelectionMode::Single);
             }
@@ -720,9 +718,7 @@ pub fn multi_choice_segmented_button_row(
         })
         .focus_traversal_policy(FocusTraversalPolicy::horizontal().wrap(true));
     layout(Stack).modifier(modifier).child(move || {
-        let content = content;
         tessera_ui::layout::layout(layout_policy.clone()).child(move || {
-            let content = content;
             if let Some(content) = content {
                 content.render(SegmentedButtonSelectionMode::Multiple);
             }

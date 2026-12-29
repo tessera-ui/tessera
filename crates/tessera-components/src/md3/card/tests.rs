@@ -114,9 +114,9 @@ fn fixture(probe: tessera_ui::testing::TestProbe<FixtureHandles>) {
             let mut theme = MaterialTheme::default();
             if config.get().dark {
                 theme.color_scheme = MaterialColorScheme::dark_from_seed(Color::from_rgb(
-                    0.135633335,
-                    0.080219820,
-                    0.371237695,
+                    0.135_633_33,
+                    0.080_219_82,
+                    0.371_237_7,
                 ));
                 return theme;
             }

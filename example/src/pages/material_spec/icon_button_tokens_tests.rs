@@ -19,7 +19,7 @@ fn node(renderer: &UiTest, role: Role, label: &str) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == role && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == role && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("Missing {role:?}: {label}"))
         .1
 }

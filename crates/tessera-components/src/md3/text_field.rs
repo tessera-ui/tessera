@@ -1983,6 +1983,7 @@ fn handle_drag_editor_target(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn touch_selection_handle_popup(
     kind: TouchHandleKind,
@@ -4139,6 +4140,7 @@ fn apply_menu_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_editor_menu_action(
     action: TextFieldMenuAction,
     controller: State<TextInputController>,
@@ -5458,7 +5460,7 @@ mod tests {
         session.inject_ime_event(Ime::Commit("!".into()));
         session.frames(1);
         let mut expected = "Existing text".to_owned();
-        expected.insert_str(cursor_before.start, "!");
+        expected.insert(cursor_before.start, '!');
         assert_eq!(editor.with(|editor| editor.text()), expected);
         assert!(editor.with(|editor| editor.is_focused()));
     }

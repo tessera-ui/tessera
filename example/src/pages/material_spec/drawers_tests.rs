@@ -7,17 +7,14 @@ use tessera_ui::{
 
 use super::*;
 
+type DrawerFixtureState = (
+    State<usize>,
+    State<SideSheetController>,
+    State<ScrollableController>,
+);
+
 #[tessera]
-fn fixture(
-    host: (i32, i32),
-    output: tessera_ui::testing::TestProbe<
-        Option<(
-            State<usize>,
-            State<SideSheetController>,
-            State<ScrollableController>,
-        )>,
-    >,
-) {
+fn fixture(host: (i32, i32), output: tessera_ui::testing::TestProbe<Option<DrawerFixtureState>>) {
     let selected = remember(|| 0usize);
     let open = remember(|| SideSheetController::new(true));
     let scroll = remember(ScrollableController::new);
@@ -137,13 +134,7 @@ enum Scene {
     Page(u8),
     Live(
         (i32, i32),
-        tessera_ui::testing::TestProbe<
-            Option<(
-                State<usize>,
-                State<SideSheetController>,
-                State<ScrollableController>,
-            )>,
-        >,
+        tessera_ui::testing::TestProbe<Option<DrawerFixtureState>>,
     ),
 }
 
@@ -220,7 +211,7 @@ fn drawer_reference_rulers_measure_native_items_in_one_canonical_space() {
                 .iter()
                 .find(|(_, node)| {
                     node.role() == Role::Label
-                        && crate::has_label(&node, "Inbox")
+                        && crate::has_label(node, "Inbox")
                         && !node.is_hidden()
                 })
                 .expect("native item label")
@@ -316,7 +307,7 @@ fn overview_and_color_figures_publish_distinct_native_drawers_and_legends() {
         let canvas = tree
             .nodes
             .iter()
-            .find(|(_, node)| node.role() == Role::Group && crate::has_label(&node, group))
+            .find(|(_, node)| node.role() == Role::Group && crate::has_label(node, group))
             .expect("production figure canvas")
             .1
             .bounds()
@@ -350,7 +341,7 @@ fn overview_and_color_figures_publish_distinct_native_drawers_and_legends() {
                 assert!(
                     tree.nodes.iter().any(|(_, node)| {
                         node.role() == Role::Label
-                            && crate::has_label(&node, caption)
+                            && crate::has_label(node, caption)
                             && !figure_contains(canvas, node)
                     }),
                     "the overview legend below the shared canvas must name {caption}"
@@ -375,7 +366,7 @@ fn visibility_group(renderer: &tessera_ui::testing::UiTest, label: &str) -> Acce
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Group && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Group && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing actual visibility group {label}"))
         .1
         .bounds()
@@ -417,7 +408,7 @@ fn assert_visibility_panel(
     assert_eq!(native.len(), usize::from(shown));
     let surface = tree.nodes.iter().find(|(_, node)| {
         node.role() == Role::Group
-            && crate::has_label(&node, format!("Standard drawer surface {number}").as_str())
+            && crate::has_label(node, format!("Standard drawer surface {number}").as_str())
     });
     if shown {
         let surface = surface
@@ -440,7 +431,7 @@ fn assert_visibility_panel(
             "every destination must fit the complete drawer"
         );
         assert!(destinations.iter().any(|(_, node)| {
-            crate::has_label(&node, destination) && node.is_selected() == Some(true)
+            crate::has_label(node, destination) && node.is_selected() == Some(true)
         }));
     } else {
         assert!(surface.is_none());
@@ -448,7 +439,7 @@ fn assert_visibility_panel(
     }
     assert!(tree.nodes.iter().any(|(_, node)| {
         node.role() == Role::Label
-            && crate::has_label(&node, destination)
+            && crate::has_label(node, destination)
             && figure_contains(content, node)
     }));
 }
@@ -466,7 +457,7 @@ fn tap_visibility_node(
         .into_iter()
         .find(|(_, node)| {
             node.role() == role
-                && crate::has_label(&node, label)
+                && crate::has_label(node, label)
                 && within.is_none_or(|within| figure_contains(within, node))
         })
         .unwrap_or_else(|| panic!("missing actual pointer target {label}"))
@@ -538,12 +529,12 @@ fn static_state_presentations_render_hover_focus_and_press_without_changing_sele
     let tree = renderer.accessibility_snapshot().unwrap();
     for label in ["Enabled", "Hovered", "Focused", "Pressed"] {
         assert!(tree.nodes.iter().any(|(_, node)| node.role() == Role::Group
-            && crate::has_label(&node, format!("Drawer {label} state presentation").as_str())));
+            && crate::has_label(node, format!("Drawer {label} state presentation").as_str())));
     }
     assert_eq!(
         tree.nodes
             .iter()
-            .filter(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, "Inbox"))
+            .filter(|(_, node)| node.role() == Role::Tab && crate::has_label(node, "Inbox"))
             .count(),
         4
     );
@@ -554,10 +545,7 @@ fn static_state_presentations_render_hover_focus_and_press_without_changing_sele
             .iter()
             .find(|(_, node)| {
                 node.role() == Role::Group
-                    && crate::has_label(
-                        &node,
-                        format!("Drawer {label} state presentation").as_str(),
-                    )
+                    && crate::has_label(node, format!("Drawer {label} state presentation").as_str())
             })
             .and_then(|(_, node)| node.bounds())
             .unwrap_or_else(|| panic!("missing {label} state presentation bounds"));
@@ -590,7 +578,7 @@ fn modal_drawer_initial_focus_targets_the_first_actual_destination() {
     let inbox = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, "Inbox"))
+        .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, "Inbox"))
         .expect("first native destination")
         .0;
     assert_eq!(
@@ -689,7 +677,7 @@ fn check_cold_specs_svg(count: usize) {
         .nodes
         .iter()
         .filter(|(_, node)| {
-            node.role() == Role::Group && crate::has_label(&node, "Modal navigation drawer anatomy")
+            node.role() == Role::Group && crate::has_label(node, "Modal navigation drawer anatomy")
         })
         .map(|(_, node)| node.bounds().unwrap())
         .collect();
@@ -705,7 +693,7 @@ fn check_cold_specs_svg(count: usize) {
             .iter()
             .find(|(_, node)| {
                 node.role() == Role::Note
-                    && crate::has_label(&node, "Drawer marker 4")
+                    && crate::has_label(node, "Drawer marker 4")
                     && node.bounds().is_some_and(|bounds| {
                         bounds.x0 >= canvas.x0
                             && bounds.x1 <= canvas.x1

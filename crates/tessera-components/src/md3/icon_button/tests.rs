@@ -241,10 +241,10 @@ fn check_geometry(scale: f64) {
         [104, 136, 184],
     ];
     for (row, height) in [32usize, 40, 56, 96, 136].into_iter().enumerate() {
-        for column in 0..3 {
+        for (column, expected_width) in expected_widths[row].iter().enumerate() {
             let index = row * 3 + column;
             let rect = bounds(&tree, index);
-            let visual_width = (expected_widths[row][column] as f64 * scale).round() as usize;
+            let visual_width = (*expected_width as f64 * scale).round() as usize;
             let visual_height = (height as f64 * scale).round() as usize;
             assert_eq!(
                 rect.width(),
@@ -828,7 +828,9 @@ fn controlled_presentation_matches_native_states_without_taking_focus() {
             assert!(!held.is_focused());
             let mask = |pixels: &[u8]| {
                 pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| pixel[..3] != [255, 255, 255])
                     .collect::<Vec<_>>()
             };

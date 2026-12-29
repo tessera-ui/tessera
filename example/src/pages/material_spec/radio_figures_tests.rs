@@ -33,7 +33,7 @@ fn radio(renderer: &UiTest, label: &str) -> (NodeId, Node) {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::RadioButton && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::RadioButton && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing radio {label}"));
     assert_eq!(
         radio.1.is_selected(),
@@ -150,7 +150,7 @@ fn click_button(renderer: &mut UiTest, label: &str) {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing radio figure action {label}"))
         .1
         .bounds()

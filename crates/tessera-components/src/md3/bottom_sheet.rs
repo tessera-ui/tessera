@@ -554,6 +554,7 @@ async fn bottom_sheet_body_pointer_detector(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_bottom_sheet_if_present(
     input: &mut MeasureScope<'_>,
     result: &mut LayoutResult,
@@ -796,10 +797,8 @@ fn bottom_sheet_content_wrapper(
             let bottom_sheet_content = bottom_sheet_content;
             let nested_scroll_connection = nested_scroll_connection.clone();
             layout(Stack).modifier(modifier.clone()).child(move || {
-                let bottom_sheet_content = bottom_sheet_content;
                 let nested_scroll_connection = nested_scroll_connection.clone();
                 let content_wrapper = RenderSlot::new(move || {
-                    let bottom_sheet_content = bottom_sheet_content;
                     let nested_scroll_connection = nested_scroll_connection.clone();
                     column()
                         .modifier(

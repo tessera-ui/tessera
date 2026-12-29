@@ -42,7 +42,10 @@ struct Settings {
 fn palettes() -> [MaterialTheme; 2] {
     [
         MaterialTheme::default(),
-        MaterialTheme::from_seed(Color::from_rgb(0.135633335, 0.080219820, 0.371237695), true),
+        MaterialTheme::from_seed(
+            Color::from_rgb(0.135_633_33, 0.080_219_82, 0.371_237_7),
+            true,
+        ),
     ]
 }
 

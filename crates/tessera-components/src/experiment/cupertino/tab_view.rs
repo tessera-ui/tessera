@@ -335,7 +335,7 @@ impl DrawModifierNode for TrailingBorder {
         let Some(size) = metadata.computed_data() else {
             return;
         };
-        let width_dp = f64::from(Dp::from_pixels_f32(size.width.to_f32()).0);
+        let width_dp = Dp::from_pixels_f32(size.width.to_f32()).0;
         if width_dp <= 1.0 {
             return;
         }

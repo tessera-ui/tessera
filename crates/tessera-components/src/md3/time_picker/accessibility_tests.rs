@@ -17,16 +17,14 @@ use super::{
     time_picker_dialog,
 };
 
+type TimePickerFixtureState = (
+    State<TimePickerController>,
+    State<(u8, u8)>,
+    State<TimePickerLayout>,
+);
+
 #[tessera]
-fn fixture(
-    output: tessera_ui::testing::TestProbe<
-        Option<(
-            State<TimePickerController>,
-            State<(u8, u8)>,
-            State<TimePickerLayout>,
-        )>,
-    >,
-) {
+fn fixture(output: tessera_ui::testing::TestProbe<Option<TimePickerFixtureState>>) {
     let state = remember(|| TimePickerController::new(14, 8, false, TimePickerDisplayMode::Picker));
     let steps = remember(|| (1, 1));
     let arrangement = remember(TimePickerLayout::default);
@@ -77,7 +75,7 @@ fn action(renderer: &mut UiTest, id: NodeId, action: Action) {
 
 fn focused_label(renderer: &UiTest) -> Option<String> {
     let tree = renderer.accessibility_snapshot().expect("tree");
-    control(&renderer, "Meeting time", Role::Group);
+    control(renderer, "Meeting time", Role::Group);
     tree.nodes
         .iter()
         .find(|(id, _)| *id == tree.focus)

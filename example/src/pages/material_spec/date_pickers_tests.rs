@@ -177,7 +177,7 @@ fn date_annotation_translation_preserves_local_geometry_and_updates_for_month_vi
             .nodes
             .iter()
             .any(|(_, node)| {
-                node.role() == Role::Note && crate::has_label(&node, "Anatomy marker 2")
+                node.role() == Role::Note && crate::has_label(node, "Anatomy marker 2")
             }),
         "The native figure must publish its actual callouts before translation"
     );
@@ -209,7 +209,7 @@ fn date_annotation_translation_preserves_local_geometry_and_updates_for_month_vi
             .iter()
             .any(|(_, node)| {
                 node.role() == Role::ListBoxOption
-                    && crate::has_label(&node, "August")
+                    && crate::has_label(node, "August")
                     && node.is_selected() == Some(true)
             })
     );
@@ -260,7 +260,7 @@ fn field(renderer: &UiTest) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::TextInput && crate::has_label(&node, "Event date"))
+        .find(|(_, node)| node.role() == Role::TextInput && crate::has_label(node, "Event date"))
         .expect("date field")
         .1
 }
@@ -271,7 +271,7 @@ fn activate(renderer: &mut UiTest, label: &str) {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, label) && node.supports_action(Action::Click))
+        .find(|(_, node)| crate::has_label(node, label) && node.supports_action(Action::Click))
         .unwrap_or_else(|| panic!("missing actionable {label}"))
         .0;
     assert!(renderer.accessibility_action(target_node, Action::Click));
@@ -295,7 +295,7 @@ fn date_figures_keep_docked_anchors_and_commit_only_complete_ranges() {
         let marker = snapshot
             .nodes
             .iter()
-            .find(|(_, node)| node.role() == Role::Note && crate::has_label(&node, label))
+            .find(|(_, node)| node.role() == Role::Note && crate::has_label(node, label))
             .unwrap_or_else(|| panic!("missing {label}"));
         let bounds = marker.1.bounds().unwrap();
         let mut ink = 0;
@@ -332,7 +332,7 @@ fn date_figures_keep_docked_anchors_and_commit_only_complete_ranges() {
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, node)| crate::has_label(&node, "Docked calendar"))
+            .any(|(_, node)| crate::has_label(node, "Docked calendar"))
     );
     activate(&mut renderer, "Toggle event date calendar");
     assert_eq!(field(&renderer).bounds(), Some(before));
@@ -344,7 +344,7 @@ fn date_figures_keep_docked_anchors_and_commit_only_complete_ranges() {
         .nodes
         .iter()
         .find(|(_, node)| {
-            crate::has_label(&node, "August 26, 2025") && node.supports_action(Action::Click)
+            crate::has_label(node, "August 26, 2025") && node.supports_action(Action::Click)
         })
         .unwrap()
         .1
@@ -353,7 +353,7 @@ fn date_figures_keep_docked_anchors_and_commit_only_complete_ranges() {
     let annotation = snapshot
         .nodes
         .iter()
-        .find(|(_, node)| node.role() == Role::Note && crate::has_label(&node, "Anatomy marker 10"))
+        .find(|(_, node)| node.role() == Role::Note && crate::has_label(node, "Anatomy marker 10"))
         .unwrap()
         .1
         .bounds()
@@ -391,7 +391,7 @@ fn date_figures_keep_docked_anchors_and_commit_only_complete_ranges() {
         .nodes
         .into_iter()
         .find(|(_, node)| {
-            crate::has_label(&node, "August 19, 2025") && node.supports_action(Action::Click)
+            crate::has_label(node, "August 19, 2025") && node.supports_action(Action::Click)
         })
         .unwrap()
         .1
@@ -463,7 +463,7 @@ fn check_single_date_input_confirmation() {
                 .unwrap()
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, expected))
+                .any(|(_, node)| crate::has_label(node, expected))
         );
     }
 }
@@ -511,7 +511,7 @@ fn range_action(renderer: &UiTest, label: &str) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing range action {label}"))
         .1
 }
@@ -522,7 +522,7 @@ fn assert_range_endpoints(renderer: &UiTest, start: u8, end: u8) {
         let label = format!("August {day}, 2025");
         assert!(
             snapshot.nodes.iter().any(|(_, node)| {
-                crate::has_label(&node, label.as_str())
+                crate::has_label(node, label.as_str())
                     && crate::text_matches(node.description(), description)
             }),
             "{label} must remain the committed {description}"
@@ -548,13 +548,13 @@ fn date_article_switches_real_chapters_and_unmounts_inactive_pages() {
         let snapshot = renderer.accessibility_snapshot().unwrap();
         assert!(snapshot.nodes.iter().any(|(_, node)| {
             node.role() == Role::Tab
-                && crate::has_label(&node, page)
+                && crate::has_label(node, page)
                 && node.is_selected() == Some(true)
         }));
         if let Some(present) = present {
             assert!(
                 snapshot.nodes.iter().any(|(_, node)| {
-                    node.role() == Role::Heading && crate::has_label(&node, present)
+                    node.role() == Role::Heading && crate::has_label(node, present)
                 }),
                 "missing {present} on {page}"
             );
@@ -563,7 +563,7 @@ fn date_article_switches_real_chapters_and_unmounts_inactive_pages() {
             !snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| node.role() == Role::Heading && crate::has_label(&node, absent)),
+                .any(|(_, node)| node.role() == Role::Heading && crate::has_label(node, absent)),
             "inactive {absent} remained on {page}"
         );
         if page == "Overview" {
@@ -571,7 +571,7 @@ fn date_article_switches_real_chapters_and_unmounts_inactive_pages() {
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.role() == Role::Group && crate::has_label(&node, "Date picker variants")
+                    node.role() == Role::Group && crate::has_label(node, "Date picker variants")
                 })
                 .expect("native date picker overview figure")
                 .1
@@ -590,7 +590,7 @@ fn date_article_switches_real_chapters_and_unmounts_inactive_pages() {
                 let marker = snapshot
                     .nodes
                     .iter()
-                    .find(|(_, node)| node.role() == Role::Note && crate::has_label(&node, label))
+                    .find(|(_, node)| node.role() == Role::Note && crate::has_label(node, label))
                     .unwrap_or_else(|| panic!("missing overview variant {label}"))
                     .1
                     .bounds()
@@ -604,16 +604,16 @@ fn date_article_switches_real_chapters_and_unmounts_inactive_pages() {
             }
             assert!(snapshot.nodes.iter().any(|(_, node)| {
                 node.role() == Role::TextInput
-                    && crate::has_label(&node, "Overview docked date")
+                    && crate::has_label(node, "Overview docked date")
                     && node.value() == Some("08/17/2025")
             }));
             for label in ["Docked calendar", "Select date"] {
                 assert!(snapshot.nodes.iter().any(|(_, node)| {
-                    node.role() == Role::Group && crate::has_label(&node, label)
+                    node.role() == Role::Group && crate::has_label(node, label)
                 }));
             }
             assert!(snapshot.nodes.iter().any(|(_, node)| {
-                node.role() == Role::TextInput && crate::has_label(&node, "Start date")
+                node.role() == Role::TextInput && crate::has_label(node, "Start date")
             }));
         }
     }
@@ -634,7 +634,7 @@ fn date_reference_guidelines_and_color_pairs_mount_native_views() {
                 .iter()
                 .any(|(_, node)| {
                     node.role() == Role::ListBoxOption
-                        && crate::has_label(&node, label)
+                        && crate::has_label(node, label)
                         && node.is_selected() == Some(true)
                 }),
             "the {label} menu must be open in its navigation guideline"
@@ -691,15 +691,13 @@ fn date_reference_guidelines_and_color_pairs_mount_native_views() {
             snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| { node.role() == Role::Group && crate::has_label(&node, title) })
+                .any(|(_, node)| { node.role() == Role::Group && crate::has_label(node, title) })
         );
         assert_eq!(
             snapshot
                 .nodes
                 .iter()
-                .filter(|(_, node)| {
-                    node.role() == Role::Note && crate::has_label(&node, marker)
-                })
+                .filter(|(_, node)| { node.role() == Role::Note && crate::has_label(node, marker) })
                 .count(),
             2,
             "both themes must paint {marker} in {title}"
@@ -710,7 +708,7 @@ fn date_reference_guidelines_and_color_pairs_mount_native_views() {
                 .iter()
                 .filter(|(_, node)| {
                     node.role() == Role::Note
-                        && crate::has_label(&node, "Color role 3: Surface container high")
+                        && crate::has_label(node, "Color role 3: Surface container high")
                 })
                 .collect();
             assert_eq!(containers.len(), 2);

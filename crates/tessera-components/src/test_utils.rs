@@ -75,12 +75,14 @@ pub(crate) fn pixel_near(before: &[u8], after: &[u8]) -> bool {
 pub(crate) fn assert_pixels_near(before: &[u8], after: &[u8], width: usize) {
     assert_eq!(before.len(), after.len());
     for (index, (before, after)) in before
-        .chunks_exact(4)
-        .zip(after.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
         .enumerate()
     {
         assert!(
-            pixel_near(before, after),
+            pixel_near(before.as_slice(), after.as_slice()),
             "pixel at ({}, {}): {before:?} != {after:?}",
             index % width,
             index / width

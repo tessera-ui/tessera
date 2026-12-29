@@ -1663,6 +1663,7 @@ mod tests {
 
         tessera_ui::launch_once(async move {
             // Frames are pumped every 16.67ms, starting after the launching frame.
+            #[allow(clippy::for_unbounded_range)]
             for frame in 1.. {
                 tessera_ui::with_frame_time(|_| ()).await;
                 let offset = if frame == 1 { 1 } else { 2 };

@@ -218,8 +218,8 @@ impl SlotManifest {
     }
 
     fn load_for_current_crate() -> Arc<Self> {
-        static CACHE: OnceLock<Mutex<HashMap<String, (Option<SystemTime>, Arc<SlotManifest>)>>> =
-            OnceLock::new();
+        type ManifestCache = HashMap<String, (Option<SystemTime>, Arc<SlotManifest>)>;
+        static CACHE: OnceLock<Mutex<ManifestCache>> = OnceLock::new();
         static BUILTIN_ONLY: OnceLock<Arc<SlotManifest>> = OnceLock::new();
 
         let Ok(manifest_path) = env::var(RENDER_SLOTS_MANIFEST_ENV) else {
@@ -954,9 +954,7 @@ impl SlotCaptureRewriter<'_> {
 
         let captures_expr: Expr = parse_quote!(#expr_tuple);
         let closure_expr: Expr = if is_with {
-            let Some(arg_pat) = closure.inputs.first() else {
-                return None;
-            };
+            let arg_pat = closure.inputs.first()?;
             parse_quote!(move |#pat_tuple, #arg_pat| #output #body)
         } else {
             parse_quote!(move |#pat_tuple| #output #body)

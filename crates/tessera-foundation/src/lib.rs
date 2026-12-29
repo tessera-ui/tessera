@@ -8,11 +8,11 @@
 //! Use [`pointer_gestures`] for custom gesture recognition without those behaviors.
 #![deny(
     missing_docs,
-    clippy::unwrap_used,
     rustdoc::broken_intra_doc_links,
     rustdoc::invalid_rust_codeblocks,
     rustdoc::invalid_html_tags
 )]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod alignment;
 pub mod modifier;

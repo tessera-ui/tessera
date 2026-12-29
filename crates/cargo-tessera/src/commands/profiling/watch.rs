@@ -808,11 +808,10 @@ fn draw_frame_summary(frame: &mut Frame, area: Rect, state: &WatchState) {
     } else {
         "—".to_owned()
     };
-    let draw = if state.draw_frames > 0 {
-        format_ms(state.draw_ns / state.draw_frames)
-    } else {
-        "—".to_owned()
-    };
+    let draw = state
+        .draw_ns
+        .checked_div(state.draw_frames)
+        .map_or_else(|| "—".to_owned(), format_ms);
     let lines = vec![
         Line::from(format!("Draw {draw}/frame  |  Layout cache hit {hit_rate}")),
         Line::from(format!("Component self avg/frame  {}", averages.join("  "))),
@@ -890,7 +889,7 @@ fn component_rows(state: &WatchState) -> Vec<ComponentRow<'_>> {
 }
 
 fn draw_components(frame: &mut Frame, area: Rect, state: &mut WatchState) {
-    let mut table_state = state.table.clone();
+    let mut table_state = state.table;
     let rows = component_rows(state);
     let selected = state
         .table
@@ -996,7 +995,7 @@ fn draw_render_batches(frame: &mut Frame, area: Rect, state: &mut WatchState) {
         .selected()
         .unwrap_or(0)
         .min(batches.len().saturating_sub(1));
-    let mut table_state = state.draw_table.clone();
+    let mut table_state = state.draw_table;
     table_state.select((!batches.is_empty()).then_some(selected));
     let mut table_area = area;
     if let Some(((command, _), _)) = batches.get(selected).filter(|_| area.height >= 6) {

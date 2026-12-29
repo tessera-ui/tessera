@@ -1181,7 +1181,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, label))
+            .find(|(_, node)| crate::has_label(node, label))
             .unwrap_or_else(|| panic!("missing {label}"))
             .1;
         let bounds = node.bounds().unwrap();
@@ -1215,7 +1215,7 @@ mod tests {
             let bounds = tree
                 .nodes
                 .iter()
-                .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+                .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
                 .unwrap()
                 .1
                 .bounds()
@@ -1248,7 +1248,7 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(_, node)| node.role() == Role::TextInput
-                    && crate::has_label(&node, "Search your messages"))
+                    && crate::has_label(node, "Search your messages"))
         );
         click(&mut renderer, "Search your messages");
         for character in "Weekend".chars() {
@@ -1269,7 +1269,7 @@ mod tests {
             snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Weekend plans")
+                .any(|(_, node)| crate::has_label(node, "Weekend plans")
                     && node.role() == Role::ListItem),
             "published focus {:?}; nodes {:?}",
             snapshot.focus,
@@ -1283,25 +1283,19 @@ mod tests {
             !snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dinner with friends"))
+                .any(|(_, node)| crate::has_label(node, "Dinner with friends"))
         );
         click(&mut renderer, "Weekend plans");
-        assert!(
-            renderer
-                .accessibility_snapshot()
-                .unwrap()
-                .nodes
-                .iter()
-                .any(|(_, node)| node.role() == Role::List
-                    && crate::has_label(&node, "1 search results"))
-        );
+        assert!(renderer.accessibility_snapshot().unwrap().nodes.iter().any(
+            |(_, node)| node.role() == Role::List && crate::has_label(node, "1 search results")
+        ));
         click(&mut renderer, "Clear search");
         let snapshot = renderer.accessibility_snapshot().unwrap();
         assert!(
             snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dinner with friends")),
+                .any(|(_, node)| crate::has_label(node, "Dinner with friends")),
             "after clear {:?}",
             snapshot
                 .nodes
@@ -1314,7 +1308,7 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(_, node)| node.role() == Role::List
-                    && crate::has_label(&node, "4 search suggestions"))
+                    && crate::has_label(node, "4 search suggestions"))
         );
     }
     #[tessera]
@@ -1334,7 +1328,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .into_iter()
-                .find(|(_, node)| crate::has_label(&node, label))
+                .find(|(_, node)| crate::has_label(node, label))
                 .unwrap_or_else(|| panic!("missing {label}"))
                 .1
                 .bounds()

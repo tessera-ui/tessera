@@ -53,7 +53,7 @@ fn nodes(renderer: &UiTest) -> Vec<(NodeId, Node)> {
 fn button(renderer: &UiTest, label: &str) -> NodeId {
     nodes(renderer)
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
         .unwrap_or_else(|| {
             let published: Vec<_> = nodes(renderer)
                 .into_iter()
@@ -127,11 +127,11 @@ fn token_selector_switches_all_sets_and_accordion_controls_hide_and_restore_rows
         let menu = menu_options(&renderer);
         assert_eq!(menu.len(), 6, "all six token sets are available");
         for (label, ..) in options {
-            assert!(menu.iter().any(|(_, node)| crate::has_label(&node, label)));
+            assert!(menu.iter().any(|(_, node)| crate::has_label(node, label)));
         }
         let target = menu
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, selected))
+            .find(|(_, node)| crate::has_label(node, selected))
             .unwrap()
             .0;
         activate(&mut renderer, target);
@@ -154,7 +154,7 @@ fn token_selector_switches_all_sets_and_accordion_controls_hide_and_restore_rows
         for (_, node) in &reopened {
             assert_eq!(
                 node.toggled(),
-                Some(if crate::has_label(&node, selected) {
+                Some(if crate::has_label(node, selected) {
                     Toggled::True
                 } else {
                     Toggled::False
@@ -164,7 +164,7 @@ fn token_selector_switches_all_sets_and_accordion_controls_hide_and_restore_rows
         }
         let target = reopened
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, selected))
+            .find(|(_, node)| crate::has_label(node, selected))
             .unwrap()
             .0;
         activate(&mut renderer, target);
@@ -211,7 +211,7 @@ fn translated_expanded_tokens_keep_bounds_and_popup_on_selector() {
     let popup_before = menu_options(&renderer)[0].1.bounds().unwrap();
     let selected = menu_options(&renderer)
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, "Slider"))
+        .find(|(_, node)| crate::has_label(node, "Slider"))
         .unwrap()
         .0;
     activate(&mut renderer, selected);
@@ -234,7 +234,7 @@ fn translated_expanded_tokens_keep_bounds_and_popup_on_selector() {
     let current = nodes(&renderer);
     let selector_after = current
         .iter()
-        .find(|(_, node)| crate::has_label(&node, "Slider token set selector"))
+        .find(|(_, node)| crate::has_label(node, "Slider token set selector"))
         .unwrap()
         .1
         .bounds()

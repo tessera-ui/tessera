@@ -281,6 +281,7 @@ struct FieldMetrics {
     selected_text_color: Color,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_field_metrics(
     kind: FieldKind,
     touch: bool,

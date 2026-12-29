@@ -274,6 +274,79 @@ fn extract_target_rect(geometry: DrawGeometry, texture_size: wgpu::Extent3d) -> 
     clamp_rect_to_texture(geometry.window_bounds().outward(), texture_size)
 }
 
+fn should_start_new_pass(
+    builder: &DrawPassBuilder,
+    reads_scene: bool,
+    next_sampling_rect: Option<PxRect>,
+) -> bool {
+    if builder.draw_rects.is_empty() {
+        return false;
+    }
+    if builder.after_compute {
+        return !reads_scene
+            || next_sampling_rect.is_some_and(|next| {
+                !builder
+                    .sampling_rects
+                    .iter()
+                    .all(|rect| rect.is_orthogonal(&next))
+                    || !builder
+                        .draw_rects
+                        .iter()
+                        .all(|rect| rect.is_orthogonal(&next))
+            });
+    }
+    if !builder.reads_scene && reads_scene {
+        return true;
+    }
+    if builder.reads_scene && !reads_scene {
+        return false;
+    }
+    let Some(next) = next_sampling_rect else {
+        return false;
+    };
+    // A sampling draw must see earlier draws, and sampled regions in one pass
+    // must not overlap.
+    !builder
+        .sampling_rects
+        .iter()
+        .all(|rect| rect.is_orthogonal(&next))
+        || !builder
+            .draw_rects
+            .iter()
+            .all(|rect| rect.is_orthogonal(&next))
+}
+
+fn flush_draw_pass(
+    passes: &mut Vec<RenderPassPlan>,
+    draws: &[DrawOrClip<'_>],
+    builder: &mut DrawPassBuilder,
+) {
+    if draws.len() > builder.start {
+        passes.push(RenderPassPlan::Draw {
+            draws: builder.start..draws.len(),
+            reads_scene: builder.reads_scene,
+        });
+        builder.start = draws.len();
+    }
+    builder.sampling_rects.clear();
+    builder.draw_rects.clear();
+    builder.reads_scene = false;
+    builder.after_compute = false;
+}
+
+fn flush_compute_pass(
+    passes: &mut Vec<RenderPassPlan>,
+    computes: &[ComputePlanItem<'_>],
+    start: &mut usize,
+    builder: &mut DrawPassBuilder,
+) {
+    if computes.len() > *start {
+        passes.push(RenderPassPlan::Compute(*start..computes.len()));
+        *start = computes.len();
+        builder.after_compute = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{PxPosition, PxSize};
@@ -591,78 +664,5 @@ mod tests {
                 ..
             }
         ));
-    }
-}
-
-fn should_start_new_pass(
-    builder: &DrawPassBuilder,
-    reads_scene: bool,
-    next_sampling_rect: Option<PxRect>,
-) -> bool {
-    if builder.draw_rects.is_empty() {
-        return false;
-    }
-    if builder.after_compute {
-        return !reads_scene
-            || next_sampling_rect.is_some_and(|next| {
-                !builder
-                    .sampling_rects
-                    .iter()
-                    .all(|rect| rect.is_orthogonal(&next))
-                    || !builder
-                        .draw_rects
-                        .iter()
-                        .all(|rect| rect.is_orthogonal(&next))
-            });
-    }
-    if !builder.reads_scene && reads_scene {
-        return true;
-    }
-    if builder.reads_scene && !reads_scene {
-        return false;
-    }
-    let Some(next) = next_sampling_rect else {
-        return false;
-    };
-    // A sampling draw must see earlier draws, and sampled regions in one pass
-    // must not overlap.
-    !builder
-        .sampling_rects
-        .iter()
-        .all(|rect| rect.is_orthogonal(&next))
-        || !builder
-            .draw_rects
-            .iter()
-            .all(|rect| rect.is_orthogonal(&next))
-}
-
-fn flush_draw_pass(
-    passes: &mut Vec<RenderPassPlan>,
-    draws: &[DrawOrClip<'_>],
-    builder: &mut DrawPassBuilder,
-) {
-    if draws.len() > builder.start {
-        passes.push(RenderPassPlan::Draw {
-            draws: builder.start..draws.len(),
-            reads_scene: builder.reads_scene,
-        });
-        builder.start = draws.len();
-    }
-    builder.sampling_rects.clear();
-    builder.draw_rects.clear();
-    builder.reads_scene = false;
-    builder.after_compute = false;
-}
-
-fn flush_compute_pass(
-    passes: &mut Vec<RenderPassPlan>,
-    computes: &[ComputePlanItem<'_>],
-    start: &mut usize,
-    builder: &mut DrawPassBuilder,
-) {
-    if computes.len() > *start {
-        passes.push(RenderPassPlan::Compute(*start..computes.len()));
-        *start = computes.len();
-        builder.after_compute = true;
     }
 }

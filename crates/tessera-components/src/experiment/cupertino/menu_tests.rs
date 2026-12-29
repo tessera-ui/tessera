@@ -161,8 +161,10 @@ fn arrow_keys_move_between_enabled_items_and_return_chooses() {
     assert_eq!(controls.chosen.get(), ["Delete"]);
 }
 
+type ContextFixtureState = (State<Vec<&'static str>>, FocusRequester);
+
 #[tessera]
-fn context_fixture(probe: TestProbe<Option<(State<Vec<&'static str>>, FocusRequester)>>) {
+fn context_fixture(probe: TestProbe<Option<ContextFixtureState>>) {
     let chosen = remember(Vec::new);
     let focus = remember(FocusRequester::new).get();
     probe.set(Some((chosen, focus)));

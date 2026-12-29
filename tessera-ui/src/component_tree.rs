@@ -1232,7 +1232,7 @@ impl ComponentTree {
     pub(crate) fn suspend_window_input(&mut self) {
         // Retained gesture handlers must see cancellation before the window and
         // its queued input are discarded. A release could activate a control.
-        if let Some(root) = self.tree.get_node_id_at(NonZero::new(1).unwrap()) {
+        if let Some(root) = self.tree.get_node_id_at(std::num::NonZeroUsize::MIN) {
             let now = Instant::now();
             let mut cancellations = self
                 .active_pointers
@@ -2466,14 +2466,14 @@ impl ComponentTree {
                     CursorEventContent::Scroll(_) | CursorEventContent::Cancelled(_) => {
                         self.unclaimed_touch_taps.remove(&change.pointer_id);
                     }
-                    CursorEventContent::Released(PressKeyEventType::Left) => {
+                    CursorEventContent::Released(PressKeyEventType::Left)
                         if self.unclaimed_touch_taps.remove(&change.pointer_id)
-                            && change.gesture_state == crate::cursor::GestureState::TapCandidate
+                            && change.gesture_state
+                                == crate::cursor::GestureState::TapCandidate
                             && !change.is_consumed()
-                            && !change.is_tap_claimed()
-                        {
-                            self.focus_owner.clear_focus_global(false);
-                        }
+                            && !change.is_tap_claimed() =>
+                    {
+                        self.focus_owner.clear_focus_global(false);
                     }
                     _ => {}
                 }

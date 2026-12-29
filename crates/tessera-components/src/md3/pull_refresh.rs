@@ -586,7 +586,6 @@ pub fn pull_refresh(
             }),
         )
         .child(move || {
-            let child = child;
             let nested_scroll_connection = nested_scroll_connection.clone();
             boxed()
                 .modifier(

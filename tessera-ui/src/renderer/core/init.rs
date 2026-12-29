@@ -324,6 +324,7 @@ impl RenderCore {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn new_inner(
         window: Option<Arc<Window>>,
         size: winit::dpi::PhysicalSize<u32>,

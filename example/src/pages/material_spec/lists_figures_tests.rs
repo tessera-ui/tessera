@@ -47,7 +47,7 @@ fn labeled(renderer: &UiTest, label: &str) -> (NodeId, Node) {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, label))
+        .find(|(_, node)| crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing {label}"))
 }
 

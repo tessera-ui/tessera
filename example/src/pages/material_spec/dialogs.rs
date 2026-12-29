@@ -2470,6 +2470,7 @@ fn dialog_scene_action(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn dialog_scene_input(
     x: f64,

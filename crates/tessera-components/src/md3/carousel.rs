@@ -1511,8 +1511,10 @@ mod tests {
 
     #[test]
     fn free_scrolling_keeps_fractional_offsets_and_snap_modes_limit_fling_distance() {
-        let mut free = CarouselController::default();
-        free.behavior = CarouselFlingBehavior::Free;
+        let mut free = CarouselController {
+            behavior: CarouselFlingBehavior::Free,
+            ..Default::default()
+        };
         free.configure(configuration(CarouselVariant::Uncontained, 100));
         free.move_by(53.25);
         free.drag_velocity = 400.0;
@@ -2221,7 +2223,7 @@ mod tests {
         for shade in 1..=5_u8 {
             let retired_pixels = Arc::downgrade(&raster.get().data);
             let mut pixels = vec![0; 2048 * 2048 * 4];
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&[shade * 31, 0, 0, 255]);
             }
             raster.set(ImageData::from_rgba(pixels, 2048, 2048));

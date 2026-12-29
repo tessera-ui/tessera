@@ -329,12 +329,12 @@ fn render_all_seven_cupertino_showcase_screens_in_light_and_dark() {
         let dark_pixels = render_screen_pixels(screen, Appearance::Dark, 804, 1748);
 
         assert!(
-            light_pixels.chunks_exact(4).any(|p| p[3] > 0),
+            light_pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
             "{} light render must not be empty",
             screen.id()
         );
         assert!(
-            dark_pixels.chunks_exact(4).any(|p| p[3] > 0),
+            dark_pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
             "{} dark render must not be empty",
             screen.id()
         );

@@ -73,7 +73,7 @@ fn labelled(renderer: &UiTest, label: &str) -> bool {
         .unwrap()
         .nodes
         .iter()
-        .any(|(_, node)| crate::has_label(&node, label))
+        .any(|(_, node)| crate::has_label(node, label))
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn filters_context_keeps_checkbox_selections_when_closed_and_reopened() {
             .iter()
             .all(|(_, node)| {
                 node.role() != Role::CheckBox
-                    && !(node.role() == Role::Button && crate::has_label(&node, "Close filters"))
+                    && !(node.role() == Role::Button && crate::has_label(node, "Close filters"))
             })
     );
     click(&mut renderer, "Open filters", Role::Button);

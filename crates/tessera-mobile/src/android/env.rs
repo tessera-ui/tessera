@@ -149,7 +149,8 @@ impl ExplicitEnv for Env {
     fn removed_env_vars(&self) -> Vec<String> {
         self.command_vars
             .iter()
-            .filter_map(|(key, value)| value.is_none().then(|| key.clone()))
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.clone())
             .collect()
     }
 }

@@ -26,8 +26,7 @@ fn table(nodes: &BTreeMap<NodeId, Node>) -> &Node {
     nodes
         .values()
         .find(|node| {
-            node.role() == Role::Table
-                && crate::has_label(&node, "Icon button corner radius values")
+            node.role() == Role::Table && crate::has_label(node, "Icon button corner radius values")
         })
         .expect("Native radius table")
 }
@@ -35,7 +34,7 @@ fn table(nodes: &BTreeMap<NodeId, Node>) -> &Node {
 fn header<'a>(nodes: &'a BTreeMap<NodeId, Node>, label: &str) -> &'a Node {
     nodes
         .values()
-        .find(|node| node.role() == Role::ColumnHeader && crate::has_label(&node, label))
+        .find(|node| node.role() == Role::ColumnHeader && crate::has_label(node, label))
         .expect("Native radius column header")
 }
 

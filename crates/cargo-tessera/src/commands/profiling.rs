@@ -800,8 +800,7 @@ fn process_frame(
 
     let mut frame_totals = PhaseTotals::default();
     for component in &components {
-        let _ =
-            accumulate_component_exclusive(component, summary, stats_by_name, &mut frame_totals);
+        accumulate_component_exclusive(component, summary, stats_by_name, &mut frame_totals);
     }
 
     summary.build_total_sum += frame_totals.build;

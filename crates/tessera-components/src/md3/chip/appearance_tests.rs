@@ -144,7 +144,11 @@ fn assert_shadow(renderer: &UiTest, elevated: bool) {
         differences
     );
     assert_eq!(
-        actual.chunks_exact(4).any(|pixel| pixel[..3] != [255; 3]),
+        actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] != [255; 3]),
         elevated
     );
 }

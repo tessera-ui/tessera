@@ -1195,8 +1195,6 @@ pub fn modal_navigation_rail(
                         rail_height_dp.set(h);
                     }
                 });
-            let header = header.clone();
-            let content = content.clone();
             visual_layer()
                 .scale_x(back_scale_x)
                 .scale_y(back_scale_y)
@@ -1204,8 +1202,6 @@ pub fn modal_navigation_rail(
                 .pivot([0.0, 0.5])
                 .child(move || {
                     let modifier = modifier.clone();
-                    let header = header.clone();
-                    let content = content.clone();
                     surface()
                         .modifier(modifier.width(EXPANDED_MIN_WIDTH).fill_max_height())
                         .style(scheme.surface_container_low.into())

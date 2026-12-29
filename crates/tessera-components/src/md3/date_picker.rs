@@ -2204,10 +2204,10 @@ mod tests {
         snapshot.node("date-picker").size(360, 512);
         snapshot.node("date-grid").size(336, 288);
         let bounds = snapshot.node("date-grid").bounds();
-        let cursor = Some(PxPosition::from_f32_xy(
+        let point = PxPosition::from_f32_xy(
             bounds.x.to_f32() + 4.5 * 48.0,
             bounds.y.to_f32() + 2.5 * 48.0,
-        ));
+        );
         let day = session
             .inspect_components()
             .labeled(&super::I18N.format(
@@ -2220,7 +2220,6 @@ mod tests {
             ))
             .bounds()
             .unwrap();
-        let point = cursor.unwrap();
         assert!(
             point.x >= day.x
                 && point.x < day.x + day.width
@@ -2270,10 +2269,10 @@ mod tests {
         let snapshot = session.frame();
         snapshot.node("date-grid").size(296, 288);
         let bounds = snapshot.node("date-grid").bounds();
-        let cursor = Some(PxPosition::from_f32_xy(
+        let point = PxPosition::from_f32_xy(
             bounds.x.to_f32() + bounds.width.to_f32() * 4.5 / 7.0,
             bounds.y.to_f32() + 2.5 * 48.0,
-        ));
+        );
         let day = session
             .inspect_components()
             .labeled(&super::I18N.format(
@@ -2286,7 +2285,6 @@ mod tests {
             ))
             .bounds()
             .unwrap();
-        let point = cursor.unwrap();
         assert!(
             point.x >= day.x
                 && point.x < day.x + day.width

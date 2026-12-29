@@ -849,7 +849,7 @@ mod form_article_tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, label) && node.role() == role)
+            .find(|(_, node)| crate::has_label(node, label) && node.role() == role)
             .unwrap_or_else(|| panic!("missing {label} {role:?}"))
             .0;
         for action in [Action::Focus, Action::Click] {
@@ -864,7 +864,7 @@ mod form_article_tests {
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, node)| crate::has_label(&node, label) && node.role() == role)
+            .any(|(_, node)| crate::has_label(node, label) && node.role() == role)
     }
     #[test]
     fn final_form_articles_publish_official_tabs_and_execute_live_actions() {
@@ -958,7 +958,7 @@ mod form_article_tests {
                             .find(|(_, node)| {
                                 node.role() == Role::Heading
                                     && node.level() == Some(level)
-                                    && crate::has_label(&node, *section)
+                                    && crate::has_label(node, section)
                             })
                             .unwrap_or_else(|| {
                                 panic!(
@@ -985,7 +985,7 @@ mod form_article_tests {
                         .nodes
                         .iter()
                         .find(|(_, node)| {
-                            node.role() == Role::Heading && crate::has_label(&node, "Use cases")
+                            node.role() == Role::Heading && crate::has_label(node, "Use cases")
                         })
                         .unwrap()
                         .1
@@ -996,12 +996,12 @@ mod form_article_tests {
                         !snapshot
                             .nodes
                             .iter()
-                            .any(|(_, node)| crate::has_label(&node, "On this page"))
+                            .any(|(_, node)| crate::has_label(node, "On this page"))
                     );
                     assert!(snapshot.nodes.iter().any(|(_, node)| {
                         node.role() == Role::Heading
                             && node.level() == Some(4)
-                            && crate::has_label(&node, "1. Add inline feedback")
+                            && crate::has_label(node, "1. Add inline feedback")
                     }));
                 }
             }
@@ -1022,7 +1022,7 @@ mod form_article_tests {
                             .unwrap()
                             .nodes
                             .iter()
-                            .any(|(id, node)| *id == trigger && crate::has_label(&node, "Saved"))
+                            .any(|(id, node)| *id == trigger && crate::has_label(node, "Saved"))
                     );
                     assert!(contains(&renderer, "All changes saved", Role::Status));
                     activate(&mut renderer, "Saved", Role::Button);
@@ -1032,7 +1032,7 @@ mod form_article_tests {
                             .unwrap()
                             .nodes
                             .iter()
-                            .any(|(id, node)| *id == trigger && crate::has_label(&node, "Save"))
+                            .any(|(id, node)| *id == trigger && crate::has_label(node, "Save"))
                     );
                 }
                 _ => {

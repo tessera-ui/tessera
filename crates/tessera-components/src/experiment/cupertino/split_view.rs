@@ -63,7 +63,7 @@ impl PartialEq for SplitLayout {
 
 impl SplitLayout {
     fn extent_bounds(&self, total: Px) -> (f64, f64) {
-        let total_dp = f64::from(Dp::from_pixels_f32(total.to_f32()).0);
+        let total_dp = Dp::from_pixels_f32(total.to_f32()).0;
         let min_first = self.min_first.max(0.0);
         let min_second = self.min_second.max(0.0);
         let mut upper = (total_dp - DIVIDER - min_second).min(total_dp * self.max_share);
@@ -175,17 +175,17 @@ impl PointerInputModifierNode for DividerDrag {
                         .set(Some((along, self.first.get().clamp(lower, upper))));
                     change.consume();
                 }
-                CursorEventContent::Released(PressKeyEventType::Left) => {
-                    if self.anchor.get().is_some() {
-                        self.anchor.set(None);
-                        change.consume();
-                    }
+                CursorEventContent::Released(PressKeyEventType::Left)
+                    if self.anchor.get().is_some() =>
+                {
+                    self.anchor.set(None);
+                    change.consume();
                 }
                 _ => {}
             }
         }
         if let Some((start, first)) = self.anchor.get() {
-            let moved = f64::from(Dp::from_pixels_f32(along - start).0);
+            let moved = Dp::from_pixels_f32(along - start).0;
             let clamped = (first + moved).clamp(lower, upper);
             if (self.first.get() - clamped).abs() > f64::EPSILON {
                 self.first.set(clamped);

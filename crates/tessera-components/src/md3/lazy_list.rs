@@ -2128,10 +2128,14 @@ impl LazySlotPlan {
         let pos = self.entries.partition_point(|entry| entry.start <= index);
         let entry = self.entries.get(pos.checked_sub(1)?)?;
         let local_index = index - entry.start;
-        (local_index < entry.len).then(|| match &entry.slot {
-            LazySlot::Items(slot) => ResolvedSlot::Items(slot, local_index),
-            LazySlot::Sticky(slot) => ResolvedSlot::Sticky(slot),
-        })
+        if local_index < entry.len {
+            Some(match &entry.slot {
+                LazySlot::Items(slot) => ResolvedSlot::Items(slot, local_index),
+                LazySlot::Sticky(slot) => ResolvedSlot::Sticky(slot),
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -3295,6 +3299,7 @@ mod tests {
         let controller = remember(LazyListController::new);
         tessera_ui::launch_once(async move {
             // Frames are pumped every 16.67ms, starting after the launching frame.
+            #[allow(clippy::for_unbounded_range)]
             for frame in 1.. {
                 tessera_ui::with_frame_time(|_| ()).await;
                 let offset = if frame == 1 { 2 } else { 4 };

@@ -178,7 +178,6 @@ pub fn app_bar(
                 .height(AppBarDefaults::TOP_APP_BAR_HEIGHT),
         )
         .child(move || {
-            let content = content;
             row()
                 .modifier(Modifier::new().fill_max_size().padding(content_padding))
                 .main_axis_alignment(main_axis_alignment)

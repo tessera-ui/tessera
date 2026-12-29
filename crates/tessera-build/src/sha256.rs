@@ -90,10 +90,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
-        for i in 0..16 {
-            let j = i * 4;
-            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+    for chunk in padded.as_chunks::<64>().0 {
+        for (word, block) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*block);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

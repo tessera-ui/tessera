@@ -6,9 +6,9 @@ fn get_cache_dir() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(dir));
         }
-        return std::env::var_os("USERPROFILE")
+        std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
-            .map(|home| PathBuf::from(home).join("AppData").join("Local"));
+            .map(|home| PathBuf::from(home).join("AppData").join("Local"))
     }
     #[cfg(target_os = "macos")]
     {
