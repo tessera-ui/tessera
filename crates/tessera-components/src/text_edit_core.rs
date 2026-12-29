@@ -1909,6 +1909,7 @@ impl TextLayoutState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn raw_drag_outcome(
         editor: &TextEditBuffer,
         origin: Option<Range<usize>>,
@@ -1985,6 +1986,7 @@ impl TextLayoutState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pointer_drag_outcome_at(
         &self,
         editor: &TextEditBuffer,
@@ -2021,6 +2023,7 @@ impl TextLayoutState {
         .unwrap_or(PointerActionOutcome::Ignored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pointer_click_outcome_at(
         &self,
         editor: &TextEditBuffer,
@@ -5586,6 +5589,7 @@ mod tests {
     #[tessera_ui::tessera]
     fn snapshot_contract() {
         let mut controller = controller_with_text("old");
+        #[allow(clippy::reversed_empty_ranges)]
         for (selection, composition) in [
             (8..1, Some(1..8)),
             (5..8, Some(5..8)),

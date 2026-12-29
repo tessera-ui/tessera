@@ -18,6 +18,7 @@ use super::{
     build_tessera_ui_features, configure_tessera_ui_features,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     release: bool,
     target: Option<&str>,

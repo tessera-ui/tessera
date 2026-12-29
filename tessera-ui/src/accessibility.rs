@@ -72,7 +72,7 @@ impl AccessibilityPadding {
 }
 
 /// Semantic information for an accessibility node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AccessibilityNode {
     /// The role of this node (button, text input, etc.)
     pub role: Option<Role>,
@@ -238,47 +238,6 @@ impl AccessibilityNode {
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
-    }
-}
-
-impl Default for AccessibilityNode {
-    fn default() -> Self {
-        Self {
-            role: None,
-            label: None,
-            description: None,
-            value: None,
-            numeric_value: None,
-            min_numeric_value: None,
-            max_numeric_value: None,
-            orientation: None,
-            focusable: false,
-            focused: false,
-            toggled: None,
-            invalid: None,
-            selected: None,
-            expanded: None,
-            has_popup: None,
-            disabled: false,
-            hidden: false,
-            modal: false,
-            actions: Vec::new(),
-            key: None,
-            hide_descendants: false,
-            bounds_padding: None,
-            state_description: None,
-            role_description: None,
-            tooltip: None,
-            live: None,
-            heading_level: None,
-            scroll_x: None,
-            scroll_y: None,
-            numeric_value_step: None,
-            numeric_value_jump: None,
-            collection_info: None,
-            collection_item_info: None,
-            is_editable_text: false,
-        }
     }
 }
 

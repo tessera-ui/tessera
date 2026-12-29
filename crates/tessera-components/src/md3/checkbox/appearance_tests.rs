@@ -189,7 +189,12 @@ fn check_appearance() {
         settings.with_mut(|value| value.tiny_stroke = true);
         renderer.frames(30);
         let pixels = renderer.read_pixels();
-        let painted_pixels = pixels.chunks_exact(4).filter(|pixel| pixel[3] > 20).count();
+        let painted_pixels = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[3] > 20)
+            .count();
         assert!(
             painted_pixels < 40,
             "a subpixel segment must not fill its quad: {painted_pixels}"

@@ -292,6 +292,7 @@ fn stage(width: f64, height: f64, label: String, background: Color, child: Rende
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn control(
     size: IconButtonSize,

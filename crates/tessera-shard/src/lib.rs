@@ -6,11 +6,11 @@
 
 #![deny(
     missing_docs,
-    clippy::unwrap_used,
     rustdoc::broken_intra_doc_links,
     rustdoc::invalid_rust_codeblocks,
     rustdoc::invalid_html_tags
 )]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 extern crate self as tessera_shard;
 

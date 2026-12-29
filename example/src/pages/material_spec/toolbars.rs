@@ -3517,7 +3517,7 @@ mod tests {
             .accessibility_snapshot()?
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, label))
+            .find(|(_, node)| crate::has_label(node, label))
     }
 
     fn dispatch(renderer: &mut UiTest, label: &str, action: Action) {

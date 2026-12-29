@@ -126,6 +126,7 @@ pub(super) fn icon_buttons_spec(route: Option<crate::pages::material_spec::artic
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn sample(
     style: IconButtonVariant,

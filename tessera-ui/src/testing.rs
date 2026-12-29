@@ -2693,8 +2693,10 @@ mod tests {
                 second.width(20).height(12);
                 first.width(10).height(8);
             }
+            #[allow(clippy::drop_non_drop)]
             drop(second);
             let forgotten = tagged_box().tag("forgotten".to_owned()).width(5).height(6);
+            #[allow(clippy::forget_non_drop)]
             std::mem::forget(forgotten);
         });
     }

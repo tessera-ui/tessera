@@ -119,7 +119,7 @@ fn settle_color_pair_geometry(renderer: &mut UiTest) {
                             .map(crate::visible_text)
                             .is_some_and(|label| label.starts_with("Tooltip color role ")))
                     || (matches!(node.role(), Role::Button | Role::Label)
-                        && crate::has_label(&node, "Action"))
+                        && crate::has_label(node, "Action"))
             })
             .map(|(id, node)| {
                 (
@@ -195,7 +195,7 @@ fn tooltip_color_pairs_keep_native_popups_and_annotations_in_both_themes() {
         let mut markers: Vec<_> = snapshot
             .nodes
             .iter()
-            .filter(|(_, node)| node.role() == Role::Note && crate::has_label(&node, label))
+            .filter(|(_, node)| node.role() == Role::Note && crate::has_label(node, label))
             .map(|(_, node)| node.bounds().unwrap())
             .collect();
         markers.sort_by(|left, right| left.x0.total_cmp(&right.x0));
@@ -207,7 +207,7 @@ fn tooltip_color_pairs_keep_native_popups_and_annotations_in_both_themes() {
                     .iter()
                     .find(|(_, node)| {
                         node.role() == Role::Button
-                            && crate::has_label(&node, "Action")
+                            && crate::has_label(node, "Action")
                             && node.bounds().is_some_and(|bounds| {
                                 bounds.x0 >= popup.x0 && bounds.x1 <= popup.x1
                             })
@@ -221,7 +221,7 @@ fn tooltip_color_pairs_keep_native_popups_and_annotations_in_both_themes() {
                     .iter()
                     .find(|(_, node)| {
                         node.role() == Role::Label
-                            && crate::has_label(&node, "Action")
+                            && crate::has_label(node, "Action")
                             && node.bounds().is_some_and(|bounds| {
                                 bounds.x0 >= popup.x0 && bounds.x1 <= popup.x1
                             })
@@ -381,7 +381,7 @@ fn tooltip_configurations_keep_five_native_cards_static_after_pointer_clicks() {
             .iter()
             .filter(
                 |(_, node)| matches!(node.role(), Role::Dialog | Role::Tooltip)
-                    && crate::has_label(&node, "Rich tooltip")
+                    && crate::has_label(node, "Rich tooltip")
             )
             .count(),
         3
@@ -642,7 +642,7 @@ fn live_tooltips_keep_trigger_actions_and_replace_the_active_explanation() {
             .nodes
             .iter()
             .any(|(_, node)| node.role() == Role::Tooltip
-                && crate::has_label(&node, "Add to favorites"))
+                && crate::has_label(node, "Add to favorites"))
     );
     click(&mut renderer, favorite);
     assert_eq!(actions.get(), 0);
@@ -666,7 +666,7 @@ fn live_tooltips_keep_trigger_actions_and_replace_the_active_explanation() {
         snapshot
             .nodes
             .iter()
-            .any(|(_, node)| node.role() == Role::Dialog && crate::has_label(&node, "Collections"))
+            .any(|(_, node)| node.role() == Role::Dialog && crate::has_label(node, "Collections"))
     );
     let action = bounds(&renderer, "Got it");
     click(&mut renderer, action);
@@ -675,7 +675,7 @@ fn live_tooltips_keep_trigger_actions_and_replace_the_active_explanation() {
         !snapshot
             .nodes
             .iter()
-            .any(|(_, node)| node.role() == Role::Dialog && crate::has_label(&node, "Collections"))
+            .any(|(_, node)| node.role() == Role::Dialog && crate::has_label(node, "Collections"))
     );
     assert_eq!(
         actions.get(),
@@ -867,8 +867,7 @@ fn writing_examples_keep_plain_tooltips_content_sized_and_publish_advice_bars() 
             .unwrap()
             .nodes
             .iter()
-            .filter(|(_, node)| node.role() == Role::Button
-                && crate::has_label(&node, "Learn more"))
+            .filter(|(_, node)| node.role() == Role::Button && crate::has_label(node, "Learn more"))
             .count(),
         2
     );

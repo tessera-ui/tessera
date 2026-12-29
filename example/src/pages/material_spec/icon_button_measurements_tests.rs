@@ -27,7 +27,7 @@ fn control(renderer: &UiTest, label: &str) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing native measurement control {label}"))
         .1
 }

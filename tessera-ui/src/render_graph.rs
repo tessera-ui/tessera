@@ -1816,7 +1816,7 @@ mod tests {
 
         let ordered = order_ops(ops);
         assert_eq!(ordered.len(), 32);
-        for (scope, commands) in ordered.chunks_exact(4).enumerate() {
+        for (scope, commands) in ordered.as_chunks::<4>().0.iter().enumerate() {
             assert!(matches!(commands[0].command, Command::ClipPush(_)));
             assert_eq!(probe_id(&commands[1]), (scope * 2) as u32);
             assert_eq!(probe_id(&commands[2]), (scope * 2 + 1) as u32);

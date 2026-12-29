@@ -737,6 +737,7 @@ impl TextEditBuffer {
             .collect()
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_text_data(&mut self) -> TextData {
         let layout = self.ensure_layout();
         TextData::from_parley_layout(

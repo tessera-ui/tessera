@@ -313,21 +313,22 @@ impl PointerInputModifierNode for SelectionPointer {
                         });
                     }
                 }
-                CursorEventContent::Moved(_) if press.is_some() => {
-                    let active = press.as_mut().unwrap();
-                    if self.choosing {
-                        active.target = target();
-                        active.scrub = active.target.and_then(|_| scrub());
-                        if change.gesture_state == GestureState::Dragged {
-                            change.consume();
-                        }
-                    } else {
-                        active.target = if change.gesture_state == GestureState::Dragged {
-                            None
+                CursorEventContent::Moved(_) => {
+                    if let Some(active) = press.as_mut() {
+                        if self.choosing {
+                            active.target = target();
+                            active.scrub = active.target.and_then(|_| scrub());
+                            if change.gesture_state == GestureState::Dragged {
+                                change.consume();
+                            }
                         } else {
-                            target()
-                        };
-                        active.scrub = None;
+                            active.target = if change.gesture_state == GestureState::Dragged {
+                                None
+                            } else {
+                                target()
+                            };
+                            active.scrub = None;
+                        }
                     }
                 }
                 CursorEventContent::Released(PressKeyEventType::Left) if press.take().is_some() => {
@@ -827,6 +828,9 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
     }
 }
 
+type SegmentSelectionPointer = (State<Option<TrackingPress>>, State<Vec<Option<FloatRect>>>);
+
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn segment_item(
     index: usize,
@@ -840,7 +844,7 @@ fn segment_item(
     joined: [bool; 2],
     active: bool,
     callback: CallbackWith<usize>,
-    selection_pointer: Option<(State<Option<TrackingPress>>, State<Vec<Option<FloatRect>>>)>,
+    selection_pointer: Option<SegmentSelectionPointer>,
     momentary_press: Option<(MomentaryPress, Option<MomentaryPress>)>,
 ) {
     let choosing = tracking == SegmentTracking::SelectOne;

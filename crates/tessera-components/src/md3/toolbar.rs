@@ -879,7 +879,11 @@ mod tests {
         let default_shadow = shadow_pixels(&default);
         let flat_shadow = shadow_pixels(&flat);
         assert!(
-            flat_shadow.chunks_exact(4).all(|pixel| pixel == [255; 4]),
+            flat_shadow
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&pixel| pixel == [255; 4]),
             "zero elevation must leave only the white background below the toolbar"
         );
         assert_ne!(

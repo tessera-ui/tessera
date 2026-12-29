@@ -1126,7 +1126,9 @@ fn check_value_indicators() {
     assert!(
         renderer
             .read_pixels()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|pixel| pixel[..3] == [255, 255, 255]),
         "collapsed page bounds do not retain a label"
     );
@@ -1284,7 +1286,9 @@ fn presentation_uses_native_handle_geometry_without_starting_interaction() {
                     let pressed = renderer.read_pixels();
                     let thumb_span = |pixels: &[u8]| {
                         let points: Vec<_> = pixels
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .enumerate()
                             .filter(|(_, pixel)| pixel[0] > 240 && pixel[1] > 240 && pixel[2] < 240)
                             .map(|(index, _)| {
@@ -1312,10 +1316,14 @@ fn presentation_uses_native_handle_geometry_without_starting_interaction() {
                     renderer.frames(3);
                     let focus_preview = renderer.read_pixels();
                     let changed: Vec<_> = focus_preview
-                        .chunks_exact(4)
-                        .zip(pressed.chunks_exact(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(pressed.as_chunks::<4>().0.iter())
                         .enumerate()
-                        .filter(|(_, (focused, pressed))| !pixel_near(focused, pressed))
+                        .filter(|(_, (focused, pressed))| {
+                            !pixel_near(focused.as_slice(), pressed.as_slice())
+                        })
                         .map(|(index, _)| (index % 500, index / 500))
                         .collect();
                     let ring_width = changed.iter().map(|point| point.0).max().unwrap()

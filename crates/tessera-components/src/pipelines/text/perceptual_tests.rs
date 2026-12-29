@@ -90,14 +90,25 @@ fn check_retained_pixels() {
         .content(|| fixture(probe.clone()));
     ui.frames(3);
     let initial = ui.read_pixels();
-    assert!(initial.chunks_exact(4).any(|pixel| pixel[0] < 100));
+    assert!(
+        initial
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] < 100)
+    );
     let state = probe.get().unwrap();
     state.with_mut(|value| value.opacity = 0.5);
     ui.frames(1);
     assert_eq!(ui.work().phase(WorkPhase::Measure).count(), 0);
     let dimmed = ui.read_pixels();
     let mut changed = 0;
-    for (before, after) in initial.chunks_exact(4).zip(dimmed.chunks_exact(4)) {
+    for (before, after) in initial
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dimmed.as_chunks::<4>().0.iter())
+    {
         if before[0] < 250 {
             changed += 1;
             let expected = (u16::from(before[0]) + 255) / 2;

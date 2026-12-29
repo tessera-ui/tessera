@@ -6,11 +6,11 @@
 
 #![deny(
     missing_docs,
-    clippy::unwrap_used,
     rustdoc::broken_intra_doc_links,
     rustdoc::invalid_rust_codeblocks,
     rustdoc::invalid_html_tags
 )]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 use std::{
     collections::{BTreeMap, HashMap},
     env,
@@ -660,12 +660,14 @@ mod tests {
         let package = tempfile::tempdir()?;
         let config = package.path().join(TESSERA_CONFIG_FILE);
         fs::write(&config, "[assets]\nembedded = []\n")?;
-        let error = load_tessera_config_from_dir(package.path()).unwrap_err();
+        let error = load_tessera_config_from_dir(package.path())
+            .expect_err("unknown field should be rejected");
         assert!(format!("{error:#}").contains("unknown field `embedded`"));
 
         fs::write(&config, "[assets]\n")?;
         fs::write(package.path().join("tessera-config.toml"), "")?;
-        let error = load_tessera_config_from_dir(package.path()).unwrap_err();
+        let error = load_tessera_config_from_dir(package.path())
+            .expect_err("legacy config file should be rejected");
         assert!(
             error
                 .to_string()

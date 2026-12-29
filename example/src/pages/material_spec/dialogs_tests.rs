@@ -29,7 +29,7 @@ fn exists(renderer: &UiTest, label: &str, role: Role) -> bool {
         .unwrap()
         .nodes
         .iter()
-        .any(|(_, node)| node.role() == role && crate::has_label(&node, label))
+        .any(|(_, node)| node.role() == role && crate::has_label(node, label))
 }
 
 fn action(renderer: &mut UiTest, label: &str, role: Role, action: Action) {

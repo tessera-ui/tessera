@@ -542,6 +542,7 @@ struct SplitButtonItemArgs {
 }
 
 impl SplitButtonItemArgs {
+    #[allow(clippy::too_many_arguments)]
     fn leading(
         scheme: &MaterialColorScheme,
         variant: SplitButtonVariant,
@@ -568,6 +569,7 @@ impl SplitButtonItemArgs {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trailing(
         scheme: &MaterialColorScheme,
         variant: SplitButtonVariant,
@@ -699,35 +701,33 @@ mod tests {
 
     #[tessera]
     fn split_button_case() {
-        material_theme()
-            .theme(|| MaterialTheme::default())
-            .child(|| {
-                split_button_layout()
-                    .leading_button(|| {
-                        split_leading_button()
-                            .filled()
-                            .size(SplitButtonSize::Small)
-                            .modifier(Modifier::new().semantics(SemanticsArgs {
-                                test_tag: Some("split-leading".to_string()),
-                                ..Default::default()
-                            }))
-                            .content(|| {
-                                text("Send");
-                            });
-                    })
-                    .trailing_button(|| {
-                        split_trailing_button()
-                            .filled()
-                            .size(SplitButtonSize::ExtraLarge)
-                            .modifier(Modifier::new().semantics(SemanticsArgs {
-                                test_tag: Some("split-trailing".to_string()),
-                                ..Default::default()
-                            }))
-                            .content(|| {
-                                text("More");
-                            });
-                    });
-            });
+        material_theme().theme(MaterialTheme::default).child(|| {
+            split_button_layout()
+                .leading_button(|| {
+                    split_leading_button()
+                        .filled()
+                        .size(SplitButtonSize::Small)
+                        .modifier(Modifier::new().semantics(SemanticsArgs {
+                            test_tag: Some("split-leading".to_string()),
+                            ..Default::default()
+                        }))
+                        .content(|| {
+                            text("Send");
+                        });
+                })
+                .trailing_button(|| {
+                    split_trailing_button()
+                        .filled()
+                        .size(SplitButtonSize::ExtraLarge)
+                        .modifier(Modifier::new().semantics(SemanticsArgs {
+                            test_tag: Some("split-trailing".to_string()),
+                            ..Default::default()
+                        }))
+                        .content(|| {
+                            text("More");
+                        });
+                });
+        });
     }
 
     #[test]

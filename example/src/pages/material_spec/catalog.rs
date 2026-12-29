@@ -619,7 +619,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, label))
+            .find(|(_, node)| crate::has_label(node, label))
             .unwrap_or_else(|| panic!("missing {label}"))
             .1
             .bounds()
@@ -645,7 +645,7 @@ mod tests {
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.role() == Role::TabList && crate::has_label(&node, "Article sections")
+                    node.role() == Role::TabList && crate::has_label(node, "Article sections")
                 })
                 .and_then(|(_, node)| node.bounds())
                 .filter(|bounds| bounds.y0 <= 73.0)
@@ -698,7 +698,7 @@ mod tests {
         nodes
             .iter()
             .find(|(_, node)| {
-                crate::has_label(&node, label)
+                crate::has_label(node, label)
                     && matches!(
                         node.role(),
                         Role::Button
@@ -729,18 +729,18 @@ mod tests {
             .reading_order()
             .find(|(_, node)| {
                 matches!(node.role(), Role::Group | Role::Navigation)
-                    && crate::has_label(&node, group)
+                    && crate::has_label(node, group)
             })
             .unwrap_or_else(|| panic!("missing group {group}"));
         tree.subtree(root.0)
             .skip(1)
             .find(|(id, node)| {
                 node.role() == role
-                    && (crate::has_label(&node, label)
+                    && (crate::has_label(node, label)
                         || node.label().is_none()
                             && tree
                                 .subtree(*id)
-                                .any(|(_, child)| crate::has_label(&child, label)))
+                                .any(|(_, child)| crate::has_label(child, label)))
             })
             .map(|(_, node)| node.clone())
     }
@@ -762,7 +762,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, label))
+            .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, label))
             .unwrap_or_else(|| panic!("missing article tab {label}"))
             .1
     }
@@ -795,7 +795,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .iter()
-                .any(|(_, node)| node.role() == role && crate::has_label(&node, label))
+                .any(|(_, node)| node.role() == role && crate::has_label(node, label))
             {
                 return;
             }
@@ -836,7 +836,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .into_iter()
-                .find(|(_, node)| node.role() == role && crate::has_label(&node, label))
+                .find(|(_, node)| node.role() == role && crate::has_label(node, label))
                 .unwrap_or_else(|| panic!("missing navigation {label}"))
                 .0;
             assert!(renderer.accessibility_action(id, action));
@@ -879,7 +879,7 @@ mod tests {
                     .nodes
                     .into_iter()
                     .find(|(_, node)| {
-                        node.role() == Role::Button && crate::has_label(&node, clear.as_str())
+                        node.role() == Role::Button && crate::has_label(node, clear.as_str())
                     })
                     .and_then(|(_, node)| node.bounds());
                 let Some(current) = current else {
@@ -940,7 +940,7 @@ mod tests {
                     .nodes
                     .iter()
                     .find(|(_, node)| {
-                        node.role() == Role::TextInput && crate::has_label(&node, label)
+                        node.role() == Role::TextInput && crate::has_label(node, label)
                     })
                     .unwrap();
                 assert_eq!(
@@ -960,7 +960,7 @@ mod tests {
             let input = tree
                 .nodes
                 .iter()
-                .find(|(_, node)| node.role() == Role::TextInput && crate::has_label(&node, label))
+                .find(|(_, node)| node.role() == Role::TextInput && crate::has_label(node, label))
                 .unwrap();
             assert_eq!(input.1.value().unwrap_or_default(), "");
             assert_eq!(tree.focus, input.0, "Clear returns focus to its own editor");
@@ -969,7 +969,7 @@ mod tests {
                     .nodes
                     .iter()
                     .any(|(_, node)| node.role() == Role::Button
-                        && crate::has_label(&node, clear.as_str()))
+                        && crate::has_label(node, clear.as_str()))
             );
         }
     }
@@ -991,7 +991,7 @@ mod tests {
             .iter()
             .find(|(_, node)| {
                 node.role() == Role::Group
-                    && crate::has_label(&node, "Previous and up next articles")
+                    && crate::has_label(node, "Previous and up next articles")
             })
             .expect("native article footer group");
         let mut pending = vec![footer.0];
@@ -1034,7 +1034,7 @@ mod tests {
         ] {
             assert!(
                 links.iter().any(|node| node.role() == Role::Link
-                    && crate::has_label(&node, label)
+                    && crate::has_label(node, label)
                     && node.supports_action(Action::Click)),
                 "footer is missing actionable link {label}: {observed:#?}"
             );
@@ -1194,7 +1194,7 @@ mod tests {
         for label in tabs() {
             let (_, node) = nodes
                 .iter()
-                .find(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, label))
+                .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, label))
                 .unwrap_or_else(|| {
                     panic!(
                         "Missing tab {label}: {:?}",
@@ -1265,7 +1265,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Basic dialog measurement figure")),
+                .any(|(_, node)| crate::has_label(node, "Basic dialog measurement figure")),
             "inactive tab figures must be unmounted"
         );
         let overview = bounds(&renderer, "Overview");
@@ -1287,7 +1287,7 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(_, node)| node.role() == Role::AlertDialog
-                    && crate::has_label(&node, "Reset settings?"))
+                    && crate::has_label(node, "Reset settings?"))
         );
         let cancel = control(&renderer, "Cancel");
         click(&mut renderer, cancel.bounds().unwrap());
@@ -1315,7 +1315,7 @@ mod tests {
                     .unwrap()
                     .nodes
                     .into_iter()
-                    .find(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, label))
+                    .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, label))
                     .unwrap()
                     .1
             };
@@ -1466,8 +1466,9 @@ mod tests {
                     .unwrap()
                     .nodes
                     .iter()
-                    .any(|(_, node)| node.role() == Role::Heading
-                        && crate::has_label(&node, "Usage")),
+                    .any(
+                        |(_, node)| node.role() == Role::Heading && crate::has_label(node, "Usage")
+                    ),
                 "inactive Guidelines chapters must be removed"
             );
             let back = bounds(&renderer, "Back to components");
@@ -1497,7 +1498,7 @@ mod tests {
                 let tabs = renderer.accessibility_snapshot().unwrap().nodes;
                 let tab = tabs
                     .iter()
-                    .find(|(_, node)| node.role() == Role::Tab && crate::has_label(&node, page))
+                    .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, page))
                     .unwrap_or_else(|| panic!("missing {page} tab for {}", component.title))
                     .1
                     .bounds()
@@ -1510,7 +1511,7 @@ mod tests {
                         .nodes
                         .iter()
                         .any(|(_, node)| node.role() == Role::Tab
-                            && crate::has_label(&node, page)
+                            && crate::has_label(node, page)
                             && node.is_selected() == Some(true)),
                     "{} did not select {page}",
                     component.title
@@ -1526,7 +1527,7 @@ mod tests {
                         .into_iter()
                         .find(|(_, node)| {
                             node.role() == Role::Button
-                                && crate::has_label(&node, "Show all carousel items")
+                                && crate::has_label(node, "Show all carousel items")
                         })
                         .unwrap()
                         .0;
@@ -1541,7 +1542,7 @@ mod tests {
                     assert!(
                         !restored.nodes.iter().any(|(_, node)| {
                             node.role() == Role::Dialog
-                                && crate::has_label(&node, "All carousel collections")
+                                && crate::has_label(node, "All carousel collections")
                         }),
                         "the real return action must close the collection page"
                     );
@@ -1551,7 +1552,7 @@ mod tests {
                             .iter()
                             .find(|(_, node)| {
                                 node.role() == Role::Button
-                                    && crate::has_label(&node, "Show all carousel items")
+                                    && crate::has_label(node, "Show all carousel items")
                             })
                             .expect("restored carousel action")
                             .0,
@@ -1566,7 +1567,7 @@ mod tests {
                         .nodes
                         .into_iter()
                         .find(|(_, node)| {
-                            node.role() == Role::Tab && crate::has_label(&node, "Accessibility")
+                            node.role() == Role::Tab && crate::has_label(node, "Accessibility")
                         })
                         .unwrap()
                         .1
@@ -1584,7 +1585,7 @@ mod tests {
                             .nodes
                             .iter()
                             .filter(|(_, node)| {
-                                node.role() == Role::Button && crate::has_label(&node, "Brush")
+                                node.role() == Role::Button && crate::has_label(node, "Brush")
                             })
                             .count()
                     };
@@ -1616,7 +1617,7 @@ mod tests {
                             .nodes
                             .into_iter()
                             .find(|(_, node)| {
-                                node.role() == Role::Tab && crate::has_label(&node, "Outbox")
+                                node.role() == Role::Tab && crate::has_label(node, "Outbox")
                             })
                             .expect("modal destination")
                             .1;
@@ -1847,7 +1848,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, "Configured app bar bar"))
+            .find(|(_, node)| crate::has_label(node, "Configured app bar bar"))
             .expect("configured native app bar")
             .0;
         renderer.resize(390, 900);
@@ -1873,7 +1874,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .into_iter()
-                .find(|(_, node)| crate::has_label(&node, "Configured app bar bar"))
+                .find(|(_, node)| crate::has_label(node, "Configured app bar bar"))
                 .expect("retained configured native app bar")
                 .0,
             configured_bar,
@@ -1915,9 +1916,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| {
-                node.role() == Role::MenuItem && crate::has_label(&node, "Save draft")
-            })
+            .find(|(_, node)| node.role() == Role::MenuItem && crate::has_label(node, "Save draft"))
             .expect("the open XL menu must expose its actual Save draft item")
             .1;
         click(&mut renderer, draft.bounds().unwrap());

@@ -1676,29 +1676,34 @@ fn measure_base_layout(
     })
 }
 
+type LeafMeasureResult = (ComputedData, Constraint, ComputedData);
+type LeafMeasureNext<'a> = dyn FnMut(
+        &Constraint,
+        &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+    ) -> Result<LeafMeasureResult, MeasurementError>
+    + 'a;
+type NodeMeasureNext<'a> = dyn FnMut(
+        &Constraint,
+        &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
+    ) -> Result<MeasuredNodeLayout, MeasurementError>
+    + 'a;
+
 fn measure_leaf_with_layout_modifiers_inner(
     modifiers: &[&dyn LayoutModifier],
     layout_ctx: &MeasureLayoutContext<'_, '_>,
     constraint: &Constraint,
-    base: &mut dyn FnMut(
-        &Constraint,
-    ) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+    base: &mut dyn FnMut(&Constraint) -> Result<LeafMeasureResult, MeasurementError>,
     layers: &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
-) -> Result<(ComputedData, Constraint, ComputedData), MeasurementError> {
+) -> Result<LeafMeasureResult, MeasurementError> {
     if modifiers.is_empty() {
         return base(constraint);
     }
 
     struct LeafModifierChildRunner<'b> {
-        next:
-            &'b mut dyn FnMut(
-                &Constraint,
-                &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
-            )
-                -> Result<(ComputedData, Constraint, ComputedData), MeasurementError>,
+        next: &'b mut LeafMeasureNext<'b>,
         layers: &'b mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
         tail_start: usize,
-        last: Option<(ComputedData, Constraint, ComputedData)>,
+        last: Option<LeafMeasureResult>,
         position: Option<PxPosition>,
     }
 
@@ -1812,10 +1817,7 @@ fn measure_with_layout_modifiers_inner(
     }
 
     struct ModifierChildRunner<'a, 'b> {
-        next: &'b mut dyn FnMut(
-            &Constraint,
-            &mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
-        ) -> Result<MeasuredNodeLayout, MeasurementError>,
+        next: &'b mut NodeMeasureNext<'b>,
         layers: &'b mut SmallVec<[Option<DrawLayoutBounds>; 4]>,
         tail_start: usize,
         last: Option<MeasuredNodeLayout>,

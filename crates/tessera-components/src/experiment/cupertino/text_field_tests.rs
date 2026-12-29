@@ -22,8 +22,24 @@ use super::{
     secure_field, text_editor, text_field,
 };
 
+type TextFieldFixtureState = (State<bool>, State<TextFieldController>, State<u32>);
+type RecordedTextFieldState = (State<Vec<String>>, State<TextFieldController>);
+type BulletStyleControllers = (
+    State<TextFieldController>,
+    State<TextFieldController>,
+    State<TextFieldController>,
+);
+type RigorousBulletControllers = (
+    State<TextFieldController>,
+    State<TextFieldController>,
+    State<TextFieldController>,
+    State<TextFieldController>,
+    State<TextFieldController>,
+    State<TextFieldController>,
+);
+
 #[tessera]
-fn fixture(probe: TestProbe<Option<(State<bool>, State<TextFieldController>, State<u32>)>>) {
+fn fixture(probe: TestProbe<Option<TextFieldFixtureState>>) {
     let enabled = remember(|| true);
     let submits = remember(|| 0);
     let controller = remember(|| {
@@ -241,9 +257,7 @@ fn secure_fields_report_real_text_but_show_and_publish_only_bullets() {
 }
 
 #[tessera]
-fn prepopulated_secure_fixture(
-    probe: TestProbe<Option<(State<Vec<String>>, State<TextFieldController>)>>,
-) {
+fn prepopulated_secure_fixture(probe: TestProbe<Option<RecordedTextFieldState>>) {
     let values = remember(Vec::new);
     let controller = remember(|| {
         let mut controller = TextFieldController::new(Dp(13.0), Some(Dp(16.0)));
@@ -297,7 +311,7 @@ fn prepopulated_secure_field_masks_initial_secret_and_uses_touch_metrics() {
 }
 
 #[tessera]
-fn search_fixture(probe: TestProbe<Option<(State<Vec<String>>, State<TextFieldController>)>>) {
+fn search_fixture(probe: TestProbe<Option<RecordedTextFieldState>>) {
     let values = remember(Vec::new);
     let controller = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
     probe.set(Some((values, controller)));
@@ -395,15 +409,7 @@ fn text_editors_take_several_lines() {
 }
 
 #[tessera]
-fn bullet_style_fixture(
-    probe: TestProbe<
-        Option<(
-            State<TextFieldController>,
-            State<TextFieldController>,
-            State<TextFieldController>,
-        )>,
-    >,
-) {
+fn bullet_style_fixture(probe: TestProbe<Option<BulletStyleControllers>>) {
     let touch_secure = remember(|| TextFieldController::new(Dp(17.0), Some(Dp(22.0))));
     let desktop_secure = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
     let plain = remember(|| TextFieldController::new(Dp(17.0), Some(Dp(22.0))));
@@ -549,18 +555,7 @@ fn secure_field_renders_circular_dots_matching_apple_diameter_and_pitch() {
 }
 
 #[tessera]
-fn rigorous_bullets_fixture(
-    probe: TestProbe<
-        Option<(
-            State<TextFieldController>,
-            State<TextFieldController>,
-            State<TextFieldController>,
-            State<TextFieldController>,
-            State<TextFieldController>,
-            State<TextFieldController>,
-        )>,
-    >,
-) {
+fn rigorous_bullets_fixture(probe: TestProbe<Option<RigorousBulletControllers>>) {
     let mono_secure = remember(|| {
         let mut c = TextFieldController::new(Dp(15.0), Some(Dp(20.0)));
         c.set_text("01234567");

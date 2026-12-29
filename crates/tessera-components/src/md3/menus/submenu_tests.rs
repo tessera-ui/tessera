@@ -430,7 +430,11 @@ fn gpu_submenu_disclosure_remains_visible_with_custom_trailing_content() {
             };
             let initial = crop(renderer.read_pixels());
             assert!(
-                initial.chunks_exact(4).any(|pixel| pixel != &initial[..4]),
+                initial
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel != &initial[..4]),
                 "the disclosure region must contain painted arrow pixels"
             );
             for variant in [1, 2] {

@@ -1201,7 +1201,7 @@ mod collection_article_tests {
                     .nodes
                     .iter()
                     .filter(|(_, node)| {
-                        crate::has_label(&node, "Alex") && node.role() == Role::CheckBox
+                        crate::has_label(node, "Alex") && node.role() == Role::CheckBox
                     })
                     .count();
                 assert!(
@@ -1212,7 +1212,7 @@ mod collection_article_tests {
                     .nodes
                     .iter()
                     .filter_map(|(id, node)| {
-                        (crate::has_label(&node, "Sam") && node.role() == Role::CheckBox)
+                        (crate::has_label(node, "Sam") && node.role() == Role::CheckBox)
                             .then_some(*id)
                     })
                     .collect::<Vec<_>>();
@@ -1221,7 +1221,7 @@ mod collection_article_tests {
                     .nodes
                     .iter()
                     .filter_map(|(id, node)| {
-                        (node.role() == Role::Button && crate::has_label(&node, "Remove Alex"))
+                        (node.role() == Role::Button && crate::has_label(node, "Remove Alex"))
                             .then_some(*id)
                     })
                     .collect::<Vec<_>>();
@@ -1239,7 +1239,7 @@ mod collection_article_tests {
                             .nodes
                             .iter()
                             .filter(|(_, node)| {
-                                crate::has_label(&node, "Alex") && node.role() == Role::CheckBox
+                                crate::has_label(node, "Alex") && node.role() == Role::CheckBox
                             })
                             .count(),
                         alex_count - index - 1,
@@ -1248,24 +1248,20 @@ mod collection_article_tests {
                     for id in &sam_ids {
                         assert!(snapshot.nodes.iter().any(|(current, node)| {
                             current == id
-                                && crate::has_label(&node, "Sam")
+                                && crate::has_label(node, "Sam")
                                 && node.role() == Role::CheckBox
                         }));
                     }
                 }
                 let snapshot = renderer.accessibility_snapshot().unwrap();
-                assert!(
-                    !snapshot
-                        .nodes
-                        .iter()
-                        .any(|(_, node)| crate::has_label(&node, "Alex")
-                            && node.role() == Role::CheckBox)
-                );
+                assert!(!snapshot.nodes.iter().any(
+                    |(_, node)| crate::has_label(node, "Alex") && node.role() == Role::CheckBox
+                ));
                 let restores = snapshot
                     .nodes
                     .iter()
                     .filter_map(|(id, node)| {
-                        (crate::has_label(&node, "Restore recipients")
+                        (crate::has_label(node, "Restore recipients")
                             && node.role() == Role::Button)
                             .then_some(*id)
                     })
@@ -1288,7 +1284,7 @@ mod collection_article_tests {
                             .nodes
                             .iter()
                             .filter(|(_, node)| {
-                                crate::has_label(&node, "Alex") && node.role() == Role::CheckBox
+                                crate::has_label(node, "Alex") && node.role() == Role::CheckBox
                             })
                             .count(),
                         index + 1,

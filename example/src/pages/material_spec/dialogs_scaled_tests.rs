@@ -207,7 +207,7 @@ fn exercise(scenes: &[usize]) {
                 .unwrap()
                 .nodes()
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, expected_notice)),
+                .any(|(_, node)| crate::has_label(node, expected_notice)),
             "the activated action publishes its notice"
         );
     }

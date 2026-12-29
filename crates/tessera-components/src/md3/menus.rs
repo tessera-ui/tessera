@@ -912,6 +912,7 @@ fn menu_backdrop(color: Option<Color>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn menu_popup_layer(
     config: MenuConfig,
@@ -1051,6 +1052,7 @@ fn closes_submenu(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn menu_panel(
     provider: MenuConfig,
@@ -1164,7 +1166,6 @@ fn menu_panel(
     }
 
     layout(Stack).modifier(modifier).child(move || {
-        let menu_content = menu_content;
         surface()
             .style(SurfaceStyle::Filled {
                 color: provider.container_color,
@@ -1188,7 +1189,6 @@ fn menu_panel(
                 provider.elevation
             })
             .child(move || {
-                let menu_content = menu_content;
                 provide_context(color_style, move || {
                     let modifier = Modifier::new().fill_max_width();
                     let modifier = if grouped {

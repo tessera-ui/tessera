@@ -40,7 +40,7 @@ fn activate(renderer: &mut UiTest, target_node: NodeId) {
 fn click_button(renderer: &mut UiTest, label: &str) {
     let target = nodes(renderer)
         .into_iter()
-        .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+        .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing dialog token button {label}"))
         .0;
     activate(renderer, target);
@@ -68,7 +68,7 @@ fn select(renderer: &mut UiTest, label: &str) {
     assert_eq!(options.len(), 2, "both dialog token sets are offered");
     let target = options
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, label))
+        .find(|(_, node)| crate::has_label(node, label))
         .unwrap_or_else(|| panic!("missing token set {label}"))
         .0;
     activate(renderer, target);
@@ -141,7 +141,7 @@ fn dialog_token_sets_switch_variants_and_accordion_controls_reveal_their_own_row
     }
     let basic = menu_options(&renderer)
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, "Dialog - Basic"))
+        .find(|(_, node)| crate::has_label(node, "Dialog - Basic"))
         .unwrap()
         .0;
     activate(&mut renderer, basic);

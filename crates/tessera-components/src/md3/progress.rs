@@ -981,14 +981,19 @@ mod tests {
                         .content(move || animated_fixture(linear, probe.clone()));
                     renderer.frames(1);
                     let first = renderer.read_pixels();
-                    assert!(first.chunks_exact(4).any(|pixel| pixel[3] > 0));
+                    assert!(first.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
                     renderer.frames(2);
                     let moving = renderer.read_pixels();
                     assert!(
                         first
-                            .chunks_exact(4)
-                            .zip(moving.chunks_exact(4))
-                            .any(|(a, b)| !crate::test_utils::pixel_near(a, b)),
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(moving.as_chunks::<4>().0.iter())
+                            .any(|(a, b)| !crate::test_utils::pixel_near(
+                                a.as_slice(),
+                                b.as_slice()
+                            )),
                         "indeterminate progress must subscribe to frame changes, linear={linear}"
                     );
                     observed.get().unwrap().set(true);

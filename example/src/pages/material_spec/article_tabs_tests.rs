@@ -92,7 +92,7 @@ fn tab(renderer: &UiTest, title: &str) -> (NodeId, Node) {
         .nodes
         .into_iter()
         .find(|(_, node)| {
-            node.role() == Role::Tab && crate::has_label(&node, I18N.text(title).as_str())
+            node.role() == Role::Tab && crate::has_label(node, I18N.text(title).as_str())
         })
         .expect("native article tab")
 }
@@ -433,7 +433,7 @@ fn narrow_article_arrows_select_adjacent_pages_and_reveal_the_selected_tab() {
             let button = tree
                 .nodes
                 .iter()
-                .find(|(_, node)| node.role() == Role::Button && crate::has_label(&node, label))
+                .find(|(_, node)| node.role() == Role::Button && crate::has_label(node, label))
                 .expect("adjacent page control");
             assert!(renderer.accessibility_action(button.0, Action::Click));
             renderer.frames(16);
@@ -465,7 +465,7 @@ fn narrow_article_arrows_select_adjacent_pages_and_reveal_the_selected_tab() {
                         .nodes
                         .iter()
                         .any(|(_, node)| node.role() == Role::Button
-                            && crate::has_label(&node, absent)),
+                            && crate::has_label(node, absent)),
                     "boundary control must be absent"
                 );
             }

@@ -86,7 +86,7 @@ fn active_icon_marker(renderer: &UiTest, prefix: &str) -> tessera_ui::accesskit:
         .into_iter()
         .find(|(_, node)| {
             node.role() == Role::Group
-                && crate::has_label(&node, format!("{prefix} color roles").as_str())
+                && crate::has_label(node, format!("{prefix} color roles").as_str())
         })
         .expect("native navigation color panel")
         .1
@@ -129,7 +129,7 @@ fn baseline_figures_keep_native_destination_dimensions_and_focus_without_selecti
         );
         let container = nodes(&renderer)
             .into_iter()
-            .find(|(_, node)| node.role() == Role::TabList && crate::has_label(&node, prefix))
+            .find(|(_, node)| node.role() == Role::TabList && crate::has_label(node, prefix))
             .expect("baseline navigation container")
             .1
             .bounds()
@@ -211,7 +211,7 @@ fn color_figures_publish_official_role_markers_and_independent_live_destination_
             let label = format!("Navigation color role {}: {role}", index + 1);
             let matching: Vec<_> = markers
                 .iter()
-                .filter(|(_, node)| crate::has_label(&node, label.as_str()))
+                .filter(|(_, node)| crate::has_label(node, label.as_str()))
                 .collect();
             assert_eq!(matching.len(), if rail { 4 } else { 2 }, "{label}");
             for (_, node) in matching {

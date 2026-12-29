@@ -32,8 +32,10 @@ fn appearance_link_colors_match_macos_27_appkit_semantic_colors() {
     }
 }
 
+type LinkFixtureState = (State<bool>, State<u32>, State<Vec<String>>);
+
 #[tessera]
-fn fixture(probe: TestProbe<Option<(State<bool>, State<u32>, State<Vec<String>>)>>) {
+fn fixture(probe: TestProbe<Option<LinkFixtureState>>) {
     let enabled = remember(|| true);
     let opened = remember(|| 0);
     let overridden = remember(Vec::new);

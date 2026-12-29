@@ -2023,11 +2023,15 @@ where
             touch_event.id, touch_event.phase, pos
         );
         #[cfg(target_os = "android")]
-        let (historical_samples, hardware_time) =
-            crate::android::touch_history::take_touch_samples(touch_event.id, touch_event.phase);
+        let (historical_samples, event_time) = {
+            let (samples, hardware_time) = crate::android::touch_history::take_touch_samples(
+                touch_event.id,
+                touch_event.phase,
+            );
+            (samples, hardware_time.unwrap_or_else(Instant::now))
+        };
         #[cfg(not(target_os = "android"))]
-        let hardware_time: Option<Instant> = None;
-        let event_time = hardware_time.unwrap_or_else(Instant::now);
+        let event_time = Instant::now();
 
         match touch_event.phase {
             winit::event::TouchPhase::Started => {

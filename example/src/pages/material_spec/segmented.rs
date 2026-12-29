@@ -162,6 +162,7 @@ pub(super) fn segmented_spec(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn segments(
     #[prop(into)] label: String,

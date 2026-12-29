@@ -1956,7 +1956,9 @@ mod tests {
                 let zero_ripple = crop(8, 8);
                 assert!(
                     zero_ripple
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .any(|pixel| pixel[..3] != [255; 3]),
                     "the fixture renders a visible outline"
                 );
@@ -1964,8 +1966,10 @@ mod tests {
                     let left = crop(8, top);
                     let right = crop(80, top);
                     let difference = left
-                        .chunks_exact(4)
-                        .zip(right.chunks_exact(4))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(right.as_chunks::<4>().0.iter())
                         .position(|(a, b)| a != b);
                     assert_eq!(
                         difference, None,

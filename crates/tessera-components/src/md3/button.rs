@@ -1877,7 +1877,9 @@ mod tests {
                 assert!(!held.is_focused());
                 let mask = |pixels: &[u8]| {
                     pixels
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|pixel| pixel[..3] != [255, 255, 255])
                         .collect::<Vec<_>>()
                 };

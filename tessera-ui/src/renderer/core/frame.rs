@@ -521,10 +521,10 @@ impl RenderCore {
         #[cfg(target_os = "macos")]
         drop(macos_transaction);
         #[cfg(target_os = "windows")]
-        if let Some(host) = &self.windows_platform_views {
-            if let Err(error) = host.borrow().commit() {
-                warn!(%error, "Failed to commit DirectComposition frame");
-            }
+        if let Some(host) = &self.windows_platform_views
+            && let Err(error) = host.borrow().commit()
+        {
+            warn!(%error, "Failed to commit DirectComposition frame");
         }
         if reconfigure_after_present {
             self.resize_surface();
@@ -1826,7 +1826,7 @@ mod tests {
                     .read_offscreen_rgba()
                     .expect("read_offscreen_rgba succeeds in the test fixture");
                 assert_eq!(output.len(), (width * height * 4) as usize);
-                for (index, pixel) in output.chunks_exact(4).enumerate() {
+                for (index, pixel) in output.as_chunks::<4>().0.iter().enumerate() {
                     let x = index as u32 % width;
                     let y = index as u32 / width;
                     assert_eq!(pixel, &[x as u8, y as u8, 0, 255]);

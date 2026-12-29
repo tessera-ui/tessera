@@ -874,7 +874,7 @@ fn tooltip_popup(
                 modifier.clone(),
                 headline.clone(),
                 action_label.clone(),
-                actions.clone(),
+                actions,
             );
             visual_layer()
                 .scale(back_scale)
@@ -886,7 +886,7 @@ fn tooltip_popup(
                         modifier.clone(),
                         headline.clone(),
                         action_label.clone(),
-                        actions.clone(),
+                        actions,
                     );
                     tooltip_margin(move || {
                         let modifier = modifier.clone().unwrap_or_default();
@@ -924,7 +924,7 @@ fn tooltip_popup(
                             });
                         }
                         if let Some(actions) = &actions {
-                            panel.actions_shared(actions.clone());
+                            panel.actions_shared(*actions);
                         }
                     });
                 });
@@ -1824,8 +1824,10 @@ mod tests {
         );
         let restored = renderer.read_pixels();
         let changed = before
-            .chunks_exact(4)
-            .zip(restored.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(restored.as_chunks::<4>().0.iter())
             .filter(|(before, after)| before != after)
             .count();
         assert!(

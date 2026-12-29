@@ -191,7 +191,7 @@ fn modal_sheet_previews_back_without_closing_until_commit() {
     let mid_retract = initial_right - (mid_preview.x + mid_preview.width);
     let full_retract = initial_right - (full_preview.x + full_preview.width);
     assert!(
-        full_retract >= 20.0 && full_retract <= 26.0,
+        (20.0..=26.0).contains(&full_retract),
         "full side-sheet back preview must stay bounded near 24dp instead of sliding off-screen: initial={initial:?}, full={full_preview:?}"
     );
     assert!(

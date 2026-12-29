@@ -184,7 +184,13 @@ fn check_spinner_start_and_stop() {
     assert_eq!(visible.role(), Role::ProgressIndicator);
     assert_eq!(visible.numeric_value(), None);
     assert!(!visible.supports_action(Action::Click));
-    assert!(stopped.chunks_exact(4).any(|pixel| pixel[0] < 160));
+    assert!(
+        stopped
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] < 160)
+    );
     assert!(
         ui.accessibility_snapshot()
             .unwrap()

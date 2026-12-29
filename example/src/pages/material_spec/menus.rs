@@ -1652,7 +1652,7 @@ mod tests {
             .unwrap()
             .nodes
             .into_iter()
-            .find(|(_, node)| crate::has_label(&node, label))
+            .find(|(_, node)| crate::has_label(node, label))
             .unwrap_or_else(|| panic!("missing {label}"))
             .1;
         let bounds = node.bounds().unwrap();
@@ -1677,7 +1677,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Preview")
+                .any(|(_, node)| crate::has_label(node, "Preview")
                     && node.role() == tessera_ui::accesskit::Role::MenuItem)
         );
         click(&mut renderer, "Preview");
@@ -1686,13 +1686,13 @@ mod tests {
             snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Preview selected"))
+                .any(|(_, node)| crate::has_label(node, "Preview selected"))
         );
         assert!(
             !snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Preview")
+                .any(|(_, node)| crate::has_label(node, "Preview")
                     && node.role() == tessera_ui::accesskit::Role::MenuItem)
         );
         click(&mut renderer, "Open menu");
@@ -1703,7 +1703,7 @@ mod tests {
             snapshot
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Link copied"))
+                .any(|(_, node)| crate::has_label(node, "Link copied"))
         );
         assert!(!snapshot.nodes.iter().any(|(_, node)| {
             node.role() == tessera_ui::accesskit::Role::MenuItem

@@ -351,7 +351,7 @@ impl DrawModifierNode for Scrollers {
             && style != ScrollEdgeEffectStyle::None
             && self.offset.1 > 0.0
         {
-            let height = f64::from(Dp::from_pixels_f32(extents.viewport.1).0);
+            let height = Dp::from_pixels_f32(extents.viewport.1).0;
             let mut metadata = context.render_input.metadata_mut();
             let fragment = metadata.fragment_mut();
             if style == ScrollEdgeEffectStyle::Hard {
@@ -389,7 +389,7 @@ impl DrawModifierNode for Scrollers {
             return;
         }
         let (max_x, max_y) = extents.max_offset();
-        let to_dp = |px: f32| f64::from(Dp::from_pixels_f32(px).0);
+        let to_dp = |px: f32| Dp::from_pixels_f32(px).0;
         let (width, height) = (to_dp(extents.viewport.0), to_dp(extents.viewport.1));
         let mut metadata = context.render_input.metadata_mut();
         let fragment = metadata.fragment_mut();

@@ -20,7 +20,7 @@ fn node(renderer: &UiTest, label: &str) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, label))
+        .find(|(_, node)| crate::has_label(node, label))
         .unwrap()
         .1
 }
@@ -96,7 +96,7 @@ fn switch_states_keep_twenty_independent_native_controls_and_scaled_pointer_targ
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, "Light Focused selected switch state"))
+        .find(|(_, node)| crate::has_label(node, "Light Focused selected switch state"))
         .unwrap();
     assert!(renderer.accessibility_action(id, Action::Focus));
     renderer.frames(4);

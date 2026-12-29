@@ -1188,6 +1188,7 @@ fn calendar(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn day_cell(
     date: CalendarDate,

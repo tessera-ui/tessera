@@ -284,6 +284,7 @@ pub(super) fn specimen(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn specimen_rail(
     label: String,
@@ -326,6 +327,7 @@ fn specimen_rail(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn specimen_item(
     index: usize,
@@ -1289,6 +1291,7 @@ fn mock_label(set: usize, index: usize, mode: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn mock_item(
     set: usize,

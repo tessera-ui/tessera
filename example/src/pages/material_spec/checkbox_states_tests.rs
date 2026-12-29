@@ -21,7 +21,7 @@ fn node(renderer: &UiTest, label: &str) -> Node {
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, label))
+        .find(|(_, node)| crate::has_label(node, label))
         .unwrap()
         .1
 }
@@ -119,7 +119,7 @@ fn checkbox_states_preserve_sixty_native_controls_error_mixed_and_scaled_pointer
         .unwrap()
         .nodes
         .into_iter()
-        .find(|(_, node)| crate::has_label(&node, "Light Focused error mixed checkbox state"))
+        .find(|(_, node)| crate::has_label(node, "Light Focused error mixed checkbox state"))
         .unwrap();
     assert!(renderer.accessibility_action(id, Action::Focus));
     renderer.frames(4);

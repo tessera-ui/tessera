@@ -398,6 +398,7 @@ fn side_sheet_pre_fling(
     ScrollVelocity::new(input.available.x, 0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_side_sheet_if_present(
     input: &mut MeasureScope<'_>,
     result: &mut LayoutResult,
@@ -854,7 +855,6 @@ fn side_sheet_content_wrapper(
             let content = content;
             let nested_scroll_connection = nested_scroll_connection.clone();
             layout(Stack).modifier(modifier.clone()).child(move || {
-                let content = content;
                 let nested_scroll_connection = nested_scroll_connection.clone();
                 let edge = position.get();
                 surface()

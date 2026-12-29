@@ -2173,6 +2173,7 @@ const RICH_USAGE_MESSAGE: &str =
     "ui-rich-tooltips-bring-attention-to-a-particular-element-or-feature-that-warrants-the-user-s";
 const RICH_OVERVIEW_MESSAGE: &str = "ui-rich-tooltips-bring-attention-to-a-particular-element-or-feature-that-warrants-the-user-s-6586";
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn tooltip_reference_popup(
     geometry: State<SpaceGeometry>,

@@ -189,7 +189,6 @@ fn dialog_content_wrapper(
     tessera_ui::layout::layout(policy.clone())
         .draw(policy)
         .child(move || {
-            let content = content;
             let modifier = modifier.clone();
             boxed()
                 .modifier(Modifier::new().fill_max_size().on_layout_coordinates(
@@ -208,7 +207,6 @@ fn dialog_content_wrapper(
                 ))
                 .alignment(Alignment::Center)
                 .children(move || {
-                    let content = content;
                     let modifier = modifier.clone();
                     surface()
                         .style(Color::TRANSPARENT.into())
@@ -218,7 +216,6 @@ fn dialog_content_wrapper(
                                 .padding_all(if full_screen { Dp::ZERO } else { Dp(24.0) }),
                         )
                         .child(move || {
-                            let content = content;
                             let modifier = modifier.clone();
                             visual_layer()
                                 .scale(back_scale)
@@ -269,7 +266,6 @@ fn dialog_content_wrapper(
                                         })
                                         .block_input(true)
                                         .child(move || {
-                                            let content = content;
                                             layout(Stack)
                                                 .modifier(Modifier::new().padding_all(padding))
                                                 .child(move || {

@@ -39,11 +39,11 @@
 //! ```
 #![deny(
     missing_docs,
-    clippy::unwrap_used,
     rustdoc::broken_intra_doc_links,
     rustdoc::invalid_rust_codeblocks,
     rustdoc::invalid_html_tags
 )]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 // Resolving `Send`/`Sync` for the GPU handles stored by pipeline types recurses
 // deep enough inside `wgpu` to hit the solver's recursion limit. Raise the limit
 // so auto traits resolve without falling back to the depth guard.

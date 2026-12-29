@@ -312,6 +312,7 @@ pub fn search_bar(
     mount_search_bar(args, SearchBarLayoutKind::FullScreen);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_search_bar(
     modifier: Option<Modifier>,
     enabled: Option<bool>,
@@ -782,8 +783,6 @@ fn search_bar_inner(
 
     let body = RenderSlot::new(move || {
         let placeholder = placeholder.clone();
-        let leading_icon = leading_icon;
-        let trailing_icon = trailing_icon;
         let results_surface_args = results_surface_args.clone();
         column().children(move || {
             search_field().args(SearchFieldArgs {
@@ -836,10 +835,8 @@ fn search_bar_inner(
                     reveal_fraction,
                     reveal_modifier,
                     RenderSlot::new(move || {
-                        let content = content;
                         let results_modifier = results_modifier.clone();
                         visual_layer().opacity(reveal_opacity).child(move || {
-                            let content = content;
                             let results_modifier = results_modifier.clone();
                             column().children(move || {
                                 if matches!(results_kind, SearchBarLayoutKind::Docked) {
@@ -853,12 +850,10 @@ fn search_bar_inner(
                                     .block_input(is_active)
                                     .elevation(shadow_elevation)
                                     .child(move || {
-                                        let content = content;
                                         column().children(move || {
                                             if show_divider {
                                                 horizontal_divider().color(divider_color);
                                             }
-                                            let content = content;
                                             boxed()
                                                 .modifier(
                                                     Modifier::new().padding_all(content_padding),

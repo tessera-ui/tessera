@@ -1229,7 +1229,9 @@ mod tests {
                 second.configure("value", |props| props.value = 20);
                 first.0.configure("value", |props| props.value = 10);
             }
+            #[allow(clippy::drop_non_drop)]
             drop(first);
+            #[allow(clippy::forget_non_drop)]
             std::mem::forget(OwnedHandle(recorder.declare(3)));
             assert!(recorder.values().is_empty());
         });
@@ -1286,12 +1288,8 @@ mod tests {
         let recorder = Recorder::default();
         recorder.build(|| {
             let call = register_component_call("drop_probe", 345, ValueProps(None));
-            call.configure_value("value", |props| {
-                std::mem::replace(&mut props.0, Some(Value(recorder.clone(), 1)))
-            });
-            call.configure_value("value", |props| {
-                std::mem::replace(&mut props.0, Some(Value(recorder.clone(), 0)))
-            });
+            call.configure_value("value", |props| props.0.replace(Value(recorder.clone(), 1)));
+            call.configure_value("value", |props| props.0.replace(Value(recorder.clone(), 0)));
         });
         assert_eq!(recorder.values(), [2]);
     }

@@ -2588,6 +2588,7 @@ fn field_state_matrix(outlined: bool, error: bool, dark: bool) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn field_state_item(
     outlined: bool,

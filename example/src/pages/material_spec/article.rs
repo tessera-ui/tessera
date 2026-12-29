@@ -651,6 +651,7 @@ fn adjacent_article_tab(selected: &str, available: [bool; 4], previous: bool) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn article_navigation_arrow(
     selected: State<&'static str>,
@@ -701,6 +702,7 @@ fn article_navigation_arrow(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn article_tab_strip(
     selected: State<&'static str>,

@@ -209,6 +209,7 @@ fn badge(value: String, x: f64, y: f64) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn control(
     size: IconButtonSize,

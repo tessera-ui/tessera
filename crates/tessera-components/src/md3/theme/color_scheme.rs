@@ -44,8 +44,8 @@ const SCALED_DISCOUNT_FROM_LINRGB: [[f64; 3]; 3] = [
 
 const LINRGB_FROM_SCALED_DISCOUNT: [[f64; 3]; 3] = [
     [
-        1373.219_870_959_423_1,
-        -1100.425_119_075_482_1,
+        1_373.219_870_959_423_1,
+        -1_100.425_119_075_482_1,
         -7.278_681_089_101_213,
     ],
     [
@@ -626,7 +626,7 @@ fn is_bounded(x: f64) -> bool {
 fn nth_vertex(y: f64, n: usize) -> [f64; 3] {
     let [k_r, k_g, k_b] = Y_FROM_LINRGB;
     let coord_a = if n % 4 <= 1 { 0.0 } else { 100.0 };
-    let coord_b = if n % 2 == 0 { 0.0 } else { 100.0 };
+    let coord_b = if n.is_multiple_of(2) { 0.0 } else { 100.0 };
     if n < 4 {
         let g = coord_a;
         let b = coord_b;

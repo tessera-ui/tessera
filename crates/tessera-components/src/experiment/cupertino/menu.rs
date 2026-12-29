@@ -295,6 +295,7 @@ pub(super) fn present(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn present_menu(
     open: bool,
@@ -329,6 +330,7 @@ fn present_menu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn presented_menu(
     open: bool,

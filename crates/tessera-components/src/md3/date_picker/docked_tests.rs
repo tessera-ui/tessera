@@ -13,17 +13,15 @@ use super::{
     docked_date_picker,
 };
 
+type DockedDatePickerFixtureState = (
+    State<DatePickerController>,
+    State<u32>,
+    State<DockedDatePickerView>,
+    State<tessera_ui::Dp>,
+);
+
 #[tessera]
-fn fixture(
-    output: tessera_ui::testing::TestProbe<
-        Option<(
-            State<DatePickerController>,
-            State<u32>,
-            State<DockedDatePickerView>,
-            State<tessera_ui::Dp>,
-        )>,
-    >,
-) {
+fn fixture(output: tessera_ui::testing::TestProbe<Option<DockedDatePickerFixtureState>>) {
     material_theme().child(move || {
         let selectable = tessera_ui::CallbackWith::new(|date: CalendarDate| date.day() != 18);
         let initial = DatePickerController::new(

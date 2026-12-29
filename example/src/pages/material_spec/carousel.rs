@@ -1808,7 +1808,7 @@ mod tests {
             let item = tree
                 .nodes
                 .iter()
-                .find(|(_, node)| crate::has_label(&node, "Open collection 1 of 6"))
+                .find(|(_, node)| crate::has_label(node, "Open collection 1 of 6"))
                 .expect("first collection item");
             assert_eq!(item.1.is_disabled(), !enabled);
             let bounds = item.1.bounds().expect("visible first item");
@@ -1869,18 +1869,18 @@ mod tests {
         assert!(
             tree.nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dimension 16 start"))
+                .any(|(_, node)| crate::has_label(node, "Dimension 16 start"))
         );
         assert!(
             !tree
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dimension 16 end"))
+                .any(|(_, node)| crate::has_label(node, "Dimension 16 end"))
         );
         let target_node = tree
             .nodes
             .iter()
-            .find(|(_, node)| crate::has_label(&node, "Inspect collection end"))
+            .find(|(_, node)| crate::has_label(node, "Inspect collection end"))
             .unwrap()
             .0;
         assert!(renderer.accessibility_action(target_node, Action::Click));
@@ -1898,13 +1898,13 @@ mod tests {
         assert!(
             tree.nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dimension 16 end"))
+                .any(|(_, node)| crate::has_label(node, "Dimension 16 end"))
         );
         assert!(
             !tree
                 .nodes
                 .iter()
-                .any(|(_, node)| crate::has_label(&node, "Dimension 16 start"))
+                .any(|(_, node)| crate::has_label(node, "Dimension 16 start"))
         );
     }
 
@@ -1965,7 +1965,7 @@ mod tests {
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.role() == Role::List && crate::has_label(&node, label.as_str())
+                    node.role() == Role::List && crate::has_label(node, label.as_str())
                 })
                 .unwrap_or_else(|| {
                     panic!(
@@ -2060,7 +2060,7 @@ mod tests {
                     node.role(),
                     Role::Button | Role::ListItem
                 ) && crate::has_label(
-                    &node,
+                    node,
                     "Open collection 1 of 6"
                 )),
                 "{} mounts real interactive content",
@@ -2089,7 +2089,7 @@ mod tests {
     )> {
         tree.nodes
             .iter()
-            .find(|(_, node)| crate::has_label(&node, label))
+            .find(|(_, node)| crate::has_label(node, label))
             .map(|(id, node)| (*id, node))
     }
 
@@ -2131,13 +2131,13 @@ mod tests {
             tree.nodes
                 .iter()
                 .any(|(_, node)| node.role() == Role::Dialog
-                    && crate::has_label(&node, "All carousel collections")),
+                    && crate::has_label(node, "All carousel collections")),
             "the arrow opens the all-items page"
         );
         assert!(
             tree.nodes
                 .iter()
-                .filter(|(_, node)| crate::has_label(&node, "Recent collections"))
+                .filter(|(_, node)| crate::has_label(node, "Recent collections"))
                 .count()
                 >= 1,
             "the all-items page repeats the carousel header"

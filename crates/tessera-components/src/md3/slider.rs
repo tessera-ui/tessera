@@ -494,6 +494,7 @@ impl SemanticsModifierNode for SliderSemanticsModifierNode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_slider_pointer_modifier(
     base: Modifier,
     controller: State<SliderController>,

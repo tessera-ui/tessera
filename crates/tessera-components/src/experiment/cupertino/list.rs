@@ -685,7 +685,6 @@ fn section_header(header: String, style: TextStyle, color: Color, inset: Dp) {
                     right: inset,
                     top: Dp(4.0),
                     bottom: Dp(4.0),
-                    ..Default::default()
                 })
                 .semantics(SemanticsArgs {
                     role: Some(Role::Heading),
@@ -715,7 +714,6 @@ fn render_section_footer(
         right: inset,
         top: Dp(6.0),
         bottom: Dp(2.0),
-        ..Default::default()
     };
     if let Some(footer_slot) = footer_slot {
         boxed()

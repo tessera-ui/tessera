@@ -105,7 +105,7 @@ fn adjacent_labels_activate_their_native_control_and_preserve_canonical_scaled_g
         let id = tree
             .nodes
             .iter()
-            .find(|(_, node)| node.role() == role && crate::has_label(&node, first))
+            .find(|(_, node)| node.role() == role && crate::has_label(node, first))
             .unwrap()
             .0;
         assert_eq!(
@@ -129,11 +129,7 @@ fn adjacent_labels_activate_their_native_control_and_preserve_canonical_scaled_g
                 initial.3 * 0.5
             )
         );
-        click(
-            &mut renderer,
-            label_point.0 as f32 * 0.5,
-            label_point.1 as f32 * 0.5,
-        );
+        click(&mut renderer, label_point.0 * 0.5, label_point.1 * 0.5);
         assert_eq!(node(&renderer, first, role).toggled(), Some(Toggled::True));
         assert_eq!(node(&renderer, peer, role).toggled(), Some(Toggled::False));
     }

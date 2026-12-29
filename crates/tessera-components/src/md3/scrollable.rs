@@ -82,6 +82,7 @@ pub enum ScrollBarBehavior {
     Hidden,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for ScrollBarBehavior {
     fn default() -> Self {
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -105,6 +106,7 @@ pub enum ScrollBarLayout {
     Overlay,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for ScrollBarLayout {
     fn default() -> Self {
         #[cfg(any(target_os = "android", target_os = "ios"))]
