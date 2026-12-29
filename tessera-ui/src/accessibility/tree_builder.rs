@@ -882,10 +882,18 @@ pub fn dispatch_action(
         return false;
     }
 
+    let _focus_owner_guard = bind_focus_owner(focus_owner);
+    if tree[target]
+        .get()
+        .modifier
+        .dispatch_semantics_action_request(&action_request)
+    {
+        return true;
+    }
+
     if let Some(metadata) = metadatas.get(&target)
         && let Some(handler) = metadata.accessibility_action_handler()
     {
-        let _focus_owner_guard = bind_focus_owner(focus_owner);
         handler(action_request.action);
         return true;
     }
@@ -1970,5 +1978,151 @@ mod tests {
         assert_eq!(node(&update, root).role(), Role::Window);
         assert!(node(&update, root).children().is_empty());
         assert_eq!(update.focus, accesskit_id(root));
+    }
+
+    #[test]
+    fn action_request_reaches_semantics_modifier_node_and_respects_guards() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        use crate::{
+            Modifier, SemanticsModifierNode,
+            focus::{FocusNode, FocusRegistration},
+        };
+
+        struct ValueSemantics(crate::testing::TestProbe<Vec<String>>);
+
+        impl SemanticsModifierNode for ValueSemantics {
+            fn apply(
+                &self,
+                accessibility: &mut AccessibilityNode,
+                _action_handler: &mut Option<crate::AccessibilityActionHandler>,
+            ) {
+                accessibility.role = Some(Role::TextInput);
+                accessibility.focusable = true;
+                accessibility.actions.push(Action::SetValue);
+            }
+
+            fn on_action_request(&self, request: &accesskit::ActionRequest) -> bool {
+                assert_ne!(
+                    request.action,
+                    Action::Focus,
+                    "focus actions must not invoke on_action_request"
+                );
+                if request.action == Action::SetValue
+                    && let Some(accesskit::ActionData::Value(value)) = request.data.as_ref()
+                {
+                    self.0.with_mut(|values| values.push(value.to_string()));
+                    return true;
+                }
+                false
+            }
+        }
+
+        let received = crate::testing::TestProbe::new(Vec::new());
+        let mut tree = ComponentNodeTree::new();
+        let mut metadatas = ComponentNodeMetaDatas::new();
+        let root = append_node(&mut tree, &mut metadatas, None, None);
+        let parent = append_node(
+            &mut tree,
+            &mut metadatas,
+            Some(root),
+            Some(AccessibilityNode::new().with_role(Role::GenericContainer)),
+        );
+        let modal = append_node(
+            &mut tree,
+            &mut metadatas,
+            Some(root),
+            Some(AccessibilityNode::new().with_role(Role::Dialog)),
+        );
+        let target = append_node(
+            &mut tree,
+            &mut metadatas,
+            Some(parent),
+            Some(
+                AccessibilityNode::new()
+                    .with_role(Role::TextInput)
+                    .focusable()
+                    .with_action(Action::SetValue),
+            ),
+        );
+        tree[target].get_mut().modifier =
+            Modifier::new().push_semantics(ValueSemantics(received.clone()));
+        tree[target].get_mut().interaction_mut().focus_registration =
+            Some(FocusRegistration::target(FocusNode::new()));
+        metadatas
+            .get_mut(&target)
+            .expect("semantic fixture")
+            .set_accessibility_action_handler(Some(Box::new(|_| {
+                panic!("consumed on_action_request must not fall through to legacy handler");
+            })));
+
+        let mut owner = FocusOwner::new();
+        owner.sync_from_component_tree(root, &tree);
+        owner.sync_layout_from_component_tree(&tree, &metadatas);
+        let set_value_request = |value: &str| accesskit::ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: accesskit_id(target),
+            data: Some(accesskit::ActionData::Value(value.into())),
+        };
+        assert!(dispatch_action(
+            &tree,
+            &metadatas,
+            &mut owner,
+            set_value_request("remote"),
+            crate::time::Instant::now(),
+        ));
+        assert_eq!(received.get(), vec!["remote".to_string()]);
+
+        assert!(dispatch_action(
+            &tree,
+            &metadatas,
+            &mut owner,
+            accesskit::ActionRequest {
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                target_node: accesskit_id(target),
+                data: None,
+            },
+            crate::time::Instant::now(),
+        ));
+        assert_eq!(received.get(), vec!["remote".to_string()]);
+
+        edit_semantics(&mut metadatas, parent, |node| node.hidden = true);
+        assert!(!dispatch_action(
+            &tree,
+            &metadatas,
+            &mut owner,
+            set_value_request("hidden"),
+            crate::time::Instant::now(),
+        ));
+        edit_semantics(&mut metadatas, parent, |node| node.hidden = false);
+
+        let position = metadatas
+            .get_mut(&parent)
+            .expect("semantic fixture")
+            .abs_position
+            .take();
+        assert!(!dispatch_action(
+            &tree,
+            &metadatas,
+            &mut owner,
+            set_value_request("unplaced"),
+            crate::time::Instant::now(),
+        ));
+        metadatas
+            .get_mut(&parent)
+            .expect("semantic fixture")
+            .abs_position = position;
+
+        owner.set_modal_root(&tree, Some(modal));
+        assert!(!dispatch_action(
+            &tree,
+            &metadatas,
+            &mut owner,
+            set_value_request("blocked"),
+            crate::time::Instant::now(),
+        ));
+        assert_eq!(received.get(), vec!["remote".to_string()]);
     }
 }

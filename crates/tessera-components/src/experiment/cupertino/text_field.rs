@@ -211,6 +211,9 @@ fn apply_secure_edit(
     let real: Vec<char> = real.chars().collect();
     let before = shown_before.chars().count();
     let after: Vec<char> = shown_after.chars().collect();
+    if after.is_empty() {
+        return String::new();
+    }
     let typed: Vec<char> = after.iter().copied().filter(|c| *c != BULLET).collect();
     let removed = (before + typed.len()).saturating_sub(after.len());
     let (start, end) = (selection.0.min(selection.1), selection.0.max(selection.1));

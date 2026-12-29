@@ -486,12 +486,19 @@ impl<'a> UiTest<'a> {
     /// Returns whether a focus target or action handler received it. Run
     /// another frame to publish resulting state and focus changes.
     pub fn accessibility_action(&mut self, target: NodeId, action: Action) -> bool {
-        let request = ActionRequest {
+        self.dispatch_accessibility_action(ActionRequest {
             action,
             target_tree: TreeId::ROOT,
             target_node: target,
             data: None,
-        };
+        })
+    }
+
+    /// Dispatches an assistive-technology action request, including any payload data.
+    ///
+    /// Returns whether a focus target or action handler received it. Run
+    /// another frame to publish resulting state and focus changes.
+    pub fn dispatch_accessibility_action(&mut self, request: ActionRequest) -> bool {
         let timestamp = self.frame_origin + self.time;
         self.run(|| {
             let handled = TesseraRuntime::with_mut(|runtime| {

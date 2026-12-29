@@ -2741,8 +2741,12 @@ impl ComponentTree {
         );
         if events.iter().any(|event| {
             event.state == winit::event::ElementState::Pressed
-                && event.physical_key
+                && (event.physical_key
                     == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
+                    || event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+                    || (matches!(event.logical_key, winit::keyboard::Key::Unidentified(_))
+                        && event.text.as_deref() == Some("\u{1b}")))
         }) {
             self.dismiss_popup_on_escape();
         }

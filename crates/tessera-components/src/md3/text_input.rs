@@ -42,7 +42,9 @@ use crate::{
         menus::MenuController,
         scrollable::scrollbar::editor_scrollbar,
         surface::{SurfaceStyle, surface},
-        text_edit_core::{PlannedImeEvent, text_edit_core},
+        text_edit_core::{
+            PlannedImeEvent, effective_logical_key, shortcut_key_letter, text_edit_core,
+        },
         text_field::{
             EditorTouchMemory, EditorTouchSession, FieldGeometry, PasswordRevealState,
             TouchSelectionUiState, editor_touch_portal, prepare_editor_touch_session,
@@ -1996,7 +1998,8 @@ fn handle_text_input_keyboard(
             should_block_keyboard = true;
             continue;
         }
-        if key_event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
+        let logical_key = effective_logical_key(&key_event);
+        if logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
             should_block_keyboard |= controller.with_mut(|controller| {
                 handle_editor_escape(controller, key_event.state, *on_change, *input_transform)
             });
@@ -2009,7 +2012,7 @@ fn handle_text_input_keyboard(
             has_composition,
             input.key_modifiers,
             key_event.state,
-            &key_event.logical_key,
+            &logical_key,
             is_macos,
         ) {
             match behavior {
@@ -2060,7 +2063,7 @@ fn handle_text_input_keyboard(
         }
 
         if let Some(behavior) =
-            clipboard_shortcut_for_key(is_ctrl, is_shift, key_event.state, &key_event.logical_key)
+            clipboard_shortcut_for_key(is_ctrl, is_shift, key_event.state, &logical_key)
         {
             should_block_keyboard = true;
             #[cfg(not(target_family = "wasm"))]
@@ -2097,7 +2100,7 @@ fn handle_text_input_keyboard(
         if let Some(motion) = deletion_motion_for_platform(
             input.key_modifiers,
             key_event.state,
-            &key_event.logical_key,
+            &logical_key,
             is_macos,
         ) {
             should_block_keyboard = true;
@@ -2109,15 +2112,16 @@ fn handle_text_input_keyboard(
             continue;
         }
 
-        if is_context_menu_shortcut(input.key_modifiers, &key_event.logical_key) {
+        if is_context_menu_shortcut(input.key_modifiers, &logical_key) {
             continue;
         }
 
         should_block_keyboard = true;
-        if let Some(command) = editor_shortcut_for_platform(
+        if let Some(command) = editor_shortcut_for_key_event(
             input.key_modifiers,
             key_event.state,
-            &key_event.logical_key,
+            &logical_key,
+            key_event.physical_key,
             is_macos,
         ) {
             match command {
@@ -2592,10 +2596,27 @@ enum EditorShortcutCommand {
     Redo,
 }
 
+#[cfg(test)]
 fn editor_shortcut_for_platform(
     modifiers: winit::keyboard::ModifiersState,
     key_state: winit::event::ElementState,
     logical_key: &winit::keyboard::Key,
+    is_macos: bool,
+) -> Option<EditorShortcutCommand> {
+    editor_shortcut_for_key_event(
+        modifiers,
+        key_state,
+        logical_key,
+        winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified),
+        is_macos,
+    )
+}
+
+fn editor_shortcut_for_key_event(
+    modifiers: winit::keyboard::ModifiersState,
+    key_state: winit::event::ElementState,
+    logical_key: &winit::keyboard::Key,
+    physical_key: winit::keyboard::PhysicalKey,
     is_macos: bool,
 ) -> Option<EditorShortcutCommand> {
     if key_state != winit::event::ElementState::Pressed || modifiers.alt_key() {
@@ -2609,18 +2630,16 @@ fn editor_shortcut_for_platform(
     if !primary {
         return None;
     }
-    let winit::keyboard::Key::Character(s) = logical_key else {
-        return None;
-    };
+    let key = shortcut_key_letter(logical_key, physical_key)?;
     let is_shift = modifiers.shift_key();
-    match s.to_lowercase().as_str() {
-        "a" if !is_shift => Some(EditorShortcutCommand::SelectAll),
-        "c" if !is_shift => Some(EditorShortcutCommand::Copy),
-        "x" if !is_shift => Some(EditorShortcutCommand::Cut),
-        "v" if !is_shift => Some(EditorShortcutCommand::Paste),
-        "z" if is_shift => Some(EditorShortcutCommand::Redo),
-        "z" => Some(EditorShortcutCommand::Undo),
-        "y" if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
+    match key {
+        'a' if !is_shift => Some(EditorShortcutCommand::SelectAll),
+        'c' if !is_shift => Some(EditorShortcutCommand::Copy),
+        'x' if !is_shift => Some(EditorShortcutCommand::Cut),
+        'v' if !is_shift => Some(EditorShortcutCommand::Paste),
+        'z' if is_shift => Some(EditorShortcutCommand::Redo),
+        'z' => Some(EditorShortcutCommand::Undo),
+        'y' if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
         _ => None,
     }
 }
@@ -2745,6 +2764,40 @@ impl SemanticsModifierNode for TextInputSemanticsModifierNode {
         action_handler: &mut Option<AccessibilityActionHandler>,
     ) {
         apply_text_input_semantics(accessibility, action_handler, &self.args, &self.controller);
+    }
+
+    fn on_action_request(&self, request: &tessera_ui::accesskit::ActionRequest) -> bool {
+        if !self.args.enabled {
+            return false;
+        }
+        let focus = self.controller.with(|c| *c.focus_handler());
+        match request.action {
+            Action::Focus => {
+                focus.request_focus();
+                true
+            }
+            Action::Blur => {
+                focus.clear_focus();
+                true
+            }
+            Action::Click => {
+                if focus.is_focused() && self.args.on_submit != Callback::noop() {
+                    self.args.on_submit.call();
+                } else {
+                    focus.request_focus();
+                }
+                true
+            }
+            _ if !self.args.read_only => self.controller.with_mut(|c| {
+                c.apply_accessibility_action_request(
+                    request,
+                    self.args.single_line,
+                    self.args.on_change,
+                    self.args.input_transform,
+                )
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -2971,27 +3024,16 @@ fn apply_text_input_semantics(
     accessibility.is_editable_text = args.enabled && !args.read_only;
     accessibility.focusable = args.enabled;
     accessibility.actions.clear();
+    if args.enabled && !args.read_only {
+        accessibility
+            .actions
+            .extend([Action::SetValue, Action::ReplaceSelectedText]);
+    }
     if args.enabled && submit_action_enabled {
         accessibility.actions.push(Action::Click);
     }
 
-    if args.enabled {
-        let on_submit = args.on_submit;
-        *action_handler = Some(Box::new(move |action| match action {
-            Action::Focus => focus.request_focus(),
-            Action::Blur => focus.clear_focus(),
-            Action::Click => {
-                if focus.is_focused() && on_submit != Callback::noop() {
-                    on_submit.call();
-                } else {
-                    focus.request_focus();
-                }
-            }
-            _ => {}
-        }));
-    } else {
-        *action_handler = None;
-    }
+    *action_handler = None;
 }
 
 fn text_input_accessibility_role(single_line: bool) -> Role {
@@ -4709,6 +4751,231 @@ mod tests {
                 extended.starts_with("beta ") && extended.len() > "beta ".len(),
                 "standalone text_input End handle drag must extend selection into 'gamma', got {extended:?}"
             );
+        }
+
+        #[test]
+        fn remote_key_events_insert_text_ignore_control_bytes_submit_and_run_shortcuts() {
+            use tessera_ui::{
+                KeyboardEvent,
+                winit::{
+                    event::ElementState,
+                    keyboard::{KeyCode, NativeKey, NativeKeyCode, PhysicalKey},
+                },
+            };
+
+            #[derive(Clone, Default, PartialEq)]
+            struct RemoteProbe {
+                controller: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+                submits: tessera_ui::testing::TestProbe<usize>,
+            }
+
+            #[tessera]
+            fn remote_fixture(probe: RemoteProbe) {
+                let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                probe.controller.set(Some(controller));
+                let submits = probe.submits.clone();
+                material_theme().child(move || {
+                    let submits = submits.clone();
+                    text_input()
+                        .controller(controller)
+                        .single_line(true)
+                        .submit_trigger(SubmitTrigger::Enter)
+                        .on_change(|value| value)
+                        .on_submit(move || submits.with_mut(|count| *count += 1));
+                });
+            }
+
+            let probe = RemoteProbe::default();
+            let fixture_probe = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(360, 160)
+                .content(move || remote_fixture(fixture_probe.clone()));
+            session.frames(3);
+            let controller = probe.controller.get().expect("controller");
+            session.run(|| controller.with(|c| c.request_focus()));
+            session.frames(2);
+
+            let packet_key = |text: &str| KeyboardEvent {
+                physical_key: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+                logical_key: Key::Unidentified(NativeKey::Windows(0xE7)),
+                text: Some(text.to_string()),
+                location: tessera_ui::winit::keyboard::KeyLocation::Standard,
+                state: ElementState::Pressed,
+                repeat: false,
+            };
+
+            session.inject_key_event(packet_key("hi"));
+            session.inject_key_event(packet_key("你好"));
+            session.inject_key_event(KeyboardEvent {
+                physical_key: PhysicalKey::Code(KeyCode::KeyQ),
+                logical_key: Key::Character("q".into()),
+                text: Some("^q".to_string()),
+                location: tessera_ui::winit::keyboard::KeyLocation::Standard,
+                state: ElementState::Pressed,
+                repeat: false,
+            });
+            session.inject_key_event(packet_key("\u{16}"));
+            session.frames(2);
+
+            assert_eq!(controller.with(|c| c.text()), "hi你好^q");
+            assert_eq!(
+                session
+                    .ime_request()
+                    .map(|req| req.text_state.text.as_str()),
+                Some("hi你好^q")
+            );
+
+            session.set_key_modifiers(ModifiersState::CONTROL);
+            session.inject_key_event(KeyboardEvent {
+                physical_key: PhysicalKey::Code(KeyCode::KeyA),
+                logical_key: Key::Unidentified(NativeKey::Windows(0x41)),
+                text: None,
+                location: tessera_ui::winit::keyboard::KeyLocation::Standard,
+                state: ElementState::Pressed,
+                repeat: false,
+            });
+            session.set_key_modifiers(ModifiersState::empty());
+            session.frames(2);
+            assert_eq!(
+                controller.with(|c| c.selected_text()),
+                Some("hi你好^q".to_string())
+            );
+
+            session.inject_key_event(packet_key("x"));
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "x");
+
+            session.set_key_modifiers(ModifiersState::CONTROL);
+            session.inject_key_event(KeyboardEvent {
+                physical_key: PhysicalKey::Code(KeyCode::KeyZ),
+                logical_key: Key::Character("я".into()),
+                text: None,
+                location: tessera_ui::winit::keyboard::KeyLocation::Standard,
+                state: ElementState::Pressed,
+                repeat: false,
+            });
+            session.set_key_modifiers(ModifiersState::empty());
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "hi你好^q");
+
+            session.inject_key_event(packet_key("\r"));
+            session.frames(2);
+            assert_eq!(probe.submits.get(), 1);
+            assert_eq!(controller.with(|c| c.text()), "hi你好^q");
+        }
+
+        #[test]
+        fn accessibility_value_actions_edit_text_respect_pipeline_and_guards() {
+            use tessera_ui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+
+            #[derive(Clone, Default, PartialEq)]
+            struct A11yProbe {
+                controller: tessera_ui::testing::TestProbe<Option<State<TextInputController>>>,
+                read_only: tessera_ui::testing::TestProbe<Option<State<bool>>>,
+                enabled: tessera_ui::testing::TestProbe<Option<State<bool>>>,
+                changes: tessera_ui::testing::TestProbe<Vec<String>>,
+            }
+
+            #[tessera]
+            fn a11y_fixture(probe: A11yProbe) {
+                let controller = remember(|| TextInputController::new(Dp(16.0), Some(Dp(24.0))));
+                let read_only = remember(|| false);
+                let enabled = remember(|| true);
+                probe.controller.set(Some(controller));
+                probe.read_only.set(Some(read_only));
+                probe.enabled.set(Some(enabled));
+                let changes = probe.changes.clone();
+                material_theme().child(move || {
+                    let changes = changes.clone();
+                    text_input()
+                        .controller(controller)
+                        .single_line(true)
+                        .enabled(enabled.get())
+                        .read_only(read_only.get())
+                        .accessibility_label("Remote field")
+                        .input_transform(|text| text.replace('!', ""))
+                        .on_change(move |value| {
+                            changes.with_mut(|items| items.push(value.clone()));
+                            value.to_uppercase()
+                        });
+                });
+            }
+
+            let probe = A11yProbe::default();
+            let fixture_probe = probe.clone();
+            let mut session = UiTest::new()
+                .viewport(360, 160)
+                .content(move || a11y_fixture(fixture_probe.clone()));
+            session.frames(3);
+            let controller = probe.controller.get().expect("controller");
+            let read_only = probe.read_only.get().expect("read_only");
+            let enabled = probe.enabled.get().expect("enabled");
+
+            session.run(|| controller.with(|c| c.request_focus()));
+            session.frames(2);
+
+            let (id, node) = session.accessibility_node("Remote field");
+            assert!(node.supports_action(Action::SetValue));
+            assert!(node.supports_action(Action::ReplaceSelectedText));
+
+            assert!(session.dispatch_accessibility_action(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: Some(ActionData::Value("hello\r\nworld!".into())),
+            }));
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "HELLOWORLD");
+            assert_eq!(probe.changes.get(), vec!["helloworld".to_string()]);
+            assert_eq!(
+                session
+                    .ime_request()
+                    .map(|req| req.text_state.text.as_str()),
+                Some("HELLOWORLD")
+            );
+
+            controller.with_mut(|c| c.set_selection_range(5..10));
+            assert!(session.dispatch_accessibility_action(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: Some(ActionData::Value("\nrust!".into())),
+            }));
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "HELLORUST");
+            assert_eq!(
+                probe.changes.get(),
+                vec!["helloworld".to_string(), "HELLOrust".to_string()]
+            );
+
+            read_only.set(true);
+            session.frames(2);
+            let (id, node) = session.accessibility_node("Remote field");
+            assert!(!node.supports_action(Action::SetValue));
+            assert!(!node.supports_action(Action::ReplaceSelectedText));
+            assert!(!session.dispatch_accessibility_action(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: Some(ActionData::Value("blocked".into())),
+            }));
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "HELLORUST");
+
+            read_only.set(false);
+            enabled.set(false);
+            session.frames(2);
+            let (id, node) = session.accessibility_node("Remote field");
+            assert!(!node.supports_action(Action::SetValue));
+            assert!(!node.supports_action(Action::ReplaceSelectedText));
+            assert!(!session.dispatch_accessibility_action(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: Some(ActionData::Value("disabled".into())),
+            }));
+            session.frames(2);
+            assert_eq!(controller.with(|c| c.text()), "HELLORUST");
         }
     }
 }
