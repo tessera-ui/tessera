@@ -5,41 +5,44 @@
 //! Divide settings, inspectors, or top-level app destinations into pages chosen from a tab bar,
 //! floating Liquid Glass capsule, or adaptive sidebar.
 
-use std::time::Duration;
-
-use tessera_foundation::modifier::{
-    InteractionState, ModifierExt as _, SelectableArgs, SemanticsArgs,
-};
+use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
-    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, RenderSlotWith,
-    accesskit::Role,
+    AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
+    ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
+    DrawModifierNode, FocusRequester, GestureState, LayoutPolicy, LayoutResult, MeasurementError,
+    Modifier, PointerEventPass, PointerId, PointerInput, PointerInputModifierNode,
+    PressKeyEventType, Px, PxPosition, PxSize, RenderSlot, RenderSlotWith, SemanticsModifierNode,
+    State,
+    accesskit::{Action as AxAction, Role, Toggled},
     launch,
     layout::{LayoutChild, MeasureScope, Stack, layout},
-    modifier::ModifierCapabilityExt as _,
-    provide_context, remember, tessera, use_context,
+    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
+    provide_context, remember, tessera,
+    time::Instant,
+    use_context,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
-    animation::{Animatable, SpringMotion, animate_to},
+    animation::{Animatable, FrameDelta, Motion, animate_to},
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
     pipelines::{
-        liquid_glass::{LiquidGlassCommand, LiquidGlassElement},
+        liquid_glass::{LiquidGlassCommand, LiquidGlassElement, lens::LiquidLensCommand},
         perceptual_fill::{PerceptualFillCommand, PerceptualLine},
+        shape::command::ShapeCommand,
     },
     row::row,
-    shape_def::Shape,
+    shape_def::{ResolvedShape, Shape},
     spacer::spacer,
 };
 
 use super::{
+    choice::ChoiceKeyboard,
     glass::{GlassAppearance, GlassMaterial, glass, recessed_pill_material},
     list::{ListStyle, list, list_row},
-    motion::{Eased, mix},
+    motion::{LensLiftMotion, mix},
     segmented_control::{Segment, segmented_control},
     text::text,
     theme::{
@@ -663,22 +666,238 @@ fn sidebar_tab_column(
         });
 }
 
-const TAB_PRESS_FADE: Duration = Duration::from_millis(110);
+const TAB_TRAVEL_SPRING: (f32, f32) = (16.0, 0.82);
+const TAB_SCRUB_SPRING: (f32, f32) = (26.0, 0.92);
+const TAB_FLIGHT_LIFT_SPRING: (f32, f32) = (22.0, 0.88);
+const FLOATING_TAB_LENS_GROW_W: f32 = 28.0;
+const FLOATING_TAB_LENS_GROW_H: f32 = 22.0;
 
 #[derive(Clone, Copy, PartialEq)]
-struct SlidingRecessedGlassPillDraw {
-    dark: bool,
-    position: f32,
-    count: usize,
+pub(super) struct TabScrubPress {
+    pub pointer: PointerId,
+    pub index: usize,
+    pub position: f32,
+    pub committed: Option<usize>,
 }
 
-impl DrawModifierNode for SlidingRecessedGlassPillDraw {
+fn scrub_metrics(rel_x: f32, width: f32, count: usize) -> (usize, f32) {
+    if count <= 1 || width <= 0.0 {
+        return (0, 0.0);
+    }
+    let ratio = (rel_x / width).clamp(0.0, 1.0);
+    let max_index = (count - 1) as f32;
+    let position = (ratio * count as f32 - 0.5).clamp(0.0, max_index);
+    let index = (ratio * count as f32).floor().clamp(0.0, max_index) as usize;
+    (index, position)
+}
+
+pub(super) struct FloatingTabPointer {
+    pub press: State<Option<TabScrubPress>>,
+    pub count: usize,
+    pub on_select: Option<CallbackWith<usize>>,
+}
+
+impl PointerInputModifierNode for FloatingTabPointer {
+    fn on_pointer_input(&self, input: PointerInput<'_>) {
+        if input.pass != PointerEventPass::Main || self.count == 0 {
+            return;
+        }
+        let width = input.computed_data.width.to_f32();
+        let height = input.computed_data.height.to_f32();
+        let position = input.cursor_position_rel;
+        let mut press = self.press.get();
+        for change in input.pointer_changes.iter_mut() {
+            if press.is_some_and(|active| active.pointer != change.pointer_id) {
+                continue;
+            }
+            if change.is_consumed() {
+                press = None;
+                continue;
+            }
+            match change.content {
+                CursorEventContent::Pressed(PressKeyEventType::Left) if press.is_none() => {
+                    if let Some(position) = position {
+                        let (x, y) = (position.x, position.y);
+                        if x >= 0.0
+                            && x <= width
+                            && y >= 0.0
+                            && y <= height
+                            && change.claim_tap_press()
+                        {
+                            let (index, scrub_pos) = scrub_metrics(x, width, self.count);
+                            press = Some(TabScrubPress {
+                                pointer: change.pointer_id,
+                                index,
+                                position: scrub_pos,
+                                committed: None,
+                            });
+                        }
+                    }
+                }
+                CursorEventContent::Moved(_) => {
+                    if let Some(active) = press.as_mut() {
+                        if let Some(position) = position {
+                            let (index, scrub_pos) = scrub_metrics(position.x, width, self.count);
+                            active.position = scrub_pos;
+                            if change.gesture_state == GestureState::Dragged {
+                                change.consume();
+                                if index != active.index {
+                                    active.index = index;
+                                    active.committed = Some(index);
+                                    if let Some(on_select) = self.on_select {
+                                        on_select.call(index);
+                                    }
+                                }
+                            } else {
+                                active.index = index;
+                            }
+                        } else if change.gesture_state == GestureState::Dragged {
+                            change.consume();
+                        }
+                    }
+                }
+                CursorEventContent::Released(PressKeyEventType::Left) => {
+                    if let Some(active) = press.take() {
+                        change.consume();
+                        let final_index = position
+                            .map(|p| scrub_metrics(p.x, width, self.count).0)
+                            .unwrap_or(active.index);
+                        if active.committed != Some(final_index)
+                            && let Some(on_select) = self.on_select
+                        {
+                            on_select.call(final_index);
+                        }
+                    }
+                }
+                CursorEventContent::Scroll(ref scroll) if press.is_some() => {
+                    if scroll.delta_x.abs() >= scroll.delta_y.abs() {
+                        change.consume();
+                    } else {
+                        press = None;
+                    }
+                }
+                CursorEventContent::Cancelled(PressKeyEventType::Left)
+                | CursorEventContent::Scroll(_) => {
+                    press = None;
+                }
+                _ => {}
+            }
+        }
+        if self.press.is_alive() && self.press.get() != press {
+            self.press.set(press);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct TabLensTarget {
+    pub position: f32,
+    pub held: bool,
+}
+
+/// Spring-driven position and refractive lens lift for floating capsule navigation controls.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct TabLensMotion {
+    position: Animatable,
+    press_lift: LensLiftMotion,
+    flight_lift: Animatable,
+    held: bool,
+    delta: FrameDelta,
+}
+
+impl TabLensMotion {
+    pub(super) fn new(initial: f32) -> Self {
+        Self {
+            position: Animatable::spring(initial, TAB_TRAVEL_SPRING.0, TAB_TRAVEL_SPRING.1),
+            press_lift: LensLiftMotion::new(false),
+            flight_lift: Animatable::spring(
+                0.0,
+                TAB_FLIGHT_LIFT_SPRING.0,
+                TAB_FLIGHT_LIFT_SPRING.1,
+            ),
+            held: false,
+            delta: FrameDelta::default(),
+        }
+    }
+
+    pub(super) fn position(&self) -> f32 {
+        self.position.value()
+    }
+
+    pub(super) fn lift(&self) -> f32 {
+        self.press_lift
+            .value()
+            .max(self.flight_lift.value().clamp(0.0, 1.0))
+    }
+
+    fn flight_drive(&self) -> f32 {
+        if self.position.is_idle() {
+            return 0.0;
+        }
+        let travel = (self.position.value() - self.position.target()).abs();
+        let speed = self.position.velocity().abs();
+        (travel.min(1.0) * 0.90 + (speed / 6.0).min(1.0) * 0.40).clamp(0.0, 1.0)
+    }
+}
+
+impl Motion for TabLensMotion {
+    type Target = TabLensTarget;
+
+    fn is_settled_at(&self, target: &TabLensTarget) -> bool {
+        self.held == target.held
+            && self.position.target() == target.position
+            && self.position.is_idle()
+            && self.press_lift.is_idle_at(target.held)
+            && self.flight_lift.target() == 0.0
+            && self.flight_lift.is_idle()
+    }
+
+    fn retarget(&mut self, target: TabLensTarget, now: Instant) {
+        self.advance(now);
+        if self.held != target.held {
+            let (omega, zeta) = if target.held {
+                TAB_SCRUB_SPRING
+            } else {
+                TAB_TRAVEL_SPRING
+            };
+            self.position = Animatable::spring(self.position.value(), omega, zeta)
+                .with_velocity(self.position.velocity());
+            self.held = target.held;
+        }
+        self.position.set_target(target.position);
+        self.press_lift.set_held(target.held, now);
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        let dt = self.delta.step(now);
+        self.position.tick(dt);
+        self.flight_lift.set_target(self.flight_drive());
+        self.flight_lift.tick(dt);
+        let lifting = self.press_lift.tick(dt, now);
+        lifting || !self.position.is_idle() || !self.flight_lift.is_idle()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FloatingTabLensDraw {
+    pub dark: bool,
+    pub position: f32,
+    pub lift: f32,
+    pub count: usize,
+    pub grow_w: f32,
+    pub grow_h: f32,
+}
+
+impl DrawModifierNode for FloatingTabLensDraw {
     fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
         let scale = Dp(1.0).to_pixels_f32();
-        if self.count > 0
-            && let Some(size) = ctx.render_input.metadata_mut().computed_data()
-        {
-            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+        let Some(size) = ctx.render_input.metadata_mut().computed_data() else {
+            content.draw(ctx.render_input);
+            return;
+        };
+        let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+        let lift = self.lift.clamp(0.0, 1.0);
+        if self.count > 0 && lift < 1.0 {
             let slot_w = width / self.count as f32;
             let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
             let command = LiquidGlassCommand {
@@ -693,7 +912,7 @@ impl DrawModifierNode for SlidingRecessedGlassPillDraw {
                 }],
                 smoothness: 0.0,
                 pixels_per_point: scale,
-                opacity: 1.0,
+                opacity: 1.0 - lift,
                 dark: self.dark,
             };
             ctx.render_input
@@ -702,6 +921,97 @@ impl DrawModifierNode for SlidingRecessedGlassPillDraw {
                 .push_draw_command(command);
         }
         content.draw(ctx.render_input);
+        if self.count > 0 && lift > 0.001 {
+            let slot_w = width / self.count as f32;
+            let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
+            let grow_w = self.grow_w * lift;
+            let grow_h = self.grow_h * lift;
+            let lens_w = slot_w + grow_w;
+            let lens_h = height + grow_h;
+            let lens_x = slot_w * clamped - grow_w * 0.5;
+            let lens_y = -grow_h * 0.5;
+            let lens_size = PxSize::new(
+                Px((lens_w * scale).round() as i32).max(Px::ZERO),
+                Px((lens_h * scale).round() as i32).max(Px::ZERO),
+            );
+            if lens_size.width > Px::ZERO && lens_size.height > Px::ZERO {
+                let mut metadata = ctx.render_input.metadata_mut();
+                let fragment = metadata.fragment_mut();
+                let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
+                    color: Color::BLACK.with_alpha((if self.dark { 0.28 } else { 0.16 }) * lift),
+                    shape: ResolvedShape::Rounded {
+                        corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
+                        corner_g2: [2.0; 4],
+                    },
+                    smoothness: Dp(18.0).to_pixels_f32(),
+                });
+                let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
+                shadow_op.position_override = Some(PxPosition::from_f32_xy(
+                    (lens_x * scale).round(),
+                    ((lens_y + 3.0) * scale).round(),
+                ));
+                shadow_op.size_override = Some(lens_size);
+
+                let lens_index = fragment.push_draw_command(LiquidLensCommand {
+                    element: LiquidGlassElement {
+                        x: 0.0,
+                        y: 0.0,
+                        width: lens_w,
+                        height: lens_h,
+                        radius: lens_w.min(lens_h) * 0.5,
+                        tint: [0.0; 4],
+                    },
+                    pixels_per_point: scale,
+                    opacity: lift,
+                });
+                let lens_op = &mut fragment.ops_mut()[lens_index as usize];
+                lens_op.position_override = Some(PxPosition::from_f32_xy(
+                    (lens_x * scale).round(),
+                    (lens_y * scale).round(),
+                ));
+                lens_op.size_override = Some(lens_size);
+            }
+        }
+    }
+}
+
+pub(super) struct FloatingCapsuleItemSemantics {
+    pub role: Role,
+    pub label: String,
+    pub description: Option<String>,
+    pub selected: bool,
+    pub radio_toggle: bool,
+    pub activate: Callback,
+}
+
+impl SemanticsModifierNode for FloatingCapsuleItemSemantics {
+    fn apply(
+        &self,
+        node: &mut AccessibilityNode,
+        handler: &mut Option<AccessibilityActionHandler>,
+    ) {
+        node.role = Some(self.role);
+        node.label = Some(self.label.clone());
+        node.description = self.description.clone();
+        node.hide_descendants = true;
+        if self.radio_toggle {
+            node.selected = None;
+            node.toggled = Some(if self.selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            });
+        } else {
+            node.selected = Some(self.selected);
+            node.toggled = None;
+        }
+        node.actions.push(AxAction::Click);
+        let activate = self.activate;
+        *handler = Some(Box::new(move |action| {
+            if action == AxAction::Click {
+                activate.call();
+            }
+        }));
     }
 }
 
@@ -719,13 +1029,28 @@ fn floating_tab_capsule(
         Some(accent) => accent.get().0,
         None => theme.tint_color(),
     };
-    let max_index = items.len().saturating_sub(1);
-    let target_index = selection.min(max_index) as f32;
-    let pill_pos = remember(|| SpringMotion::new(Animatable::spring(target_index, 12.0, 0.76)));
-    launch(target_index.to_bits(), animate_to(pill_pos, target_index));
-    let animated_pos = pill_pos.with(SpringMotion::value);
-    let dark = theme.appearance == Appearance::Dark;
     let count = items.len();
+    let max_index = count.saturating_sub(1);
+    let rest_index = selection.min(max_index) as f32;
+    let press = remember(|| None::<TabScrubPress>);
+    let scrub = press.get();
+    let lens_target = match scrub {
+        Some(active) => TabLensTarget {
+            position: active.position,
+            held: true,
+        },
+        None => TabLensTarget {
+            position: rest_index,
+            held: false,
+        },
+    };
+    let lens_motion = remember(|| TabLensMotion::new(rest_index));
+    launch(
+        (lens_target.position.to_bits(), lens_target.held),
+        animate_to(lens_motion, lens_target),
+    );
+    let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
+    let dark = theme.appearance == Appearance::Dark;
     glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))
@@ -740,16 +1065,32 @@ fn floating_tab_capsule(
                 .modifier(
                     Modifier::new()
                         .fill_max_size()
-                        .push_draw(SlidingRecessedGlassPillDraw {
+                        .push_pointer_input(FloatingTabPointer {
+                            press,
+                            count,
+                            on_select,
+                        })
+                        .push_draw(FloatingTabLensDraw {
                             dark,
                             position: animated_pos,
+                            lift,
                             count,
+                            grow_w: FLOATING_TAB_LENS_GROW_W,
+                            grow_h: FLOATING_TAB_LENS_GROW_H,
                         }),
                 )
                 .children(move || {
                     for (index, item) in items.iter().cloned().enumerate() {
-                        let tab_item =
-                            floating_tab_item(index, item, index == selection, tint_color, theme);
+                        let active_weight =
+                            (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
+                        let tab_item = floating_tab_item(
+                            index,
+                            item,
+                            index == selection,
+                            active_weight,
+                            tint_color,
+                            theme,
+                        );
                         if let Some(on_select) = on_select {
                             tab_item.on_select_shared(on_select);
                         }
@@ -763,44 +1104,48 @@ fn floating_tab_item(
     index: usize,
     item: TabItem,
     is_selected: bool,
+    active_weight: f32,
     tint_color: Color,
     theme: CupertinoTheme,
     on_select: Option<CallbackWith<usize>>,
 ) {
     let focus_requester = remember(FocusRequester::new).get();
-    let interaction = remember(InteractionState::new);
-    let pressed = interaction.with(InteractionState::is_pressed);
-    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, TAB_PRESS_FADE));
-    launch(
-        pressed,
-        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
-    );
-    let press_t = press_motion.with(Eased::value);
+    let held = remember(|| false);
+    if held.get() && !focus_requester.is_focused() {
+        held.set(false);
+    }
     let click = match on_select {
         Some(callback) => Callback::new(move || callback.call(index)),
         None => Callback::noop(),
     };
     let dark = theme.appearance == Appearance::Dark;
-    let base_ink = if is_selected {
+    let inactive_ink = theme
+        .glass_ink_color()
+        .with_alpha(if dark { 0.94 } else { 0.82 });
+    let ink = if active_weight >= 1.0 {
         tint_color
+    } else if active_weight <= 0.0 {
+        inactive_ink
     } else {
-        theme
-            .glass_ink_color()
-            .with_alpha(if dark { 0.94 } else { 0.82 })
+        mix(inactive_ink, tint_color, active_weight)
     };
-    let ink = mix(base_ink, base_ink.with_alpha(base_ink.a * 0.65), press_t);
     let item_modifier = Modifier::new()
         .weight(1.0)
         .fill_max_height()
-        .selectable(SelectableArgs {
-            selected: is_selected,
-            on_click: click,
-            role: Some(Role::Tab),
-            label: Some(item.title.clone()),
+        .focusable()
+        .focus_requester(focus_requester)
+        .push_keyboard_input(ChoiceKeyboard {
+            enabled: true,
+            held,
+            activate: click,
+        })
+        .push_semantics(FloatingCapsuleItemSemantics {
+            role: Role::Tab,
+            label: item.title.clone(),
             description: item.badge.clone(),
-            focus_requester: Some(focus_requester),
-            interaction_state: Some(interaction),
-            ..Default::default()
+            selected: is_selected,
+            radio_toggle: false,
+            activate: click,
         });
 
     let title = item.title;

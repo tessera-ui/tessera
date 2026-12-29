@@ -4,33 +4,46 @@
 //!
 //! Choose a mode, sort order, or form value from a short list of mutually exclusive options.
 
+use std::time::Duration;
+
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, FocusScopeNode,
     FocusTraversalPolicy, LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
     accesskit::Role,
-    focus,
+    focus, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    remember, tessera, use_context,
+    remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
+    alignment::{Alignment, CrossAxisAlignment},
+    animation::animate_to,
+    boxed::boxed,
     column::column,
     pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    row::row,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
     spacer::spacer,
 };
 
 use super::{
     button::{ButtonIndicator, push_button},
+    choice::ChoiceKeyboard,
+    glass::{GlassAppearance, GlassMaterial, glass},
     menu::menu_item,
+    motion::{Eased, mix},
     radio_button::{radio_button, radio_group, radio_row_spacing},
     segmented_control::{Segment, segmented_control},
+    tab_view::{
+        FloatingCapsuleItemSemantics, FloatingTabLensDraw, FloatingTabPointer, TabLensMotion,
+        TabLensTarget, TabScrubPress,
+    },
     text::text,
-    theme::{Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle},
+    theme::{AccentColor, Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle},
 };
 
 #[cfg(test)]
@@ -39,6 +52,10 @@ mod tests;
 
 const POP_UP_PANEL_INSET: f64 = 5.0;
 const POP_UP_PANEL_RADIUS: f64 = 10.0;
+const POP_UP_MOTION: Duration = Duration::from_millis(160);
+const FLOATING_CAPSULE_HEIGHT: Dp = Dp(36.0);
+const FLOATING_CAPSULE_LENS_GROW_W: f32 = 18.0;
+const FLOATING_CAPSULE_LENS_GROW_H: f32 = 16.0;
 
 /// Rounds its child's size up to whole points and centres the child, snapped to device pixels.
 #[derive(Clone, Copy, PartialEq)]
@@ -221,7 +238,7 @@ impl LayoutPolicy for PopUpMenuColumn {
 
 #[derive(Clone, PartialEq)]
 struct PopUpPanelBackground {
-    color: Color,
+    dark: bool,
     border: Color,
 }
 
@@ -232,6 +249,7 @@ impl DrawModifierNode for PopUpPanelBackground {
         content: &mut dyn DrawModifierContent,
     ) {
         let mut metadata = context.render_input.metadata_mut();
+        let size = metadata.computed_data();
         let fragment = metadata.fragment_mut();
         fragment.push_draw_command(ShapeCommand::Shadow {
             color: Color::BLACK.with_alpha(0.2),
@@ -241,19 +259,17 @@ impl DrawModifierNode for PopUpPanelBackground {
             },
             smoothness: Dp(20.0).to_pixels_f32(),
         });
-        fragment.push_draw_command(PerceptualFillCommand {
-            outline_width: Dp::ZERO,
-            snap_to_pixels: false,
-            path: None,
-            color: self.color,
-            radii: [Dp(POP_UP_PANEL_RADIUS); 2],
-            insets: [Dp::ZERO; 4],
-            clip_radius: None,
-            line: None,
-            edge_smoothness: 1.0,
-            stroke: None,
-            gradient: None,
-        });
+        if let Some(size) = size {
+            let scale = Dp(1.0).to_pixels_f32();
+            let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
+            fragment.push_draw_command(super::glass::regular_surface_command(
+                width,
+                height,
+                POP_UP_PANEL_RADIUS as f32,
+                scale,
+                self.dark,
+            ));
+        }
         fragment.push_draw_command(PerceptualFillCommand {
             outline_width: Dp(0.5),
             snap_to_pixels: false,
@@ -291,9 +307,13 @@ pub enum PickerStyle {
     Palette,
     /// A row of tabs with `TabList` and `Tab` selection semantics.
     Tabs,
+    /// A floating Liquid Glass capsule whose selection indicator lifts into a refractive lens
+    /// during press, drag scrubbing, and selection flight.
+    FloatingCapsule,
 }
 
-/// Chooses one option from a set as a pop-up button, segmented control, tab bar, or radio group.
+/// Chooses one option from a set as a pop-up button, segmented control, tab bar, radio group, or
+/// floating Liquid Glass capsule.
 ///
 /// Pop-up button styles render their menu directly via [`popup`] without requiring an enclosing
 /// presentation host. When given bounded width wider than its natural width (such as inside a
@@ -335,12 +355,23 @@ pub fn picker(
         None => label.clone(),
     };
     let style = style.unwrap_or_default();
+    if style == PickerStyle::FloatingCapsule && label.is_none() {
+        let capsule = floating_capsule_picker(selection, options)
+            .on_select_optional(on_select)
+            .enabled_optional(enabled)
+            .accessibility_label_optional(spoken)
+            .accessibility_description_optional(accessibility_description)
+            .modifier_optional(modifier);
+        let _ = capsule;
+        return;
+    }
     let radio = matches!(style, PickerStyle::RadioGroup | PickerStyle::Inline);
     let pop_up = matches!(
         style,
         PickerStyle::Automatic | PickerStyle::Menu | PickerStyle::PopUpButton
     );
     let tabs = style == PickerStyle::Tabs;
+    let floating = style == PickerStyle::FloatingCapsule;
     layout(WholePoints)
         .modifier(modifier.unwrap_or_default())
         .child(move || {
@@ -348,13 +379,21 @@ pub fn picker(
                 layout(PickerRowLayout { radio }).child(move || {
                     picker_label(label.clone(), enabled.unwrap_or(true))
                         .control_size_optional(control_size);
-                    picker_control(selection, options.clone(), radio, pop_up, tabs)
-                        .on_select_optional(on_select)
-                        .control_size_optional(control_size)
-                        .enabled_optional(enabled)
-                        .window_active_optional(window_active)
-                        .spoken_optional(spoken.clone())
-                        .accessibility_description_optional(accessibility_description.clone());
+                    if floating {
+                        floating_capsule_picker(selection, options.clone())
+                            .on_select_optional(on_select)
+                            .enabled_optional(enabled)
+                            .accessibility_label_optional(spoken.clone())
+                            .accessibility_description_optional(accessibility_description.clone());
+                    } else {
+                        picker_control(selection, options.clone(), radio, pop_up, tabs)
+                            .on_select_optional(on_select)
+                            .control_size_optional(control_size)
+                            .enabled_optional(enabled)
+                            .window_active_optional(window_active)
+                            .spoken_optional(spoken.clone())
+                            .accessibility_description_optional(accessibility_description.clone());
+                    }
                 });
             } else {
                 picker_control(selection, options.clone(), radio, pop_up, tabs)
@@ -516,6 +555,10 @@ fn pop_up_button(
         open.set(false);
     }
     let is_open = open.get() && enabled;
+    let mounted = remember(|| is_open);
+    if is_open && !mounted.get() {
+        mounted.set(true);
+    }
     let current_title = options.get(selection).cloned().unwrap_or_default();
     layout(Stack).child(move || {
         push_button(current_title.clone())
@@ -531,8 +574,8 @@ fn pop_up_button(
             })
             .accessibility_label_optional(accessibility_label.clone())
             .accessibility_description_optional(accessibility_description.clone());
-        if is_open {
-            pop_up_overlay(selection, options.clone(), is_open, dismiss, scope)
+        if is_open || mounted.get() {
+            pop_up_overlay(selection, options.clone(), is_open, mounted, dismiss, scope)
                 .on_select_optional(on_select);
         }
     });
@@ -543,19 +586,50 @@ fn pop_up_overlay(
     selection: usize,
     options: Vec<String>,
     open: bool,
+    mounted: tessera_ui::State<bool>,
     dismiss: Callback,
     scope: FocusScopeNode,
     on_select: Option<CallbackWith<usize>>,
 ) {
-    popup(PopUpPositionPolicy {
-        selection,
-        count: options.len(),
-    })
-    .modal(open)
-    .on_dismiss_request(dismiss)
-    .child(move || {
-        pop_up_menu_panel(selection, options.clone(), dismiss, scope).on_select_optional(on_select);
+    let closing = !open;
+    let shown = remember(|| Eased::new(0.0, POP_UP_MOTION));
+    let target = if closing { 0.0 } else { 1.0 };
+    launch(closing, async move {
+        animate_to(shown, target).await;
+        if closing && mounted.is_alive() {
+            mounted.set(false);
+        }
     });
+    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
+    let count = options.len();
+    let total_h = (POP_UP_PANEL_INSET * 2.0) as f32 + count as f32 * 22.0;
+    let selected_idx = selection.min(count.saturating_sub(1)) as f32;
+    let pivot_y = if total_h > 0.0 {
+        (POP_UP_PANEL_INSET as f32 + (selected_idx + 0.5) * 22.0) / total_h
+    } else {
+        0.5
+    };
+    let mut modifier = Modifier::new().alpha(visibility);
+    if closing {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    popup(PopUpPositionPolicy { selection, count })
+        .modal(open)
+        .on_dismiss_request(dismiss)
+        .modifier(modifier)
+        .child(move || {
+            let options = options.clone();
+            visual_layer()
+                .scale(0.88 + 0.12 * visibility)
+                .pivot([0.5, pivot_y])
+                .child(move || {
+                    pop_up_menu_panel(selection, options.clone(), dismiss, scope)
+                        .on_select_optional(on_select);
+                });
+        });
 }
 
 #[tessera]
@@ -576,17 +650,12 @@ fn pop_up_menu_panel(
         focus::defer_keyboard_until_layout();
         scope.request_focus();
     }
-    let background = if dark {
-        Color::from_rgb(0.03, 0.03, 0.03).with_alpha(0.96)
-    } else {
-        Color::from_rgb(0.92, 0.92, 0.92).with_alpha(0.96)
-    };
     let modifier = Modifier::new()
         .focus_scope(Some(scope))
         .focus_group(None)
         .focus_traversal_policy(FocusTraversalPolicy::linear().wrap(true))
         .push_draw(PopUpPanelBackground {
-            color: background,
+            dark,
             border: if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.12),
         })
         .semantics(SemanticsArgs {
@@ -605,4 +674,177 @@ fn pop_up_menu_panel(
                 });
         }
     });
+}
+
+#[tessera]
+fn floating_capsule_picker(
+    selection: usize,
+    options: Vec<String>,
+    on_select: Option<CallbackWith<usize>>,
+    enabled: Option<bool>,
+    accessibility_label: Option<String>,
+    accessibility_description: Option<String>,
+    modifier: Option<Modifier>,
+) {
+    let enabled = enabled.unwrap_or(true);
+    let theme = match use_context::<CupertinoTheme>() {
+        Some(inherited) => inherited.get(),
+        None => CupertinoTheme::default(),
+    };
+    let tint_color = match use_context::<AccentColor>() {
+        Some(accent) => accent.get().0,
+        None => theme.tint_color(),
+    };
+    let dark = theme.appearance == Appearance::Dark;
+    let count = options.len();
+    let max_index = count.saturating_sub(1);
+    let rest_index = selection.min(max_index) as f32;
+    let press = remember(|| None::<TabScrubPress>);
+    let scrub = if enabled { press.get() } else { None };
+    let lens_target = match scrub {
+        Some(active) => TabLensTarget {
+            position: active.position,
+            held: true,
+        },
+        None => TabLensTarget {
+            position: rest_index,
+            held: false,
+        },
+    };
+    let lens_motion = remember(|| TabLensMotion::new(rest_index));
+    launch(
+        (lens_target.position.to_bits(), lens_target.held),
+        animate_to(lens_motion, lens_target),
+    );
+    let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
+
+    let mut container_modifier = modifier
+        .unwrap_or_default()
+        .default_min_size(Dp::ZERO, FLOATING_CAPSULE_HEIGHT);
+    if accessibility_description.is_some() {
+        container_modifier = container_modifier.semantics(SemanticsArgs {
+            description: accessibility_description,
+            disabled: !enabled,
+            ..Default::default()
+        });
+    } else if !enabled {
+        container_modifier = container_modifier.semantics(SemanticsArgs {
+            disabled: true,
+            ..Default::default()
+        });
+    }
+    let glass_builder = glass()
+        .material(GlassMaterial::Regular)
+        .appearance(GlassAppearance::from(theme.appearance))
+        .padding(Dp(4.0))
+        .block_input(true)
+        .accessibility_role(Role::RadioGroup)
+        .accessibility_label_optional(accessibility_label)
+        .modifier(container_modifier);
+    glass_builder.child(move || {
+        let options = options.clone();
+        let mut inner_modifier = Modifier::new()
+            .fill_max_size()
+            .push_draw(FloatingTabLensDraw {
+                dark,
+                position: animated_pos,
+                lift,
+                count,
+                grow_w: FLOATING_CAPSULE_LENS_GROW_W,
+                grow_h: FLOATING_CAPSULE_LENS_GROW_H,
+            });
+        if enabled {
+            inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
+                press,
+                count,
+                on_select,
+            });
+        }
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(inner_modifier)
+            .children(move || {
+                for (index, label) in options.iter().cloned().enumerate() {
+                    let active_weight = (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
+                    let item = floating_capsule_item(
+                        index,
+                        label,
+                        index == selection,
+                        active_weight,
+                        enabled,
+                        tint_color,
+                        theme,
+                    );
+                    if let Some(on_select) = on_select {
+                        item.on_select_shared(on_select);
+                    }
+                }
+            });
+    });
+}
+
+#[tessera]
+fn floating_capsule_item(
+    index: usize,
+    label: String,
+    is_selected: bool,
+    active_weight: f32,
+    enabled: bool,
+    tint_color: Color,
+    theme: CupertinoTheme,
+    on_select: Option<CallbackWith<usize>>,
+) {
+    let focus_requester = remember(FocusRequester::new).get();
+    let held = remember(|| false);
+    if (!enabled || !focus_requester.is_focused()) && held.get() {
+        held.set(false);
+    }
+    let click = match on_select {
+        Some(callback) if enabled => Callback::new(move || callback.call(index)),
+        _ => Callback::noop(),
+    };
+    let base_ink = if enabled {
+        theme.glass_ink_color()
+    } else {
+        theme.tertiary_label_color()
+    };
+    let active_ink = if enabled { tint_color } else { base_ink };
+    let ink = if active_weight >= 1.0 {
+        active_ink
+    } else if active_weight <= 0.0 {
+        base_ink
+    } else {
+        mix(base_ink, active_ink, active_weight)
+    };
+    let mut item_modifier = Modifier::new().weight(1.0).fill_max_height();
+    if enabled {
+        item_modifier = item_modifier.focusable().focus_requester(focus_requester);
+    }
+    item_modifier = item_modifier
+        .push_keyboard_input(ChoiceKeyboard {
+            enabled,
+            held,
+            activate: click,
+        })
+        .push_semantics(FloatingCapsuleItemSemantics {
+            role: Role::RadioButton,
+            label: label.clone(),
+            description: None,
+            selected: is_selected,
+            radio_toggle: true,
+            activate: click,
+        });
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(item_modifier)
+        .children(move || {
+            text(label.clone())
+                .single_line(true)
+                .style(TextStyle::footnote().with_weight(if is_selected { 600 } else { 500 }))
+                .color(ink)
+                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }));
+        });
 }

@@ -769,3 +769,85 @@ fn touch_capsule_pill_slides_through_intermediate_positions_and_settles() {
     ui.frames(75);
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
 }
+
+#[test]
+fn touch_capsule_drag_moves_lens_before_release_and_settles_idle() {
+    let selected = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 120)
+        .scale_factor(1.0)
+        .content(|| touch_tabs_fixture(selected.clone()));
+    ui.frame();
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+    let current = selected.get().expect("selected state");
+    let start = center(&ui, "Light");
+    let mid = center(&ui, "Dark");
+    ui.touch_start(7, start);
+    ui.frames(2);
+    assert!(
+        ui.frame_clock_diagnostics().waiting_tasks > 0,
+        "holding capsule segment lifts the refractive lens"
+    );
+    ui.touch_move(7, mid);
+    ui.frames(2);
+    assert_eq!(
+        current.get(),
+        0,
+        "SelectOne commits on release while the lens tracks the drag live"
+    );
+    assert!(ui.frame_clock_diagnostics().waiting_tasks > 0);
+    ui.touch_end(7);
+    ui.frames(75);
+    assert_eq!(current.get(), 1);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+fn check_touch_capsule_liquid_lens() {
+    let selected = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 120)
+        .scale_factor(1.0)
+        .rendered(crate::TesseraComponents)
+        .content(|| touch_tabs_fixture(selected.clone()));
+    ui.frames(3);
+    let rest = ui.read_pixels();
+    let list_bounds = ui
+        .inspect_accessibility()
+        .unwrap()
+        .find("Appearance", Role::TabList)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let light = center(&ui, "Light");
+    ui.touch_start(9, light);
+    ui.frames(12);
+    let held = ui.read_pixels();
+    assert_ne!(
+        held, rest,
+        "holding a touch capsule segment renders the lifted Liquid Glass lens"
+    );
+    // Check a strip immediately above the track where the protruding lens extends.
+    let probe_y = (list_bounds.y0 - 2.0).max(0.0) as usize;
+    let probe_x0 = list_bounds.x0.max(0.0) as usize;
+    let probe_x1 = list_bounds.x1.min(399.0) as usize;
+    let row_start = (probe_y * 400 + probe_x0) * 4;
+    let row_end = (probe_y * 400 + probe_x1) * 4;
+    assert_ne!(
+        &held[row_start..row_end],
+        &rest[row_start..row_end],
+        "the held capsule lens should protrude above the 32dp track"
+    );
+    ui.touch_end(9);
+    ui.frames(75);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for touch capsule Liquid Lens pixels"]
+fn touch_capsule_hold_renders_protruding_liquid_lens() {
+    crate::test_utils::run_isolated_test(
+        "experiment::cupertino::segmented_control::tests::touch_capsule_hold_renders_protruding_liquid_lens",
+        check_touch_capsule_liquid_lens,
+    );
+}

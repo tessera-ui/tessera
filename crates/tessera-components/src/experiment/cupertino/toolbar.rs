@@ -5,7 +5,7 @@
 //! Title a window or page and offer navigation and actions in unified or floating Liquid Glass
 //! toolbars.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use glam::Vec2;
 use tessera_foundation::modifier::{ClickableArgs, InteractionState, ModifierExt as _};
@@ -19,12 +19,12 @@ use tessera_ui::{
     modifier::ModifierCapabilityExt as _,
     provide_context, remember,
     renderer::AppTitleBar,
-    tessera, use_context,
+    tessera, use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::animate_to,
+    animation::{Animatable, SpringMotion, animate_to},
     boxed::boxed,
     column::column,
     flow_row::flow_row,
@@ -42,7 +42,6 @@ use crate::{
 use super::{
     divider::divider,
     glass::{GlassAppearance, GlassMaterial, glass},
-    motion::Eased,
     text::text,
     theme::{
         AccentColor, Appearance, ContentColor, CupertinoIdiom, CupertinoTheme, TextStyle, srgb,
@@ -668,7 +667,11 @@ pub fn toolbar_button(
             let interaction = remember(InteractionState::new);
             let pressed = interaction.with(InteractionState::is_pressed);
             let press_motion = remember(|| {
-                Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110))
+                SpringMotion::new(Animatable::spring(
+                    if pressed { 1.0 } else { 0.0 },
+                    28.0,
+                    0.80,
+                ))
             });
             launch(
                 pressed,
@@ -685,7 +688,7 @@ pub fn toolbar_button(
             if let Some(toggled) = toggled {
                 item_modifier = item_modifier.push_semantics(ToggledSemantics(toggled));
             }
-            press_motion.with(Eased::value)
+            press_motion.with(SpringMotion::value)
         } else {
             item_modifier = item_modifier.push_semantics(StaticButtonSemantics {
                 label: spoken_label,
@@ -693,26 +696,42 @@ pub fn toolbar_button(
             });
             0.0
         };
+        let mut pill_modifier = Modifier::new().height(item_size);
+        if icon_only {
+            pill_modifier = pill_modifier.width(item_size);
+        }
         if is_active {
             let highlight = tint_color.with_alpha(if theme.appearance == Appearance::Dark {
                 0.24
             } else {
                 0.16
             });
-            item_modifier = item_modifier.background_with_shape(highlight, Shape::CAPSULE);
+            pill_modifier = pill_modifier.background_with_shape(highlight, Shape::CAPSULE);
         }
-        if press_t > 0.0 {
-            let press_fill = if theme.appearance == Appearance::Dark {
-                Color::WHITE.with_alpha(0.12 * press_t)
-            } else {
-                Color::BLACK.with_alpha(0.07 * press_t)
-            };
-            item_modifier = item_modifier.background_with_shape(press_fill, Shape::CAPSULE);
+        let highlight_t = press_t.clamp(0.0, 1.0);
+        if highlight_t > 0.0 {
+            let press_fill = Color::WHITE.with_alpha(
+                (if theme.appearance == Appearance::Dark {
+                    0.18
+                } else {
+                    0.24
+                }) * highlight_t,
+            );
+            pill_modifier = pill_modifier.background_with_shape(press_fill, Shape::CAPSULE);
         }
-        boxed()
-            .alignment(Alignment::Center)
-            .modifier(item_modifier)
-            .children_shared(content_slot);
+        let scale = (1.0 + 0.08 * press_t).max(0.5);
+        layout(Stack).modifier(item_modifier).child(move || {
+            let pill_modifier = pill_modifier.clone();
+            visual_layer()
+                .scale(scale)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    boxed()
+                        .alignment(Alignment::Center)
+                        .modifier(pill_modifier.clone())
+                        .children_shared(content_slot);
+                });
+        });
         return;
     }
 

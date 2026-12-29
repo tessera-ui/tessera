@@ -316,6 +316,23 @@ pub fn disclosure_button(
     let pressed = enabled
         && active
         && (held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered()));
+    let press_fade = std::time::Duration::from_millis(110);
+    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, press_fade));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    } else if (!enabled || !active) && press_motion.with(Eased::value) != 0.0 {
+        press_motion.with_mut(|motion| motion.snap(0.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
     let theme = use_context::<CupertinoTheme>()
         .map(|theme| theme.get())
         .unwrap_or_default();
@@ -326,11 +343,9 @@ pub fn disclosure_button(
     } else if !active {
         tint.with_alpha(0.35)
     } else {
-        tint.with_alpha(match (dark, pressed) {
-            (true, true) => 1.0,
-            (true, false) | (false, true) => 0.85,
-            (false, false) => 0.55,
-        })
+        let rest = if dark { 0.85 } else { 0.55 };
+        let held_alpha = if dark { 1.0 } else { 0.85 };
+        tint.with_alpha(rest + (held_alpha - rest) * press_t)
     };
     let modifier = modifier
         .unwrap_or_default()
@@ -359,7 +374,7 @@ pub fn disclosure_button(
         .push_semantics(DisclosureSemantics(value))
         .hover_cursor_icon(CursorIcon::Default);
     let target = if expanded { 1.0 } else { 0.0 };
-    let turn = remember(|| Eased::new(target, DISCLOSURE));
+    let turn = remember(|| Eased::with_curve(target, DISCLOSURE, [0.22, 1.0, 0.36, 1.0]));
     launch(expanded, animate_to(turn, target));
     let turn = turn.with(Eased::value);
     let focused = enabled && active && requester.is_focus_visible();

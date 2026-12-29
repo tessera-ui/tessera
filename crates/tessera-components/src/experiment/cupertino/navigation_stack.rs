@@ -9,13 +9,19 @@ use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Callback, Color, Dp, KeyboardInput, KeyboardInputModifierNode, Modifier, RenderSlot,
     accesskit::Role,
+    launch,
     layout::{Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    tessera, use_context,
+    remember, tessera, use_context,
     winit::{event::ElementState, keyboard::Key},
 };
 
-use crate::{boxed::boxed, column::column, res::I18N};
+use crate::{
+    animation::{Animatable, SpringMotion, animate_to},
+    boxed::boxed,
+    column::column,
+    res::I18N,
+};
 
 use super::{
     text::text,
@@ -142,7 +148,22 @@ pub fn navigation_stack(
     };
 
     let path = path.unwrap_or_default();
-    let can_go_back = !path.is_empty();
+    let depth = path.len();
+    let last_depth = remember(|| depth);
+    let slide_offset = remember(|| SpringMotion::new(Animatable::spring(0.0, 30.0, 1.0)));
+    if depth != last_depth.get() {
+        let start = if depth > last_depth.get() {
+            28.0
+        } else {
+            -28.0
+        };
+        last_depth.set(depth);
+        slide_offset.set(SpringMotion::new(Animatable::spring(start, 30.0, 1.0)));
+    }
+    launch(depth, animate_to(slide_offset, 0.0));
+    let offset = slide_offset.with(SpringMotion::value);
+    let transition_offset = if offset.abs() > 0.05 { offset } else { 0.0 };
+    let can_go_back = depth > 0;
     let title = path.last().cloned().unwrap_or(root_title);
     let back = on_back.unwrap_or_else(Callback::noop);
     let back_label = back_label.unwrap_or_else(|| I18N.text("cupertino-back"));
@@ -212,7 +233,7 @@ pub fn navigation_stack(
         .children(move || {
             bar.render();
             if is_large {
-                large_title_header(title.clone(), heading_color);
+                large_title_header(title.clone(), heading_color, transition_offset);
             }
             if let Some(search_slot) = header_search {
                 header_slot(search_slot, Dp(6.0));
@@ -221,35 +242,38 @@ pub fn navigation_stack(
                 header_slot(accessory_slot, Dp(4.0));
             }
             if let Some(content_slot) = content {
-                stack_page(shortcut, content_slot);
+                stack_page(shortcut, transition_offset, content_slot);
             }
         });
 }
 
 #[tessera]
-fn large_title_header(title: String, color: Color) {
-    boxed()
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .padding_symmetric(Dp(18.0), Dp(4.0)),
-        )
-        .children(move || {
-            text(title.clone())
-                .single_line(true)
-                .style(TextStyle {
-                    font_size: Dp(30.0),
-                    line_height: Dp(36.0),
-                    font_weight: 700,
-                    letter_spacing: Dp(-0.4),
-                    ..TextStyle::large_title_emphasized()
-                })
-                .color(color)
-                .modifier(Modifier::new().semantics(SemanticsArgs {
-                    role: Some(Role::Heading),
-                    ..Default::default()
-                }));
-        });
+fn large_title_header(title: String, color: Color, transition_offset: f32) {
+    let mut modifier = Modifier::new()
+        .fill_max_width()
+        .padding_symmetric(Dp(18.0), Dp(4.0));
+    if transition_offset != 0.0 {
+        let alpha = (1.0 - transition_offset.abs() / 44.0).clamp(0.35, 1.0);
+        modifier = modifier
+            .offset(Dp(f64::from(transition_offset * 0.5)), Dp::ZERO)
+            .alpha(alpha);
+    }
+    boxed().modifier(modifier).children(move || {
+        text(title.clone())
+            .single_line(true)
+            .style(TextStyle {
+                font_size: Dp(30.0),
+                line_height: Dp(36.0),
+                font_weight: 700,
+                letter_spacing: Dp(-0.4),
+                ..TextStyle::large_title_emphasized()
+            })
+            .color(color)
+            .modifier(Modifier::new().semantics(SemanticsArgs {
+                role: Some(Role::Heading),
+                ..Default::default()
+            }));
+    });
 }
 
 #[tessera]
@@ -264,8 +288,13 @@ fn header_slot(slot: RenderSlot, vertical_padding: Dp) {
 }
 
 #[tessera]
-fn stack_page(shortcut: Callback, content: RenderSlot) {
-    layout(Stack)
-        .modifier(Modifier::new().push_keyboard_input(BackShortcut(shortcut)))
-        .child(content);
+fn stack_page(shortcut: Callback, transition_offset: f32, content: RenderSlot) {
+    let mut modifier = Modifier::new().push_keyboard_input(BackShortcut(shortcut));
+    if transition_offset != 0.0 {
+        let alpha = (1.0 - transition_offset.abs() / 44.0).clamp(0.35, 1.0);
+        modifier = modifier
+            .offset(Dp(f64::from(transition_offset)), Dp::ZERO)
+            .alpha(alpha);
+    }
+    layout(Stack).modifier(modifier).child(content);
 }

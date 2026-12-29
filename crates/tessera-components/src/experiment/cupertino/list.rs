@@ -4,16 +4,18 @@
 //!
 //! Show messages, files, settings, or a sidebar of destinations in rows.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, Padding, SemanticsArgs};
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, Padding, SemanticsArgs,
+};
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusDirection, FocusRequester,
     FocusState, FocusTraversalPolicy, LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px,
     PxPosition, PxSize, RenderSlot, SemanticsModifierNode, StatefulLayoutPolicy,
     accesskit::Role,
-    focus,
+    focus, launch,
     layout::{MeasureScope, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember, tessera, use_context,
@@ -21,6 +23,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::animate_to,
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -30,6 +33,7 @@ use crate::{
 };
 
 use super::{
+    motion::{Eased, mix},
     scroll_view::scroll_view,
     text::text,
     theme::{AccentColor, ContentColor, CupertinoIdiom, CupertinoTheme, TextStyle},
@@ -424,12 +428,34 @@ pub fn list_row(
     let requester = remember(FocusRequester::new).get();
     let select = context.and_then(|ctx| ctx.on_select);
 
-    let fill = if selected {
+    let base_fill = if selected {
         accent
     } else if context.is_some_and(|ctx| ctx.alternating) && tag % 2 == 1 {
         theme.quaternary_system_fill()
     } else {
         Color::TRANSPARENT
+    };
+    let interaction = remember(InteractionState::new);
+    let pressed = select.is_some() && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
+    let fill = if selected || press_t <= 0.0 {
+        base_fill
+    } else {
+        mix(base_fill, theme.tertiary_system_fill(), press_t)
     };
 
     let min_height = match style {
@@ -485,6 +511,7 @@ pub fn list_row(
                 role: Some(Role::ListBoxOption),
                 label: accessibility_label,
                 focus_requester: Some(requester),
+                interaction_state: Some(interaction),
                 ..Default::default()
             })
             .preferred_tab_stop(selected)

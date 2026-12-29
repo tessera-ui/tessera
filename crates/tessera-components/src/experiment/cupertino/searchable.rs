@@ -4,17 +4,23 @@
 //!
 //! Search a mailbox or library, suggest completions, and narrow results by scope.
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use std::time::Duration;
+
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, ComputedData, Constraint, Dp, FloatRect, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
     accesskit::Role,
+    launch,
     layout::{MeasureScope, layout},
     provide_context, remember, tessera, use_context,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
+    animation::animate_to,
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -26,6 +32,7 @@ use crate::{
 
 use super::{
     menu::{MenuContext, menu_item},
+    motion::Eased,
     picker::{PickerStyle, picker},
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
@@ -231,11 +238,30 @@ pub fn searchable(
                         dismiss,
                     );
                 });
-            if searching && !scopes.is_empty() {
-                spacer().modifier(Modifier::new().height(Dp(8.0)));
+            let show_scopes = searching && !scopes.is_empty();
+            let scope_reveal = remember(|| {
+                Eased::with_curve(
+                    if show_scopes { 1.0 } else { 0.0 },
+                    Duration::from_millis(180),
+                    [0.22, 1.0, 0.36, 1.0],
+                )
+            });
+            launch(
+                show_scopes,
+                animate_to(scope_reveal, if show_scopes { 1.0 } else { 0.0 }),
+            );
+            let scope_fraction = scope_reveal.with(Eased::value);
+            if scope_fraction > 0.0 && !scopes.is_empty() {
+                let scope_modifier = if scope_fraction < 1.0 {
+                    Modifier::new().alpha(scope_fraction)
+                } else {
+                    Modifier::new()
+                };
+                spacer().modifier(Modifier::new().height(Dp(8.0 * f64::from(scope_fraction))));
                 let bar = picker(scope.unwrap_or(0), scopes.clone())
                     .style(PickerStyle::Segmented)
-                    .accessibility_label(I18N.text("cupertino-search-scope"));
+                    .accessibility_label(I18N.text("cupertino-search-scope"))
+                    .modifier(scope_modifier);
                 if let Some(on_scope_change) = on_scope_change {
                     bar.on_select_shared(on_scope_change);
                 }
@@ -271,12 +297,31 @@ fn search_token(title: String, on_remove: Option<Callback>) {
         Some(callback) => callback,
         None => Callback::noop(),
     };
+    let interaction = remember(InteractionState::new);
+    let pressed = enabled && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    } else if !enabled && press_motion.with(Eased::value) != 0.0 {
+        press_motion.with_mut(|motion| motion.snap(0.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
     boxed()
         .alignment(Alignment::Center)
         .modifier(
             Modifier::new()
                 .height(TOKEN_HEIGHT)
-                .background_with_shape(tint.with_alpha(0.14), Shape::CAPSULE)
+                .background_with_shape(tint.with_alpha(0.14 + 0.12 * press_t), Shape::CAPSULE)
                 .padding_symmetric(TOKEN_HORIZONTAL_PADDING, TOKEN_VERTICAL_PADDING)
                 .clickable(ClickableArgs {
                     on_click: click,
@@ -284,6 +329,7 @@ fn search_token(title: String, on_remove: Option<Callback>) {
                     role: Some(Role::Button),
                     label: Some(title.clone()),
                     description: Some("Remove token".into()),
+                    interaction_state: Some(interaction),
                     ..Default::default()
                 }),
         )

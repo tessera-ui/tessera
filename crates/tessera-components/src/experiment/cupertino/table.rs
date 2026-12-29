@@ -4,14 +4,18 @@
 //!
 //! Compare files, pipelines, contacts, or records by several attributes at once.
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use std::time::Duration;
+
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
     ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
     FocusDirection, FocusRequester, FocusState, FocusTraversalPolicy, LayoutPolicy, LayoutResult,
     MeasurementError, Modifier, Px, PxPosition, RenderSlotWith, SemanticsModifierNode,
     accesskit::Role,
-    focus,
+    focus, launch,
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera, use_context,
@@ -19,6 +23,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::CrossAxisAlignment,
+    animation::animate_to,
     column::column,
     modifier::ModifierExt as _,
     pipelines::perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
@@ -29,6 +34,7 @@ use crate::{
 
 use super::{
     disclosure_button::disclosure_button,
+    motion::{Eased, mix},
     scroll_view::scroll_view,
     text::text,
     theme::{AccentColor, Appearance, CupertinoIdiom, CupertinoTheme, TextStyle, srgb},
@@ -615,12 +621,34 @@ fn table_row(
         Appearance::Light => srgb(0xE9, 0xE9, 0xEB),
         Appearance::Dark => srgb(0x2C, 0x2C, 0x2E),
     };
-    let fill = if selected {
+    let base_fill = if selected {
         selected_fill
     } else if alternating && row_index % 2 == 1 {
         theme.quaternary_system_fill()
     } else {
         Color::TRANSPARENT
+    };
+    let interaction = remember(InteractionState::new);
+    let pressed = on_select.is_some() && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
+    let fill = if selected || press_t <= 0.0 {
+        base_fill
+    } else {
+        mix(base_fill, theme.tertiary_system_fill(), press_t)
     };
     let divider_color = if show_divider {
         theme.separator_color()
@@ -655,6 +683,7 @@ fn table_row(
                 on_click: Callback::new(move || select.call(row_index)),
                 role: Some(Role::Row),
                 focus_requester: Some(requester),
+                interaction_state: Some(interaction),
                 ..Default::default()
             })
             .preferred_tab_stop(selected)

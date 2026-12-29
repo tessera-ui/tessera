@@ -4,7 +4,7 @@
 //!
 //! Use as a translucent background for floating controls, panels, and toolbars.
 
-use std::{f32::consts::FRAC_PI_2, time::Duration};
+use std::f32::consts::FRAC_PI_2;
 
 use tessera_foundation::modifier::{
     ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
@@ -14,13 +14,13 @@ use tessera_ui::{
     Modifier, Px, PxPosition, RenderSlot,
     accesskit::Role,
     launch,
-    layout::{MeasureScope, layout},
+    layout::{MeasureScope, Stack, layout},
     modifier::ModifierCapabilityExt as _,
-    remember, tessera, use_context,
+    remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
-    animation::animate_to,
+    animation::{Animatable, SpringMotion, animate_to},
     padding_utils::remove_padding_from_constraint,
     pipelines::liquid_glass::{
         LiquidGlassCommand, LiquidGlassElement, LiquidGlassMaterial, ToneMatrix,
@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     glass_group::{GlassGroupChildConfig, GlassGroupChildData, GlassGroupContext},
-    motion::{Eased, mix},
+    motion::mix,
     theme::{Appearance, CupertinoTheme},
 };
 
@@ -309,34 +309,30 @@ pub fn glass(
     let role = accessibility_role.or_else(|| accessibility_focusable.then_some(Role::Button));
     let mut modifier = modifier.unwrap_or_default();
     let mut resolved_tint = tint;
+    let mut press_t = 0.0f32;
+    let is_clickable = on_click.is_some();
     if let Some(on_click) = on_click {
         let interaction = remember(InteractionState::new);
         let pressed = interaction.with(InteractionState::is_pressed);
-        let press_motion =
-            remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+        let press_motion = remember(|| {
+            SpringMotion::new(Animatable::spring(
+                if pressed { 1.0 } else { 0.0 },
+                28.0,
+                0.78,
+            ))
+        });
         launch(
             pressed,
             animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
         );
-        let press_t = press_motion.with(Eased::value);
-        if press_t > 0.0 {
+        press_t = press_motion.with(SpringMotion::value);
+        let tint_t = press_t.clamp(0.0, 1.0);
+        if tint_t > 0.0 {
             let dark = appearance == GlassAppearance::Dark;
-            let press_color = if dark {
-                Color::WHITE.with_alpha(0.14)
-            } else {
-                Color::BLACK.with_alpha(0.08)
-            };
+            let press_color = Color::WHITE.with_alpha(if dark { 0.20 } else { 0.26 });
             resolved_tint = Some(match tint {
-                Some(base) => mix(
-                    base,
-                    if dark {
-                        mix(base, Color::WHITE, 0.16)
-                    } else {
-                        mix(base, Color::BLACK, 0.18)
-                    },
-                    press_t,
-                ),
-                None => press_color.with_alpha(press_color.a * press_t),
+                Some(base) => mix(base, mix(base, Color::WHITE, 0.20), tint_t),
+                None => press_color.with_alpha(press_color.a * tint_t),
             });
         }
         modifier = modifier.clickable(ClickableArgs {
@@ -383,14 +379,30 @@ pub fn glass(
         padding: padding.unwrap_or(Dp(0.0)),
         draw_glass: !in_glass_group,
     };
-    layout(policy)
-        .modifier(modifier)
-        .draw(policy)
-        .child(move || {
-            if let Some(child) = child.as_ref() {
-                child.render();
-            }
+    if is_clickable && !in_glass_group {
+        let scale = (1.0 + 0.10 * press_t).max(0.5);
+        layout(Stack).modifier(modifier).child(move || {
+            visual_layer()
+                .scale(scale)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    layout(policy).draw(policy).child(move || {
+                        if let Some(child) = child.as_ref() {
+                            child.render();
+                        }
+                    });
+                });
         });
+    } else {
+        layout(policy)
+            .modifier(modifier)
+            .draw(policy)
+            .child(move || {
+                if let Some(child) = child.as_ref() {
+                    child.render();
+                }
+            });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

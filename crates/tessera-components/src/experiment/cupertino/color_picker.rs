@@ -4,15 +4,20 @@
 //!
 //! Choose a highlight, glass tint, or accent color in forms, settings, and inspectors.
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use std::time::Duration;
+
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     Callback, CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-    FloatRect, Modifier, RenderSlot, accesskit::Role, modifier::ModifierCapabilityExt as _,
-    remember, tessera, use_context,
+    FloatRect, Modifier, RenderSlot, accesskit::Role, launch, modifier::ModifierCapabilityExt as _,
+    remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::animate_to,
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -24,6 +29,7 @@ use crate::{
 };
 
 use super::{
+    motion::Eased,
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
     theme::{AccentColor, Appearance, CupertinoIdiom, CupertinoTheme, TextStyle, srgb},
@@ -269,35 +275,52 @@ fn color_well(
         palette_panel(selection, choose, dismiss, accent, disc_border);
     });
 
+    let interaction = remember(InteractionState::new);
+    let pressed = enabled && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    launch(
+        pressed,
+        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_motion.with(Eased::value);
+
     boxed()
         .modifier(modifier.unwrap_or_default())
         .children(move || {
             let spoken_label = spoken_label.clone();
-            boxed()
-                .alignment(Alignment::Center)
-                .modifier(
-                    Modifier::new()
-                        .size(diameter, diameter)
-                        .push_draw(SpectrumRing {
-                            enabled,
-                            appearance: theme.appearance,
-                        })
-                        .padding_all(inset)
-                        .clickable(ClickableArgs {
-                            on_click: toggle_open,
-                            enabled,
-                            role: Some(Role::ColorWell),
-                            label: spoken_label,
-                            ..Default::default()
-                        }),
-                )
-                .children(move || {
-                    spacer().modifier(
-                        Modifier::new()
-                            .fill_max_size()
-                            .background_with_shape(disc_color, Shape::Ellipse)
-                            .border_with_shape(Dp(0.5), disc_border, Shape::Ellipse),
-                    );
+            visual_layer()
+                .scale(1.0 - 0.06 * press_t)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    let spoken_label = spoken_label.clone();
+                    boxed()
+                        .alignment(Alignment::Center)
+                        .modifier(
+                            Modifier::new()
+                                .size(diameter, diameter)
+                                .push_draw(SpectrumRing {
+                                    enabled,
+                                    appearance: theme.appearance,
+                                })
+                                .padding_all(inset)
+                                .clickable(ClickableArgs {
+                                    on_click: toggle_open,
+                                    enabled,
+                                    role: Some(Role::ColorWell),
+                                    label: spoken_label,
+                                    interaction_state: Some(interaction),
+                                    ..Default::default()
+                                }),
+                        )
+                        .children(move || {
+                            spacer().modifier(
+                                Modifier::new()
+                                    .fill_max_size()
+                                    .background_with_shape(disc_color, Shape::Ellipse)
+                                    .border_with_shape(Dp(0.5), disc_border, Shape::Ellipse),
+                            );
+                        });
                 });
             present_surface(
                 is_open,
@@ -353,6 +376,15 @@ fn swatch(
     border: Color,
     on_choose: Option<Callback>,
 ) {
+    let interaction = remember(InteractionState::new);
+    let pressed = on_choose.is_some() && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    launch(
+        pressed,
+        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_motion.with(Eased::value);
     let mut modifier = Modifier::new()
         .size(Dp(26.0), Dp(26.0))
         .background_with_shape(color, Shape::Ellipse)
@@ -366,8 +398,14 @@ fn swatch(
             on_click: on_choose,
             role: Some(Role::Button),
             label: Some(name),
+            interaction_state: Some(interaction),
             ..Default::default()
         });
     }
-    boxed().modifier(modifier).children(|| {});
+    visual_layer()
+        .scale(1.0 - 0.10 * press_t)
+        .pivot([0.5, 0.5])
+        .child(move || {
+            boxed().modifier(modifier.clone()).children(|| {});
+        });
 }

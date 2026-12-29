@@ -19,7 +19,7 @@ use tessera_ui::{
     modifier::{CursorModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember, remember_with_key, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -29,7 +29,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::{animate_to, run_frames},
+    animation::{Animatable, SpringMotion, animate_to, run_frames},
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -725,13 +725,17 @@ pub(super) fn push_button(
     let grouped = group.is_some();
     let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
     let press_target = if pressed { 1.0 } else { 0.0 };
-    let press_motion = remember(|| Eased::new(press_target, Duration::from_millis(110)));
+    let press_motion = remember(|| SpringMotion::new(Animatable::spring(press_target, 28.0, 0.78)));
     let press_t = if touch || is_glass {
         launch(pressed, animate_to(press_motion, press_target));
-        press_motion.with(Eased::value)
+        press_motion.with(SpringMotion::value)
     } else {
-        if press_motion.with(Eased::value) != press_target {
-            press_motion.set(Eased::new(press_target, Duration::from_millis(110)));
+        if press_motion.with(SpringMotion::value) != press_target {
+            press_motion.set(SpringMotion::new(Animatable::spring(
+                press_target,
+                28.0,
+                0.78,
+            )));
         }
         press_target
     };
@@ -831,7 +835,7 @@ pub(super) fn push_button(
             Color::TRANSPARENT
         }
     };
-    let fill = mix(fill_for(false), fill_for(true), press_t);
+    let fill = mix(fill_for(false), fill_for(true), press_t.clamp(0.0, 1.0));
 
     let glass_tint_for = |pressed: bool| {
         if !is_glass {
@@ -842,28 +846,23 @@ pub(super) fn push_button(
             } else if !active {
                 fill_accent.with_alpha(0.55)
             } else if pressed {
-                if dark {
-                    mix(fill_accent, Color::WHITE, 0.16)
-                } else {
-                    mix(fill_accent, Color::BLACK, 0.18)
-                }
+                mix(fill_accent, Color::WHITE, if dark { 0.20 } else { 0.22 })
             } else {
                 fill_accent
             })
         } else if enabled && active && pressed {
-            Some(if dark {
-                Color::WHITE.with_alpha(0.12)
-            } else {
-                Color::BLACK.with_alpha(0.08)
-            })
+            Some(Color::WHITE.with_alpha(if dark { 0.20 } else { 0.28 }))
         } else {
             None
         }
     };
+    let glass_press = press_t.clamp(0.0, 1.0);
     let glass_tint = match (glass_tint_for(false), glass_tint_for(true)) {
-        (Some(rest), Some(held)) => Some(mix(rest, held, press_t)),
-        (None, Some(held)) if press_t > 0.0 => Some(held.with_alpha(held.a * press_t)),
-        (Some(rest), None) if press_t < 1.0 => Some(rest.with_alpha(rest.a * (1.0 - press_t))),
+        (Some(rest), Some(held)) => Some(mix(rest, held, glass_press)),
+        (None, Some(held)) if glass_press > 0.0 => Some(held.with_alpha(held.a * glass_press)),
+        (Some(rest), None) if glass_press < 1.0 => {
+            Some(rest.with_alpha(rest.a * (1.0 - glass_press)))
+        }
         _ => None,
     };
 
@@ -904,7 +903,11 @@ pub(super) fn push_button(
         style,
         ButtonStyle::Plain | ButtonStyle::Borderless | ButtonStyle::Link
     ) {
-        mix(base_ink, base_ink.with_alpha(base_ink.a * 0.5), press_t)
+        mix(
+            base_ink,
+            base_ink.with_alpha(base_ink.a * 0.5),
+            press_t.clamp(0.0, 1.0),
+        )
     } else {
         base_ink
     };
@@ -953,15 +956,20 @@ pub(super) fn push_button(
         } else {
             CursorIcon::Default
         });
-    if !bare && !borderless {
+    let min_size = if !bare && !borderless {
         let min_width = if icon_only {
             metrics.height
         } else {
             metrics.height + 4.0
         };
-        modifier = modifier.default_min_size(Dp(min_width), Dp(metrics.height));
+        Some((Dp(min_width), Dp(metrics.height)))
     } else if borderless && touch {
-        modifier = modifier.default_min_size(Dp(metrics.line + 8.0), Dp(metrics.height));
+        Some((Dp(metrics.line + 8.0), Dp(metrics.height)))
+    } else {
+        None
+    };
+    if let Some((min_w, min_h)) = min_size {
+        modifier = modifier.default_min_size(min_w, min_h);
     }
     if ring_fade > 0.0 {
         modifier = modifier.border_with_shape(
@@ -974,6 +982,7 @@ pub(super) fn push_button(
     if let Some(expanded) = expanded {
         modifier = modifier.push_semantics(MenuButtonSemantics(expanded));
     }
+    let touch_bordered_swell = touch && bordered && !is_glass && !grouped;
     if grouped {
         modifier = modifier
             .push_parent_data(ControlGroupButtonData {
@@ -984,7 +993,7 @@ pub(super) fn push_button(
                 pulse,
             })
             .push_draw(ButtonBackground(fill, Dp::ZERO));
-    } else if !is_glass {
+    } else if !is_glass && !touch_bordered_swell {
         modifier = modifier.push_draw(ButtonBackground(fill, radius));
     }
     let insets = if bare {
@@ -1018,23 +1027,61 @@ pub(super) fn push_button(
         line: Dp(metrics.line),
     };
     if is_glass {
+        let scale = (1.0 + 0.14 * press_t).max(0.5);
         let glass_corner_radius =
             (border_shape == ButtonBorderShape::RoundedRectangle).then_some(radius);
-        glass()
-            .material(GlassMaterial::Regular)
-            .appearance(GlassAppearance::from(theme.appearance))
-            .tint_optional(glass_tint)
-            .corner_radius_optional(glass_corner_radius)
-            .padding(Dp::ZERO)
-            .block_input(false)
-            .modifier(modifier)
-            .child(move || {
-                let title = title.clone();
-                boxed()
-                    .alignment(Alignment::Center)
-                    .modifier(Modifier::new().padding(insets))
-                    .children(move || button_title(title.clone()));
-            });
+        let mut inner_modifier = Modifier::new();
+        if let Some((min_w, min_h)) = min_size {
+            inner_modifier = inner_modifier.default_min_size(min_w, min_h);
+        }
+        layout(Stack).modifier(modifier).child(move || {
+            let title = title.clone();
+            let inner_modifier = inner_modifier.clone();
+            visual_layer()
+                .scale(scale)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    let title = title.clone();
+                    glass()
+                        .material(GlassMaterial::Regular)
+                        .appearance(GlassAppearance::from(theme.appearance))
+                        .tint_optional(glass_tint)
+                        .corner_radius_optional(glass_corner_radius)
+                        .padding(Dp::ZERO)
+                        .block_input(false)
+                        .modifier(inner_modifier.clone())
+                        .child(move || {
+                            let title = title.clone();
+                            boxed()
+                                .alignment(Alignment::Center)
+                                .modifier(Modifier::new().padding(insets))
+                                .children(move || button_title(title.clone()));
+                        });
+                });
+        });
+    } else if touch_bordered_swell {
+        let scale = (1.0 - 0.03 * press_t).max(0.85);
+        let mut inner_modifier = Modifier::new();
+        if let Some((min_w, min_h)) = min_size {
+            inner_modifier = inner_modifier.default_min_size(min_w, min_h);
+        }
+        inner_modifier = inner_modifier
+            .push_draw(ButtonBackground(fill, radius))
+            .padding(insets);
+        layout(Stack).modifier(modifier).child(move || {
+            let title = title.clone();
+            let inner_modifier = inner_modifier.clone();
+            visual_layer()
+                .scale(scale)
+                .pivot([0.5, 0.5])
+                .child(move || {
+                    let title = title.clone();
+                    boxed()
+                        .alignment(Alignment::Center)
+                        .modifier(inner_modifier.clone())
+                        .children(move || button_title(title.clone()));
+                });
+        });
     } else {
         boxed()
             .alignment(Alignment::Center)

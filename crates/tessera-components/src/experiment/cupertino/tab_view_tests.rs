@@ -1,6 +1,6 @@
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
-    Dp, Modifier, State,
+    Dp, Modifier, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
@@ -275,4 +275,112 @@ fn floating_bar_tab_switch_animates_and_settles_with_zero_waiting_tasks() {
     );
     ui.frames(75);
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[tessera]
+fn three_tab_floating_bar_fixture(probe: TestProbe<Option<State<usize>>>) {
+    let page = remember(|| 0usize);
+    probe.set(Some(page));
+    tab_view(
+        page.get(),
+        vec!["Glass".into(), "Controls".into(), "Catalog".into()],
+    )
+    .style(TabViewStyle::FloatingBar)
+    .items(vec![
+        TabItem::from("Glass").symbol(ToolbarSymbol::Appearance),
+        TabItem::from("Controls").symbol(ToolbarSymbol::Filter),
+        TabItem::from("Catalog").symbol(ToolbarSymbol::Sidebar),
+    ])
+    .modifier(Modifier::new().fill_max_size())
+    .on_select(move |index| page.set(index))
+    .content(|index| {
+        text(match index {
+            0 => "Glass page",
+            1 => "Controls page",
+            _ => "Catalog page",
+        });
+    });
+}
+
+#[test]
+fn floating_bar_drag_scrub_switches_tabs_live_and_settles_idle() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(402, 874)
+        .scale_factor(1.0)
+        .content(|| three_tab_floating_bar_fixture(probe.clone()));
+    ui.frames(2);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+    let page = probe.get().expect("page state");
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let center_of = |label: &str| {
+        let (_, node) = snapshot.find(label, Role::Tab).expect("tab");
+        let b = node.bounds().expect("tab bounds");
+        PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    };
+    let glass = center_of("Glass");
+    let controls = center_of("Controls");
+    let catalog = center_of("Catalog");
+
+    ui.touch_start(3, glass);
+    ui.frames(2);
+    assert!(ui.frame_clock_diagnostics().waiting_tasks > 0);
+    ui.touch_move(3, controls);
+    ui.frames(2);
+    assert_eq!(page.get(), 1, "dragging over Controls commits live");
+    ui.touch_move(3, catalog);
+    ui.frames(2);
+    assert_eq!(page.get(), 2, "dragging over Catalog commits live");
+    ui.touch_end(3);
+    ui.frames(75);
+    assert_eq!(page.get(), 2);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+fn check_floating_bar_liquid_lens() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(402, 874)
+        .scale_factor(1.0)
+        .rendered(crate::TesseraComponents)
+        .content(|| floating_bar_fixture(TabViewStyle::FloatingBar, probe.clone()));
+    ui.frames(3);
+    let rest = ui.read_pixels();
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    let (_, tab_list) = snapshot
+        .nodes()
+        .iter()
+        .find(|(_, node)| node.role() == Role::TabList)
+        .expect("floating tab list");
+    let bar_bounds = tab_list.bounds().expect("bar bounds");
+    let (_, glass_node) = snapshot.find("Glass", Role::Tab).expect("Glass tab");
+    let b = glass_node.bounds().expect("tab bounds");
+    let glass = PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+
+    ui.touch_start(4, glass);
+    ui.frames(12);
+    let held = ui.read_pixels();
+    assert_ne!(held, rest, "holding a floating tab lifts the Liquid Lens");
+    let probe_y = (bar_bounds.y0 - 4.0).max(0.0) as usize;
+    let probe_x0 = bar_bounds.x0.max(0.0) as usize;
+    let probe_x1 = bar_bounds.x1.min(401.0) as usize;
+    let row_start = (probe_y * 402 + probe_x0) * 4;
+    let row_end = (probe_y * 402 + probe_x1) * 4;
+    assert_ne!(
+        &held[row_start..row_end],
+        &rest[row_start..row_end],
+        "the held floating tab lens should protrude above the 62dp bar"
+    );
+    ui.touch_end(4);
+    ui.frames(75);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter for floating tab Liquid Lens pixels"]
+fn floating_bar_held_and_switching_tab_renders_protruding_liquid_lens() {
+    crate::test_utils::run_isolated_test(
+        "experiment::cupertino::tab_view::tests::floating_bar_held_and_switching_tab_renders_protruding_liquid_lens",
+        check_floating_bar_liquid_lens,
+    );
 }
