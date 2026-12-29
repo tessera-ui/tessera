@@ -343,8 +343,8 @@ fn presented_menu(
     min_width: Dp,
 ) {
     let closing = !open;
-    let target = if closing { 0.0 } else { 1.0 };
     let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    let target = if closing { 0.0 } else { 1.0 };
     launch(closing, async move {
         animate_to(shown, target).await;
         if closing && mounted.is_alive() {
@@ -363,7 +363,7 @@ fn presented_menu(
             scope.request_focus();
         }
     }
-    let visibility = shown.with(Eased::value);
+    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
     let mut modifier = Modifier::new().alpha(visibility);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
@@ -380,7 +380,7 @@ fn presented_menu(
         .modifier(modifier)
         .child(move || {
             visual_layer()
-                .scale(0.96 + 0.04 * visibility)
+                .scale(0.82 + 0.18 * visibility)
                 .pivot([0.0, 0.0])
                 .child(move || {
                     provide_context(MenuClosing(closing), move || {

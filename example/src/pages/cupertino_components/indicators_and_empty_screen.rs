@@ -17,7 +17,9 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
-use tessera_ui::{Dp, Modifier, State, remember, tessera, use_context};
+use tessera_ui::{
+    Dp, Modifier, State, launch, remember, tessera, time::Instant, use_context, with_frame_time,
+};
 
 use crate::res::I18N;
 
@@ -26,10 +28,81 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol, group_header},
 };
 
+#[derive(Clone, Copy)]
+struct ProgressSpring {
+    value: f64,
+    velocity: f64,
+    last_tick: Option<Instant>,
+}
+
+impl ProgressSpring {
+    fn new(initial: f64) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            last_tick: None,
+        }
+    }
+
+    fn is_settled_at(&self, target: f64) -> bool {
+        self.last_tick.is_none() && (self.value - target).abs() <= f64::EPSILON
+    }
+
+    fn step(&mut self, target: f64, now: Instant) -> bool {
+        let Some(previous) = self.last_tick.replace(now) else {
+            if (self.value - target).abs() <= 0.0005 && self.velocity.abs() <= 0.002 {
+                self.value = target;
+                self.velocity = 0.0;
+                self.last_tick = None;
+                return false;
+            }
+            return true;
+        };
+        let dt = now
+            .saturating_duration_since(previous)
+            .as_secs_f64()
+            .min(0.25);
+        if dt > 0.0 {
+            const OMEGA: f64 = 14.0;
+            const ZETA: f64 = 0.92;
+            let substeps = ((dt / (1.0 / 240.0)).ceil() as usize).max(1);
+            let h = dt / substeps as f64;
+            for _ in 0..substeps {
+                let accel =
+                    -OMEGA * OMEGA * (self.value - target) - 2.0 * ZETA * OMEGA * self.velocity;
+                self.velocity += accel * h;
+                self.value += self.velocity * h;
+            }
+        }
+        if (self.value - target).abs() <= 0.0005 && self.velocity.abs() <= 0.002 {
+            self.value = target;
+            self.velocity = 0.0;
+            self.last_tick = None;
+            false
+        } else {
+            true
+        }
+    }
+}
+
 /// Showcases determinate progress bars, capacity gauges, and a content-unavailable state.
 #[tessera]
 pub(crate) fn indicators_and_empty_screen() {
     let compile_progress = remember(|| 0.68f64);
+    let target_progress = compile_progress.get();
+    let shown_progress = remember(|| ProgressSpring::new(target_progress));
+    launch(target_progress.to_bits(), async move {
+        if shown_progress.with(|spring| spring.is_settled_at(target_progress)) {
+            return;
+        }
+        shown_progress.with_mut(|spring| spring.last_tick = None);
+        while with_frame_time(|now| {
+            shown_progress.with_mut(|spring| spring.step(target_progress, now))
+        })
+        .await
+        {}
+    });
+    let animated_progress = shown_progress.with(|spring| spring.value.clamp(0.0, 1.0));
     let theme = match use_context::<CupertinoTheme>() {
         Some(theme) => theme.get(),
         None => CupertinoTheme::default(),
@@ -51,7 +124,7 @@ pub(crate) fn indicators_and_empty_screen() {
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    progress_card(theme, compile_progress, compact);
+                    progress_card(theme, animated_progress, compact);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
                     gauges_card(theme, compact);
                     spacer().modifier(Modifier::new().height(Dp(20.0)));
@@ -64,8 +137,7 @@ pub(crate) fn indicators_and_empty_screen() {
 }
 
 #[tessera]
-fn progress_card(theme: CupertinoTheme, compile_progress: State<f64>, compact: bool) {
-    let fraction = compile_progress.get();
+fn progress_card(theme: CupertinoTheme, fraction: f64, compact: bool) {
     let pct = (fraction * 100.0).round() as i32;
     let warm = (fraction * 42.0).floor() as i32;
     let teal = theme.system_teal();

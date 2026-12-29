@@ -35,9 +35,13 @@ use super::{
 /// Duration of a popup fading in or out.
 const POPUP_FADE: Duration = Duration::from_millis(180);
 /// Distance a desktop top-centred sheet slides while appearing.
-const SHEET_SLIDE: f64 = 14.0;
+const SHEET_SLIDE: f64 = 56.0;
 /// Distance a touch bottom-centred sheet slides while appearing.
-const TOUCH_SHEET_SLIDE: f64 = 48.0;
+const TOUCH_SHEET_SLIDE: f64 = 420.0;
+/// Critically damped spring calibrated for touch bottom sheets.
+const TOUCH_SHEET_SPRING: (f32, f32) = (24.0, 1.0);
+/// Critically damped spring calibrated for desktop top sheets.
+const TOP_SHEET_SPRING: (f32, f32) = (28.0, 1.0);
 /// Critically damped alert spring calibrated from iOS/iPadOS 27 (`m=1, k=522.35, c=45.71`).
 const ALERT_SPRING: (f32, f32) = (22.85, 1.0);
 /// Initial alert scale factor on presentation calibrated from iOS/iPadOS 27 (`1.20 -> 1.0`).
@@ -375,11 +379,22 @@ pub(super) fn present_surface(
     dismiss: Callback,
 ) {
     let mounted = remember(|| open);
+    let animate_entry = remember(|| !open);
     if open && !mounted.get() {
         mounted.set(true);
+    } else if !open && !animate_entry.get() {
+        animate_entry.set(true);
     }
     if open || mounted.get() {
-        presented_surface(open, mounted, anchor, style, content, dismiss);
+        presented_surface(
+            open,
+            mounted,
+            animate_entry.get(),
+            anchor,
+            style,
+            content,
+            dismiss,
+        );
     }
 }
 
@@ -387,6 +402,7 @@ pub(super) fn present_surface(
 fn presented_surface(
     open: bool,
     mounted: State<bool>,
+    animate_entry: bool,
     anchor: FloatRect,
     style: SurfaceStyle,
     content: RenderSlot,
@@ -394,13 +410,24 @@ fn presented_surface(
 ) {
     let closing = !open;
     let target = if closing { 0.0 } else { 1.0 };
+    let initial = if !animate_entry && open { 1.0 } else { 0.0 };
     let is_center = style.placement == PopupPlacement::Center;
-    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
-    let alert_shown =
-        remember(|| SpringMotion::new(Animatable::spring(0.0, ALERT_SPRING.0, ALERT_SPRING.1)));
+    let is_bottom_sheet = style.placement == PopupPlacement::BottomCenter;
+    let is_top_sheet = style.placement == PopupPlacement::TopCenter;
+    let shown = remember(|| Eased::new(initial, POPUP_FADE));
+    let spring_spec = if is_center {
+        ALERT_SPRING
+    } else if is_bottom_sheet {
+        TOUCH_SHEET_SPRING
+    } else {
+        TOP_SHEET_SPRING
+    };
+    let spring_shown =
+        remember(|| SpringMotion::new(Animatable::spring(initial, spring_spec.0, spring_spec.1)));
+    let uses_spring = is_center || is_bottom_sheet || is_top_sheet;
     launch(closing, async move {
-        if is_center {
-            animate_to(alert_shown, target).await;
+        if uses_spring {
+            animate_to(spring_shown, target).await;
         } else {
             animate_to(shown, target).await;
         }
@@ -408,8 +435,8 @@ fn presented_surface(
             mounted.set(false);
         }
     });
-    let visibility = if is_center {
-        alert_shown.with(SpringMotion::value).clamp(0.0, 1.0)
+    let visibility = if uses_spring {
+        spring_shown.with(SpringMotion::value).clamp(0.0, 1.0)
     } else {
         shown.with(Eased::value)
     };
@@ -429,7 +456,8 @@ fn presented_surface(
         focus::defer_keyboard_until_layout();
         scope.request_focus();
     }
-    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(visibility);
+    let alpha = if is_bottom_sheet { 1.0 } else { visibility };
+    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,

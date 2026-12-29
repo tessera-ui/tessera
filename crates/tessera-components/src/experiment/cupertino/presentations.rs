@@ -20,7 +20,7 @@ use tessera_ui::{
     layout::{MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
-    remember, tessera, use_context,
+    remember, tessera, use_context, visual_layer,
 };
 
 use crate::{
@@ -59,10 +59,13 @@ use super::{
 mod tests;
 
 const TOOLTIP_DELAY: Duration = Duration::from_millis(1000);
-const POPUP_FADE: Duration = Duration::from_millis(180);
-const TOUCH_SHEET_SLIDE: f64 = 48.0;
+const POPOVER_OPEN_SPRING: (f32, f32) = (26.0, 0.80);
+const POPOVER_CLOSE_FADE: Duration = Duration::from_millis(160);
+const TOUCH_ACTION_SHEET_SLIDE: f64 = 320.0;
+const TOUCH_ACTION_SHEET_SPRING: (f32, f32) = (24.0, 0.96);
+const TOUCH_ACTION_SHEET_CLOSE_FADE: Duration = Duration::from_millis(260);
 const ROW_PRESS_FADE: Duration = Duration::from_millis(110);
-const INSPECTOR_MOTION: Duration = Duration::from_millis(250);
+const INSPECTOR_SPRING: (f32, f32) = (26.0, 1.0);
 const INSPECTOR_DEFAULT_WIDTH: f64 = 260.0;
 const INSPECTOR_MIN_WIDTH: f64 = 240.0;
 const INSPECTOR_MAX_WIDTH: f64 = 320.0;
@@ -463,8 +466,11 @@ pub fn popover(
 ) {
     let anchor = remember(|| FloatRect::ZERO);
     let mounted = remember(|| is_presented);
+    let animate_entry = remember(|| !is_presented);
     if is_presented && !mounted.get() {
         mounted.set(true);
+    } else if !is_presented && !animate_entry.get() {
+        animate_entry.set(true);
     }
     let content_slot = match content {
         Some(slot) => slot,
@@ -472,7 +478,14 @@ pub fn popover(
     };
     let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
     if is_presented || mounted.get() {
-        presented_popover(is_presented, mounted, anchor.get(), content_slot, dismiss);
+        presented_popover(
+            is_presented,
+            mounted,
+            animate_entry.get(),
+            anchor.get(),
+            content_slot,
+            dismiss,
+        );
     }
     layout(Stack)
         .modifier(Modifier::new().on_globally_positioned_precise(move |rect| {
@@ -491,20 +504,41 @@ pub fn popover(
 fn presented_popover(
     open: bool,
     mounted: State<bool>,
+    animate_entry: bool,
     anchor: FloatRect,
     content: RenderSlot,
     dismiss: Callback,
 ) {
     let closing = !open;
-    let target = if closing { 0.0 } else { 1.0 };
-    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    let initial = if !animate_entry && open { 1.0 } else { 0.0 };
+    let open_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            initial,
+            POPOVER_OPEN_SPRING.0,
+            POPOVER_OPEN_SPRING.1,
+        ))
+    });
+    let close_motion = remember(|| Eased::new(1.0, POPOVER_CLOSE_FADE));
     launch(closing, async move {
-        animate_to(shown, target).await;
-        if closing && mounted.is_alive() {
-            mounted.set(false);
+        if closing {
+            let current = open_motion.with(SpringMotion::value).clamp(0.0, 1.0);
+            close_motion.set(Eased::new(current, POPOVER_CLOSE_FADE));
+            animate_to(close_motion, 0.0).await;
+            if mounted.is_alive() {
+                mounted.set(false);
+            }
+        } else {
+            close_motion.set(Eased::new(1.0, POPOVER_CLOSE_FADE));
+            animate_to(open_motion, 1.0).await;
         }
     });
-    let visibility = shown.with(Eased::value);
+    let visibility = if closing {
+        close_motion.with(Eased::value).clamp(0.0, 1.0)
+    } else {
+        open_motion.with(SpringMotion::value)
+    };
+    let alpha = visibility.clamp(0.0, 1.0);
+    let scale = (0.84 + 0.16 * visibility).max(0.5);
     let scope = remember(FocusScopeNode::new).get();
     let entered = remember(|| false);
     if !open {
@@ -522,7 +556,7 @@ fn presented_popover(
         None => false,
     };
     let (color, _) = surface_colors(dark);
-    let mut modifier = Modifier::new().alpha(visibility);
+    let mut modifier = Modifier::new().alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,
@@ -537,7 +571,7 @@ fn presented_popover(
         .on_dismiss_request(dismiss)
         .modifier(modifier)
         .child(move || {
-            popover_surface(anchor, content, scope, color, dark);
+            popover_surface(anchor, content, scope, color, dark, scale);
         });
 }
 
@@ -548,9 +582,15 @@ fn popover_surface(
     scope: FocusScopeNode,
     color: Color,
     dark: bool,
+    scale: f32,
 ) {
     layout(PopoverLayout { anchor }).child(move || {
-        popover_panel(content, scope, dark);
+        visual_layer()
+            .scale(scale)
+            .pivot([0.5, 0.0])
+            .child(move || {
+                popover_panel(content, scope, dark);
+            });
         popover_beak(color, false);
         popover_beak(color, true);
     });
@@ -1132,12 +1172,23 @@ pub fn confirmation_dialog(
     };
     let dismiss = on_dismiss.unwrap_or_else(Callback::noop);
     let mounted = remember(|| is_presented);
+    let animate_entry = remember(|| !is_presented);
     if is_presented && !mounted.get() {
         mounted.set(true);
+    } else if !is_presented && !animate_entry.get() {
+        animate_entry.set(true);
     }
     if is_presented || mounted.get() {
-        presented_touch_action_sheet(is_presented, mounted, title, actions, extras, dismiss)
-            .message_optional(message);
+        presented_touch_action_sheet(
+            is_presented,
+            mounted,
+            animate_entry.get(),
+            title,
+            actions,
+            extras,
+            dismiss,
+        )
+        .message_optional(message);
     }
 }
 
@@ -1145,6 +1196,7 @@ pub fn confirmation_dialog(
 fn presented_touch_action_sheet(
     open: bool,
     mounted: State<bool>,
+    animate_entry: bool,
     title: String,
     message: Option<String>,
     actions: Vec<AlertAction>,
@@ -1152,16 +1204,39 @@ fn presented_touch_action_sheet(
     dismiss: Callback,
 ) {
     let closing = !open;
-    let target = if closing { 0.0 } else { 1.0 };
-    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    let initial = if !animate_entry && open { 1.0 } else { 0.0 };
+    let open_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            initial,
+            TOUCH_ACTION_SHEET_SPRING.0,
+            TOUCH_ACTION_SHEET_SPRING.1,
+        ))
+    });
+    let close_motion = remember(|| Eased::new(1.0, TOUCH_ACTION_SHEET_CLOSE_FADE));
     launch(closing, async move {
-        animate_to(shown, target).await;
-        if closing && mounted.is_alive() {
-            mounted.set(false);
+        if closing {
+            let current = open_motion.with(SpringMotion::value).clamp(0.0, 1.0);
+            close_motion.set(Eased::new(current, TOUCH_ACTION_SHEET_CLOSE_FADE));
+            animate_to(close_motion, 0.0).await;
+            if mounted.is_alive() {
+                mounted.set(false);
+            }
+        } else {
+            close_motion.set(Eased::new(1.0, TOUCH_ACTION_SHEET_CLOSE_FADE));
+            animate_to(open_motion, 1.0).await;
         }
     });
-    let visibility = shown.with(Eased::value);
-    let slide = Dp(TOUCH_SHEET_SLIDE * f64::from(1.0 - visibility));
+    let visibility = if closing {
+        close_motion.with(Eased::value).clamp(0.0, 1.0)
+    } else {
+        open_motion.with(SpringMotion::value).clamp(0.0, 1.0)
+    };
+    let slide = Dp(TOUCH_ACTION_SHEET_SLIDE * f64::from(1.0 - visibility));
+    let alpha = if closing {
+        visibility.clamp(0.0, 1.0)
+    } else {
+        (visibility * 2.5).clamp(0.0, 1.0)
+    };
     let scope = remember(FocusScopeNode::new).get();
     let entered = remember(|| false);
     if !open {
@@ -1195,7 +1270,7 @@ fn presented_touch_action_sheet(
         }
     }
 
-    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(visibility);
+    let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,
@@ -1814,9 +1889,15 @@ pub fn inspector(
     child: Option<RenderSlot>,
 ) {
     let target = if is_presented { 1.0 } else { 0.0 };
-    let shown = remember(|| Eased::new(target, INSPECTOR_MOTION));
+    let shown = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            target,
+            INSPECTOR_SPRING.0,
+            INSPECTOR_SPRING.1,
+        ))
+    });
     launch(is_presented, animate_to(shown, target));
-    let fraction = shown.with(Eased::value);
+    let fraction = shown.with(SpringMotion::value).clamp(0.0, 1.0);
     let theme = match use_context::<CupertinoTheme>() {
         Some(theme) => theme.get(),
         None => CupertinoTheme::default(),

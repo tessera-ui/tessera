@@ -284,7 +284,7 @@ pub fn disclosure_group(
         }
     });
     let target = if is_expanded { 1.0 } else { 0.0 };
-    let reveal = remember(|| Eased::new(target, DISCLOSURE));
+    let reveal = remember(|| Eased::with_curve(target, DISCLOSURE, [0.22, 1.0, 0.36, 1.0]));
     launch(is_expanded, animate_to(reveal, target));
     let fraction = reveal.with(Eased::value);
     let content = match content {
@@ -342,7 +342,7 @@ fn group_header(
     let pressed = interaction.with(|state| state.is_pressed() && state.is_hovered());
 
     let target = if expanded { 1.0 } else { 0.0 };
-    let turn_state = remember(|| Eased::new(target, DISCLOSURE));
+    let turn_state = remember(|| Eased::with_curve(target, DISCLOSURE, [0.22, 1.0, 0.36, 1.0]));
     launch(expanded, animate_to(turn_state, target));
     let turn = turn_state.with(Eased::value);
 
@@ -434,7 +434,7 @@ fn header_content(label: String, style: TextStyle, color: Color, header: Option<
 fn group_content(fraction: f32, indent: Dp, content: RenderSlot) {
     let mut modifier = Modifier::new();
     if fraction < 1.0 {
-        modifier = modifier.clip_to_bounds();
+        modifier = modifier.clip_to_bounds().alpha(fraction.clamp(0.0, 1.0));
     }
     layout(Reveal(fraction))
         .modifier(modifier.semantics(SemanticsArgs {

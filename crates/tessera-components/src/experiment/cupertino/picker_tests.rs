@@ -259,3 +259,70 @@ fn pop_up_buttons_open_standalone_with_selection_over_button_and_choose_or_dismi
         "outside press dismisses standalone pop-up menu"
     );
 }
+
+#[tessera]
+fn floating_capsule_fixture(probe: TestProbe<Option<Controls>>) {
+    let selection = remember(|| 0usize);
+    let requests = remember(Vec::new);
+    probe.set(Some(Controls {
+        selection,
+        requests,
+    }));
+    picker(
+        selection.get(),
+        vec!["All".into(), "Controls".into(), "Tokens".into()],
+    )
+    .style(PickerStyle::FloatingCapsule)
+    .accessibility_label("Scope")
+    .modifier(Modifier::new().width(Dp(300.0)).height(Dp(36.0)))
+    .on_select(move |index| {
+        requests.with_mut(|requests| requests.push(index));
+        selection.set(index);
+    });
+}
+
+#[test]
+fn floating_capsule_picker_supports_click_drag_scrub_and_radio_semantics() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(360, 120)
+        .scale_factor(1.0)
+        .content(|| floating_capsule_fixture(probe.clone()));
+    ui.frames(2);
+    let controls = probe.get().expect("fixture controls");
+    let snapshot = ui.inspect_accessibility().expect("published semantics");
+    assert!(snapshot.find("Scope", Role::RadioGroup).is_some());
+    let (_, all_node) = snapshot.find("All", Role::RadioButton).expect("All radio");
+    let (_, controls_node) = snapshot
+        .find("Controls", Role::RadioButton)
+        .expect("Controls radio");
+    let (_, tokens_node) = snapshot
+        .find("Tokens", Role::RadioButton)
+        .expect("Tokens radio");
+    assert_eq!(all_node.toggled(), Some(Toggled::True));
+    assert_eq!(controls_node.toggled(), Some(Toggled::False));
+
+    let center_of = |node: &tessera_ui::accesskit::Node| {
+        let b = node.bounds().expect("bounds");
+        PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    };
+    let start = center_of(all_node);
+    let mid = center_of(controls_node);
+    let end = center_of(tokens_node);
+
+    ui.touch_start(5, start);
+    ui.frames(2);
+    ui.touch_move(5, mid);
+    ui.frames(2);
+    ui.touch_move(5, end);
+    ui.frames(2);
+    ui.touch_end(5);
+    ui.frames(75);
+    assert_eq!(controls.selection.get(), 2);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+
+    ui.click_at(start);
+    ui.frames(75);
+    assert_eq!(controls.selection.get(), 0);
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}

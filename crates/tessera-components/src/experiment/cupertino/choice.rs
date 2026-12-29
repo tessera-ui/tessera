@@ -265,7 +265,26 @@ pub(super) fn choice_control(
     } else if held.get() && !requester.is_focused() {
         held.set(false);
     }
-    let pressed = held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered());
+    let pressed = enabled
+        && active
+        && (held.get() || interaction.with(|state| state.is_pressed() && state.is_hovered()));
+    let press_fade = std::time::Duration::from_millis(110);
+    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, press_fade));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    } else if (!enabled || !active) && press_motion.with(Eased::value) != 0.0 {
+        press_motion.with_mut(|motion| motion.snap(0.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
     let theme = match use_context::<CupertinoTheme>() {
         Some(inherited) => inherited.get(),
         None => CupertinoTheme::default(),
@@ -289,7 +308,7 @@ pub(super) fn choice_control(
         shown_mark.set(style.mark);
     }
     let neutral_tint = if dark { Color::WHITE } else { Color::BLACK };
-    let fill_for = |selected: bool| {
+    let fill_for = |selected: bool, pressed: bool| {
         if enabled && active && selected {
             active_choice_fill(dark, pressed, accent)
         } else {
@@ -302,7 +321,9 @@ pub(super) fn choice_control(
             })
         }
     };
-    let fill = mix(fill_for(false), fill_for(true), progress);
+    let rest_fill = mix(fill_for(false, false), fill_for(true, false), progress);
+    let held_fill = mix(fill_for(false, true), fill_for(true, true), progress);
+    let fill = mix(rest_fill, held_fill, press_t);
     let ink = if enabled {
         theme.label_color()
     } else {

@@ -38,7 +38,8 @@ use super::{
 #[path = "navigation_split_view_tests.rs"]
 mod tests;
 
-const COLUMN_MOTION: Duration = Duration::from_millis(220);
+const COLUMN_MOTION: Duration = Duration::from_millis(240);
+const COLUMN_CURVE: [f32; 4] = [0.22, 1.0, 0.36, 1.0];
 const PROMINENT_SHARE: f64 = 1.0 / 3.0;
 const SIDEBAR_HEADER_HEIGHT: Dp = Dp(52.0);
 
@@ -144,14 +145,16 @@ pub fn navigation_split_view(
     let content_hidden = visibility == NavigationSplitViewVisibility::DetailOnly;
 
     let sidebar_target = if sidebar_hidden { 0.0 } else { 1.0 };
-    let sidebar_reveal = remember(|| Eased::new(sidebar_target, COLUMN_MOTION));
+    let sidebar_reveal =
+        remember(|| Eased::with_curve(sidebar_target, COLUMN_MOTION, COLUMN_CURVE));
     launch(sidebar_hidden, animate_to(sidebar_reveal, sidebar_target));
-    let sidebar_fraction = sidebar_reveal.with(Eased::value);
+    let sidebar_fraction = sidebar_reveal.with(Eased::value).clamp(0.0, 1.0);
 
     let content_target = if content_hidden { 0.0 } else { 1.0 };
-    let content_reveal = remember(|| Eased::new(content_target, COLUMN_MOTION));
+    let content_reveal =
+        remember(|| Eased::with_curve(content_target, COLUMN_MOTION, COLUMN_CURVE));
     launch(content_hidden, animate_to(content_reveal, content_target));
-    let content_fraction = content_reveal.with(Eased::value);
+    let content_fraction = content_reveal.with(Eased::value).clamp(0.0, 1.0);
 
     let max_share =
         (style == Some(NavigationSplitViewStyle::ProminentDetail)).then_some(PROMINENT_SHARE);

@@ -4,13 +4,18 @@
 //!
 //! Choose a due date, a release schedule, or a date range limit in forms and settings.
 
-use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
+use std::time::Duration;
+
+use tessera_foundation::modifier::{
+    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color, Dp,
     DrawModifierContent, DrawModifierContext, DrawModifierNode, FloatRect, FocusRequester,
     FocusTraversalPolicy, KeyboardInput, KeyboardInputModifierNode, Modifier, RenderSlot,
     SemanticsModifierNode, State,
     accesskit::Role,
+    launch,
     layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     remember, tessera,
@@ -24,6 +29,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
+    animation::animate_to,
     boxed::boxed,
     column::column,
     modifier::ModifierExt as _,
@@ -36,6 +42,7 @@ use crate::{
 
 use super::{
     button::{ButtonStyle, button},
+    motion::{Eased, SELECTION, mix},
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
     theme::{AccentColor, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle},
@@ -582,6 +589,30 @@ fn compact_field(
         let spoken_label = spoken_label.clone();
         let spoken_value = spoken_value.clone();
         let display_text = display_text.clone();
+        let interaction = remember(InteractionState::new);
+        let pressed = enabled && interaction.with(InteractionState::is_pressed);
+        let press_motion =
+            remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+        if pressed && press_motion.with(Eased::value) != 1.0 {
+            press_motion.with_mut(|motion| motion.snap(1.0));
+        } else if !enabled && press_motion.with(Eased::value) != 0.0 {
+            press_motion.with_mut(|motion| motion.snap(0.0));
+        }
+        launch(pressed, async move {
+            if !pressed {
+                animate_to(press_motion, 0.0).await;
+            }
+        });
+        let press_t = if pressed {
+            1.0
+        } else {
+            press_motion.with(Eased::value)
+        };
+        let pill_bg = mix(
+            theme.tertiary_system_fill(),
+            theme.secondary_system_fill(),
+            press_t,
+        );
         boxed().children(move || {
             let spoken_label = spoken_label.clone();
             let spoken_value = spoken_value.clone();
@@ -591,13 +622,14 @@ fn compact_field(
                 .modifier(
                     Modifier::new()
                         .height(pill_height)
-                        .background_with_shape(theme.tertiary_system_fill(), pill_shape)
+                        .background_with_shape(pill_bg, pill_shape)
                         .padding_symmetric(Dp(12.0), Dp::ZERO)
                         .clickable(ClickableArgs {
                             on_click: toggle_open,
                             enabled,
                             role: Some(Role::DateInput),
                             label: spoken_label,
+                            interaction_state: Some(interaction),
                             ..Default::default()
                         })
                         .push_semantics(SegmentValue(spoken_value)),
@@ -696,6 +728,30 @@ fn compact_time_pill(
     let panel_slot = RenderSlot::new(move || {
         time_panel(time, change_time, dismiss);
     });
+    let interaction = remember(InteractionState::new);
+    let pressed = enabled && interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    } else if !enabled && press_motion.with(Eased::value) != 0.0 {
+        press_motion.with_mut(|motion| motion.snap(0.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
+    let pill_bg = mix(
+        theme.tertiary_system_fill(),
+        theme.secondary_system_fill(),
+        press_t,
+    );
 
     boxed().children(move || {
         let formatted = formatted.clone();
@@ -705,13 +761,14 @@ fn compact_time_pill(
             .modifier(
                 Modifier::new()
                     .height(pill_height)
-                    .background_with_shape(theme.tertiary_system_fill(), pill_shape)
+                    .background_with_shape(pill_bg, pill_shape)
                     .padding_symmetric(Dp(12.0), Dp::ZERO)
                     .clickable(ClickableArgs {
                         on_click: toggle_open,
                         enabled,
                         role: Some(Role::DateInput),
                         label: Some(spoken_label),
+                        interaction_state: Some(interaction),
                         ..Default::default()
                     })
                     .push_semantics(SegmentValue(formatted.clone())),
@@ -1142,14 +1199,42 @@ fn day_cell(
     muted_ink: Color,
     change: CallbackWith<CalendarDate>,
 ) {
-    let ink = if selected {
-        Color::WHITE
-    } else if is_today {
+    let interaction = remember(InteractionState::new);
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let press_motion =
+        remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, Duration::from_millis(110)));
+    if pressed && press_motion.with(Eased::value) != 1.0 {
+        press_motion.with_mut(|motion| motion.snap(1.0));
+    }
+    launch(pressed, async move {
+        if !pressed {
+            animate_to(press_motion, 0.0).await;
+        }
+    });
+    let press_t = if pressed {
+        1.0
+    } else {
+        press_motion.with(Eased::value)
+    };
+    let select_motion = remember(|| Eased::new(if selected { 1.0 } else { 0.0 }, SELECTION));
+    launch(
+        selected,
+        animate_to(select_motion, if selected { 1.0 } else { 0.0 }),
+    );
+    let select_t = select_motion.with(Eased::value);
+    let rest_ink = if is_today {
         accent
     } else if in_month {
         primary_ink
     } else {
         muted_ink
+    };
+    let ink = if select_t >= 1.0 {
+        Color::WHITE
+    } else if select_t <= 0.0 {
+        rest_ink
+    } else {
+        mix(rest_ink, Color::WHITE, select_t)
     };
     let weight = if selected || is_today { 700 } else { 400 };
     let on_click = Callback::new(move || change.call(date));
@@ -1159,10 +1244,15 @@ fn day_cell(
             on_click,
             role: Some(Role::Button),
             label: Some(format_spoken_date(date)),
+            interaction_state: Some(interaction),
             ..Default::default()
         });
-    if selected {
-        modifier = modifier.background_with_shape(accent, Shape::Ellipse);
+    if select_t > 0.0 {
+        modifier =
+            modifier.background_with_shape(accent.with_alpha(accent.a * select_t), Shape::Ellipse);
+    } else if press_t > 0.0 {
+        modifier =
+            modifier.background_with_shape(accent.with_alpha(0.16 * press_t), Shape::Ellipse);
     }
     boxed()
         .alignment(Alignment::Center)
