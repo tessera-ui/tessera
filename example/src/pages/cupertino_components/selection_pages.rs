@@ -18,7 +18,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Callback, Dp, Modifier, remember, tessera};
+use tessera_ui::{Dp, Modifier, remember, tessera};
 
 use crate::res::I18N;
 
@@ -31,30 +31,10 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol, status_pill},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for switches, checkboxes, mixed states, and button toggles.
 #[tessera]
 pub(crate) fn toggles_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Toggles;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let auto_on = remember(|| true);
     let wifi_on = remember(|| true);
@@ -68,8 +48,8 @@ pub(crate) fn toggles_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let all_on = sync_desktop.get() && sync_docs.get();
         let mixed = sync_desktop.get() != sync_docs.get();
@@ -206,7 +186,6 @@ pub(crate) fn toggles_page(env: ShowcaseEnv, theme: CupertinoTheme) {
 #[tessera]
 pub(crate) fn pickers_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Pickers;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let selected = remember(|| 1usize);
 
@@ -216,8 +195,8 @@ pub(crate) fn pickers_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let options = vec![
             I18N.text("ui-cupertino-preview-day"),
@@ -328,7 +307,6 @@ pub(crate) fn pickers_page(env: ShowcaseEnv, theme: CupertinoTheme) {
 #[tessera]
 pub(crate) fn sliders_and_steppers_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::SlidersAndSteppers;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let brightness = remember(|| 0.62f64);
     let glass_ticks = remember(|| 0.50f64);
@@ -343,8 +321,8 @@ pub(crate) fn sliders_and_steppers_page(env: ShowcaseEnv, theme: CupertinoTheme)
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let secondary = theme.secondary_label_color();
         column()

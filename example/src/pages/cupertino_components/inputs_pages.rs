@@ -23,7 +23,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Callback, Dp, Modifier, remember, tessera};
+use tessera_ui::{Dp, Modifier, remember, tessera};
 
 use crate::res::I18N;
 
@@ -36,30 +36,10 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol, status_pill},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for text fields, secure fields, editors, and searchable bars.
 #[tessera]
 pub(crate) fn text_fields_and_search_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::TextFieldsAndSearch;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let query = remember(|| String::from("glass"));
     let scope = remember(|| 0usize);
@@ -75,8 +55,8 @@ pub(crate) fn text_fields_and_search_page(env: ShowcaseEnv, theme: CupertinoThem
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let secondary = theme.secondary_label_color();
         let active_query = query.get();
@@ -309,7 +289,6 @@ pub(crate) fn text_fields_and_search_page(env: ShowcaseEnv, theme: CupertinoThem
 #[tessera]
 pub(crate) fn date_and_color_pickers_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::DateAndColorPickers;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let date = remember(|| CalendarDate {
         year: 2026,
@@ -329,8 +308,8 @@ pub(crate) fn date_and_color_pickers_page(env: ShowcaseEnv, theme: CupertinoThem
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let current_date = date.get();
         let current_time = time.get();

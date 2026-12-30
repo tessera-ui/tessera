@@ -24,7 +24,10 @@ use tessera_ui::{
 
 use crate::res::I18N;
 
-use super::shared::{CupertinoSymbol, cupertino_symbol, status_pill};
+use super::{
+    CupertinoDestination, ShowcaseEnv,
+    shared::{CupertinoSymbol, cupertino_symbol, status_pill},
+};
 
 /// Active tab inside a Cupertino HIG specification article.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,14 +79,31 @@ pub(crate) fn hig_article(
     playground: Option<RenderSlot>,
     guidelines: Option<RenderSlot>,
     accessibility: Option<RenderSlot>,
-    previous: Option<(String, Callback)>,
-    next: Option<(String, Callback)>,
+    previous: Option<CupertinoDestination>,
+    next: Option<CupertinoDestination>,
     compact: Option<bool>,
 ) {
     let compact = compact.unwrap_or(false);
     let playground = playground.unwrap_or_else(RenderSlot::empty);
     let guidelines = guidelines.unwrap_or_else(RenderSlot::empty);
     let accessibility = accessibility.unwrap_or_else(RenderSlot::empty);
+    let env = use_context::<ShowcaseEnv>().map(|ctx| ctx.get());
+    let previous = if let (Some(env), Some(target)) = (env, previous) {
+        Some((
+            target.title(),
+            Callback::new(move || env.open_destination(target)),
+        ))
+    } else {
+        None
+    };
+    let next = if let (Some(env), Some(target)) = (env, next) {
+        Some((
+            target.title(),
+            Callback::new(move || env.open_destination(target)),
+        ))
+    } else {
+        None
+    };
     let tab = remember(ArticleTab::default);
     let active_tab = tab.get();
     let tab_index = match active_tab {

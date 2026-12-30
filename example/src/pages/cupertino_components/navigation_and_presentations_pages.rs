@@ -42,30 +42,10 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for NavigationStack, TabView, Toolbar, and SplitView.
 #[tessera]
 pub(crate) fn navigation_and_toolbars_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::NavigationAndToolbars;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let depth = remember(|| 0usize);
     let large_title = remember(|| true);
@@ -80,8 +60,8 @@ pub(crate) fn navigation_and_toolbars_page(env: ShowcaseEnv, theme: CupertinoThe
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let current_depth = depth.get();
         let path: Vec<String> = match current_depth {
@@ -352,7 +332,6 @@ pub(crate) fn navigation_and_toolbars_page(env: ShowcaseEnv, theme: CupertinoThe
 #[tessera]
 pub(crate) fn presentations_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Presentations;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let show_sheet = remember(|| false);
     let large_detent = remember(|| false);
@@ -445,8 +424,8 @@ pub(crate) fn presentations_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         column()
             .modifier(Modifier::new().fill_max_width())

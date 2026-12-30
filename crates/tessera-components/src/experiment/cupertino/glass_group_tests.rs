@@ -532,7 +532,7 @@ fn liquid_glass_preference_optics_interpolate_and_honor_reduce_transparency() {
 
 #[derive(Clone, Copy)]
 struct LiquidGlassPreferenceControls {
-    tint_amount: State<f32>,
+    tint_amount: State<Option<f32>>,
     reduce_override: State<Option<bool>>,
 }
 
@@ -540,14 +540,14 @@ struct LiquidGlassPreferenceControls {
 fn liquid_glass_preference_fixture(probe: TestProbe<Option<LiquidGlassPreferenceControls>>) {
     use super::super::theme::LiquidGlassPreference;
 
-    let tint_amount = remember(|| LiquidGlassPreference::DEFAULT_TINT_AMOUNT);
+    let tint_amount = remember(|| None::<f32>);
     let reduce_override = remember(|| None::<bool>);
     probe.set(Some(LiquidGlassPreferenceControls {
         tint_amount,
         reduce_override,
     }));
     let preference = LiquidGlassPreference::default()
-        .with_tint_amount(tint_amount.get())
+        .with_tint_amount_override(tint_amount.get())
         .with_reduce_transparency(reduce_override.get());
     cupertino_theme()
         .theme(CupertinoTheme {
@@ -593,7 +593,7 @@ fn liquid_glass_preference_and_system_reduce_transparency_repaint_without_remeas
             .blur_radius
     });
 
-    controls.tint_amount.set(0.0);
+    controls.tint_amount.set(Some(0.0));
     ui.frame();
     assert_eq!(
         ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
@@ -611,7 +611,7 @@ fn liquid_glass_preference_and_system_reduce_transparency_repaint_without_remeas
     });
     assert!(clear_blur < baseline_blur);
 
-    controls.tint_amount.set(1.0);
+    controls.tint_amount.set(Some(1.0));
     ui.frame();
     assert_eq!(
         ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
@@ -664,4 +664,92 @@ fn liquid_glass_preference_and_system_reduce_transparency_repaint_without_remeas
             .blur_radius
     });
     assert_eq!(override_blur, tinted_blur);
+}
+
+#[test]
+fn liquid_glass_preference_follows_system_tint_and_repaints_without_remeasuring() {
+    use tessera_ui::SystemThemeController;
+
+    super::TEST_GLASS_COMMANDS.with(|commands| commands.borrow_mut().clear());
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(240, 120)
+        .with_render_graph()
+        .content(|| liquid_glass_preference_fixture(probe.clone()));
+    ui.frame();
+    let controls = probe.get().expect("preference controls");
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        1
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+
+    let baseline_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("baseline glass command")
+            .material
+            .blur_radius
+    });
+
+    ui.run(|| SystemThemeController::current().set_liquid_glass_tint(Some(0.85)));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let system_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("system tint glass command")
+            .material
+            .blur_radius
+    });
+    assert!(
+        system_blur > baseline_blur,
+        "expected system tint 0.85 blur ({system_blur}) > baseline ({baseline_blur})"
+    );
+
+    // Explicit override supersedes the OS tint value without re-measuring.
+    controls.tint_amount.set(Some(0.0));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let override_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("explicit override glass command")
+            .material
+            .blur_radius
+    });
+    assert!(
+        override_blur < baseline_blur,
+        "expected explicit clear override blur ({override_blur}) < baseline ({baseline_blur})"
+    );
+
+    // OS updates while overridden do not change the resolved material.
+    ui.run(|| SystemThemeController::current().set_liquid_glass_tint(Some(1.0)));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    let still_override_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("still overridden glass command")
+            .material
+            .blur_radius
+    });
+    assert_eq!(still_override_blur, override_blur);
 }

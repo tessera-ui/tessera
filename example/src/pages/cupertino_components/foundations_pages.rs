@@ -22,9 +22,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{
-    Callback, Color, Dp, Modifier, State, accesskit::Role, remember, tessera, use_context,
-};
+use tessera_ui::{Color, Dp, Modifier, State, accesskit::Role, remember, tessera, use_context};
 
 use crate::res::I18N;
 
@@ -40,30 +38,10 @@ use super::{
     },
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for Liquid Glass refraction, tinting, fusion, and Reduce Transparency.
 #[tessera]
 pub(crate) fn liquid_glass_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::LiquidGlass;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let playback = remember(|| true);
     let fusion_spacing = remember(|| 24.0f64);
@@ -74,8 +52,8 @@ pub(crate) fn liquid_glass_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         column()
             .modifier(Modifier::new().fill_max_width())
@@ -318,11 +296,13 @@ fn hero_refraction_stage(theme: CupertinoTheme, playback: State<bool>, compact: 
 
 #[tessera]
 fn glass_personalization_card(env: ShowcaseEnv, theme: CupertinoTheme) {
-    let reduced = use_context::<LiquidGlassPreference>()
+    let glass_pref = use_context::<LiquidGlassPreference>()
         .map(|ctx| ctx.get())
-        .unwrap_or_default()
-        .resolve_reduce_transparency();
-    let tint_value = env.glass_tint_amount.get();
+        .unwrap_or_default();
+    let reduced = glass_pref.resolve_reduce_transparency();
+    let tint_override = env.glass_tint_amount.get();
+    let has_custom_tint = tint_override.is_some();
+    let tint_value = tint_override.unwrap_or_else(|| f64::from(glass_pref.resolve_tint_amount()));
     let level_label = liquid_glass_level_label(tint_value, reduced);
     let card_bg = theme.secondary_system_grouped_background();
     let card_border = theme.separator_color().with_alpha(0.32);
@@ -349,6 +329,12 @@ fn glass_personalization_card(env: ShowcaseEnv, theme: CupertinoTheme) {
                                 .style(TextStyle::subheadline_emphasized())
                                 .single_line(true);
                             spacer().modifier(Modifier::new().weight(1.0));
+                            if has_custom_tint {
+                                button(I18N.text("ui-cupertino-reset"))
+                                    .style(ButtonStyle::Borderless)
+                                    .on_click(move || env.glass_tint_amount.set(None));
+                                spacer().modifier(Modifier::new().width(Dp(6.0)));
+                            }
                             text(level_label.clone())
                                 .style(TextStyle::subheadline())
                                 .color(secondary)
@@ -367,7 +353,7 @@ fn glass_personalization_card(env: ShowcaseEnv, theme: CupertinoTheme) {
                             cupertino_symbol(CupertinoSymbol::GlassTintedRects, Dp(22.0))
                                 .color(secondary);
                         })
-                        .on_value_change(move |value| env.glass_tint_amount.set(value))
+                        .on_value_change(move |value| env.glass_tint_amount.set(Some(value)))
                         .modifier(Modifier::new().fill_max_width());
                 });
             spacer().modifier(Modifier::new().height(Dp(8.0)));
@@ -524,7 +510,6 @@ fn fusion_playground_card(theme: CupertinoTheme, spacing: State<f64>) {
 #[tessera]
 pub(crate) fn foundations_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Foundations;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
 
     hig_article(
@@ -533,8 +518,8 @@ pub(crate) fn foundations_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         column()
             .modifier(Modifier::new().fill_max_width())

@@ -23,7 +23,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Callback, Dp, Modifier, remember, tessera};
+use tessera_ui::{Dp, Modifier, remember, tessera};
 
 use crate::res::I18N;
 
@@ -36,30 +36,10 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol, status_pill},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for buttons, roles, control groups, labels, and links.
 #[tessera]
 pub(crate) fn buttons_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Buttons;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let size_idx = remember(|| 2usize);
     let enabled = remember(|| true);
@@ -73,8 +53,8 @@ pub(crate) fn buttons_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let control_size = match size_idx.get() {
             0 => ControlSize::Mini,
@@ -300,7 +280,6 @@ pub(crate) fn buttons_page(env: ShowcaseEnv, theme: CupertinoTheme) {
 #[tessera]
 pub(crate) fn menus_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::Menus;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let last_action = remember(|| String::from("—"));
     let sort_idx = remember(|| 0usize);
@@ -311,8 +290,8 @@ pub(crate) fn menus_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let secondary = theme.secondary_label_color();
         column()

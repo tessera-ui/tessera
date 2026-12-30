@@ -2428,6 +2428,7 @@ fn sync_system_theme(window: &Window) {
     let controller = crate::SystemThemeController::current();
     controller.set(window.theme().map(crate::SystemTheme::from));
     controller.set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+    controller.set_liquid_glass_tint(crate::window_theme::read_liquid_glass_tint());
 }
 
 // Resize events may arrive before the asynchronous web render core is ready.
@@ -2467,7 +2468,7 @@ where
             && let Some(proxy) = self.event_loop_proxy.clone()
         {
             self.system_theme_observer =
-                crate::window_theme::install_reduce_transparency_observer(move || {
+                crate::window_theme::install_system_display_preferences_observer(move || {
                     let _ = proxy.send_event(RendererUserEvent::SystemDisplayPreferencesChanged);
                 });
         }
@@ -3026,8 +3027,10 @@ where
                         .set_owner_focused(focused);
                 });
                 if focused {
-                    crate::SystemThemeController::current()
+                    let controller = crate::SystemThemeController::current();
+                    controller
                         .set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+                    controller.set_liquid_glass_tint(crate::window_theme::read_liquid_glass_tint());
                 }
                 flush_pending_focus_callbacks();
                 if self.resize_in_progress {
@@ -3042,6 +3045,7 @@ where
                 let controller = crate::SystemThemeController::current();
                 controller.set(Some(crate::SystemTheme::from(theme)));
                 controller.set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+                controller.set_liquid_glass_tint(crate::window_theme::read_liquid_glass_tint());
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::ThemeChanged);
@@ -3094,8 +3098,9 @@ where
             }
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
             RendererUserEvent::SystemDisplayPreferencesChanged => {
-                crate::SystemThemeController::current()
-                    .set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+                let controller = crate::SystemThemeController::current();
+                controller.set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+                controller.set_liquid_glass_tint(crate::window_theme::read_liquid_glass_tint());
                 self.request_redraw_now();
             }
             #[cfg(target_family = "wasm")]

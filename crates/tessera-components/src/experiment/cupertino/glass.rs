@@ -108,7 +108,7 @@ impl Default for GlassTreatment {
 pub(super) fn resolve_glass_treatment(preference: Option<LiquidGlassPreference>) -> GlassTreatment {
     let preference = preference.unwrap_or_default();
     GlassTreatment {
-        tint_amount: preference.effective_tint_amount(),
+        tint_amount: preference.resolve_tint_amount(),
         reduce_transparency: preference.resolve_reduce_transparency(),
     }
 }

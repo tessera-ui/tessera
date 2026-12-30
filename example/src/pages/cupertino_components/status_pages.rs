@@ -18,7 +18,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Callback, Dp, Modifier, remember, tessera};
+use tessera_ui::{Dp, Modifier, remember, tessera};
 
 use crate::res::I18N;
 
@@ -31,30 +31,10 @@ use super::{
     shared::{CupertinoSymbol, cupertino_symbol, status_pill},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page covering ProgressView and all 5 Gauge styles.
 #[tessera]
 pub(crate) fn progress_and_gauges_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::ProgressAndGauges;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let value = remember(|| 0.68f64);
 
@@ -64,8 +44,8 @@ pub(crate) fn progress_and_gauges_page(env: ShowcaseEnv, theme: CupertinoTheme) 
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let current = value.get();
         let pct = (current * 100.0).round() as i32;
@@ -263,7 +243,6 @@ pub(crate) fn progress_and_gauges_page(env: ShowcaseEnv, theme: CupertinoTheme) 
 #[tessera]
 pub(crate) fn content_unavailable_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::ContentUnavailable;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let preset = remember(|| 0usize);
     let recovery_hits = remember(|| 0u32);
@@ -274,8 +253,8 @@ pub(crate) fn content_unavailable_page(env: ShowcaseEnv, theme: CupertinoTheme) 
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let mode = preset.get();
         let (title, desc, action_label, icon) = match mode {

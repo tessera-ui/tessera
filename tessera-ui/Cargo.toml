@@ -121,12 +121,21 @@ winit = { workspace = true, features = ["rwh_06", "android-game-activity"] }
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = { workspace = true, features = ["alloc"] }
 objc2.workspace = true
-objc2-core-foundation.workspace = true
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "CFBase",
+    "CFDictionary",
+    "CFNotificationCenter",
+    "CFString",
+] }
 objc2-foundation = { workspace = true, features = [
     "std",
     "NSNotification",
     "NSOperation",
+    "NSProcessInfo",
     "NSString",
+    "NSUserDefaults",
+    "NSValue",
     "block2",
 ] }
 objc2-ui-kit = { workspace = true, features = ["UIAccessibility", "UIControl", "UIEvent", "UIGeometry", "UIView", "UIWindow", "UIResponder", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide", "UIScrollView", "UITextField", "UITextView", "objc2-core-foundation", "objc2-quartz-core"] }

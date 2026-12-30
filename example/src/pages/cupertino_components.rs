@@ -394,7 +394,7 @@ pub(crate) struct ShowcaseEnv {
     pub theme_mode: State<ThemeMode>,
     pub idiom: State<CupertinoIdiom>,
     pub custom_accent: State<Option<Color>>,
-    pub glass_tint_amount: State<f64>,
+    pub glass_tint_amount: State<Option<f64>>,
     pub reduce_transparency_mode: State<ReduceTransparencyMode>,
     pub inspector_open: State<bool>,
     pub gallery_query: State<String>,
@@ -418,7 +418,7 @@ struct ShowcaseModel {
     theme_mode: State<ThemeMode>,
     idiom: State<CupertinoIdiom>,
     custom_accent: State<Option<Color>>,
-    glass_tint_amount: State<f64>,
+    glass_tint_amount: State<Option<f64>>,
     reduce_transparency_mode: State<ReduceTransparencyMode>,
     inspector_open: State<bool>,
     gallery_query: State<String>,
@@ -436,7 +436,7 @@ impl ModelInit for ShowcaseModel {
             theme_mode: State::new(ThemeMode::Automatic),
             idiom: State::new(CupertinoIdiom::Touch),
             custom_accent: State::new(None),
-            glass_tint_amount: State::new(f64::from(LiquidGlassPreference::DEFAULT_TINT_AMOUNT)),
+            glass_tint_amount: State::new(None),
             reduce_transparency_mode: State::new(ReduceTransparencyMode::System),
             inspector_open: State::new(false),
             gallery_query: State::new(String::new()),
@@ -513,7 +513,7 @@ pub(crate) fn cupertino_showcase_preview(
     });
     let idiom = remember(|| idiom_value);
     let custom_accent = remember(|| None::<Color>);
-    let glass_tint_amount = remember(|| f64::from(LiquidGlassPreference::DEFAULT_TINT_AMOUNT));
+    let glass_tint_amount = remember(|| None::<f64>);
     let reduce_transparency_mode = remember(|| ReduceTransparencyMode::System);
     let inspector_open = remember(|| false);
     let gallery_query = remember(String::new);
@@ -566,7 +566,7 @@ fn cupertino_showcase_shell(
     let idiom = env.idiom.get();
     let accent = env.custom_accent.get();
     let liquid_glass = LiquidGlassPreference::default()
-        .with_tint_amount(env.glass_tint_amount.get() as f32)
+        .with_tint_amount_override(env.glass_tint_amount.get().map(|v| v as f32))
         .with_reduce_transparency(match env.reduce_transparency_mode.get() {
             ReduceTransparencyMode::System => None,
             ReduceTransparencyMode::Off => Some(false),
@@ -659,7 +659,7 @@ fn split_shell(
         })
         .detail(move || {
             inspector(env.inspector_open.get())
-                .inspector_width(Dp(292.0))
+                .inspector_width(Dp(320.0))
                 .content(move || {
                     environment_panel(env, theme, false);
                 })

@@ -23,6 +23,7 @@ use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{Color, Dp, Modifier, remember_with_key, tessera, use_context};
 
 /// SF-Symbols-inspired vector glyphs rendered through Tessera's SVG vector pipeline.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CupertinoSymbol {
     SparklesStack,

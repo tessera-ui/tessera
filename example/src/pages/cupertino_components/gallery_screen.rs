@@ -18,7 +18,7 @@ use tessera_components::{
         slider::slider,
         text::text,
         text_field::search_field,
-        theme::{Appearance, ControlSize, CupertinoTheme, TextStyle},
+        theme::{Appearance, ControlSize, CupertinoTheme, LiquidGlassPreference, TextStyle},
         toggle::{ToggleStyle, toggle},
     },
     flow_row::flow_row,
@@ -29,7 +29,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, Padding};
-use tessera_ui::{Callback, Color, Dp, Modifier, accesskit::Role, tessera};
+use tessera_ui::{Callback, Color, Dp, Modifier, accesskit::Role, tessera, use_context};
 
 use crate::res::I18N;
 
@@ -175,11 +175,15 @@ fn gallery_hero(env: ShowcaseEnv, theme: CupertinoTheme, compact: bool) {
     } else {
         "ui-cupertino-idiom-desktop"
     });
-    let reduced = matches!(
-        env.reduce_transparency_mode.get(),
-        super::ReduceTransparencyMode::On
-    );
-    let glass_label = liquid_glass_level_label(env.glass_tint_amount.get(), reduced);
+    let glass_pref = use_context::<LiquidGlassPreference>()
+        .map(|ctx| ctx.get())
+        .unwrap_or_default();
+    let reduced = glass_pref.resolve_reduce_transparency();
+    let tint_value = env
+        .glass_tint_amount
+        .get()
+        .unwrap_or_else(|| f64::from(glass_pref.resolve_tint_amount()));
+    let glass_label = liquid_glass_level_label(tint_value, reduced);
     let pill_ink = if theme.appearance == Appearance::Dark {
         Color::WHITE
     } else {

@@ -7,7 +7,7 @@ use tessera_components::{
     experiment::cupertino::{
         button::{ButtonStyle, button},
         color_picker::color_picker,
-        form::{FormStyle, form, form_section, labeled_content},
+        form::{FormStyle, form, form_section},
         picker::{PickerStyle, picker},
         scroll_view::scroll_view,
         slider::slider,
@@ -60,11 +60,13 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
         ReduceTransparencyMode::Off => 1,
         ReduceTransparencyMode::On => 2,
     };
-    let reduced = use_context::<LiquidGlassPreference>()
+    let glass_pref = use_context::<LiquidGlassPreference>()
         .map(|ctx| ctx.get())
-        .unwrap_or_default()
-        .resolve_reduce_transparency();
-    let tint_value = env.glass_tint_amount.get();
+        .unwrap_or_default();
+    let reduced = glass_pref.resolve_reduce_transparency();
+    let tint_override = env.glass_tint_amount.get();
+    let has_custom_tint = tint_override.is_some();
+    let tint_value = tint_override.unwrap_or_else(|| f64::from(glass_pref.resolve_tint_amount()));
     let level_label = liquid_glass_level_label(tint_value, reduced);
     let secondary = theme.secondary_label_color();
     let active_accent = env
@@ -156,8 +158,17 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
 
                             if let Some(locale) = I18n::try_current() {
                                 let lang_idx = usize::from(locale.locale() == langid!("zh-CN"));
-                                labeled_content(I18N.text("ui-cupertino-language")).content(
-                                    move || {
+                                column()
+                                    .modifier(
+                                        Modifier::new()
+                                            .fill_max_width()
+                                            .padding_symmetric(Dp::ZERO, Dp(6.0)),
+                                    )
+                                    .children(move || {
+                                        text(I18N.text("ui-cupertino-language"))
+                                            .style(TextStyle::subheadline())
+                                            .color(secondary);
+                                        spacer().modifier(Modifier::new().height(Dp(6.0)));
                                         picker(
                                             lang_idx,
                                             vec![
@@ -174,9 +185,8 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
                                                 langid!("en")
                                             });
                                         })
-                                        .modifier(Modifier::new().width(Dp(160.0)));
-                                    },
-                                );
+                                        .modifier(Modifier::new().fill_max_width());
+                                    });
                             }
                         });
 
@@ -195,8 +205,10 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
                                         .padding_symmetric(Dp::ZERO, Dp(8.0)),
                                 )
                                 .children(move || {
-                                    row().modifier(Modifier::new().fill_max_width()).children(
-                                        move || {
+                                    row()
+                                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                                        .modifier(Modifier::new().fill_max_width())
+                                        .children(move || {
                                             text(
                                                 I18N.text(
                                                     "ui-cupertino-glass-personalization-title",
@@ -205,12 +217,19 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
                                             .style(TextStyle::subheadline())
                                             .single_line(true);
                                             spacer().modifier(Modifier::new().weight(1.0));
+                                            if has_custom_tint {
+                                                button(I18N.text("ui-cupertino-reset"))
+                                                    .style(ButtonStyle::Borderless)
+                                                    .on_click(move || {
+                                                        env.glass_tint_amount.set(None);
+                                                    });
+                                                spacer().modifier(Modifier::new().width(Dp(6.0)));
+                                            }
                                             text(level_label.clone())
                                                 .style(TextStyle::subheadline())
                                                 .color(secondary)
                                                 .single_line(true);
-                                        },
-                                    );
+                                        });
                                     spacer().modifier(Modifier::new().height(Dp(8.0)));
                                     slider(tint_value)
                                         .tick_marks(3)
@@ -233,7 +252,7 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
                                             .color(secondary);
                                         })
                                         .on_value_change(move |value| {
-                                            env.glass_tint_amount.set(value)
+                                            env.glass_tint_amount.set(Some(value));
                                         })
                                         .modifier(Modifier::new().fill_max_width());
                                 });

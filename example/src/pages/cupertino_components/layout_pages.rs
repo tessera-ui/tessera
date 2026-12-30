@@ -23,7 +23,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::{Callback, Dp, Modifier, remember, tessera};
+use tessera_ui::{Dp, Modifier, remember, tessera};
 
 use crate::res::I18N;
 
@@ -36,30 +36,10 @@ use super::{
     shared::{CupertinoSymbol, colored_badge, cupertino_symbol, status_pill},
 };
 
-fn nav_callbacks(
-    env: ShowcaseEnv,
-    dest: CupertinoDestination,
-) -> (Option<(String, Callback)>, Option<(String, Callback)>) {
-    let prev = dest.previous().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    let next = dest.next().map(|target| {
-        (
-            target.title(),
-            Callback::new(move || env.open_destination(target)),
-        )
-    });
-    (prev, next)
-}
-
 /// Interactive HIG specification page for List styles and grouped/column Form layouts.
 #[tessera]
 pub(crate) fn lists_and_forms_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::ListsAndForms;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let list_style_idx = remember(|| 0usize);
     let selected_row = remember(|| 0usize);
@@ -72,8 +52,8 @@ pub(crate) fn lists_and_forms_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let list_style = match list_style_idx.get() {
             1 => ListStyle::Inset,
@@ -267,7 +247,6 @@ pub(crate) fn lists_and_forms_page(env: ShowcaseEnv, theme: CupertinoTheme) {
 #[tessera]
 pub(crate) fn tables_and_grids_page(env: ShowcaseEnv, theme: CupertinoTheme) {
     let dest = CupertinoDestination::TablesAndGrids;
-    let (prev, next) = nav_callbacks(env, dest);
     let compact = env.is_compact();
     let sort = remember(|| TableSort {
         column: 0,
@@ -291,8 +270,8 @@ pub(crate) fn tables_and_grids_page(env: ShowcaseEnv, theme: CupertinoTheme) {
         dest.subtitle(),
     )
     .compact(compact)
-    .previous_optional(prev)
-    .next_optional(next)
+    .previous_optional(dest.previous())
+    .next_optional(dest.next())
     .playground(move || {
         let current_sort = sort.get();
         let mut sorted = data.to_vec();
