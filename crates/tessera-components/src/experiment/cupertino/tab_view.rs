@@ -40,7 +40,7 @@ use crate::{
 
 use super::{
     choice::ChoiceKeyboard,
-    glass::{GlassAppearance, GlassMaterial, glass, recessed_pill_material},
+    glass::{GlassAppearance, GlassMaterial, glass},
     list::{ListStyle, list, list_row},
     motion::{LensLiftMotion, mix},
     segmented_control::{Segment, segmented_control},
@@ -998,6 +998,12 @@ impl DrawModifierNode for FloatingLensOverlayDraw {
 /// Renders only the foreground refractive lens surface with pass-through input and semantics.
 #[tessera]
 pub(super) fn floating_lens_overlay(opacity: f32) {
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
+    if treatment.reduce_transparency {
+        return;
+    }
     spacer().modifier(
         Modifier::new()
             .fill_max_size()
@@ -1010,6 +1016,7 @@ pub(super) fn floating_lens_overlay(opacity: f32) {
 pub(super) struct FloatingTabPillDraw {
     pub dark: bool,
     pub spec: FloatingLensSpec,
+    pub treatment: super::glass::GlassTreatment,
 }
 
 impl DrawModifierNode for FloatingTabPillDraw {
@@ -1021,11 +1028,19 @@ impl DrawModifierNode for FloatingTabPillDraw {
         };
         let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
         let lift = self.spec.lift.clamp(0.0, 1.0);
-        if self.spec.count > 0 && lift < 1.0 {
+        let pill_opacity = if self.treatment.reduce_transparency {
+            1.0
+        } else {
+            1.0 - lift
+        };
+        if self.spec.count > 0 && pill_opacity > 0.0 {
             let slot_w = width / self.spec.count as f32;
             let clamped = self.spec.position.clamp(0.0, (self.spec.count - 1) as f32);
             let command = LiquidGlassCommand {
-                material: recessed_pill_material(self.dark),
+                material: super::glass::recessed_pill_material_with_treatment(
+                    self.dark,
+                    self.treatment,
+                ),
                 elements: vec![LiquidGlassElement {
                     x: slot_w * clamped,
                     y: 0.0,
@@ -1036,7 +1051,7 @@ impl DrawModifierNode for FloatingTabPillDraw {
                 }],
                 smoothness: 0.0,
                 pixels_per_point: scale,
-                opacity: 1.0 - lift,
+                opacity: pill_opacity,
                 dark: self.dark,
             };
             ctx.render_input
@@ -1044,7 +1059,9 @@ impl DrawModifierNode for FloatingTabPillDraw {
                 .fragment_mut()
                 .push_draw_command(command);
         }
-        if let Some([lens_x, lens_y, lens_w, lens_h]) = self.spec.rect_dp(width, height) {
+        if !self.treatment.reduce_transparency
+            && let Some([lens_x, lens_y, lens_w, lens_h]) = self.spec.rect_dp(width, height)
+        {
             let lens_size = PxSize::new(
                 Px((lens_w * scale).round() as i32).max(Px::ZERO),
                 Px((lens_h * scale).round() as i32).max(Px::ZERO),
@@ -1148,6 +1165,9 @@ fn floating_tab_capsule(
     );
     let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
     let dark = theme.appearance == Appearance::Dark;
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     let spec = FloatingLensSpec {
         position: animated_pos,
         lift,
@@ -1180,7 +1200,11 @@ fn floating_tab_capsule(
                                     count,
                                     on_select,
                                 })
-                                .push_draw(FloatingTabPillDraw { dark, spec }),
+                                .push_draw(FloatingTabPillDraw {
+                                    dark,
+                                    spec,
+                                    treatment,
+                                }),
                         )
                         .children(move || {
                             for (index, item) in items.iter().cloned().enumerate() {
@@ -1199,7 +1223,7 @@ fn floating_tab_capsule(
                                 }
                             }
                         });
-                    if lift > 0.001 {
+                    if lift > 0.001 && !treatment.reduce_transparency {
                         floating_lens_overlay(lift);
                     }
                 });

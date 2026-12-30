@@ -14,7 +14,7 @@ use crate::column::column;
 use super::{
     super::{
         text::text,
-        theme::{CupertinoIdiom, cupertino_theme},
+        theme::{CupertinoIdiom, LiquidGlassPreference, cupertino_theme},
     },
     slider,
 };
@@ -536,4 +536,63 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
     let thumb_settled = ui.frames(90).node("slider_thumb").bounds();
     assert_eq!((thumb_settled.width.0, thumb_settled.height.0), (37, 24));
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[tessera]
+fn touch_tick_marks_fixture(
+    value_probe: TestProbe<Option<State<f64>>>,
+    reduce_transparency: Option<bool>,
+) {
+    let current = remember(|| 0.5);
+    value_probe.set(Some(current));
+    let mut theme = cupertino_theme().idiom(CupertinoIdiom::Touch);
+    if let Some(enabled) = reduce_transparency {
+        theme = theme
+            .liquid_glass(LiquidGlassPreference::default().with_reduce_transparency(Some(enabled)));
+    }
+    theme.child(move || {
+        column().children(move || {
+            slider(current.get())
+                .tick_marks(3)
+                .accessibility_label("Glass Balance")
+                .modifier(Modifier::new().width(Dp(237.0)))
+                .on_value_change(move |next| current.set(next));
+        });
+    });
+}
+
+#[test]
+fn touch_tick_marks_stay_continuous_within_28dp_and_honor_reduce_transparency() {
+    let value_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 100)
+        .scale_factor(1.0)
+        .content(|| touch_tick_marks_fixture(value_probe.clone()).reduce_transparency(true));
+    ui.frame();
+
+    let track_bounds = ui
+        .accessibility_node("Glass Balance")
+        .1
+        .bounds()
+        .expect("track bounds");
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+
+    // Drag to 25% of track travel; tick_marks must NOT snap to 0.0 / 0.5 / 1.0.
+    let travel_start = track_bounds.x0 + 18.5;
+    let travel = (track_bounds.x1 - track_bounds.x0) - 37.0;
+    let target = PxPosition::from_f32_xy((travel_start + travel * 0.25) as f32, 14.0);
+    ui.pointer_press(MOUSE_POINTER_ID, target, PressKeyEventType::Left);
+    let thumb_pressed = ui.frames(16).node("slider_thumb").bounds();
+    assert_eq!(
+        (thumb_pressed.width.0, thumb_pressed.height.0),
+        (37, 24),
+        "reduce transparency must keep touch slider thumb unlifted"
+    );
+    ui.pointer_release(MOUSE_POINTER_ID, target, PressKeyEventType::Left);
+    ui.frames(2);
+    let value = value_probe.get().expect("value state").get();
+    assert!(
+        value > 0.18 && value < 0.32,
+        "tick_marks must remain continuous, got {value}"
+    );
 }

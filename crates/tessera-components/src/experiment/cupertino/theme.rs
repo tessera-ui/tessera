@@ -469,20 +469,115 @@ pub struct ContentColor(pub Color);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AccentColor(pub Color);
 
+/// Global Liquid Glass clarity and reduced-transparency preference inherited from
+/// [`cupertino_theme`].
+///
+/// `tint_amount` spans `0.0` (Clear, most transparent) through `0.5` (balanced default)
+/// to `1.0` (Tinted, highest opacity and contrast), matching iOS 27's Liquid Glass slider.
+///
+/// When `reduce_transparency` is `None` (the default), glass surfaces follow the operating
+/// system's Reduce Transparency accessibility setting through
+/// [`tessera_ui::SystemThemeController::reduce_transparency`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiquidGlassPreference {
+    /// Clear-to-tinted balance in `0.0..=1.0` (`0.0` = Clear, `0.5` = Default, `1.0` = Tinted).
+    pub tint_amount: f32,
+    /// Optional override for reduced transparency (`None` follows the OS setting).
+    pub reduce_transparency: Option<bool>,
+}
+
+impl LiquidGlassPreference {
+    /// Most transparent glass setting (`0.0`).
+    pub const CLEAR: f32 = 0.0;
+    /// Balanced default glass setting (`0.5`).
+    pub const DEFAULT_TINT_AMOUNT: f32 = 0.5;
+    /// Highest-opacity, highest-contrast tinted glass setting (`1.0`).
+    pub const TINTED: f32 = 1.0;
+
+    /// Creates a clear glass preference (`tint_amount = 0.0`) following the OS setting.
+    pub const fn clear() -> Self {
+        Self {
+            tint_amount: Self::CLEAR,
+            reduce_transparency: None,
+        }
+    }
+
+    /// Creates a tinted glass preference (`tint_amount = 1.0`) following the OS setting.
+    pub const fn tinted() -> Self {
+        Self {
+            tint_amount: Self::TINTED,
+            reduce_transparency: None,
+        }
+    }
+
+    /// Returns a copy with `tint_amount` clamped to `0.0..=1.0` (non-finite falls back to `0.5`).
+    pub fn with_tint_amount(mut self, tint_amount: f32) -> Self {
+        self.tint_amount = if tint_amount.is_finite() {
+            tint_amount.clamp(Self::CLEAR, Self::TINTED)
+        } else {
+            Self::DEFAULT_TINT_AMOUNT
+        };
+        self
+    }
+
+    /// Returns a copy with an explicit reduced-transparency override (`None` follows the OS).
+    pub const fn with_reduce_transparency(mut self, reduce_transparency: Option<bool>) -> Self {
+        self.reduce_transparency = reduce_transparency;
+        self
+    }
+
+    /// Returns `tint_amount` clamped to `0.0..=1.0`, falling back to `0.5` when non-finite.
+    pub fn effective_tint_amount(self) -> f32 {
+        if self.tint_amount.is_finite() {
+            self.tint_amount.clamp(Self::CLEAR, Self::TINTED)
+        } else {
+            Self::DEFAULT_TINT_AMOUNT
+        }
+    }
+
+    /// Resolves whether reduced transparency is active, tracking the OS setting when `None`.
+    pub fn resolve_reduce_transparency(self) -> bool {
+        self.reduce_transparency
+            .unwrap_or_else(|| tessera_ui::SystemThemeController::current().reduce_transparency())
+    }
+}
+
+impl Default for LiquidGlassPreference {
+    fn default() -> Self {
+        Self {
+            tint_amount: Self::DEFAULT_TINT_AMOUNT,
+            reduce_transparency: None,
+        }
+    }
+}
+
+#[tessera]
+fn provide_liquid_glass(preference: Option<LiquidGlassPreference>, child: RenderSlot) {
+    if let Some(preference) = preference {
+        provide_context(preference, move || {
+            child.render();
+        });
+    } else {
+        child.render();
+    }
+}
+
 /// # cupertino_theme
 ///
-/// Provides appearance, platform idiom, and accent color for Cupertino controls and content.
+/// Provides appearance, platform idiom, accent color, and Liquid Glass preference for
+/// Cupertino controls and content.
 ///
 /// ## Usage
 ///
-/// Apply light or dark appearance, touch or desktop metrics, or a custom accent color to an
-/// application or section.
+/// Apply light or dark appearance, touch or desktop metrics, a custom accent color, or a
+/// global Liquid Glass clarity/reduced-transparency preference to an application or section.
 ///
 /// ## Parameters
 ///
 /// - `theme` — appearance to inherit; defaults to an enclosing [`CupertinoTheme`] or light.
 /// - `idiom` — optional platform density and interaction idiom override.
 /// - `accent_color` — optional accent color inherited by controls inside `child`.
+/// - `liquid_glass` — optional global Liquid Glass clarity and reduced-transparency preference.
 /// - `child` — themed content.
 ///
 /// ## Examples
@@ -511,6 +606,7 @@ pub fn cupertino_theme(
     theme: Option<CupertinoTheme>,
     idiom: Option<CupertinoIdiom>,
     accent_color: Option<Color>,
+    liquid_glass: Option<LiquidGlassPreference>,
     child: Option<RenderSlot>,
 ) {
     let resolved_theme = match theme {
@@ -520,34 +616,27 @@ pub fn cupertino_theme(
             None => CupertinoTheme::default(),
         },
     };
+    let child = child.unwrap_or_else(RenderSlot::empty);
     provide_context(resolved_theme, move || match (idiom, accent_color) {
         (Some(idiom), Some(accent)) => {
             provide_context(idiom, move || {
                 provide_context(AccentColor(accent), move || {
-                    if let Some(child) = child {
-                        child.render();
-                    }
+                    provide_liquid_glass(child).preference_optional(liquid_glass);
                 });
             });
         }
         (Some(idiom), None) => {
             provide_context(idiom, move || {
-                if let Some(child) = child {
-                    child.render();
-                }
+                provide_liquid_glass(child).preference_optional(liquid_glass);
             });
         }
         (None, Some(accent)) => {
             provide_context(AccentColor(accent), move || {
-                if let Some(child) = child {
-                    child.render();
-                }
+                provide_liquid_glass(child).preference_optional(liquid_glass);
             });
         }
         (None, None) => {
-            if let Some(child) = child {
-                child.render();
-            }
+            provide_liquid_glass(child).preference_optional(liquid_glass);
         }
     });
 }

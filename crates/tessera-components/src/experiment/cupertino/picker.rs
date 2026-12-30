@@ -242,6 +242,7 @@ impl LayoutPolicy for PopUpMenuColumn {
 struct PopUpPanelBackground {
     dark: bool,
     border: Color,
+    treatment: super::glass::GlassTreatment,
 }
 
 impl DrawModifierNode for PopUpPanelBackground {
@@ -270,6 +271,7 @@ impl DrawModifierNode for PopUpPanelBackground {
                 POP_UP_PANEL_RADIUS as f32,
                 scale,
                 self.dark,
+                self.treatment,
             ));
         }
         fragment.push_draw_command(PerceptualFillCommand {
@@ -646,6 +648,9 @@ fn pop_up_menu_panel(
         Some(inherited) => inherited.get().appearance == Appearance::Dark,
         None => false,
     };
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     let entered = remember(|| false);
     if !entered.get() {
         entered.set(true);
@@ -659,6 +664,7 @@ fn pop_up_menu_panel(
         .push_draw(PopUpPanelBackground {
             dark,
             border: if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.12),
+            treatment,
         })
         .semantics(SemanticsArgs {
             role: Some(Role::Menu),
@@ -697,6 +703,9 @@ fn floating_capsule_picker(
         Some(accent) => accent.get().0,
         None => theme.tint_color(),
     };
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     let dark = theme.appearance == Appearance::Dark;
     let count = options.len();
     let max_index = count.saturating_sub(1);
@@ -758,9 +767,14 @@ fn floating_capsule_picker(
             .modifier(Modifier::new().fill_max_size())
             .child(move || {
                 let options = options.clone();
-                let mut inner_modifier = Modifier::new()
-                    .fill_max_size()
-                    .push_draw(FloatingTabPillDraw { dark, spec });
+                let mut inner_modifier =
+                    Modifier::new()
+                        .fill_max_size()
+                        .push_draw(FloatingTabPillDraw {
+                            dark,
+                            spec,
+                            treatment,
+                        });
                 if enabled {
                     inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
                         press,
@@ -789,7 +803,7 @@ fn floating_capsule_picker(
                             }
                         }
                     });
-                if lift > 0.001 {
+                if lift > 0.001 && !treatment.reduce_transparency {
                     floating_lens_overlay(lift);
                 }
             });

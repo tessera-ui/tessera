@@ -742,12 +742,14 @@ impl LayoutPolicy for LabeledSliderRowLayout {
     }
 }
 
-/// Circular `2.0 × 2.0 dp` tick dots below the track on desktop, aligned with thumb centres.
+/// Circular tick dots below the track (`2.0 dp` on desktop, `3.0 dp` on touch), aligned with thumb centres.
 #[derive(Clone, PartialEq)]
 struct Ticks {
     count: usize,
     thumb_w: f64,
     color: Color,
+    top_dp: Option<f64>,
+    diameter_dp: f64,
 }
 
 impl DrawModifierNode for Ticks {
@@ -763,25 +765,30 @@ impl DrawModifierNode for Ticks {
             let width = Dp::from_pixels_f32(size.width.to_f32()).0;
             let height = Dp::from_pixels_f32(size.height.to_f32()).0;
             let travel = (width - self.thumb_w).max(0.0);
-            if width >= 2.0 && height >= 2.0 {
-                let top = (height - 3.0).max(0.0);
-                let bottom = (height - top - 2.0).max(0.0);
+            let d = self.diameter_dp;
+            let r = d * 0.5;
+            if width >= d && height >= d {
+                let top = self
+                    .top_dp
+                    .unwrap_or(height - d - 1.0)
+                    .clamp(0.0, (height - d).max(0.0));
+                let bottom = (height - top - d).max(0.0);
                 let fragment = metadata.fragment_mut();
                 for index in 0..self.count {
                     let x = self.thumb_w * 0.5 + travel * index as f64 / (self.count - 1) as f64;
-                    let left = (x - 1.0).max(0.0);
-                    let right = (width - left - 2.0).max(0.0);
+                    let left = (x - r).max(0.0);
+                    let right = (width - left - d).max(0.0);
                     fragment.push_draw_command(PerceptualFillCommand {
                         outline_width: Dp::ZERO,
                         snap_to_pixels: false,
                         path: None,
                         color: self.color,
-                        radii: [Dp(1.0); 2],
-                        // Insets are top, right, bottom, left -> 2.0 x 2.0 dp circular dot.
+                        radii: [Dp(r); 2],
+                        // Insets are top, right, bottom, left -> d x d dp circular dot.
                         insets: [Dp(top), Dp(right), Dp(bottom), Dp(left)],
                         clip_radius: None,
                         line: None,
-                        edge_smoothness: 1.0,
+                        edge_smoothness: 0.75,
                         stroke: None,
                         gradient: None,
                     });
@@ -799,11 +806,21 @@ fn slider_fill(color: Color, radius: Dp) {
 
 #[tessera]
 fn slider_shadow(radius: Dp, lift: f32) {
-    layout(Stack).modifier(Modifier::new().push_draw(Shadow(radius, lift)));
+    // Full soft drop shadow at rest (`lift == 0.0`), fading out as the thumb lifts into the lens.
+    let opacity = (1.0 - lift).clamp(0.0, 1.0);
+    layout(Stack).modifier(Modifier::new().push_draw(Shadow(radius, opacity)));
 }
 
 #[tessera]
-fn slider_thumb(width: f32, height: f32, lift: f32, appearance: Appearance, ring: f32) {
+fn slider_thumb(
+    width: f32,
+    height: f32,
+    lift: f32,
+    appearance: Appearance,
+    ring: f32,
+    reduce_transparency: bool,
+) {
+    let lift = if reduce_transparency { 0.0 } else { lift };
     let radius = Dp(f64::from(height * 0.5));
     let mut modifier = Modifier::new();
     if lift > 0.0 {
@@ -850,6 +867,7 @@ fn slider_track_core(
     appearance: Appearance,
     enabled: bool,
     active: bool,
+    reduce_transparency: bool,
     inactive_track: Color,
     active_track: Color,
     tick_dots: Option<(usize, Color)>,
@@ -876,10 +894,20 @@ fn slider_track_core(
         track_modifier = track_modifier.focusable().focus_requester(requester);
     }
     if let Some((count, color)) = tick_dots {
+        let (top_dp, diameter_dp) = if metrics.tick_room > 0.0 {
+            (None, 2.0)
+        } else {
+            (
+                Some((metrics.row_height + metrics.track_h) * 0.5 + 4.5),
+                3.0,
+            )
+        };
         track_modifier = track_modifier.push_draw(Ticks {
             count,
             thumb_w: metrics.thumb_w,
             color,
+            top_dp,
+            diameter_dp,
         });
     }
     let focused = enabled && active && requester.is_focus_visible();
@@ -907,11 +935,12 @@ fn slider_track_core(
     let (animated_fraction, lift) = motion.with(|motion| (motion.fraction(), motion.lift()));
     let track_radius = Dp(metrics.track_h * 0.5);
     let thumb_radius = Dp(metrics.thumb_h * 0.5);
-    let lifted_w = (metrics.thumb_w + metrics.lift_w * f64::from(lift)) as f32;
-    let lifted_h = (metrics.thumb_h + metrics.lift_h * f64::from(lift)) as f32;
+    let thumb_lift = if reduce_transparency { 0.0 } else { lift };
+    let lifted_w = (metrics.thumb_w + metrics.lift_w * f64::from(thumb_lift)) as f32;
+    let lifted_h = (metrics.thumb_h + metrics.lift_h * f64::from(thumb_lift)) as f32;
     layout(SliderLayout {
         fraction: f64::from(animated_fraction),
-        lift,
+        lift: thumb_lift,
         metrics,
         has_ticks: tick_dots.is_some(),
     })
@@ -919,17 +948,30 @@ fn slider_track_core(
     .child(move || {
         slider_fill(inactive_track, track_radius);
         slider_fill(active_track, track_radius);
-        slider_shadow(thumb_radius, lift);
-        slider_thumb(lifted_w, lifted_h, lift, appearance, ring);
+        slider_shadow(thumb_radius, thumb_lift);
+        slider_thumb(
+            lifted_w,
+            lifted_h,
+            lift,
+            appearance,
+            ring,
+            reduce_transparency,
+        );
     });
 }
 
 /// Requests continuous or stepped numeric changes across a finite range.
 ///
 /// Desktop sliders use a `20 × 16 dp` capsule thumb and show `2 × 2 dp` circular tick dots below
-/// stepped tracks; touch sliders use a `37 × 24 dp` stadium thumb inside a `28 dp` row without
-/// external tick dots. Optional `minimum_value_label` and `maximum_value_label` slots place
-/// leading and trailing indicators beside the track.
+/// stepped tracks; touch sliders use a `37 × 24 dp` stadium thumb inside a `28 dp` row and place
+/// `3 × 3 dp` tick dots beneath the track inside the row bounds when `step` or `tick_marks` is
+/// set. Optional `minimum_value_label` and `maximum_value_label` slots place leading and trailing
+/// indicators beside the track.
+///
+/// # Parameters
+///
+/// - `tick_marks` — optional explicit tick dot count (`2..=64`) drawn along the track without
+///   forcing stepped snapping; defaults to deriving ticks from `step`.
 ///
 /// # Examples
 ///
@@ -956,6 +998,7 @@ pub fn slider(
     value: f64,
     range: Option<RangeInclusive<f64>>,
     step: Option<f64>,
+    tick_marks: Option<usize>,
     on_value_change: Option<CallbackWith<f64>>,
     on_editing_changed: Option<CallbackWith<bool>>,
     minimum_value_label: Option<RenderSlot>,
@@ -1020,6 +1063,10 @@ pub fn slider(
             None => theme.tint_color(),
         },
     };
+    let reduce_transparency = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    )
+    .reduce_transparency;
     let metrics = slider_metrics(idiom, control_size.unwrap_or_default());
     let dark = theme.appearance == Appearance::Dark;
     let neutral_tint = if dark { Color::WHITE } else { Color::BLACK };
@@ -1029,19 +1076,19 @@ pub fn slider(
     } else {
         neutral_tint.with_alpha(if enabled { 0.14 } else { 0.07 })
     };
-    let tick_dots = if idiom.is_touch() {
-        None
-    } else {
-        next.step
-            .map(|step| ((max - min) / step).round() as usize + 1)
-            .filter(|count| (2..=64).contains(count))
-            .map(|count| {
-                (
-                    count,
-                    neutral_tint.with_alpha(if enabled { 0.25 } else { 0.12 }),
-                )
-            })
+    let tick_alpha = match (idiom, enabled) {
+        (CupertinoIdiom::Touch, true) => 0.36,
+        (CupertinoIdiom::Touch, false) => 0.18,
+        (_, true) => 0.25,
+        (_, false) => 0.12,
     };
+    let tick_dots = tick_marks
+        .or_else(|| {
+            next.step
+                .map(|step| ((max - min) / step).round() as usize + 1)
+        })
+        .filter(|count| (2..=64).contains(count))
+        .map(|count| (count, neutral_tint.with_alpha(tick_alpha)));
 
     if minimum_value_label.is_none() && maximum_value_label.is_none() {
         slider_track_core(
@@ -1052,6 +1099,7 @@ pub fn slider(
             theme.appearance,
             enabled,
             active,
+            reduce_transparency,
             inactive_track,
             active_track,
             modifier.unwrap_or_default(),
@@ -1086,6 +1134,7 @@ pub fn slider(
                 theme.appearance,
                 enabled,
                 active,
+                reduce_transparency,
                 inactive_track,
                 active_track,
                 Modifier::new(),

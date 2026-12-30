@@ -496,7 +496,8 @@ fn switch_shadow(metrics: SwitchMetrics, x: f32, lift: f32) {
 }
 
 #[tessera]
-fn switch_thumb(metrics: SwitchMetrics, x: f32, lift: f32) {
+fn switch_thumb(metrics: SwitchMetrics, x: f32, lift: f32, reduce_transparency: bool) {
+    let lift = if reduce_transparency { 0.0 } else { lift };
     let (width, height, left, top) = thumb_frame(metrics, x, lift);
     let modifier = Modifier::new()
         .offset(left, top)
@@ -581,6 +582,7 @@ fn switch_graphic(
     x: f32,
     lift: f32,
     ring: f32,
+    reduce_transparency: bool,
 ) {
     let radius = Dp(f64::from(metrics.track_h * 0.5));
     let mut modifier = Modifier::new()
@@ -606,10 +608,10 @@ fn switch_graphic(
             if mixed {
                 switch_dash(metrics);
             }
-            if lift < 1.0 {
-                switch_shadow(metrics, x, lift);
+            if reduce_transparency || lift < 1.0 {
+                switch_shadow(metrics, x, if reduce_transparency { 0.0 } else { lift });
             }
-            switch_thumb(metrics, x, lift);
+            switch_thumb(metrics, x, lift, reduce_transparency);
         });
 }
 
@@ -648,6 +650,10 @@ pub(super) fn switch(
             None => None,
         },
     };
+    let reduce_transparency = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    )
+    .reduce_transparency;
     let metrics = switch_metrics(idiom, control_size.unwrap_or_default());
     let callback = match on_value_change {
         Some(callback) => callback,
@@ -754,9 +760,18 @@ pub(super) fn switch(
     if enabled {
         modifier = modifier.focusable().focus_requester(requester);
     }
-    boxed()
-        .modifier(modifier)
-        .children(move || switch_graphic(metrics, theme.appearance, mixed, track, x, lift, ring));
+    boxed().modifier(modifier).children(move || {
+        switch_graphic(
+            metrics,
+            theme.appearance,
+            mixed,
+            track,
+            x,
+            lift,
+            ring,
+            reduce_transparency,
+        )
+    });
 }
 
 fn track_color(

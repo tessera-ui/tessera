@@ -114,6 +114,8 @@ enum RendererUserEvent {
     RuntimeRedrawWake,
     #[cfg(target_os = "android")]
     AndroidInsetsChanged,
+    #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+    SystemDisplayPreferencesChanged,
     #[cfg(not(target_family = "wasm"))]
     RetryInitialReveal,
     #[cfg(target_family = "wasm")]
@@ -375,6 +377,8 @@ pub struct Renderer<F> {
     pending_desktop_window_action: Rc<Cell<Option<DesktopWindowAction>>>,
     #[cfg(target_os = "macos")]
     macos_titlebar: macos_titlebar::TitleBarInput,
+    #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+    system_theme_observer: Option<crate::window_theme::SystemThemeObserver>,
     frame_index: u64,
     redraw_request_pending: Arc<AtomicBool>,
     pending_close_requested: bool,
@@ -459,6 +463,8 @@ where
             windows_platform_views: None,
             #[cfg(target_os = "linux")]
             linux_platform_views: None,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+            system_theme_observer: None,
             frame_index: 0,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
@@ -527,6 +533,8 @@ where
             accessibility_active: false,
             event_loop_proxy: Some(event_loop_proxy),
             pending_desktop_window_action: Rc::default(),
+            #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+            system_theme_observer: None,
             frame_index: 0,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
@@ -617,6 +625,8 @@ where
             _android_touch_history: android_touch_history,
             android_platform_view_host,
             pending_desktop_window_action: Rc::default(),
+            #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+            system_theme_observer: None,
             frame_index: 0,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
@@ -2415,7 +2425,9 @@ pub(crate) fn window_drawable_size(window: &Window) -> winit::dpi::PhysicalSize<
 }
 
 fn sync_system_theme(window: &Window) {
-    crate::SystemThemeController::current().set(window.theme().map(crate::SystemTheme::from));
+    let controller = crate::SystemThemeController::current();
+    controller.set(window.theme().map(crate::SystemTheme::from));
+    controller.set_reduce_transparency(crate::window_theme::read_reduce_transparency());
 }
 
 // Resize events may arrive before the asynchronous web render core is ready.
@@ -2450,6 +2462,15 @@ where
         });
         #[cfg(target_family = "wasm")]
         self.finish_web_initialization(event_loop, self.web_init_epoch);
+        #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+        if self.system_theme_observer.is_none()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            self.system_theme_observer =
+                crate::window_theme::install_reduce_transparency_observer(move || {
+                    let _ = proxy.send_event(RendererUserEvent::SystemDisplayPreferencesChanged);
+                });
+        }
         // Just return if the app is already created
         if self.app.is_some() {
             if let Some(app) = self.app.as_ref() {
@@ -2670,6 +2691,11 @@ where
 
         if let Some(context) = self.plugin_context(event_loop) {
             crate::plugin::plugins_suspended(&context);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+        {
+            self.system_theme_observer = None;
         }
 
         self.app = None;
@@ -2999,6 +3025,10 @@ where
                         .focus_owner_mut()
                         .set_owner_focused(focused);
                 });
+                if focused {
+                    crate::SystemThemeController::current()
+                        .set_reduce_transparency(crate::window_theme::read_reduce_transparency());
+                }
                 flush_pending_focus_callbacks();
                 if self.resize_in_progress {
                     self.resize_in_progress = false;
@@ -3009,7 +3039,9 @@ where
                 redraw_reasons.push(RedrawReason::FocusChanged);
             }
             WindowEvent::ThemeChanged(theme) => {
-                crate::SystemThemeController::current().set(Some(crate::SystemTheme::from(theme)));
+                let controller = crate::SystemThemeController::current();
+                controller.set(Some(crate::SystemTheme::from(theme)));
+                controller.set_reduce_transparency(crate::window_theme::read_reduce_transparency());
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
                 redraw_reasons.push(RedrawReason::ThemeChanged);
@@ -3058,6 +3090,12 @@ where
             }
             #[cfg(target_os = "android")]
             RendererUserEvent::AndroidInsetsChanged => {
+                self.request_redraw_now();
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
+            RendererUserEvent::SystemDisplayPreferencesChanged => {
+                crate::SystemThemeController::current()
+                    .set_reduce_transparency(crate::window_theme::read_reduce_transparency());
                 self.request_redraw_now();
             }
             #[cfg(target_family = "wasm")]

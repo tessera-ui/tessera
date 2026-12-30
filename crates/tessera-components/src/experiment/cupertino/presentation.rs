@@ -497,6 +497,7 @@ fn presented_surface(
 struct SurfaceBackground {
     radius: Dp,
     dark: bool,
+    treatment: super::glass::GlassTreatment,
 }
 
 impl DrawModifierNode for SurfaceBackground {
@@ -525,6 +526,7 @@ impl DrawModifierNode for SurfaceBackground {
                 self.radius.0 as f32,
                 scale,
                 self.dark,
+                self.treatment,
             ));
         }
         content.draw(context.render_input);
@@ -536,6 +538,9 @@ fn surface_panel(content: RenderSlot, style: SurfaceStyle, scope: FocusScopeNode
     let dark = use_context::<CupertinoTheme>()
         .map(|theme| theme.get().appearance == Appearance::Dark)
         .unwrap_or(false);
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     column()
         .modifier(
             Modifier::new()
@@ -543,6 +548,7 @@ fn surface_panel(content: RenderSlot, style: SurfaceStyle, scope: FocusScopeNode
                 .push_draw(SurfaceBackground {
                     radius: style.radius,
                     dark,
+                    treatment,
                 })
                 .padding_all(style.padding),
         )
