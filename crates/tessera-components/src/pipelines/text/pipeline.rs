@@ -728,16 +728,12 @@ impl DrawablePipeline<TextCommand> for TextPipeline {
         if context.commands.is_empty() {
             return;
         }
-        let areas: Vec<PreparedTextArea<'_>> = context
-            .commands
-            .iter()
-            .map(|(command, geometry)| {
-                let origin = geometry.local_to_window.map_point(command.offset);
-                command
-                    .data
-                    .prepared_area(origin, geometry.local_to_window.scale())
-            })
-            .collect();
+        let areas = context.commands.iter().map(|(command, geometry)| {
+            let origin = geometry.local_to_window.map_point(command.offset);
+            command
+                .data
+                .prepared_area(origin, geometry.local_to_window.scale())
+        });
 
         if self.next_renderer == self.renderers.len() {
             self.push_renderer(context.device);

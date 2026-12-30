@@ -18,6 +18,12 @@ struct Uniforms {
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) instance: u32,
+    @location(1) @interpolate(flat) clip_rect: vec4<f32>,
+    @location(2) @interpolate(flat) rect: vec4<f32>,
+    @location(3) @interpolate(flat) scene_outline_stroke: vec4<f32>,
+    @location(4) @interpolate(flat) color: vec4<f32>,
+    @location(5) @interpolate(flat) corner: vec4<f32>,
+    @location(6) @interpolate(flat) grad_meta: vec2<f32>,
 };
 
 fn encode(value: vec3<f32>) -> vec3<f32> {
@@ -44,7 +50,16 @@ fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance:
     let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
     let window = u.raster_rect.xy + corners[index] * u.raster_rect.zw;
     let ndc = window / u.viewport_scene.xy * 2.0 - 1.0;
-    return VertexOut(vec4(ndc.x, -ndc.y, 0.0, 1.0), instance);
+    return VertexOut(
+        vec4(ndc.x, -ndc.y, 0.0, 1.0),
+        instance,
+        u.clip_rect,
+        u.rect,
+        vec4(u.viewport_scene.z, u.viewport_scene.w, u.outline.x, u.stroke_color.a),
+        u.color,
+        u.corner,
+        u.outline.yz,
+    );
 }
 
 fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
@@ -79,10 +94,15 @@ fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f3
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let position = input.position;
-    let u = instances[input.instance];
-    let half_size = u.rect.zw * 0.5;
-    let radii = u.corner.xy;
-    let p_abs = abs(position.xy - u.rect.xy - half_size);
+    let rect = input.rect;
+    let clip_rect = input.clip_rect;
+    let corner = input.corner;
+    let scene_origin = input.scene_outline_stroke.xy;
+    let outline_width = input.scene_outline_stroke.z;
+    let stroke_color_a = input.scene_outline_stroke.w;
+    let half_size = rect.zw * 0.5;
+    let radii = corner.xy;
+    let p_abs = abs(position.xy - rect.xy - half_size);
     let point = p_abs - half_size;
     var distance = continuous_box_sdf(p_abs, half_size, radii.x);
     if radii.x != radii.y {
@@ -94,64 +114,76 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             distance = length(normalized) * (length(normalized) - 1.0) / max(length(gradient), 0.000001);
         }
     }
-    var coverage = clamp(0.5 - distance / u.corner.z, 0.0, 1.0);
-    if u.outline.x > 0.0 {
-        let inner_half = max(half_size - u.outline.x, vec2(0.0));
-        let inner_radius = max(radii.x - u.outline.x, 0.0);
+    var coverage = clamp(0.5 - distance / corner.z, 0.0, 1.0);
+    if outline_width > 0.0 {
+        let inner_half = max(half_size - outline_width, vec2(0.0));
+        let inner_radius = max(radii.x - outline_width, 0.0);
         let inner_distance = continuous_box_sdf(p_abs, inner_half, inner_radius);
-        let inner_coverage = clamp(0.5 - inner_distance / u.corner.z, 0.0, 1.0);
+        let inner_coverage = clamp(0.5 - inner_distance / corner.z, 0.0, 1.0);
         coverage = max(coverage - inner_coverage, 0.0);
     }
-    if u.corner.w >= 0.0 {
-        let clip_half_size = u.clip_rect.zw * 0.5;
-        let clip_abs = abs(position.xy - u.clip_rect.xy - clip_half_size);
-        let clip_distance = continuous_box_sdf(clip_abs, clip_half_size, u.corner.w);
-        coverage = min(coverage, clamp(0.5 - clip_distance / u.corner.z, 0.0, 1.0));
+    if corner.w >= 0.0 {
+        let clip_half_size = clip_rect.zw * 0.5;
+        let clip_abs = abs(position.xy - clip_rect.xy - clip_half_size);
+        let clip_distance = continuous_box_sdf(clip_abs, clip_half_size, corner.w);
+        coverage = min(coverage, clamp(0.5 - clip_distance / corner.z, 0.0, 1.0));
     }
-    var fill_color = u.color;
-    let grad_mode = u.outline.y;
-    let grad_count = u32(u.outline.z);
+    var fill_color = input.color;
+    let grad_mode = input.grad_meta.x;
+    let grad_count = u32(input.grad_meta.y);
     if grad_mode > 0.5 && grad_count >= 2u {
+        let u = instances[input.instance];
         let t = select(
-            (position.y - u.rect.y) / max(u.rect.w, 0.000001),
-            (position.x - u.clip_rect.x) / max(u.clip_rect.z, 0.000001),
+            (position.y - rect.y) / max(rect.w, 0.000001),
+            (position.x - clip_rect.x) / max(clip_rect.z, 0.000001),
             grad_mode < 1.5,
         );
         fill_color = sample_stops(u, grad_count, t);
     }
     let alpha = fill_color.a * coverage;
-    let local = position.xy - u.rect.xy;
-    let start = u.stroke_start_joint.xy * u.rect.zw;
-    let joint = u.stroke_start_joint.zw * u.rect.zw;
-    let end = u.stroke_end_width.xy * u.rect.zw;
-    let stroke_distance = min(segment_distance(local, start, joint), segment_distance(local, joint, end));
-    var stroke_coverage = clamp(u.stroke_end_width.z * 0.5 + 0.5 - stroke_distance, 0.0, 1.0);
-    if u.stroke_end_width.w > 0.5 {
-        let grid = floor(local - vec2(0.5)) + vec2(0.5);
-        let fraction = fract(local - vec2(0.5));
-        stroke_coverage = mix(
-            mix(mask_coverage(u, grid, start, joint, end), mask_coverage(u, grid + vec2(1.0, 0.0), start, joint, end), fraction.x),
-            mix(mask_coverage(u, grid + vec2(0.0, 1.0), start, joint, end), mask_coverage(u, grid + vec2(1.0), start, joint, end), fraction.x),
-            fraction.y,
-        );
+    var stroke_alpha = 0.0;
+    if stroke_color_a > 0.0 {
+        let u = instances[input.instance];
+        let local = position.xy - rect.xy;
+        let start = u.stroke_start_joint.xy * rect.zw;
+        let joint = u.stroke_start_joint.zw * rect.zw;
+        let end = u.stroke_end_width.xy * rect.zw;
+        let stroke_distance = min(segment_distance(local, start, joint), segment_distance(local, joint, end));
+        var stroke_coverage = clamp(u.stroke_end_width.z * 0.5 + 0.5 - stroke_distance, 0.0, 1.0);
+        if u.stroke_end_width.w > 0.5 {
+            let grid = floor(local - vec2(0.5)) + vec2(0.5);
+            let fraction = fract(local - vec2(0.5));
+            stroke_coverage = mix(
+                mix(mask_coverage(u, grid, start, joint, end), mask_coverage(u, grid + vec2(1.0, 0.0), start, joint, end), fraction.x),
+                mix(mask_coverage(u, grid + vec2(0.0, 1.0), start, joint, end), mask_coverage(u, grid + vec2(1.0), start, joint, end), fraction.x),
+                fraction.y,
+            );
+        }
+        if u.path_params.z > 0.5 {
+            let grid = floor(local - vec2(0.5)) + vec2(0.5);
+            let fraction = fract(local - vec2(0.5));
+            stroke_coverage = mix(
+                mix(path_coverage(u, grid), path_coverage(u, grid + vec2(1.0, 0.0)), fraction.x),
+                mix(path_coverage(u, grid + vec2(0.0, 1.0)), path_coverage(u, grid + vec2(1.0)), fraction.x),
+                fraction.y,
+            );
+        }
+        stroke_alpha = stroke_color_a * stroke_coverage * coverage;
     }
-    if u.path_params.z > 0.5 {
-        let grid = floor(local - vec2(0.5)) + vec2(0.5);
-        let fraction = fract(local - vec2(0.5));
-        stroke_coverage = mix(
-            mix(path_coverage(u, grid), path_coverage(u, grid + vec2(1.0, 0.0)), fraction.x),
-            mix(path_coverage(u, grid + vec2(0.0, 1.0)), path_coverage(u, grid + vec2(1.0)), fraction.x),
-            fraction.y,
-        );
-    }
-    let stroke_alpha = u.stroke_color.a * stroke_coverage * coverage;
     if alpha == 0.0 && stroke_alpha == 0.0 { discard; }
-    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - u.viewport_scene.zw)), 0);
+    if stroke_alpha == 0.0 && alpha >= 1.0 {
+        return vec4(fill_color.rgb, 1.0);
+    }
+    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - scene_origin)), 0);
     let straight = encode(background.rgb / max(background.a, 0.000001));
     let fill_alpha = background.a + alpha * (1.0 - background.a);
     let fill = encode(fill_color.rgb) * alpha + straight * background.a * (1.0 - alpha);
+    if stroke_alpha == 0.0 {
+        return vec4(decode(fill / fill_alpha) * fill_alpha, fill_alpha);
+    }
+    let stroke_rgb = instances[input.instance].stroke_color.rgb;
     let output_alpha = fill_alpha + stroke_alpha * (1.0 - fill_alpha);
-    let color = (encode(u.stroke_color.rgb) * stroke_alpha + fill * (1.0 - stroke_alpha)) / output_alpha;
+    let color = (encode(stroke_rgb) * stroke_alpha + fill * (1.0 - stroke_alpha)) / output_alpha;
     return vec4(decode(color) * output_alpha, output_alpha);
 }
 

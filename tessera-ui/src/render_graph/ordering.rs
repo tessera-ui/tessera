@@ -1,5 +1,6 @@
 use std::{
     any::TypeId,
+    cell::RefCell,
     cmp::Reverse,
     collections::BinaryHeap,
     ops::{ControlFlow, Range},
@@ -11,6 +12,16 @@ use smallvec::SmallVec;
 use crate::{px::PxRect, render::Command};
 
 use super::{OpCategory, OpInfo, RenderGraphOp, is_state_change};
+
+#[derive(Default)]
+struct OrderScratch {
+    ready: ReadyQueue,
+    span: SpanScratch,
+}
+
+thread_local! {
+    static ORDER_SCRATCH: RefCell<OrderScratch> = RefCell::new(OrderScratch::default());
+}
 
 pub(super) fn order_indices(ops: &[RenderGraphOp], infos: &[OpInfo]) -> Vec<usize> {
     let mut sequence: Vec<_> = (0..ops.len()).collect();
@@ -34,37 +45,46 @@ pub(super) fn order_indices(ops: &[RenderGraphOp], infos: &[OpInfo]) -> Vec<usiz
         return sequence;
     }
 
-    let mut ready = ReadyQueue::new(infos);
-    if ready.batches.len() <= 1 {
-        return sequence;
-    }
-
-    let mut scratch = SpanScratch::default();
-    let mut ordered = Vec::with_capacity(sequence.len());
-    let mut start = 0;
-    // Clip changes order everything before and after them. Splitting at the boundary
-    // enforces that ordering without storing an edge from every draw to every clip.
-    for (position, &index) in sequence.iter().enumerate() {
-        if is_state_change(&ops[index]) {
-            order_span(
-                &sequence[start..position],
-                infos,
-                &mut ready,
-                &mut scratch,
-                &mut ordered,
-            );
-            ordered.push(index);
-            start = position + 1;
+    let run = |order: &mut OrderScratch| {
+        order.ready.reset(infos);
+        if order.ready.active_batches <= 1 {
+            return sequence;
         }
-    }
-    order_span(
-        &sequence[start..],
-        infos,
-        &mut ready,
-        &mut scratch,
-        &mut ordered,
-    );
-    ordered
+
+        let mut ordered = Vec::with_capacity(sequence.len());
+        let mut start = 0;
+        // Clip changes order everything before and after them. Splitting at the boundary
+        // enforces that ordering without storing an edge from every draw to every clip.
+        for (position, &index) in sequence.iter().enumerate() {
+            if is_state_change(&ops[index]) {
+                order_span(
+                    &sequence[start..position],
+                    infos,
+                    &mut order.ready,
+                    &mut order.span,
+                    &mut ordered,
+                );
+                ordered.push(index);
+                start = position + 1;
+            }
+        }
+        order_span(
+            &sequence[start..],
+            infos,
+            &mut order.ready,
+            &mut order.span,
+            &mut ordered,
+        );
+        ordered
+    };
+
+    ORDER_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut order) => run(&mut order),
+        Err(_) => {
+            let mut order = OrderScratch::default();
+            run(&mut order)
+        }
+    })
 }
 
 fn order_span(
@@ -191,39 +211,49 @@ struct Batch {
     positions: BinaryHeap<Reverse<usize>>,
 }
 
+#[derive(Default)]
 struct ReadyQueue {
     by_key: FxHashMap<BatchKey, usize>,
     for_operation: Vec<usize>,
     batches: Vec<Batch>,
+    active_batches: usize,
     ready_by_category: [usize; 4],
 }
 
 impl ReadyQueue {
-    fn new(infos: &[OpInfo]) -> Self {
-        let mut by_key = FxHashMap::default();
-        let mut batches = Vec::new();
-        let for_operation = infos
-            .iter()
-            .map(|info| {
-                let key = (info.category, info.type_id);
-                let id = *by_key.entry(key).or_insert_with(|| {
-                    let id = batches.len();
-                    batches.push(Batch {
+    fn reset(&mut self, infos: &[OpInfo]) {
+        self.by_key.clear();
+        self.for_operation.clear();
+        self.ready_by_category = [0; 4];
+        self.active_batches = 0;
+        self.for_operation.reserve(infos.len());
+        for info in infos {
+            let key = (info.category, info.type_id);
+            let id = if let Some(&id) = self.by_key.get(&key) {
+                id
+            } else {
+                let id = self.active_batches;
+                self.active_batches += 1;
+                if let Some(batch) = self.batches.get_mut(id) {
+                    batch.key = key;
+                    batch.total = 0;
+                    batch.positions.clear();
+                } else {
+                    self.batches.push(Batch {
                         key,
                         total: 0,
                         positions: BinaryHeap::new(),
                     });
-                    id
-                });
-                batches[id].total += 1;
+                }
+                self.by_key.insert(key, id);
                 id
-            })
-            .collect();
-        Self {
-            by_key,
-            for_operation,
-            batches,
-            ready_by_category: [0; 4],
+            };
+            self.batches[id].total += 1;
+            self.for_operation.push(id);
+        }
+        for batch in &mut self.batches[self.active_batches..] {
+            batch.total = 0;
+            batch.positions.clear();
         }
     }
 
@@ -267,7 +297,7 @@ impl ReadyQueue {
             })
             .unwrap_or_else(|| {
                 let mut best: Option<(Reverse<usize>, Reverse<usize>, usize)> = None;
-                for (id, batch) in self.batches.iter().enumerate() {
+                for (id, batch) in self.batches[..self.active_batches].iter().enumerate() {
                     if batch.key.0 == category
                         && let Some(&position) = batch.positions.peek()
                     {

@@ -1,4 +1,7 @@
-use std::cell::OnceCell;
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
 
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{Event, EventTarget, HtmlElement};
@@ -12,6 +15,8 @@ struct Observer {
     probe: HtmlElement,
     callback: Closure<dyn FnMut(Event)>,
     listeners: Vec<(EventTarget, &'static str)>,
+    dirty: Rc<Cell<bool>>,
+    last_window: Cell<Option<(winit::dpi::PhysicalSize<u32>, u64)>>,
 }
 
 impl Observer {
@@ -27,13 +32,18 @@ impl Observer {
         let session = crate::RuntimeSession::current()
             .ok_or("UI session unavailable")?
             .run(crate::dispatcher::register_current);
+        let dirty = Rc::new(Cell::new(true));
+        let callback_dirty = Rc::clone(&dirty);
         let callback = Closure::new(move |_event: Event| {
+            callback_dirty.set(true);
             crate::dispatcher::dispatch_to_session(session, || {});
         });
         let mut observer = Self {
             probe,
             callback,
             listeners: Vec::new(),
+            dirty,
+            last_window: Cell::new(None),
         };
         let mut targets = vec![window.clone().unchecked_into::<EventTarget>()];
         if let Some(viewport) = window.visual_viewport() {
@@ -52,6 +62,11 @@ impl Observer {
     }
 
     fn read(&self, window: &Window) -> Option<(Insets, Insets)> {
+        let current = (window.inner_size(), window.scale_factor().to_bits());
+        if !self.dirty.replace(false) && self.last_window.get() == Some(current) {
+            return None;
+        }
+        self.last_window.set(Some(current));
         let browser = web_sys::window()?;
         let style = browser.get_computed_style(&self.probe).ok()??;
         let edge = |name| {

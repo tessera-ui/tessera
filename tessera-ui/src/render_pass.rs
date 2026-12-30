@@ -17,6 +17,38 @@ pub(crate) struct RenderPassGraph<'a> {
     computes: Vec<ComputePlanItem<'a>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ClipItem {
+    Rect(PxRect),
+    Shape(crate::render::ClipRegion),
+}
+
+impl ClipItem {
+    fn bounds(self) -> PxRect {
+        match self {
+            Self::Rect(rect) => rect,
+            Self::Shape(region) => region.bounds(),
+        }
+    }
+}
+
+struct ScheduledDraw<'a> {
+    draw: DrawCommandWithMetadata<'a>,
+    clip_path_id: usize,
+}
+
+#[derive(Default)]
+struct DrawLayer<'a> {
+    draws: Vec<ScheduledDraw<'a>>,
+    draw_rects: SmallVec<[PxRect; 16]>,
+    sampling_rects: SmallVec<[PxRect; 16]>,
+    draw_bounds: Option<PxRect>,
+    sampling_bounds: Option<PxRect>,
+    reads_scene: bool,
+    after_compute: bool,
+    has_internal_overlap: bool,
+}
+
 impl<'a> RenderPassGraph<'a> {
     pub(crate) fn build(
         ops: impl IntoIterator<Item = &'a RenderGraphOp>,
@@ -24,11 +56,23 @@ impl<'a> RenderPassGraph<'a> {
         partial_damage: Option<PxRect>,
     ) -> Self {
         let ops = ops.into_iter();
+        let target_rect = PxRect::new(
+            Px::ZERO,
+            Px::ZERO,
+            Px(texture_size.width as i32),
+            Px(texture_size.height as i32),
+        );
         let mut passes = Vec::new();
         let mut draws = Vec::with_capacity(ops.size_hint().0);
         let mut computes = Vec::new();
-        let mut draw_builder = DrawPassBuilder::default();
         let mut compute_start = 0usize;
+        let mut input_clips: SmallVec<[ClipItem; 8]> = SmallVec::new();
+        let mut active_rect_clips: SmallVec<[PxRect; 8]> = SmallVec::new();
+        let mut emitted_clips: SmallVec<[ClipItem; 8]> = SmallVec::new();
+        let mut segment_layers: Vec<DrawLayer<'a>> = Vec::new();
+        let mut clip_paths: Vec<SmallVec<[ClipItem; 4]>> = Vec::new();
+        let mut current_clip_path_id: Option<usize> = None;
+        let mut segment_after_compute = false;
 
         for op in ops {
             let RenderGraphOp {
@@ -41,40 +85,177 @@ impl<'a> RenderPassGraph<'a> {
 
             match command {
                 Command::Draw(cmd) => {
+                    let active_clip = active_rect_clips.last().copied().unwrap_or(target_rect);
                     let draw_rect = extract_draw_rect(cmd.draw_region(), geometry, texture_size);
+                    let Some(visible_draw_rect) = draw_rect.intersection(&active_clip) else {
+                        continue;
+                    };
+                    if visible_draw_rect.width <= Px::ZERO || visible_draw_rect.height <= Px::ZERO {
+                        continue;
+                    }
                     if partial_damage
-                        .is_some_and(|damage| draw_rect.intersection(&damage).is_none())
+                        .is_some_and(|damage| visible_draw_rect.intersection(&damage).is_none())
                     {
                         continue;
                     }
-                    flush_compute_pass(
-                        &mut passes,
-                        &computes,
-                        &mut compute_start,
-                        &mut draw_builder,
-                    );
+                    if flush_compute_pass(&mut passes, &computes, &mut compute_start) {
+                        segment_after_compute = true;
+                    }
 
                     let sampling_rect = cmd
                         .sample_region()
                         .map(|region| extract_sampling_rect(Some(region), geometry, texture_size));
                     let reads_scene = sampling_rect.is_some();
-                    if should_start_new_pass(&draw_builder, reads_scene, sampling_rect) {
-                        flush_draw_pass(&mut passes, &draws, &mut draw_builder);
+                    if segment_layers
+                        .first()
+                        .is_some_and(|layer| layer.after_compute)
+                        && !reads_scene
+                    {
+                        flush_draw_layers(
+                            &mut passes,
+                            &mut draws,
+                            &mut segment_layers,
+                            &mut clip_paths,
+                            &mut current_clip_path_id,
+                            &mut emitted_clips,
+                            &input_clips,
+                            &mut segment_after_compute,
+                        );
                     }
-                    draw_builder.reads_scene |= reads_scene;
-                    draw_builder.draw_rects.push(draw_rect);
+
+                    let clip_path_id = current_clip_path_id.unwrap_or_else(|| {
+                        let id = clip_paths
+                            .iter()
+                            .position(|path| path.as_slice() == input_clips.as_slice())
+                            .unwrap_or_else(|| {
+                                let id = clip_paths.len();
+                                clip_paths.push(SmallVec::from_slice(&input_clips));
+                                id
+                            });
+                        current_clip_path_id = Some(id);
+                        id
+                    });
+
+                    let mut min_layer = 0usize;
+                    for k in (0..segment_layers.len()).rev() {
+                        if min_layer > k {
+                            break;
+                        }
+                        let layer = &segment_layers[k];
+                        if let Some(sample) = sampling_rect {
+                            let conflicts_draw =
+                                layer.draw_bounds.is_some_and(|b| !b.is_orthogonal(&sample))
+                                    && layer.draw_rects.iter().any(|r| !r.is_orthogonal(&sample));
+                            let conflicts_sample = layer
+                                .sampling_bounds
+                                .is_some_and(|b| !b.is_orthogonal(&sample))
+                                && layer
+                                    .sampling_rects
+                                    .iter()
+                                    .any(|s| !s.is_orthogonal(&sample));
+                            if conflicts_draw || conflicts_sample {
+                                min_layer = min_layer.max(k + 1);
+                                continue;
+                            }
+                        }
+                        let waw = layer
+                            .draw_bounds
+                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
+                            && layer
+                                .draw_rects
+                                .iter()
+                                .any(|r| !r.is_orthogonal(&visible_draw_rect));
+                        let war = layer
+                            .sampling_bounds
+                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
+                            && layer
+                                .sampling_rects
+                                .iter()
+                                .any(|s| !s.is_orthogonal(&visible_draw_rect));
+                        if waw || war {
+                            min_layer = min_layer.max(k);
+                        }
+                    }
+
+                    let target = segment_layers
+                        .iter()
+                        .enumerate()
+                        .skip(min_layer)
+                        .find_map(|(idx, layer)| {
+                            let compatible = if layer.after_compute {
+                                reads_scene
+                            } else {
+                                layer.reads_scene || !reads_scene
+                            };
+                            compatible.then_some(idx)
+                        })
+                        .unwrap_or_else(|| {
+                            let idx = segment_layers.len();
+                            let after_compute = segment_layers.is_empty() && segment_after_compute;
+                            segment_after_compute = false;
+                            segment_layers.push(DrawLayer {
+                                reads_scene,
+                                after_compute,
+                                ..DrawLayer::default()
+                            });
+                            idx
+                        });
+
+                    let target_layer = &mut segment_layers[target];
+                    if !target_layer.has_internal_overlap {
+                        let overlaps_draw = target_layer
+                            .draw_bounds
+                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
+                            && target_layer
+                                .draw_rects
+                                .iter()
+                                .any(|r| !r.is_orthogonal(&visible_draw_rect));
+                        let overlaps_sample = target_layer
+                            .sampling_bounds
+                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
+                            && target_layer
+                                .sampling_rects
+                                .iter()
+                                .any(|s| !s.is_orthogonal(&visible_draw_rect));
+                        if overlaps_draw || overlaps_sample {
+                            target_layer.has_internal_overlap = true;
+                        }
+                    }
+                    target_layer.draw_rects.push(visible_draw_rect);
+                    target_layer.draw_bounds = Some(
+                        target_layer
+                            .draw_bounds
+                            .map_or(visible_draw_rect, |b| b.union(&visible_draw_rect)),
+                    );
                     if let Some(rect) = sampling_rect {
-                        draw_builder.sampling_rects.push(rect);
+                        target_layer.sampling_rects.push(rect);
+                        target_layer.sampling_bounds = Some(
+                            target_layer
+                                .sampling_bounds
+                                .map_or(rect, |b| b.union(&rect)),
+                        );
                     }
-                    draws.push(DrawOrClip::Draw(DrawCommandWithMetadata {
-                        command: cmd.as_ref(),
-                        type_id,
-                        geometry,
-                        draw_rect,
-                    }));
+                    target_layer.draws.push(ScheduledDraw {
+                        draw: DrawCommandWithMetadata {
+                            command: cmd.as_ref(),
+                            type_id,
+                            geometry,
+                            draw_rect,
+                        },
+                        clip_path_id,
+                    });
                 }
                 Command::Compute(cmd) => {
-                    flush_draw_pass(&mut passes, &draws, &mut draw_builder);
+                    flush_draw_layers(
+                        &mut passes,
+                        &mut draws,
+                        &mut segment_layers,
+                        &mut clip_paths,
+                        &mut current_clip_path_id,
+                        &mut emitted_clips,
+                        &input_clips,
+                        &mut segment_after_compute,
+                    );
                     let sampling_rect =
                         extract_sampling_rect(Some(cmd.barrier()), geometry, texture_size);
                     let target_rect = extract_target_rect(geometry, texture_size);
@@ -86,42 +267,69 @@ impl<'a> RenderPassGraph<'a> {
                     });
                 }
                 Command::PlatformView(_) => {
-                    flush_compute_pass(
+                    if flush_compute_pass(&mut passes, &computes, &mut compute_start) {
+                        segment_after_compute = true;
+                    }
+                    flush_draw_layers(
                         &mut passes,
-                        &computes,
-                        &mut compute_start,
-                        &mut draw_builder,
+                        &mut draws,
+                        &mut segment_layers,
+                        &mut clip_paths,
+                        &mut current_clip_path_id,
+                        &mut emitted_clips,
+                        &input_clips,
+                        &mut segment_after_compute,
                     );
-                    flush_draw_pass(&mut passes, &draws, &mut draw_builder);
                 }
                 Command::ClipPush(_) | Command::ShapeClipPush(_) | Command::ClipPop => {
-                    flush_compute_pass(
-                        &mut passes,
-                        &computes,
-                        &mut compute_start,
-                        &mut draw_builder,
-                    );
-                    let clip = match command {
-                        Command::ClipPush(rect) => ClipOps::Push(*rect),
-                        Command::ShapeClipPush(region) => ClipOps::ShapePush {
-                            region: *region,
-                            index: 0,
-                        },
-                        Command::ClipPop => ClipOps::Pop,
+                    if flush_compute_pass(&mut passes, &computes, &mut compute_start) {
+                        segment_after_compute = true;
+                    }
+                    match command {
+                        Command::ClipPush(rect) => {
+                            let item = ClipItem::Rect(*rect);
+                            let active_clip =
+                                active_rect_clips.last().copied().unwrap_or(target_rect);
+                            input_clips.push(item);
+                            active_rect_clips.push(
+                                active_clip
+                                    .intersection(&item.bounds())
+                                    .unwrap_or(PxRect::ZERO),
+                            );
+                        }
+                        Command::ShapeClipPush(region) => {
+                            let item = ClipItem::Shape(*region);
+                            let active_clip =
+                                active_rect_clips.last().copied().unwrap_or(target_rect);
+                            input_clips.push(item);
+                            active_rect_clips.push(
+                                active_clip
+                                    .intersection(&item.bounds())
+                                    .unwrap_or(PxRect::ZERO),
+                            );
+                        }
+                        Command::ClipPop => {
+                            input_clips.pop();
+                            active_rect_clips.pop();
+                        }
                         _ => unreachable!(),
-                    };
-                    draws.push(DrawOrClip::Clip(clip));
+                    }
+                    current_clip_path_id = None;
                 }
             }
         }
 
-        flush_draw_pass(&mut passes, &draws, &mut draw_builder);
-        flush_compute_pass(
+        flush_draw_layers(
             &mut passes,
-            &computes,
-            &mut compute_start,
-            &mut draw_builder,
+            &mut draws,
+            &mut segment_layers,
+            &mut clip_paths,
+            &mut current_clip_path_id,
+            &mut emitted_clips,
+            &input_clips,
+            &mut segment_after_compute,
         );
+        flush_compute_pass(&mut passes, &computes, &mut compute_start);
 
         Self {
             passes,
@@ -180,15 +388,6 @@ pub(crate) enum RenderPassPlan {
     },
     /// Filters the scene for the draws that sample it next.
     Compute(Range<usize>),
-}
-
-#[derive(Default)]
-struct DrawPassBuilder {
-    start: usize,
-    sampling_rects: SmallVec<[PxRect; 16]>,
-    draw_rects: SmallVec<[PxRect; 16]>,
-    reads_scene: bool,
-    after_compute: bool,
 }
 
 pub(crate) struct ComputePlanItem<'a> {
@@ -274,76 +473,120 @@ fn extract_target_rect(geometry: DrawGeometry, texture_size: wgpu::Extent3d) -> 
     clamp_rect_to_texture(geometry.window_bounds().outward(), texture_size)
 }
 
-fn should_start_new_pass(
-    builder: &DrawPassBuilder,
-    reads_scene: bool,
-    next_sampling_rect: Option<PxRect>,
-) -> bool {
-    if builder.draw_rects.is_empty() {
-        return false;
-    }
-    if builder.after_compute {
-        return !reads_scene
-            || next_sampling_rect.is_some_and(|next| {
-                !builder
-                    .sampling_rects
-                    .iter()
-                    .all(|rect| rect.is_orthogonal(&next))
-                    || !builder
-                        .draw_rects
-                        .iter()
-                        .all(|rect| rect.is_orthogonal(&next))
-            });
-    }
-    if !builder.reads_scene && reads_scene {
-        return true;
-    }
-    if builder.reads_scene && !reads_scene {
-        return false;
-    }
-    let Some(next) = next_sampling_rect else {
-        return false;
-    };
-    // A sampling draw must see earlier draws, and sampled regions in one pass
-    // must not overlap.
-    !builder
-        .sampling_rects
+fn transition_clips(
+    draws: &mut Vec<DrawOrClip<'_>>,
+    emitted_clips: &mut SmallVec<[ClipItem; 8]>,
+    target_clips: &[ClipItem],
+) {
+    let common = emitted_clips
         .iter()
-        .all(|rect| rect.is_orthogonal(&next))
-        || !builder
-            .draw_rects
-            .iter()
-            .all(|rect| rect.is_orthogonal(&next))
+        .zip(target_clips.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while emitted_clips.len() > common {
+        emitted_clips.pop();
+        draws.push(DrawOrClip::Clip(ClipOps::Pop));
+    }
+    for &item in &target_clips[common..] {
+        emitted_clips.push(item);
+        match item {
+            ClipItem::Rect(rect) => draws.push(DrawOrClip::Clip(ClipOps::Push(rect))),
+            ClipItem::Shape(region) => {
+                draws.push(DrawOrClip::Clip(ClipOps::ShapePush { region, index: 0 }));
+            }
+        }
+    }
 }
 
-fn flush_draw_pass(
+#[allow(clippy::too_many_arguments)]
+fn flush_draw_layers<'a>(
     passes: &mut Vec<RenderPassPlan>,
-    draws: &[DrawOrClip<'_>],
-    builder: &mut DrawPassBuilder,
+    draws: &mut Vec<DrawOrClip<'a>>,
+    segment_layers: &mut Vec<DrawLayer<'a>>,
+    clip_paths: &mut Vec<SmallVec<[ClipItem; 4]>>,
+    current_clip_path_id: &mut Option<usize>,
+    emitted_clips: &mut SmallVec<[ClipItem; 8]>,
+    input_clips: &[ClipItem],
+    segment_after_compute: &mut bool,
 ) {
-    if draws.len() > builder.start {
-        passes.push(RenderPassPlan::Draw {
-            draws: builder.start..draws.len(),
-            reads_scene: builder.reads_scene,
-        });
-        builder.start = draws.len();
+    if segment_layers.is_empty() {
+        if emitted_clips.as_slice() != input_clips {
+            let start = draws.len();
+            transition_clips(draws, emitted_clips, input_clips);
+            passes.push(RenderPassPlan::Draw {
+                draws: start..draws.len(),
+                reads_scene: false,
+            });
+        }
+        clip_paths.clear();
+        *current_clip_path_id = None;
+        *segment_after_compute = false;
+        return;
     }
-    builder.sampling_rects.clear();
-    builder.draw_rects.clear();
-    builder.reads_scene = false;
-    builder.after_compute = false;
+
+    // Sort pairwise-disjoint layers before emitting so lookahead to the next
+    // layer's first clip path is accurate.
+    for layer in segment_layers.iter_mut() {
+        if !layer.has_internal_overlap && layer.draws.len() > 1 {
+            layer
+                .draws
+                .sort_by_key(|item| (item.clip_path_id, item.draw.type_id));
+        }
+    }
+
+    let next_first_clip_ids: SmallVec<[Option<usize>; 8]> = (0..segment_layers.len())
+        .map(|idx| {
+            segment_layers
+                .get(idx + 1)
+                .and_then(|next| next.draws.first().map(|item| item.clip_path_id))
+        })
+        .collect();
+    let layer_count = segment_layers.len();
+    for (layer_idx, layer) in segment_layers.drain(..).enumerate() {
+        let start = draws.len();
+        for scheduled in layer.draws {
+            let target_clips = clip_paths[scheduled.clip_path_id].as_slice();
+            transition_clips(draws, emitted_clips, target_clips);
+            draws.push(DrawOrClip::Draw(scheduled.draw));
+        }
+        if layer_idx + 1 < layer_count {
+            if let Some(next_clip_id) = next_first_clip_ids[layer_idx] {
+                let next_clips = clip_paths[next_clip_id].as_slice();
+                let common = emitted_clips
+                    .iter()
+                    .zip(next_clips.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                while emitted_clips.len() > common {
+                    emitted_clips.pop();
+                    draws.push(DrawOrClip::Clip(ClipOps::Pop));
+                }
+            }
+        } else {
+            transition_clips(draws, emitted_clips, input_clips);
+        }
+        passes.push(RenderPassPlan::Draw {
+            draws: start..draws.len(),
+            reads_scene: layer.reads_scene,
+        });
+    }
+
+    clip_paths.clear();
+    *current_clip_path_id = None;
+    *segment_after_compute = false;
 }
 
 fn flush_compute_pass(
     passes: &mut Vec<RenderPassPlan>,
     computes: &[ComputePlanItem<'_>],
     start: &mut usize,
-    builder: &mut DrawPassBuilder,
-) {
+) -> bool {
     if computes.len() > *start {
         passes.push(RenderPassPlan::Compute(*start..computes.len()));
         *start = computes.len();
-        builder.after_compute = true;
+        true
+    } else {
+        false
     }
 }
 
@@ -386,15 +629,15 @@ mod tests {
             height: 100,
             depth_or_array_layers: 1,
         };
+        let clip = PxRect::new(Px(0), Px(0), Px(100), Px(100));
         let ops = vec![
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 0, 0),
-            op(
-                Command::ClipPush(PxRect::new(Px(0), Px(0), Px(100), Px(100))),
-                1,
-                0,
-            ),
-            op(Command::ClipPop, 2, 0),
-            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 3, 50),
+            op(Command::ClipPush(clip), 1, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 20),
+            op(Command::ClipPop, 3, 0),
+            op(Command::ClipPush(clip), 4, 0),
+            op(Command::ClipPop, 5, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 6, 50),
         ];
         let plan = RenderPassGraph::build(&ops, target, None);
         assert_eq!(
@@ -405,7 +648,17 @@ mod tests {
         let RenderPassPlan::Draw { draws, .. } = &plan.passes()[0] else {
             panic!("draw pass");
         };
-        assert_eq!(plan.pass_draws(draws.clone()).len(), 4);
+        assert_eq!(plan.pass_draws(draws.clone()).len(), 5);
+        assert!(matches!(
+            plan.pass_draws(draws.clone()),
+            [
+                DrawOrClip::Draw(_),
+                DrawOrClip::Draw(_),
+                DrawOrClip::Clip(ClipOps::Push(_)),
+                DrawOrClip::Draw(_),
+                DrawOrClip::Clip(ClipOps::Pop),
+            ]
+        ));
     }
 
     #[test]
@@ -663,6 +916,232 @@ mod tests {
                 reads_scene: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn draws_outside_clip_are_culled() {
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        let viewport = PxRect::new(Px(0), Px(0), Px(50), Px(50));
+        let shape = crate::render::ClipRegion {
+            position: PxPosition::ZERO,
+            size: [50.0, 50.0],
+            shape: crate::render::ClipShape::RoundedRectangle {
+                radii: [8.0; 4],
+                exponents: [2.0; 4],
+            },
+        };
+        let ops = [
+            op(Command::ClipPush(viewport), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 10),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 80),
+            op(Command::ClipPop, 3, 0),
+            op(Command::ShapeClipPush(shape), 4, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 5, 80),
+            op(Command::ClipPop, 6, 0),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 1);
+        assert_eq!(plan.draws().len(), 3);
+        assert!(matches!(
+            plan.draws()[0],
+            DrawOrClip::Clip(ClipOps::Push(_))
+        ));
+        assert!(matches!(plan.draws()[1], DrawOrClip::Draw(_)));
+        assert!(matches!(plan.draws()[2], DrawOrClip::Clip(ClipOps::Pop)));
+    }
+
+    #[test]
+    fn disjoint_layered_controls_merge_into_minimal_passes() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct FillDraw;
+        impl DrawCommand for FillDraw {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct TextDraw;
+        impl DrawCommand for TextDraw {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let mut ops = Vec::new();
+        let mut seq = 0;
+        for card in 0..2 {
+            let x0 = card * 200;
+            ops.push(RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(ProbeDraw(false))),
+                type_id: std::any::TypeId::of::<ProbeDraw>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(x0), Px(0)),
+                    PxSize::new(Px(190), Px(50)),
+                ),
+                opacity: 1.0,
+                sequence_index: seq,
+            });
+            seq += 1;
+            ops.push(op(
+                Command::ClipPush(PxRect::new(Px(x0), Px(0), Px(190), Px(50))),
+                seq,
+                0,
+            ));
+            seq += 1;
+            for control in 0..5 {
+                let cx = x0 + control * 35;
+                ops.push(RenderGraphOp {
+                    command: Command::Draw(std::sync::Arc::new(FillDraw)),
+                    type_id: std::any::TypeId::of::<FillDraw>(),
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(cx), Px(5)),
+                        PxSize::new(Px(30), Px(30)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                });
+                seq += 1;
+                ops.push(RenderGraphOp {
+                    command: Command::Draw(std::sync::Arc::new(TextDraw)),
+                    type_id: std::any::TypeId::of::<TextDraw>(),
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(cx), Px(5)),
+                        PxSize::new(Px(30), Px(30)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                });
+                seq += 1;
+            }
+            ops.push(op(Command::ClipPop, seq, 0));
+            seq += 1;
+        }
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 3);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.passes()[2],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn overlapping_draws_preserve_painter_order_and_war_hazards() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct TaggedDraw {
+            id: u8,
+            reads: bool,
+        }
+        impl DrawCommand for TaggedDraw {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                self.reads
+                    .then_some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let make = |id: u8, reads: bool, seq: usize, x: i32| RenderGraphOp {
+            command: Command::Draw(std::sync::Arc::new(TaggedDraw { id, reads })),
+            type_id: std::any::TypeId::of::<TaggedDraw>(),
+            geometry: DrawGeometry::from_position_size(
+                PxPosition::new(Px(x), Px(0)),
+                PxSize::new(Px(10), Px(10)),
+            ),
+            opacity: 1.0,
+            sequence_index: seq,
+        };
+        let ops = [
+            make(1, false, 0, 0),
+            make(2, true, 1, 0),
+            make(3, false, 2, 0),
+            make(4, true, 3, 0),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        let order: Vec<u8> = plan
+            .draws()
+            .iter()
+            .filter_map(|item| match item {
+                DrawOrClip::Draw(draw) => draw
+                    .command
+                    .downcast_ref::<TaggedDraw>()
+                    .map(|tagged| tagged.id),
+                DrawOrClip::Clip(_) => None,
+            })
+            .collect();
+        assert_eq!(order, [1, 2, 3, 4]);
+        assert_eq!(plan.passes().len(), 3);
+    }
+
+    #[test]
+    fn shape_clips_pop_before_next_layer_when_not_shared() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        let shape = crate::render::ClipRegion {
+            position: PxPosition::ZERO,
+            size: [40.0, 40.0],
+            shape: crate::render::ClipShape::RoundedRectangle {
+                radii: [8.0; 4],
+                exponents: [2.0; 4],
+            },
+        };
+        let ops = [
+            op(Command::ShapeClipPush(shape), 0, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 10),
+            op(Command::ClipPop, 2, 0),
+            op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 3, 10),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 2);
+        let RenderPassPlan::Draw { draws: first, .. } = &plan.passes()[0] else {
+            panic!("first draw pass");
+        };
+        assert!(matches!(
+            plan.pass_draws(first.clone()),
+            [
+                DrawOrClip::Clip(ClipOps::ShapePush { .. }),
+                DrawOrClip::Draw(_),
+                DrawOrClip::Clip(ClipOps::Pop),
+            ]
         ));
     }
 }

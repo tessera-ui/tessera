@@ -160,7 +160,9 @@ fn vector_images_preserve_alpha_when_content_changes() {
                     renderer.frames(3);
                 }
                 size.set(8.0);
-                renderer.frames(4);
+                // Let the scratch pool's 60-frame retention expire while staying
+                // well within RETAINED_FRAMES so this checks vector atlas memory.
+                renderer.frames(64);
                 assert_eq!(renderer.read_pixels(), initial);
                 assert!(texture_bytes(&renderer) <= baseline + super::pipeline::ATLAS_CACHE_BYTES);
                 renderer.frames(super::pipeline::RETAINED_FRAMES as u32);

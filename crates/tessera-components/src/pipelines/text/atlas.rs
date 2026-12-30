@@ -5,6 +5,7 @@ use lru::LruCache;
 use parley::{FontData, Layout, PositionedLayoutItem};
 use rustc_hash::FxHasher;
 use skrifa::instance::NormalizedCoord;
+use smallvec::SmallVec;
 use tessera_ui::wgpu::{
     self, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
@@ -135,11 +136,9 @@ struct InnerAtlas {
 }
 
 impl InnerAtlas {
-    const INITIAL_SIZE: u32 = 256;
-
-    fn new(device: &Device, format: TextureFormat, channels: usize) -> Self {
+    fn new(device: &Device, format: TextureFormat, channels: usize, initial_size: u32) -> Self {
         let max_size = device.limits().max_texture_dimension_2d;
-        let size = Self::INITIAL_SIZE.min(max_size);
+        let size = initial_size.min(max_size);
         let packer = BucketedAtlasAllocator::new(size2(size as i32, size as i32));
         let texture = Self::create_texture(device, format, size);
         let view = texture.create_view(&TextureViewDescriptor::default());
@@ -239,8 +238,10 @@ impl GlyphAtlas {
         msaa: MultisampleState,
         depth_stencil: Option<DepthStencilState>,
     ) -> Self {
-        let mask = InnerAtlas::new(device, TextureFormat::R8Unorm, 1);
-        let color = InnerAtlas::new(device, TextureFormat::Rgba8UnormSrgb, 4);
+        const INITIAL_MASK_SIZE: u32 = 1024;
+        const INITIAL_COLOR_SIZE: u32 = 256;
+        let mask = InnerAtlas::new(device, TextureFormat::R8Unorm, 1, INITIAL_MASK_SIZE);
+        let color = InnerAtlas::new(device, TextureFormat::Rgba8UnormSrgb, 4, INITIAL_COLOR_SIZE);
 
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("tessera text atlas sampler"),
@@ -672,7 +673,7 @@ impl TextBatchRenderer {
                         continue;
                     };
                     let font_data = run.font();
-                    let coords: Vec<NormalizedCoord> = run
+                    let coords: SmallVec<[NormalizedCoord; 4]> = run
                         .normalized_coords()
                         .iter()
                         .map(|c| NormalizedCoord::from_bits(c.to_bits()))
@@ -705,7 +706,8 @@ impl TextBatchRenderer {
                         let raw_x = area.left + glyph.x * area.scale;
                         let raw_y = area.top + glyph.y * area.scale;
                         let (gx, x_bin) = SubpixelBin::new(raw_x);
-                        let (gy, y_bin) = SubpixelBin::new(raw_y);
+                        let gy = raw_y.round() as i32;
+                        let y_bin = SubpixelBin::Zero;
                         let key = GlyphCacheKey::new(
                             font_data,
                             glyph.id,
