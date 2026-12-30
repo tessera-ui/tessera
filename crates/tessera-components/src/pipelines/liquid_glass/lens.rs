@@ -224,6 +224,7 @@ impl LiquidLensPipeline {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                 sample_count: 1,
+                mip_level_count: 1,
                 fit: ScratchFit::Exact,
             })
         };

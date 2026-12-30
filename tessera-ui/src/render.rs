@@ -49,7 +49,7 @@ pub use self::{
         ComputePipelineRegistry,
     },
     drawer::{
-        DrawCommand, DrawContext, DrawPreparationContext, DrawablePipeline, FrameContext,
-        PipelineRegistry,
+        DrawCommand, DrawContext, DrawPreparationContext, DrawPreparationPassContext,
+        DrawablePipeline, FrameContext, PipelineRegistry,
     },
 };

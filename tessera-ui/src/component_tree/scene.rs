@@ -958,13 +958,47 @@ impl FrameScene {
                 let mut tested = SmallVec::<[NodeId; 8]>::new();
                 let mut stack = SmallVec::<[NodeId; 64]>::new();
                 let mut descendants = SmallVec::<[NodeId; 128]>::new();
+                let verify_clip = |clip: &SceneClip,
+                                   node_meta: Option<&ComponentNodeMetaData>,
+                                   total_offset: PxPosition|
+                 -> bool {
+                    let Some(node_meta) = node_meta else {
+                        return false;
+                    };
+                    let Some(cp) = node_meta.prepared_layout else {
+                        return false;
+                    };
+                    if !cp.clips_children || cp.local_to_window.scale() != 1.0 {
+                        return false;
+                    }
+                    match clip {
+                        SceneClip::Rect(old_rect) => {
+                            node_meta.prepared_clip_region().is_none()
+                                && node_meta.child_clip_bounds().map(crate::FloatRect::outward)
+                                    == Some(shift_rect(*old_rect, total_offset))
+                        }
+                        SceneClip::Shape(old_region) => {
+                            node_meta.prepared_clip_region().is_some_and(|new_region| {
+                                new_region.shape == old_region.shape
+                                    && new_region.size == old_region.size
+                                    && (new_region.position.x
+                                        - (old_region.position.x + total_offset.x))
+                                        .abs()
+                                        <= 1e-3
+                                    && (new_region.position.y
+                                        - (old_region.position.y + total_offset.y))
+                                        .abs()
+                                        <= 1e-3
+                            })
+                        }
+                    }
+                };
                 let verify_draw = |d: &SceneDraw,
                                    cp: &crate::component_tree::PreparedLayoutMetadata,
                                    total_offset: PxPosition|
                  -> bool {
                     if !d.visible {
-                        !cp.clips_children
-                            && cp.local_to_window.scale() == 1.0
+                        cp.local_to_window.scale() == 1.0
                             && !intersects_viewport_unscaled(
                                 cp.local_to_window.translation(),
                                 cp.size,
@@ -976,7 +1010,6 @@ impl FrameScene {
                         d.relative_region_only
                             && cp.size == d.geometry.local_size
                             && cp.cumulative_opacity == d.opacity
-                            && !cp.clips_children
                             && cp.local_to_window.scale() == 1.0
                             && (actual.x - expected.x).abs() <= 1e-3
                             && (actual.y - expected.y).abs() <= 1e-3
@@ -1051,7 +1084,7 @@ impl FrameScene {
                             all_ok = false;
                             break;
                         };
-                        if cb.has_rigid_state() || cb.clip.is_some() {
+                        if cb.has_rigid_state() {
                             all_ok = false;
                             break;
                         }
@@ -1064,12 +1097,8 @@ impl FrameScene {
                             }
                             continue;
                         }
-                        if let Some(d) = scene.draw(cid, cb) {
-                            let Some(cp) = node_meta.and_then(|m| m.prepared_layout) else {
-                                all_ok = false;
-                                break;
-                            };
-                            if !verify_draw(d, &cp, total_offset) {
+                        if let Some(clip) = cb.clip.as_deref() {
+                            if !verify_clip(clip, node_meta, total_offset) {
                                 all_ok = false;
                                 break;
                             }
@@ -1079,6 +1108,16 @@ impl FrameScene {
                         {
                             all_ok = false;
                             break;
+                        }
+                        if let Some(d) = scene.draw(cid, cb) {
+                            let Some(cp) = node_meta.and_then(|m| m.prepared_layout) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if !verify_draw(d, &cp, total_offset) {
+                                all_ok = false;
+                                break;
+                            }
                         }
                         stack.extend(cb.children.iter().copied());
                     }
@@ -2399,5 +2438,178 @@ mod tests {
             viewport,
         );
         assert_eq!(drawing(&recycled), [(0, zero), (3, zero)]);
+    }
+
+    #[test]
+    fn rigid_translation_fast_path_supports_clipped_subtrees() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let scroller = tree.add_node(ComponentNode::new("scroller", NodeRole::Layout));
+        let rect_clip = tree.add_node(ComponentNode::new("rect_clip", NodeRole::Layout));
+        let rect_child = tree.add_node(ComponentNode::new("rect_child", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        let shape_clip = tree.add_node(ComponentNode::new("shape_clip", NodeRole::Layout));
+        let shape_child = tree.add_node(ComponentNode::new("shape_child", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let viewport = PxSize::new(Px(200), Px(400));
+        for (id, pos, size) in [
+            (root, PxPosition::ZERO, viewport),
+            (
+                scroller,
+                PxPosition::new(Px(0), Px(10)),
+                PxSize::new(Px(200), Px(200)),
+            ),
+            (
+                rect_clip,
+                PxPosition::new(Px(10), Px(10)),
+                PxSize::new(Px(80), Px(80)),
+            ),
+            (
+                rect_child,
+                PxPosition::new(Px(4), Px(4)),
+                PxSize::new(Px(20), Px(20)),
+            ),
+            (
+                shape_clip,
+                PxPosition::new(Px(10), Px(100)),
+                PxSize::new(Px(80), Px(80)),
+            ),
+            (
+                shape_child,
+                PxPosition::new(Px(4), Px(4)),
+                PxSize::new(Px(20), Px(20)),
+            ),
+        ] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: size.width,
+                height: size.height,
+            });
+            metadata.rel_position = Some(pos);
+        }
+        tree.metadatas.entry_or_default(rect_clip).clips_children = true;
+        tree.metadatas.entry_or_default(shape_clip).clips_children = true;
+        tree.metadatas
+            .entry_or_default(rect_child)
+            .fragment
+            .push_draw_command(Marker(1));
+        tree.metadatas
+            .entry_or_default(shape_child)
+            .fragment
+            .push_draw_command(Marker(2));
+
+        let set_clips = |metadatas: &mut ComponentNodeMetaDatas, dy: i32| {
+            let rect_bounds = crate::FloatRect {
+                x: 10.0,
+                y: (20 + dy) as f32,
+                width: 80.0,
+                height: 80.0,
+            };
+            metadatas
+                .entry_or_default(rect_clip)
+                .set_child_clip_bounds(Some(rect_bounds));
+            let shape_region = ClipRegion {
+                position: PxPosition::new(Px(10), Px(110 + dy)),
+                size: [80.0, 80.0],
+                shape: crate::render::ClipShape::RoundedRectangle {
+                    radii: [8.0; 4],
+                    exponents: [2.0; 4],
+                },
+            };
+            let sm = metadatas.entry_or_default(shape_clip);
+            sm.set_child_clip_bounds(Some(crate::FloatRect {
+                x: 10.0,
+                y: (110 + dy) as f32,
+                width: 80.0,
+                height: 80.0,
+            }));
+            sm.set_prepared_clip_region(Some(shape_region));
+        };
+
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        set_clips(&mut tree.metadatas, 0);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let (initial, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+        assert_eq!(
+            drawing(&initial),
+            [
+                (1, PxPosition::new(Px(14), Px(24))),
+                (2, PxPosition::new(Px(14), Px(114)))
+            ]
+        );
+
+        tree.metadatas.geometry_changed.clear();
+        let dy = 30;
+        tree.metadatas.entry_or_default(scroller).rel_position =
+            Some(PxPosition::new(Px(0), Px(10 + dy)));
+        tree.metadatas.geometry_dirty.insert(scroller);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        set_clips(&mut tree.metadatas, dy);
+        tree.metadatas.geometry_changed.clear();
+        for id in [scroller, rect_clip, rect_child, shape_clip, shape_child] {
+            tree.metadatas.geometry_changed.insert(id);
+        }
+        let (moved, updates) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &HashSet::default(),
+            &HashSet::default(),
+            viewport,
+        );
+        assert!(
+            scene.scene.rigid_subtrees.contains_key(&scroller),
+            "scroller with clipped children should take the rigid translation fast path"
+        );
+        assert!(
+            updates <= 2,
+            "expected rigid translation to update only scroller/root, got {updates}"
+        );
+        assert_eq!(
+            drawing(&moved),
+            [
+                (1, PxPosition::new(Px(14), Px(24 + dy))),
+                (2, PxPosition::new(Px(14), Px(114 + dy)))
+            ]
+        );
+
+        let mut fresh_scene = FrameScene::default();
+        let (fresh, _) = fresh_scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+        let clip_rects = |g: &RenderGraph| -> Vec<(PxPosition, [f32; 2])> {
+            g.ops()
+                .iter()
+                .filter_map(|op| match &op.command {
+                    Command::ClipPush(r) => Some((
+                        PxPosition::new(r.x, r.y),
+                        [r.width.to_f32(), r.height.to_f32()],
+                    )),
+                    Command::ShapeClipPush(s) => Some((s.position, s.size)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(clip_rects(&moved), clip_rects(&fresh));
     }
 }

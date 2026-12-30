@@ -25,6 +25,7 @@ pub(super) struct Shared {
     copy_shader: wgpu::ShaderModule,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline_layout: wgpu::PipelineLayout,
+    empty_surface: wgpu::TextureView,
     sampler: wgpu::Sampler,
 }
 
@@ -111,11 +112,16 @@ impl Shared {
         let backdrop_layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("liquid glass backdrop layout"),
             entries: &[
-                buffer(
-                    0,
-                    wgpu::ShaderStages::COMPUTE,
-                    wgpu::BufferBindingType::Uniform,
-                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(BackdropParams::SHADER_SIZE),
+                    },
+                    count: None,
+                },
                 texture(1, wgpu::ShaderStages::COMPUTE, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
@@ -163,6 +169,22 @@ impl Shared {
                 immediate_size: 0,
             })
         };
+        let empty_surface = gpu
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("liquid glass empty surface"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         Self {
             glass_pipeline_layout: layout("liquid glass pipeline layout", &glass_layout),
             backdrop_pipeline_layout: layout(
@@ -176,6 +198,7 @@ impl Shared {
             backdrop_layout,
             copy_shader,
             copy_layout,
+            empty_surface,
             sampler: gpu.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("liquid glass sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -183,6 +206,10 @@ impl Shared {
                 ..Default::default()
             }),
         }
+    }
+
+    pub fn empty_surface(&self) -> &wgpu::TextureView {
+        &self.empty_surface
     }
 
     /// A render pipeline over glass.wgsl. `sample_count` selects a final UI draw into the
@@ -260,24 +287,28 @@ impl Shared {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_backdrop(
+    pub fn dispatch_backdrop_in_pass(
         &self,
         graphics: &GraphicsDevice,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::ComputePipeline,
+        pass: &mut wgpu::ComputePass<'_>,
         uniforms: &BackdropParams,
         source: &wgpu::TextureView,
         destination: &wgpu::TextureView,
         size: [i32; 2],
     ) {
         let buffer = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(uniforms));
+        let (raw_buf, dynamic_offset, binding_size) = buffer.dynamic_binding();
         let bindings = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("liquid glass backdrop bindings"),
             layout: &self.backdrop_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: buffer.binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: raw_buf,
+                        offset: 0,
+                        size: Some(binding_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -293,12 +324,7 @@ impl Shared {
                 },
             ],
         });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("liquid glass backdrop"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
+        pass.set_bind_group(0, &bindings, &[dynamic_offset]);
         pass.dispatch_workgroups(
             (size[0] as u32).div_ceil(8),
             (size[1] as u32).div_ceil(8),

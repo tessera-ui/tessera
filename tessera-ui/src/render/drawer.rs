@@ -7,7 +7,8 @@ use crate::render_graph::DrawGeometry;
 
 pub use command::DrawCommand;
 pub use pipeline::{
-    DrawContext, DrawPreparationContext, DrawablePipeline, FrameContext, PipelineRegistry,
+    DrawContext, DrawPreparationContext, DrawPreparationPassContext, DrawablePipeline,
+    FrameContext, PipelineRegistry,
 };
 
 pub(crate) use pipeline::{ErasedDrawContext, ErasedDrawPreparationContext};

@@ -384,6 +384,7 @@ impl ImageVectorPipeline {
                 format: ATLAS_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
                 sample_count,
+                mip_level_count: 1,
                 fit: tessera_ui::render::ScratchFit::Approx,
             })
         };
