@@ -17,7 +17,9 @@ use tessera_ui::{
 
 pub use tessera_ui::FontAsset as Font;
 
-use crate::pipelines::text::pipeline::register_font_source;
+use crate::pipelines::text::pipeline::{
+    any_uncovered_char, is_family_installed, register_font_source,
+};
 
 #[cfg(target_family = "wasm")]
 use web::fetch;
@@ -238,83 +240,138 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
         revision,
         ..
     } = &mut *registry;
+    if sources.is_empty() && stylesheets.is_empty() {
+        return Some(dynamic_key);
+    }
+
+    let initial_sources_len = sources.len();
     let mut pending = false;
-    stylesheets.retain_mut(|sheet| {
-        match sheet
-            .faces
-            .get_or_insert_with(|| {
-                let url = sheet.url;
-                Resource::spawn_local(async move { parse_stylesheet(fetch(url).await?) })
-            })
-            .get()
-        {
-            LoadState::Loading => {
-                pending = true;
-                return true;
-            }
-            LoadState::Ready(faces) => {
-                sources.extend(faces.iter().map(|face| face.font(sheet.url)));
-            }
-            LoadState::Failed(_) => {}
-        }
-        false
-    });
+    let mut named_loading = false;
     let mut key = dynamic_key;
-    for font in sources.iter().filter(|font| needed(font, family, text)) {
-        let index = match requests
-            .iter()
-            .position(|request| request.font.origin == font.origin)
-        {
-            Some(index) => index,
-            None => {
-                requests.push(FontRequest {
-                    font: font.clone(),
-                    faces: font.origin.load(),
-                    installed: None,
-                });
-                requests.len() - 1
+    if let Some(family_name) = family {
+        for font in &sources[..initial_sources_len] {
+            if font.family != family_name || !named_needed(font, text) {
+                continue;
             }
-        };
-        let installed = match requests[index].installed {
-            Some(installed) => installed,
-            None => match requests[index].faces.get() {
-                LoadState::Loading => {
+            match poll_request(font, requests, revision) {
+                Some(installed) => key = key.max(installed),
+                None => {
                     pending = true;
-                    continue;
-                }
-                LoadState::Ready(bytes) => {
-                    if register_font_source(
-                        &font.family,
-                        Arc::clone(&bytes),
-                        &font.fallback,
-                        &font.coverage,
-                    ) {
-                        *revision += 1;
-                        *revision
-                    } else {
-                        0
+                    if font.coverage.is_empty() {
+                        named_loading = true;
                     }
                 }
-                LoadState::Failed(_) => 0,
-            },
-        };
-        requests[index].installed = Some(installed);
-        key = key.max(installed);
+            }
+        }
     }
+
+    if !named_loading {
+        let needs_stylesheets = !stylesheets.is_empty()
+            && (family.is_some_and(|name| !is_family_installed(name))
+                || any_uncovered_char(family, text, |_| true));
+        if needs_stylesheets {
+            stylesheets.retain_mut(|sheet| {
+                match sheet
+                    .faces
+                    .get_or_insert_with(|| {
+                        let url = sheet.url;
+                        Resource::spawn_local(async move { parse_stylesheet(fetch(url).await?) })
+                    })
+                    .get()
+                {
+                    LoadState::Loading => {
+                        pending = true;
+                        return true;
+                    }
+                    LoadState::Ready(faces) => {
+                        sources.extend(faces.iter().map(|face| face.font(sheet.url)));
+                    }
+                    LoadState::Failed(_) => {}
+                }
+                false
+            });
+        }
+
+        for (source_index, font) in sources.iter().enumerate() {
+            let is_named = family == Some(&*font.family);
+            if is_named && source_index < initial_sources_len {
+                continue;
+            }
+            let is_needed = if is_named {
+                named_needed(font, text)
+            } else {
+                fallback_needed(font, family, text)
+            };
+            if !is_needed {
+                continue;
+            }
+            match poll_request(font, requests, revision) {
+                Some(installed) => key = key.max(installed),
+                None => pending = true,
+            }
+        }
+    }
+
     (!pending).then_some(key)
 }
 
-fn needed(font: &FontSource, family: Option<&str>, text: &str) -> bool {
-    let contains = |ranges: &[(u32, u32)], c: char| {
-        ranges
-            .iter()
-            .any(|&(start, end)| (start..=end).contains(&(c as u32)))
+fn poll_request(
+    font: &FontSource,
+    requests: &mut Vec<FontRequest>,
+    revision: &mut u64,
+) -> Option<u64> {
+    let index = match requests
+        .iter()
+        .position(|request| request.font.origin == font.origin)
+    {
+        Some(index) => index,
+        None => {
+            requests.push(FontRequest {
+                font: font.clone(),
+                faces: font.origin.load(),
+                installed: None,
+            });
+            requests.len() - 1
+        }
     };
-    let named = family == Some(&*font.family);
-    (named && font.coverage.is_empty())
-        || text.chars().any(|c| {
-            (font.coverage.is_empty() || contains(&font.coverage, c))
-                && (named || contains(&font.fallback, c))
+    let installed = match requests[index].installed {
+        Some(installed) => installed,
+        None => match requests[index].faces.get() {
+            LoadState::Loading => return None,
+            LoadState::Ready(bytes) => {
+                if register_font_source(
+                    &font.family,
+                    Arc::clone(&bytes),
+                    &font.fallback,
+                    &font.coverage,
+                ) {
+                    *revision += 1;
+                    *revision
+                } else {
+                    0
+                }
+            }
+            LoadState::Failed(_) => 0,
+        },
+    };
+    requests[index].installed = Some(installed);
+    Some(installed)
+}
+
+fn contains(ranges: &[(u32, u32)], c: char) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| (start..=end).contains(&(c as u32)))
+}
+
+fn named_needed(font: &FontSource, text: &str) -> bool {
+    font.coverage.is_empty() || text.chars().any(|c| contains(&font.coverage, c))
+}
+
+fn fallback_needed(font: &FontSource, family: Option<&str>, text: &str) -> bool {
+    !font.fallback.is_empty()
+        && any_uncovered_char(family, text, |c| {
+            (font.coverage.is_empty() || contains(&font.coverage, c)) && contains(&font.fallback, c)
         })
 }
 
@@ -404,6 +461,17 @@ impl FontFace {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::poll_fn,
+        task::{Poll, Waker},
+    };
+
+    use tessera_foundation::modifier::ModifierExt as _;
+    use tessera_ui::{
+        Dp, Modifier,
+        testing::{UiTest, WorkPhase},
+    };
+
     use super::*;
 
     #[test]
@@ -456,15 +524,18 @@ mod tests {
 
     #[tessera_ui::tessera]
     fn late_font_fixture() {
-        crate::md3::text::text("Hello").style(crate::md3::theme::TextStyle {
-            font_family: Some("Runtime Late Font"),
-            ..Default::default()
-        });
+        crate::md3::text::text("Hello")
+            .modifier(Modifier::new().size(Dp(120.0), Dp(32.0)))
+            .style(crate::md3::theme::TextStyle {
+                font_family: Some("Runtime Late Font"),
+                ..Default::default()
+            });
     }
 
     #[test]
-    fn register_font_bytes_invalidates_mounted_text_on_next_frame() {
-        let mut ui = tessera_ui::testing::UiTest::new()
+    fn register_font_bytes_remeasures_and_repaints_fixed_size_mounted_text() {
+        let mut ui = UiTest::new()
+            .with_render_graph()
             .content(late_font_fixture)
             .viewport(240, 80);
         ui.frame();
@@ -481,15 +552,153 @@ mod tests {
         assert!(registered);
         ui.frames(1);
         assert!(
-            ui.work()
-                .phase(tessera_ui::testing::WorkPhase::Measure)
-                .count()
-                > 0,
+            ui.work().phase(WorkPhase::Measure).count() > 0,
             "mounted text must remeasure after runtime font registration"
+        );
+        assert!(
+            ui.work().phase(WorkPhase::Paint).count() > 0,
+            "mounted fixed-size text must repaint after runtime font registration"
         );
         assert!(matches!(
             ui.run(|| prepare("Hello", Some("Runtime Late Font"))),
             Some(revision) if revision > 0
         ));
+    }
+
+    #[tessera_ui::tessera]
+    fn async_font_fixture() {
+        crate::md3::text::text("Hello")
+            .modifier(Modifier::new().size(Dp(120.0), Dp(32.0)))
+            .style(crate::md3::theme::TextStyle {
+                font_family: Some("Async Slice Font"),
+                ..Default::default()
+            });
+    }
+
+    #[test]
+    fn async_font_completion_repaints_fixed_size_text_without_bounds_change() {
+        type Gate = Rc<RefCell<(Option<io::Result<Arc<Vec<u8>>>>, Option<Waker>)>>;
+
+        let mut ui = UiTest::new()
+            .with_render_graph()
+            .content(async_font_fixture)
+            .viewport(240, 80);
+        let gate: Gate = ui.run(|| {
+            let gate: Gate = Rc::new(RefCell::new((None, None)));
+            let observed = Rc::clone(&gate);
+            let faces = Resource::spawn_local(poll_fn(move |cx| {
+                let mut state = observed.borrow_mut();
+                if let Some(result) = state.0.take() {
+                    Poll::Ready(result)
+                } else {
+                    state.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }));
+            let font = FontSource {
+                origin: FontOrigin::Url("https://cdn.test/async-slice.woff2".into()),
+                family: "Async Slice Font".into(),
+                fallback: (&[][..]).into(),
+                coverage: (&[][..]).into(),
+            };
+            let registry = registry();
+            let mut registry = registry.borrow_mut();
+            registry.sources.push(font.clone());
+            registry.requests.push(FontRequest {
+                font,
+                faces,
+                installed: None,
+            });
+            gate
+        });
+
+        ui.frame();
+        assert_eq!(ui.run(|| prepare("Hello", Some("Async Slice Font"))), None);
+
+        ui.run(|| {
+            let decoded =
+                decode_font_bytes(include_bytes!("../assets/Roboto-Regular.ttf")).unwrap();
+            let waker = {
+                let mut state = gate.borrow_mut();
+                state.0 = Some(Ok(decoded));
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+
+        // First frame polls the woken local future and enqueues session delivery;
+        // the next frame flushes delivery and must remeasure and repaint in place.
+        ui.frames(1);
+        ui.frames(1);
+        assert!(
+            matches!(
+                ui.run(|| prepare("Hello", Some("Async Slice Font"))),
+                Some(revision) if revision > 0
+            ),
+            "async font source must install when its resource resolves"
+        );
+        assert!(
+            ui.work().phase(WorkPhase::Measure).count() > 0,
+            "fixed-size text must remeasure once pending async fonts finish loading"
+        );
+        assert!(
+            ui.work().phase(WorkPhase::Paint).count() > 0,
+            "fixed-size text must record draw commands once pending async fonts finish loading"
+        );
+    }
+
+    #[test]
+    fn installed_named_family_skips_pending_fallbacks_for_covered_glyphs() {
+        let roboto = include_bytes!("../assets/Roboto-Regular.ttf");
+        tessera_ui::RuntimeSession::new().run(|| {
+            assert!(register_font_bytes(Some("Bundled Primary"), roboto));
+            {
+                let pending_sheet = Resource::spawn_local(std::future::pending());
+                let pending_fallback = Resource::spawn_local(std::future::pending());
+                let pending_emoji = Resource::spawn_local(std::future::pending());
+                let fallback_source = FontSource {
+                    origin: FontOrigin::Url("https://cdn.test/latin-fallback.woff2".into()),
+                    family: "Remote Fallback".into(),
+                    fallback: (&[(0x0000, 0x00ff)][..]).into(),
+                    coverage: (&[(0x0000, 0x00ff)][..]).into(),
+                };
+                let emoji_source = FontSource {
+                    origin: FontOrigin::Url("https://cdn.test/emoji-fallback.woff2".into()),
+                    family: "Remote Emoji".into(),
+                    fallback: (&[(0x1f600, 0x1f64f)][..]).into(),
+                    coverage: (&[(0x1f600, 0x1f64f)][..]).into(),
+                };
+                let registry = registry();
+                let mut registry = registry.borrow_mut();
+                registry.stylesheets.push(Stylesheet {
+                    url: "https://cdn.test/unused.css",
+                    faces: Some(pending_sheet),
+                });
+                registry.sources.push(fallback_source.clone());
+                registry.sources.push(emoji_source.clone());
+                registry.requests.push(FontRequest {
+                    font: fallback_source,
+                    faces: pending_fallback,
+                    installed: None,
+                });
+                registry.requests.push(FontRequest {
+                    font: emoji_source,
+                    faces: pending_emoji,
+                    installed: None,
+                });
+            }
+
+            assert!(
+                prepare("Hello\nWorld", Some("Bundled Primary")).is_some(),
+                "characters covered by the installed named family must not block on fallback fonts or stylesheets"
+            );
+            assert_eq!(
+                prepare("Hello \u{1f600}", Some("Bundled Primary")),
+                None,
+                "characters missing from the installed named family must still request fallback fonts"
+            );
+        });
     }
 }

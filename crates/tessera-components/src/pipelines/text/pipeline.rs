@@ -7,8 +7,8 @@ use std::{
 };
 
 use fontique::{
-    Blob, FallbackKey, FamilyId, FontInfoOverride, Language, Script, ScriptExt as _,
-    UnicodeRangeSet,
+    Blob, Charmap, CharmapIndex, FallbackKey, FamilyId, FontInfoOverride, Language, Script,
+    ScriptExt as _, UnicodeRangeSet,
 };
 use icu_segmenter::GraphemeClusterSegmenter;
 use lru::LruCache;
@@ -18,6 +18,7 @@ use parley::{
     FontWeight, GenericFamily, Layout, LayoutContext, Line, LineHeight, OverflowWrap,
     PositionedLayoutItem, RangedBuilder, StyleProperty, setting::Tag,
 };
+use smallvec::SmallVec;
 use tessera_ui::{
     Color, Dp, PxPosition,
     render::{DrawContext, DrawablePipeline, FrameContext},
@@ -367,6 +368,62 @@ pub(crate) fn register_font_source(
     );
     resources.short_layouts.lock().clear();
     true
+}
+
+pub(crate) fn is_family_installed(family_name: &str) -> bool {
+    let resources = tessera_ui::runtime_resource::<TextResources>();
+    let mut engine = resources.engine.write();
+    engine.font_cx.collection.family_id(family_name).is_some()
+}
+
+pub(crate) fn any_uncovered_char(
+    family_name: Option<&str>,
+    text: &str,
+    mut predicate: impl FnMut(char) -> bool,
+) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let Some(family_name) = family_name else {
+        return text.chars().any(predicate);
+    };
+    let faces: SmallVec<[(Blob<u8>, CharmapIndex); 4]> = {
+        let resources = tessera_ui::runtime_resource::<TextResources>();
+        let mut guard = resources.engine.write();
+        let engine = &mut *guard;
+        let Some(family) = engine.font_cx.collection.family_by_name(family_name) else {
+            drop(guard);
+            return text.chars().any(predicate);
+        };
+        family
+            .fonts()
+            .iter()
+            .filter(|font| font.unicode_range().is_none())
+            .filter_map(|font| {
+                let blob = font.load(Some(&mut engine.font_cx.source_cache))?;
+                Some((blob, font.charmap_index()))
+            })
+            .collect()
+    };
+    if faces.is_empty() {
+        return text.chars().any(predicate);
+    }
+    let charmaps: SmallVec<[Charmap<'_>; 4]> = faces
+        .iter()
+        .filter_map(|(blob, index)| index.charmap(blob.data()))
+        .collect();
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let covered = charmaps
+            .iter()
+            .any(|charmap| charmap.map(ch as u32).is_some_and(|gid| gid != 0));
+        if !covered && predicate(ch) {
+            return true;
+        }
+    }
+    false
 }
 
 fn linear_to_srgb_channel(value: f32) -> f32 {
@@ -877,7 +934,8 @@ impl PartialEq for TextData {
         if Arc::ptr_eq(&self.layout, &other.layout) {
             return true;
         }
-        self.layout.measure == other.layout.measure
+        self.layout.font_revision == other.layout.font_revision
+            && self.layout.measure == other.layout.measure
             && self.layout.scroll == other.layout.scroll
             && self.layout.alignment == other.layout.alignment
             && self.layout.max_width == other.layout.max_width
@@ -1519,6 +1577,18 @@ mod tests {
             matched_font,
             "shaped run must resolve to the font registered under the overridden family name"
         );
+        assert!(crate::fonts::register_font_bytes(
+            Some("Tessera Alias Sans"),
+            font_bytes
+        ));
+        let reshaped = TextData::shape(
+            "Hello".into(),
+            Color::BLACK,
+            format,
+            TextConstraint::default(),
+        );
+        assert_eq!(shaped.measure_info(), reshaped.measure_info());
+        assert_ne!(shaped, reshaped);
     }
 
     fn empty_text_engine() -> super::TextEngine {
