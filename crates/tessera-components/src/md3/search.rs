@@ -608,23 +608,29 @@ impl KeyboardInputModifierNode for SearchInteractionModifier {
             if event.state != winit::event::ElementState::Pressed {
                 continue;
             }
-            match event.physical_key {
-                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape) => {
-                    self.controller.with_mut(SearchBarController::close);
-                    self.on_active_change.call(false);
-                    handled = true;
-                }
+            let logical_key = crate::text_edit_core::effective_logical_key(event);
+            if matches!(
+                event.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape)
+            ) || logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+            {
+                self.controller.with_mut(SearchBarController::close);
+                self.on_active_change.call(false);
+                handled = true;
+            } else if (matches!(
+                event.physical_key,
                 winit::keyboard::PhysicalKey::Code(
                     winit::keyboard::KeyCode::Enter | winit::keyboard::KeyCode::NumpadEnter,
-                ) if self
-                    .input_controller
-                    .with(|input| input.focus_handler().is_focused()) =>
-                {
-                    self.on_search
-                        .call(self.controller.with(|c| c.query().to_owned()));
-                    handled = true;
-                }
-                _ => {}
+                )
+            ) || logical_key
+                == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter))
+                && self.input_controller.with(|input| {
+                    input.focus_handler().is_focused() && input.composition().is_none()
+                })
+            {
+                self.on_search
+                    .call(self.controller.with(|c| c.query().to_owned()));
+                handled = true;
             }
         }
         if handled {

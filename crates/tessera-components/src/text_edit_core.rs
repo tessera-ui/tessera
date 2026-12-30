@@ -520,6 +520,106 @@ fn previous_word_boundary(text: &str, offset: usize) -> usize {
     boundaries[index]
 }
 
+pub(crate) fn effective_logical_key(event: &tessera_ui::KeyboardEvent) -> winit::keyboard::Key {
+    if matches!(event.logical_key, winit::keyboard::Key::Unidentified(_)) {
+        match event.text.as_deref() {
+            Some("\r" | "\n" | "\r\n") => return winit::keyboard::Key::Named(NamedKey::Enter),
+            Some("\t") => return winit::keyboard::Key::Named(NamedKey::Tab),
+            Some("\u{8}") => return winit::keyboard::Key::Named(NamedKey::Backspace),
+            Some("\u{7f}") => return winit::keyboard::Key::Named(NamedKey::Delete),
+            Some("\u{1b}") => return winit::keyboard::Key::Named(NamedKey::Escape),
+            _ => {}
+        }
+    }
+    event.logical_key.clone()
+}
+
+pub(crate) fn shortcut_key_letter(
+    logical_key: &winit::keyboard::Key,
+    physical_key: winit::keyboard::PhysicalKey,
+) -> Option<char> {
+    if let winit::keyboard::Key::Character(s) = logical_key {
+        let mut chars = s.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && ch.is_ascii_alphabetic()
+        {
+            return Some(ch.to_ascii_lowercase());
+        }
+    }
+    let winit::keyboard::PhysicalKey::Code(code) = physical_key else {
+        return None;
+    };
+    match code {
+        winit::keyboard::KeyCode::KeyA => Some('a'),
+        winit::keyboard::KeyCode::KeyC => Some('c'),
+        winit::keyboard::KeyCode::KeyX => Some('x'),
+        winit::keyboard::KeyCode::KeyV => Some('v'),
+        winit::keyboard::KeyCode::KeyZ => Some('z'),
+        winit::keyboard::KeyCode::KeyY => Some('y'),
+        _ => None,
+    }
+}
+
+fn text_to_edit_actions(text: &str, single_line: bool) -> Vec<TextEditAction> {
+    let mut actions = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !single_line {
+                    actions.push(TextEditAction::Enter);
+                }
+            }
+            '\n' => {
+                if !single_line {
+                    actions.push(TextEditAction::Enter);
+                }
+            }
+            '\t' => {
+                if !single_line {
+                    actions.push(TextEditAction::Insert('\t'));
+                }
+            }
+            ch if !ch.is_control() => actions.push(TextEditAction::Insert(ch)),
+            _ => {}
+        }
+    }
+    actions
+}
+
+fn sanitize_accessibility_text(text: &str, single_line: bool) -> String {
+    let mut sanitized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !single_line {
+                    sanitized.push('\n');
+                }
+            }
+            '\n' => {
+                if !single_line {
+                    sanitized.push('\n');
+                }
+            }
+            '\t' => {
+                if !single_line {
+                    sanitized.push('\t');
+                }
+            }
+            ch if !ch.is_control() => sanitized.push(ch),
+            _ => {}
+        }
+    }
+    sanitized
+}
+
 fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
     let mut offset = offset.min(text.len());
     while offset > 0 && !text.is_char_boundary(offset) {
@@ -3601,6 +3701,45 @@ impl TextEditorController {
         true
     }
 
+    pub(crate) fn apply_accessibility_action_request(
+        &mut self,
+        request: &tessera_ui::accesskit::ActionRequest,
+        single_line: bool,
+        on_change: CallbackWith<String, String>,
+        input_transform: Option<CallbackWith<String, String>>,
+    ) -> bool {
+        match (request.action, request.data.as_ref()) {
+            (
+                tessera_ui::accesskit::Action::SetValue,
+                Some(tessera_ui::accesskit::ActionData::Value(value)),
+            ) => {
+                let sanitized = sanitize_accessibility_text(value, single_line);
+                self.clear_composition();
+                let current_len = self.text().len();
+                self.replace_text_range_with_pipeline(
+                    0..current_len,
+                    &sanitized,
+                    TextSelection::collapsed(sanitized.len()),
+                    on_change,
+                    input_transform,
+                );
+                self.request_outer_caret_reveal();
+                true
+            }
+            (
+                tessera_ui::accesskit::Action::ReplaceSelectedText,
+                Some(tessera_ui::accesskit::ActionData::Value(value)),
+            ) => {
+                let sanitized = sanitize_accessibility_text(value, single_line);
+                self.clear_composition();
+                self.replace_selected_text_with_pipeline(&sanitized, on_change, input_transform);
+                self.request_outer_caret_reveal();
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn map_key_event_to_action_for_platform(
         &mut self,
         key_event: tessera_ui::KeyboardEvent,
@@ -3614,7 +3753,8 @@ impl TextEditorController {
             winit::event::ElementState::Released => return None,
         }
 
-        match key_event.logical_key {
+        let logical_key = effective_logical_key(&key_event);
+        match logical_key {
             winit::keyboard::Key::Named(named_key) => {
                 if is_macos
                     && key_modifiers.super_key()
@@ -3651,14 +3791,21 @@ impl TextEditorController {
                 };
                 self.handle_named_key(named_key, is_word_or_doc_mod, is_shift)
             }
-
-            winit::keyboard::Key::Character(s) => {
+            other_key => {
                 if key_modifiers.control_key() || key_modifiers.super_key() {
                     return None;
                 }
-                Some(s.chars().map(TextEditAction::Insert).collect::<Vec<_>>())
+                let text = key_event
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or(match &other_key {
+                        winit::keyboard::Key::Character(s) if !s.is_empty() => Some(s.as_str()),
+                        _ => None,
+                    })?;
+                let actions = text_to_edit_actions(text, self.single_line());
+                (!actions.is_empty()).then_some(actions)
             }
-            _ => None,
         }
     }
 

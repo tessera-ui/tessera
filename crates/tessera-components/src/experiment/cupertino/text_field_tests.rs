@@ -903,3 +903,109 @@ fn secure_field_mixed_reveal_renders_geometric_dots_beside_visible_character() {
         "unexpected mixed dot pitch: {avg_pitch:.2} pt"
     );
 }
+
+#[test]
+fn remote_keyboard_and_accessibility_actions_update_cupertino_fields() {
+    use tessera_ui::{
+        accesskit::{ActionData, ActionRequest, TreeId},
+        winit::keyboard::{Key, KeyLocation, NativeKey, NativeKeyCode, PhysicalKey},
+    };
+
+    #[derive(Clone, Default, PartialEq)]
+    struct RemoteCupertinoProbe {
+        text_controller: TestProbe<Option<State<TextFieldController>>>,
+        secret_controller: TestProbe<Option<State<TextFieldController>>>,
+        secret_value: TestProbe<String>,
+        submits: TestProbe<usize>,
+    }
+
+    #[tessera]
+    fn remote_cupertino_fixture(probe: RemoteCupertinoProbe) {
+        let text_controller = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
+        let secret_controller = remember(|| {
+            let mut controller = TextFieldController::new(Dp(13.0), Some(Dp(16.0)));
+            controller.set_text("secret");
+            controller
+        });
+        probe.text_controller.set(Some(text_controller));
+        probe.secret_controller.set(Some(secret_controller));
+        let submits = probe.submits.clone();
+        let secret_value = probe.secret_value.clone();
+        column().children(move || {
+            let submits = submits.clone();
+            let secret_value = secret_value.clone();
+            text_field()
+                .controller(text_controller)
+                .accessibility_label("Cupertino remote field")
+                .on_submit(move || submits.with_mut(|count| *count += 1));
+            secure_field()
+                .controller(secret_controller)
+                .accessibility_label("Cupertino remote secret")
+                .on_change(move |value| {
+                    secret_value.set(value.clone());
+                    value
+                });
+        });
+    }
+
+    let probe = RemoteCupertinoProbe::default();
+    let fixture_probe = probe.clone();
+    let mut ui = UiTest::new().content(move || remote_cupertino_fixture(fixture_probe.clone()));
+    ui.frames(2);
+    let text_controller = probe.text_controller.get().expect("text controller");
+    let secret_controller = probe.secret_controller.get().expect("secret controller");
+
+    ui.run(|| text_controller.with(|c| c.request_focus()));
+    ui.frames(2);
+
+    let packet = |text: &str| KeyboardEvent {
+        physical_key: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+        logical_key: Key::Unidentified(NativeKey::Windows(0xE7)),
+        text: Some(text.to_string()),
+        location: KeyLocation::Standard,
+        state: ElementState::Pressed,
+        repeat: false,
+    };
+    ui.inject_key_event(packet("remote"));
+    ui.inject_key_event(packet("\r"));
+    ui.frames(2);
+    assert_eq!(text_controller.with(|c| c.text()), "remote");
+    assert_eq!(probe.submits.get(), 1);
+
+    let (field_id, field_node) = ui.accessibility_node("Cupertino remote field");
+    assert!(field_node.supports_action(Action::SetValue));
+    assert!(field_node.supports_action(Action::ReplaceSelectedText));
+    assert!(ui.dispatch_accessibility_action(ActionRequest {
+        action: Action::SetValue,
+        target_tree: TreeId::ROOT,
+        target_node: field_id,
+        data: Some(ActionData::Value("alpha\nbeta".into())),
+    }));
+    ui.frames(2);
+    assert_eq!(text_controller.with(|c| c.text()), "alphabeta");
+
+    text_controller.with_mut(|c| c.set_selection_range(5..9));
+    assert!(ui.dispatch_accessibility_action(ActionRequest {
+        action: Action::ReplaceSelectedText,
+        target_tree: TreeId::ROOT,
+        target_node: field_id,
+        data: Some(ActionData::Value("!".into())),
+    }));
+    ui.frames(2);
+    assert_eq!(text_controller.with(|c| c.text()), "alpha!");
+
+    let (secret_id, secret_node) = ui.accessibility_node("Cupertino remote secret");
+    assert!(secret_node.supports_action(Action::SetValue));
+    assert_eq!(secret_controller.with(|c| c.text().chars().count()), 6);
+    secret_controller.with_mut(|c| c.set_cursor_offset(BULLET.len_utf8() * 2));
+    ui.frames(2);
+    assert!(ui.dispatch_accessibility_action(ActionRequest {
+        action: Action::SetValue,
+        target_tree: TreeId::ROOT,
+        target_node: secret_id,
+        data: Some(ActionData::Value("".into())),
+    }));
+    ui.frames(2);
+    assert_eq!(secret_controller.with(|c| c.text()), "");
+    assert_eq!(probe.secret_value.get(), "");
+}

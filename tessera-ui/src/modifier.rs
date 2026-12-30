@@ -366,6 +366,14 @@ pub trait SemanticsModifierNode: Any {
         accessibility: &mut AccessibilityNode,
         action_handler: &mut Option<AccessibilityActionHandler>,
     );
+
+    /// Handles an accessibility action request that may carry [`accesskit::ActionData`].
+    ///
+    /// Returning `true` consumes the request before [`AccessibilityActionHandler`] runs.
+    fn on_action_request(&self, request: &accesskit::ActionRequest) -> bool {
+        let _ = request;
+        false
+    }
 }
 
 /// A node-local pointer input modifier.
@@ -1534,6 +1542,25 @@ impl Modifier {
             actions.push(action);
         });
         actions
+    }
+
+    pub(crate) fn dispatch_semantics_action_request(
+        &self,
+        request: &accesskit::ActionRequest,
+    ) -> bool {
+        if !self.contains(ActionKinds::ATTACH_EFFECTS) {
+            return false;
+        }
+        let mut nodes: SmallVec<[&dyn SemanticsModifierNode; 2]> = SmallVec::new();
+        self.element.fold_actions(&mut |action| {
+            if let ModifierAction::Semantics(node) = action {
+                nodes.push(node.as_ref());
+            }
+        });
+        nodes
+            .into_iter()
+            .rev()
+            .any(|node| node.on_action_request(request))
     }
 
     pub(crate) fn input_geometry_eq(&self, other: &Self) -> bool {

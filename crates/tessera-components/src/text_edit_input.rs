@@ -12,7 +12,10 @@ use tessera_ui::{
 use crate::{
     pipelines::text::editor::{TextEditAction, TextEditMotion},
     pos_misc::is_position_inside_bounds,
-    text_edit_core::{ClickType, PlannedImeEvent, RectDef, TextEditorController},
+    text_edit_core::{
+        ClickType, PlannedImeEvent, RectDef, TextEditorController, effective_logical_key,
+        shortcut_key_letter,
+    },
 };
 
 const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
@@ -434,14 +437,15 @@ fn handle_text_input_keyboard(
     let mut all_actions = Vec::new();
     let mut should_block_keyboard = false;
     for key_event in input.keyboard_events.iter().cloned() {
-        if key_event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
+        let logical_key = effective_logical_key(&key_event);
+        if logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
             should_block_keyboard |= controller.with_mut(|controller| {
                 handle_editor_escape(controller, key_event.state, *on_change, *input_transform)
             });
             continue;
         }
         if let Some(behavior) =
-            single_line_key_behavior(args.single_line, key_event.state, &key_event.logical_key)
+            single_line_key_behavior(args.single_line, key_event.state, &logical_key)
         {
             match behavior {
                 SingleLineKeyBehavior::Submit => {
@@ -460,7 +464,7 @@ fn handle_text_input_keyboard(
         }
 
         if let Some(behavior) =
-            clipboard_shortcut_for_key(is_ctrl, is_shift, key_event.state, &key_event.logical_key)
+            clipboard_shortcut_for_key(is_ctrl, is_shift, key_event.state, &logical_key)
         {
             should_block_keyboard = true;
             #[cfg(not(target_family = "wasm"))]
@@ -497,7 +501,7 @@ fn handle_text_input_keyboard(
         if let Some(motion) = deletion_motion_for_platform(
             input.key_modifiers,
             key_event.state,
-            &key_event.logical_key,
+            &logical_key,
             is_macos,
         ) {
             should_block_keyboard = true;
@@ -510,10 +514,11 @@ fn handle_text_input_keyboard(
         }
 
         should_block_keyboard = true;
-        if let Some(command) = editor_shortcut_for_platform(
+        if let Some(command) = editor_shortcut_for_key_event(
             input.key_modifiers,
             key_event.state,
-            &key_event.logical_key,
+            &logical_key,
+            key_event.physical_key,
             is_macos,
         ) {
             match command {
@@ -788,10 +793,11 @@ enum EditorShortcutCommand {
     Redo,
 }
 
-fn editor_shortcut_for_platform(
+fn editor_shortcut_for_key_event(
     modifiers: winit::keyboard::ModifiersState,
     key_state: winit::event::ElementState,
     logical_key: &winit::keyboard::Key,
+    physical_key: winit::keyboard::PhysicalKey,
     is_macos: bool,
 ) -> Option<EditorShortcutCommand> {
     if key_state != winit::event::ElementState::Pressed || modifiers.alt_key() {
@@ -805,18 +811,16 @@ fn editor_shortcut_for_platform(
     if !primary {
         return None;
     }
-    let winit::keyboard::Key::Character(s) = logical_key else {
-        return None;
-    };
+    let key = shortcut_key_letter(logical_key, physical_key)?;
     let is_shift = modifiers.shift_key();
-    match s.to_lowercase().as_str() {
-        "a" if !is_shift => Some(EditorShortcutCommand::SelectAll),
-        "c" if !is_shift => Some(EditorShortcutCommand::Copy),
-        "x" if !is_shift => Some(EditorShortcutCommand::Cut),
-        "v" if !is_shift => Some(EditorShortcutCommand::Paste),
-        "z" if is_shift => Some(EditorShortcutCommand::Redo),
-        "z" => Some(EditorShortcutCommand::Undo),
-        "y" if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
+    match key {
+        'a' if !is_shift => Some(EditorShortcutCommand::SelectAll),
+        'c' if !is_shift => Some(EditorShortcutCommand::Copy),
+        'x' if !is_shift => Some(EditorShortcutCommand::Cut),
+        'v' if !is_shift => Some(EditorShortcutCommand::Paste),
+        'z' if is_shift => Some(EditorShortcutCommand::Redo),
+        'z' => Some(EditorShortcutCommand::Undo),
+        'y' if !is_macos && !is_shift => Some(EditorShortcutCommand::Redo),
         _ => None,
     }
 }
@@ -941,6 +945,40 @@ impl SemanticsModifierNode for TextInputSemanticsModifierNode {
     ) {
         apply_text_input_semantics(accessibility, action_handler, &self.args, &self.controller);
     }
+
+    fn on_action_request(&self, request: &tessera_ui::accesskit::ActionRequest) -> bool {
+        if !self.args.enabled {
+            return false;
+        }
+        let focus = self.controller.with(|c| *c.focus_handler());
+        match request.action {
+            Action::Focus => {
+                focus.request_focus();
+                true
+            }
+            Action::Blur => {
+                focus.clear_focus();
+                true
+            }
+            Action::Click => {
+                if focus.is_focused() && self.args.on_submit != Callback::noop() {
+                    self.args.on_submit.call();
+                } else {
+                    focus.request_focus();
+                }
+                true
+            }
+            _ if !self.args.read_only => self.controller.with_mut(|c| {
+                c.apply_accessibility_action_request(
+                    request,
+                    self.args.single_line,
+                    self.args.on_change,
+                    self.args.input_transform,
+                )
+            }),
+            _ => false,
+        }
+    }
 }
 
 fn is_editing_action(action: &TextEditAction) -> bool {
@@ -980,27 +1018,16 @@ fn apply_text_input_semantics(
     accessibility.is_editable_text = args.enabled && !args.read_only;
     accessibility.focusable = args.enabled;
     accessibility.actions.clear();
+    if args.enabled && !args.read_only {
+        accessibility
+            .actions
+            .extend([Action::SetValue, Action::ReplaceSelectedText]);
+    }
     if args.enabled && submit_action_enabled {
         accessibility.actions.push(Action::Click);
     }
 
-    if args.enabled {
-        let on_submit = args.on_submit;
-        *action_handler = Some(Box::new(move |action| match action {
-            Action::Focus => focus.request_focus(),
-            Action::Blur => focus.clear_focus(),
-            Action::Click => {
-                if focus.is_focused() && on_submit != Callback::noop() {
-                    on_submit.call();
-                } else {
-                    focus.request_focus();
-                }
-            }
-            _ => {}
-        }));
-    } else {
-        *action_handler = None;
-    }
+    *action_handler = None;
 }
 
 fn text_input_accessibility_role(single_line: bool) -> Role {
