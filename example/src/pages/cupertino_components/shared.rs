@@ -91,11 +91,13 @@ pub(crate) enum CupertinoSymbol {
     TrashCircle,
     WarningTriangle,
     Globe,
+    GlassClearRects,
+    GlassTintedRects,
 }
 
 impl CupertinoSymbol {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 66] = [
+    pub(crate) const ALL: [Self; 68] = [
         Self::SparklesStack,
         Self::Gear,
         Self::SliderGrid,
@@ -162,6 +164,8 @@ impl CupertinoSymbol {
         Self::TrashCircle,
         Self::WarningTriangle,
         Self::Globe,
+        Self::GlassClearRects,
+        Self::GlassTintedRects,
     ];
 }
 
@@ -718,6 +722,20 @@ pub(crate) fn symbol_svg_spec(symbol: CupertinoSymbol) -> (f32, f32, &'static st
 <ellipse cx="11.0" cy="11.0" rx="4.3" ry="9.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
 <path fill="none" stroke="currentColor" stroke-width="1.7" d="M1.4 8.2 H20.6 M1.4 13.8 H20.6"/>"##,
         ),
+        // Overlapping outlined rounded rectangles (Clear end of Liquid Glass slider)
+        CupertinoSymbol::GlassClearRects => (
+            26.0,
+            21.0,
+            r##"<path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M7.6 14.0 H5.0 A3.8 3.8 0 0 1 1.2 10.2 V5.0 A3.8 3.8 0 0 1 5.0 1.2 H14.6 A3.8 3.8 0 0 1 18.4 5.0 V6.8"/>
+<rect x="7.6" y="6.8" width="17.2" height="12.8" rx="3.8" fill="none" stroke="currentColor" stroke-width="2.1"/>"##,
+        ),
+        // Overlapping filled rounded rectangles with clean gap (Tinted end of Liquid Glass slider)
+        CupertinoSymbol::GlassTintedRects => (
+            26.0,
+            21.0,
+            r##"<path fill="currentColor" d="M6.2 13.8 H4.8 A4.2 4.2 0 0 1 0.6 9.6 V4.8 A4.2 4.2 0 0 1 4.8 0.6 H13.8 A4.2 4.2 0 0 1 18.0 4.8 V5.4 H12.2 A6.0 6.0 0 0 0 6.2 11.4 V13.8 Z"/>
+<rect x="8.0" y="7.2" width="17.4" height="13.2" rx="4.2" fill="currentColor"/>"##,
+        ),
     }
 }
 
@@ -1157,69 +1175,4 @@ pub(crate) fn rounded_mesh_gradient_image(
     );
     guard.insert(key, image.clone());
     image
-}
-
-/// Generates and caches a multi-stop linear gradient image with anti-aliased rounded corners.
-pub(crate) fn rounded_linear_gradient_image(
-    width_dp: f32,
-    height_dp: f32,
-    radius_dp: f32,
-    stops: &[Color],
-    start: [f32; 2],
-    end: [f32; 2],
-) -> ImageData {
-    type RoundedLinearCache = HashMap<(u32, u32, u32, Vec<u32>, [i32; 4]), ImageData>;
-    static CACHE: OnceLock<Mutex<RoundedLinearCache>> = OnceLock::new();
-    let (width, height, eff_scale) = capped_pixel_size(width_dp, height_dp, 1280.0);
-    let radius_px = (radius_dp * eff_scale).max(0.0);
-    let radius_key = (radius_px * 10.0).round() as u32;
-    let stop_key: Vec<u32> = stops
-        .iter()
-        .map(|&color| {
-            let [r, g, b, a] = color_to_srgba8(color);
-            u32::from_be_bytes([r, g, b, a])
-        })
-        .collect();
-    let coords_key = [
-        (start[0] * 1000.0).round() as i32,
-        (start[1] * 1000.0).round() as i32,
-        (end[0] * 1000.0).round() as i32,
-        (end[1] * 1000.0).round() as i32,
-    ];
-    let key = (width, height, radius_key, stop_key, coords_key);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match cache.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(image) = guard.get(&key) {
-        return image.clone();
-    }
-    if guard.len() >= 64 {
-        guard.clear();
-    }
-    let image = ImageData::from_rgba(
-        render_linear_pixels(width, height, stops, start, end, radius_px),
-        width,
-        height,
-    );
-    guard.insert(key, image.clone());
-    image
-}
-
-/// Generates and caches a circular linear gradient avatar image with anti-aliased SDF edge alpha.
-pub(crate) fn circular_linear_gradient_image(
-    diameter_dp: f32,
-    stops: &[Color],
-    start: [f32; 2],
-    end: [f32; 2],
-) -> ImageData {
-    rounded_linear_gradient_image(
-        diameter_dp,
-        diameter_dp,
-        diameter_dp * 0.5,
-        stops,
-        start,
-        end,
-    )
 }
