@@ -44,7 +44,7 @@ struct RenderPassParams<'a, 'commands> {
 
 struct BlitParams<'a> {
     encoder: &'a mut wgpu::CommandEncoder,
-    device: &'a wgpu::Device,
+    graphics: &'a crate::render::GraphicsDevice,
     source: &'a wgpu::TextureView,
     target: &'a wgpu::TextureView,
     bind_group_layout: &'a wgpu::BindGroupLayout,
@@ -909,7 +909,7 @@ impl RenderCore {
 
         RenderCore::blit_to_view(BlitParams {
             encoder: &mut encoder,
-            device: state.device,
+            graphics: state.graphics,
             source: &state.targets.offscreen,
             target: output_view,
             bind_group_layout: &state.blit.bind_group_layout,
@@ -1225,7 +1225,7 @@ impl RenderCore {
         let mut back = state.graphics.scratch_texture(descriptor);
         Self::blit_to_view(BlitParams {
             encoder,
-            device: state.device,
+            graphics: state.graphics,
             source: &state.targets.offscreen,
             target: &front,
             bind_group_layout: &state.blit.bind_group_layout,
@@ -1324,7 +1324,7 @@ impl RenderCore {
     fn blit_to_view(params: BlitParams<'_>) {
         let BlitParams {
             encoder,
-            device,
+            graphics,
             source,
             target,
             bind_group_layout,
@@ -1332,7 +1332,7 @@ impl RenderCore {
             pipeline,
             source_origin,
         } = params;
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             layout: bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1826,7 +1826,7 @@ mod tests {
                 let mut encoder = core.device.create_command_encoder(&Default::default());
                 RenderCore::blit_to_view(BlitParams {
                     encoder: &mut encoder,
-                    device: &core.device,
+                    graphics: &core.graphics,
                     source: &core.targets.offscreen,
                     target: core.offscreen_copy(),
                     bind_group_layout: &core.blit.bind_group_layout,
@@ -1908,7 +1908,7 @@ mod tests {
             }
             RenderCore::blit_to_view(BlitParams {
                 encoder: &mut encoder,
-                device: &core.device,
+                graphics: &core.graphics,
                 source: &core.targets.offscreen,
                 target,
                 bind_group_layout: &core.blit.bind_group_layout,

@@ -250,6 +250,9 @@ fn corner_inset(dy: f32, r: f32, k: f32) -> f32 {
         return 0.0;
     }
     let y = min(dy, r);
+    if abs(k - 2.0) < 0.001 {
+        return r - sqrt(max(r * r - y * y, 0.0));
+    }
     return r - pow(max(pow(r, k) - pow(y, k), 0.0), 1.0 / k);
 }
 

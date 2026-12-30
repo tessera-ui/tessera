@@ -31,16 +31,18 @@ pub(crate) struct FrameResources {
     groups: FxHashMap<GroupKey, (wgpu::BindGroup, u64)>,
 }
 
+const RETAINED_FRAMES: u64 = 60;
+
 impl FrameResources {
     pub(crate) fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.pages
-            .retain(|page| self.frame.wrapping_sub(page.last_used) <= 2);
+            .retain(|page| self.frame.wrapping_sub(page.last_used) <= RETAINED_FRAMES);
         for page in &mut self.pages {
             page.bytes.clear();
         }
         self.groups
-            .retain(|_, (_, frame)| self.frame.wrapping_sub(*frame) <= 2);
+            .retain(|_, (_, frame)| self.frame.wrapping_sub(*frame) <= RETAINED_FRAMES);
     }
 }
 
@@ -60,6 +62,15 @@ impl FrameBuffer {
             offset: self.offset,
             size: Some(self.size),
         })
+    }
+
+    /// Returns the backing buffer, aligned byte offset, and range size for dynamic-offset bindings.
+    pub fn dynamic_binding(&self) -> (&wgpu::Buffer, u32, NonZeroU64) {
+        (
+            &self.buffer,
+            u32::try_from(self.offset).expect("frame buffer offset fits in u32"),
+            self.size,
+        )
     }
 }
 

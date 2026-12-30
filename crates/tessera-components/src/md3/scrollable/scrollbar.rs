@@ -126,7 +126,36 @@ const AUTO_HIDE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq)]
 struct ScrollBarLayout {
-    thumb_offset: PxPosition,
+    orientation: ScrollOrientation,
+    target: ScrollbarTarget,
+    total: Px,
+    visible: Px,
+    explicit_offset: Option<Px>,
+}
+
+impl ScrollBarLayout {
+    fn thumb_offset(&self) -> PxPosition {
+        let current_offset = self.explicit_offset.unwrap_or_else(|| match self.target {
+            ScrollbarTarget::Viewport(state) => {
+                state.with(|c| self.orientation.axis_px(c.child_position()))
+            }
+            ScrollbarTarget::Editor(_) => Px::ZERO,
+        });
+        let (extent, travel) = match self.target {
+            ScrollbarTarget::Viewport(_) => (self.total, self.visible),
+            ScrollbarTarget::Editor(_) => (
+                self.total - self.visible,
+                self.visible - compute_thumb_size(self.visible, self.total),
+            ),
+        };
+        let progress = if extent <= Px::ZERO {
+            0.0
+        } else {
+            current_offset.to_f32().abs() / extent.to_f32()
+        };
+        self.orientation
+            .position(Px::from_f32(travel.to_f32() * progress), Px::ZERO)
+    }
 }
 
 impl tessera_ui::LayoutPolicy for ScrollBarLayout {
@@ -139,7 +168,8 @@ impl tessera_ui::LayoutPolicy for ScrollBarLayout {
 
         let thumb = children[1];
         thumb.measure(input, &Constraint::NONE)?;
-        result.place_child(thumb, self.thumb_offset);
+        let thumb_offset = input.placement(|| self.thumb_offset());
+        result.place_child(thumb, thumb_offset);
 
         Ok(result.with_size(size.size()))
     }
@@ -149,7 +179,7 @@ impl tessera_ui::LayoutPolicy for ScrollBarLayout {
     }
 
     fn placement_eq(&self, other: &Self) -> bool {
-        self.thumb_offset == other.thumb_offset
+        self == other
     }
 
     fn place(
@@ -166,7 +196,7 @@ impl tessera_ui::LayoutPolicy for ScrollBarLayout {
         let Some(&thumb) = children.get(1) else {
             return Some(result.into_placement_result());
         };
-        result.place_child(thumb, self.thumb_offset);
+        result.place_child(thumb, self.thumb_offset());
         Some(result.into_placement_result())
     }
 }
@@ -520,16 +550,6 @@ fn compute_thumb_progress(args: &ScrollBarConfig, offset: Px) -> f32 {
     }
 }
 
-pub(super) fn thumb_offset_px_for_viewport(total: Px, visible: Px, current_offset: Px) -> Px {
-    if total <= Px::ZERO || visible <= Px::ZERO {
-        return Px::ZERO;
-    }
-    let thumb_extent = compute_thumb_size(visible, total);
-    let max_offset = (visible - thumb_extent).max(Px::ZERO).to_f32();
-    let progress = (current_offset.to_f32().abs() / total.to_f32()).clamp(0.0, 1.0);
-    Px::from_f32(progress * max_offset)
-}
-
 fn compute_thumb_size(visible: Px, total: Px) -> Px {
     if total <= Px::ZERO {
         return visible.max(Px::ZERO);
@@ -613,7 +633,6 @@ struct ScrollbarSemanticsModifierNode {
     args: ScrollBarConfig,
     state: ScrollBarController,
     orientation: ScrollOrientation,
-    progress: f32,
 }
 
 impl SemanticsModifierNode for ScrollbarSemanticsModifierNode {
@@ -622,13 +641,15 @@ impl SemanticsModifierNode for ScrollbarSemanticsModifierNode {
         accessibility: &mut AccessibilityNode,
         action_handler: &mut Option<AccessibilityActionHandler>,
     ) {
+        let progress =
+            compute_thumb_progress(&self.args, self.args.resolved_offset(self.orientation));
         apply_scrollbar_semantics(
             accessibility,
             action_handler,
             &self.args,
             &self.state,
             self.orientation,
-            self.progress,
+            progress,
         );
     }
 }
@@ -878,7 +899,7 @@ fn scrollbar(
         }
         _ => None,
     };
-    let (total, visible, current_offset) = match target {
+    let (total, visible) = match target {
         ScrollbarTarget::Viewport(state) => {
             if let Some(sig) = viewport_signal {
                 let _ = sig.get();
@@ -886,7 +907,6 @@ fn scrollbar(
                     (
                         total.unwrap_or_else(|| orientation.extent(c.child_size())),
                         visible.unwrap_or_else(|| orientation.extent(c.visible_size())),
-                        orientation.axis_px(c.child_position()),
                     )
                 })
             } else {
@@ -894,16 +914,11 @@ fn scrollbar(
                     (
                         total.unwrap_or_else(|| orientation.extent(c.child_size())),
                         visible.unwrap_or_else(|| orientation.extent(c.visible_size())),
-                        explicit_offset.unwrap_or_else(|| orientation.axis_px(c.child_position())),
                     )
                 })
             }
         }
-        ScrollbarTarget::Editor(_) => (
-            total.unwrap_or_default(),
-            visible.unwrap_or_default(),
-            explicit_offset.unwrap_or_default(),
-        ),
+        ScrollbarTarget::Editor(_) => (total.unwrap_or_default(), visible.unwrap_or_default()),
     };
     let thickness = thickness.unwrap_or(ScrollbarDefaults::THICKNESS);
     let scrollbar_behavior = scrollbar_behavior.unwrap_or_default();
@@ -945,7 +960,6 @@ fn scrollbar(
         thumb_hover_color,
         scrollbar_controller,
     };
-    let thumb_offset_px = Px::from_f32(thumb_offset_for(&args, current_offset));
     let resolved_state = match args.scrollbar_controller {
         Some(controller) => controller,
         None => ScrollBarController::new(remember(ScrollBarInteractionState::default)),
@@ -958,22 +972,13 @@ fn scrollbar(
     if !matches!(args.scrollbar_behavior, ScrollBarBehavior::AutoHide) {
         interaction.scroll_activity = 0;
     }
-    scrollbar_rendered(
-        orientation,
-        args,
-        thumb_offset_px,
-        current_offset,
-        resolved_state,
-        interaction,
-    );
+    scrollbar_rendered(orientation, args, resolved_state, interaction);
 }
 
 #[tessera]
 fn scrollbar_rendered(
     orientation: ScrollOrientation,
     args: ScrollBarConfig,
-    thumb_offset_px: Px,
-    current_offset: Px,
     state: ScrollBarController,
     interaction: ScrollBarInteractionState,
 ) {
@@ -1178,12 +1183,10 @@ fn scrollbar_rendered(
     } else {
         modifier
     };
-    let scroll_progress = compute_thumb_progress(&args, current_offset).clamp(0.0, 1.0);
     let modifier = modifier.push_semantics(ScrollbarSemanticsModifierNode {
         args: args.clone(),
         state,
         orientation,
-        progress: scroll_progress,
     });
 
     let thumb_color = if has_overflow {
@@ -1193,7 +1196,11 @@ fn scrollbar_rendered(
         args.thumb_color.with_alpha(0.0)
     };
     tessera_ui::layout::layout(ScrollBarLayout {
-        thumb_offset: orientation.position(thumb_offset_px, Px::ZERO),
+        orientation,
+        target,
+        total: args.total,
+        visible: args.visible,
+        explicit_offset: args.explicit_offset,
     })
     .modifier(modifier)
     .child(move || {

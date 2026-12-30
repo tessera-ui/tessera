@@ -65,7 +65,7 @@ pub(crate) struct ScratchPool {
 }
 
 // Pooled textures unused for this many frames are released.
-const RETAINED_FRAMES: u64 = 2;
+const RETAINED_FRAMES: u64 = 60;
 const CACHE_BYTES: u64 = 64 << 20;
 
 impl ScratchPool {

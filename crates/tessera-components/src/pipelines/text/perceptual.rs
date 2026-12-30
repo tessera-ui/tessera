@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{Arc, Weak},
 };
 
@@ -30,7 +30,7 @@ mod drawing_tests;
 
 const MASK_BYTES: u64 = 32 * 1024 * 1024;
 const GLYPH_BYTES: usize = 16 * 1024 * 1024;
-const IDLE_FRAMES: u64 = 120;
+const IDLE_FRAMES: u64 = 1200;
 
 fn quantize_subpixel_8(pos: f32) -> (i32, u8) {
     let floor = pos.floor();
@@ -228,6 +228,7 @@ struct Mask {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     intrinsic: Option<(wgpu::Texture, wgpu::TextureView)>,
+    bind_group: wgpu::BindGroup,
     frame: u64,
 }
 
@@ -241,7 +242,8 @@ impl Mask {
 
 pub(crate) struct PerceptualTextPipeline {
     pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+    pass_layout: wgpu::BindGroupLayout,
+    mask_layout: wgpu::BindGroupLayout,
     masks: LruCache<MaskKey, Mask>,
     glyphs: GlyphCache,
     transparent: wgpu::TextureView,
@@ -253,16 +255,41 @@ pub(crate) struct PerceptualTextPipeline {
 
 impl PerceptualTextPipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Perceptual text"),
+        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Perceptual text pass"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(80),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Perceptual text mask"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -279,26 +306,6 @@ impl PerceptualTextPipeline {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -314,7 +321,7 @@ impl PerceptualTextPipeline {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Perceptual text"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&pass_layout), Some(&mask_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -369,7 +376,8 @@ impl PerceptualTextPipeline {
         });
         Self {
             pipeline,
-            layout,
+            pass_layout,
+            mask_layout,
             masks: LruCache::new(NonZeroUsize::new(2048).expect("nonzero capacity")),
             glyphs: GlyphCache::new(),
             transparent,
@@ -593,6 +601,28 @@ impl PerceptualTextPipeline {
         } else {
             None
         };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Perceptual text mask"),
+            layout: &self.mask_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        intrinsic
+                            .as_ref()
+                            .map_or(&self.transparent, |(_, view)| view),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.empty_tint.as_entire_binding(),
+                },
+            ],
+        });
         let bytes = area * if intrinsic.is_some() { 5 } else { 1 };
         while self.bytes + bytes > MASK_BYTES || self.masks.len() == self.masks.cap().get() {
             self.evict();
@@ -604,6 +634,7 @@ impl PerceptualTextPipeline {
                 texture,
                 view,
                 intrinsic,
+                bind_group,
                 frame: self.frame,
             },
         ) {
@@ -632,6 +663,7 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
             return;
         }
         context.render_pass.set_pipeline(&self.pipeline);
+        let mut cached_pass: Option<(wgpu::Buffer, wgpu::BindGroup)> = None;
         for (command, geometry) in context.commands {
             let origin = geometry.local_to_window.map_point(PxPosition::ZERO);
             let scale = geometry.local_to_window.scale();
@@ -652,28 +684,6 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
                 .map_or((Color::TRANSPARENT, &[][..]), |(color, rects)| {
                     (*color, rects.as_slice())
                 });
-            let tint_frame_buffer;
-            let tint_binding = if tint_rects.is_empty() {
-                self.empty_tint.as_entire_binding()
-            } else {
-                let tint_bounds: SmallVec<[[f32; 4]; 4]> = tint_rects
-                    .iter()
-                    .map(|r| {
-                        let min = geometry
-                            .local_to_window
-                            .map_point(PxPosition::new(r.x, r.y));
-                        let max = geometry
-                            .local_to_window
-                            .map_point(PxPosition::new(r.x + r.width, r.y + r.height));
-                        [min.x, min.y, max.x, max.y]
-                    })
-                    .collect();
-                tint_frame_buffer = context.graphics.frame_buffer(
-                    wgpu::BufferUsages::STORAGE,
-                    bytemuck::cast_slice(&tint_bounds),
-                );
-                tint_frame_buffer.binding()
-            };
             let uniform = [
                 [
                     base[0],
@@ -699,41 +709,84 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
             let buffer = context
                 .graphics
                 .frame_buffer(wgpu::BufferUsages::UNIFORM, bytemuck::cast_slice(&uniform));
-            let bind_group = context
-                .graphics
-                .cached_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Perceptual text"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buffer.binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&mask.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                context.scene_texture_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(
-                                mask.intrinsic
-                                    .as_ref()
-                                    .map_or(&self.transparent, |(_, view)| view),
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: tint_binding,
-                        },
-                    ],
-                });
-            context.render_pass.set_bind_group(0, &bind_group, &[]);
+            let (uniform_buffer, dynamic_offset, uniform_size) = buffer.dynamic_binding();
+            let pass_group = if let Some((cached_buffer, group)) = cached_pass.as_ref()
+                && cached_buffer == uniform_buffer
+            {
+                group
+            } else {
+                let group = context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text pass"),
+                        layout: &self.pass_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: uniform_buffer,
+                                    offset: 0,
+                                    size: Some(uniform_size),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    context.scene_texture_view,
+                                ),
+                            },
+                        ],
+                    });
+                &cached_pass.insert((uniform_buffer.clone(), group)).1
+            };
+            context
+                .render_pass
+                .set_bind_group(0, pass_group, &[dynamic_offset]);
+            if tint_rects.is_empty() {
+                context.render_pass.set_bind_group(1, &mask.bind_group, &[]);
+            } else {
+                let tint_bounds: SmallVec<[[f32; 4]; 4]> = tint_rects
+                    .iter()
+                    .map(|r| {
+                        let min = geometry
+                            .local_to_window
+                            .map_point(PxPosition::new(r.x, r.y));
+                        let max = geometry
+                            .local_to_window
+                            .map_point(PxPosition::new(r.x + r.width, r.y + r.height));
+                        [min.x, min.y, max.x, max.y]
+                    })
+                    .collect();
+                let tint_buffer = context.graphics.frame_buffer(
+                    wgpu::BufferUsages::STORAGE,
+                    bytemuck::cast_slice(&tint_bounds),
+                );
+                let mask_group = context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text mask"),
+                        layout: &self.mask_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&mask.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    mask.intrinsic
+                                        .as_ref()
+                                        .map_or(&self.transparent, |(_, view)| view),
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: tint_buffer.binding(),
+                            },
+                        ],
+                    });
+                context.render_pass.set_bind_group(1, &mask_group, &[]);
+            }
             context.render_pass.draw(0..6, 0..1);
         }
     }
@@ -810,9 +863,9 @@ mod tests {
         cache.image(key, 2, 3, &font_data, &[], 0.0).unwrap();
         assert!(!cache.images.contains(&(key, 0)));
         assert_eq!(cache.bytes, bytes * 2);
-        cache.begin_frame(123);
+        cache.begin_frame(2 + IDLE_FRAMES + 1);
         assert_eq!(cache.images.len(), 1);
-        cache.begin_frame(124);
+        cache.begin_frame(3 + IDLE_FRAMES + 1);
         assert!(cache.images.is_empty());
         assert_eq!(cache.bytes, 0);
     }

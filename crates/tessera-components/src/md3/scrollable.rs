@@ -193,8 +193,6 @@ pub struct ScrollableController {
     /// offset.
     positioned: bool,
     signals: Option<ScrollableSignals>,
-    last_thumb_v: Option<Px>,
-    last_thumb_h: Option<Px>,
     lazy_window: Option<LazyScrollWindow>,
 }
 
@@ -231,8 +229,6 @@ impl ScrollableController {
             overscroll_dragging: false,
             positioned: false,
             signals: None,
-            last_thumb_v: None,
-            last_thumb_h: None,
             lazy_window: None,
         }
     }
@@ -276,8 +272,6 @@ impl ScrollableController {
     }
 
     fn notify_extents_changed(&mut self) {
-        self.last_thumb_v = None;
-        self.last_thumb_h = None;
         if let Some(signals) = self.signals {
             bump_signal(signals.scrollbar_v);
             bump_signal(signals.scrollbar_h);
@@ -288,26 +282,6 @@ impl ScrollableController {
     }
 
     fn notify_position_changed(&mut self) {
-        if let Some(signals) = self.signals {
-            let thumb_v = scrollbar::thumb_offset_px_for_viewport(
-                self.child_size.height,
-                self.visible_size.height,
-                self.child_position.y_px(),
-            );
-            if self.last_thumb_v != Some(thumb_v) {
-                self.last_thumb_v = Some(thumb_v);
-                bump_signal(signals.scrollbar_v);
-            }
-            let thumb_h = scrollbar::thumb_offset_px_for_viewport(
-                self.child_size.width,
-                self.visible_size.width,
-                self.child_position.x_px(),
-            );
-            if self.last_thumb_h != Some(thumb_h) {
-                self.last_thumb_h = Some(thumb_h);
-                bump_signal(signals.scrollbar_h);
-            }
-        }
         if let Some(window) = self.lazy_window {
             let offset = if window.vertical {
                 (-self.child_position.y_px()).max(Px::ZERO)
@@ -1211,8 +1185,6 @@ impl BuildModifierNode for ScrollBuild {
         if controller.with_untracked(|c| c.signals != Some(signals)) {
             controller.with_mut(|c| {
                 c.signals = Some(signals);
-                c.last_thumb_v = None;
-                c.last_thumb_h = None;
             });
         }
         let _ = anim_signal.get();
@@ -2330,8 +2302,6 @@ fn scrollable_viewport(
     if controller.with_untracked(|c| c.signals != Some(signals)) {
         controller.with_mut(|c| {
             c.signals = Some(signals);
-            c.last_thumb_v = None;
-            c.last_thumb_h = None;
         });
     }
     let _ = stretch_signal.get();

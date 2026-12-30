@@ -17,7 +17,7 @@ const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const SAMPLES_PER_BUFFER: usize = 64;
 pub(super) const ATLAS_CACHE_BYTES: u64 = 32 << 20;
 // Entries survive brief absences, such as icons scrolled out and back in.
-pub(super) const RETAINED_FRAMES: u64 = 120;
+pub(super) const RETAINED_FRAMES: u64 = 600;
 
 struct GeometryResources {
     vertex_buffer: tessera_ui::render::TrackedBuffer,

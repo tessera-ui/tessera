@@ -22,11 +22,11 @@ use tessera_ui::{
     AxisConstraint, CallbackWith, Color, ComputedData, Constraint, Dp, DrawModifierContent,
     DrawModifierContext, DrawModifierNode, KeyboardInput, KeyboardInputModifierNode, LayoutPolicy,
     LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, ScrollDeltaUnit, State,
+    Task,
     focus::FocusRevealRequest,
-    launch,
     layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    remember, spawn_local, tessera, use_context,
     winit::{
         event::ElementState,
         keyboard::{Key, NamedKey},
@@ -132,8 +132,8 @@ impl Extents {
 #[derive(Clone)]
 struct ScrollLayout {
     axes: ScrollAxes,
-    offset: (f32, f32),
-    stretch: (f32, f32),
+    offset: State<(f32, f32)>,
+    stretch: State<(f32, f32)>,
     extents: Rc<Cell<Extents>>,
 }
 
@@ -167,10 +167,12 @@ impl LayoutPolicy for ScrollLayout {
         };
         self.extents.set(extents);
         let (max_x, max_y) = extents.max_offset();
-        let x = -(self.offset.0.clamp(0.0, max_x) + rubber_band(self.stretch.0, extents.viewport.0))
-            .round() as i32;
-        let y = -(self.offset.1.clamp(0.0, max_y) + rubber_band(self.stretch.1, extents.viewport.1))
-            .round() as i32;
+        let offset = self.offset.get();
+        let stretch = self.stretch.get();
+        let x = -(offset.0.clamp(0.0, max_x) + rubber_band(stretch.0, extents.viewport.0)).round()
+            as i32;
+        let y = -(offset.1.clamp(0.0, max_y) + rubber_band(stretch.1, extents.viewport.1)).round()
+            as i32;
         let mut result = LayoutResult::new(viewport);
         if let Some(child) = children.first() {
             result.place_child(*child, PxPosition::new(Px(x), Px(y)));
@@ -209,10 +211,16 @@ impl LayoutPolicy for ScrollLayout {
         };
         self.extents.set(extents);
         let (max_x, max_y) = extents.max_offset();
-        let x = -(self.offset.0.clamp(0.0, max_x) + rubber_band(self.stretch.0, extents.viewport.0))
-            .round() as i32;
-        let y = -(self.offset.1.clamp(0.0, max_y) + rubber_band(self.stretch.1, extents.viewport.1))
-            .round() as i32;
+        let (x, y) = scope.placement(|| {
+            let offset = self.offset.get();
+            let stretch = self.stretch.get();
+            (
+                -(offset.0.clamp(0.0, max_x) + rubber_band(stretch.0, extents.viewport.0)).round()
+                    as i32,
+                -(offset.1.clamp(0.0, max_y) + rubber_band(stretch.1, extents.viewport.1)).round()
+                    as i32,
+            )
+        });
         let mut result = LayoutResult::new(viewport);
         if let Some(child) = children.first() {
             result.place_child(*child, PxPosition::new(Px(x), Px(y)));
@@ -235,8 +243,9 @@ struct ScrollKeyboard {
     axes: ScrollAxes,
     offset: State<(f32, f32)>,
     stretch: State<(f32, f32)>,
-    activity: State<u64>,
-    fling: State<(u64, ScrollVelocity)>,
+    shown: State<Eased>,
+    activity_task: Rc<RefCell<Option<Task>>>,
+    fling_task: Rc<RefCell<Option<Task>>>,
     extents: Rc<Cell<Extents>>,
 }
 
@@ -292,22 +301,138 @@ impl KeyboardInputModifierNode for ScrollKeyboard {
             }
             self.offset.set(next);
             self.stretch.set((0.0, 0.0));
-            let (id, vel) = self.fling.get();
-            if !vel.is_zero() {
-                self.fling.set((id + 1, ScrollVelocity::default()));
-            }
-            self.activity.set(self.activity.get() + 1);
+            self.fling_task.borrow_mut().take();
+            restart_activity(&self.activity_task, self.shown);
             false
         });
     }
 }
 
+fn restart_activity(slot: &Rc<RefCell<Option<Task>>>, shown: State<Eased>) {
+    let task = spawn_local(async move {
+        if !shown.is_alive() {
+            return;
+        }
+        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
+        wait_delay(SCROLLER_HOLD).await;
+        if shown.is_alive() {
+            animate_to(shown, 0.0).await;
+        }
+    });
+    *slot.borrow_mut() = Some(task);
+}
+
+fn restart_stretch_decay(
+    slot: &Rc<RefCell<Option<Task>>>,
+    stretch: State<(f32, f32)>,
+    dragging: State<bool>,
+) {
+    let task = spawn_local(async move {
+        wait_delay(STRETCH_HOLD).await;
+        if !stretch.is_alive() {
+            return;
+        }
+        let mut last = None;
+        run_frames(stretch, move |current_stretch, now| {
+            if dragging.is_alive() && dragging.get() {
+                return false;
+            }
+            let elapsed = last
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or(0.0);
+            last = Some(now);
+            let decay = (-STRETCH_DECAY * elapsed).exp();
+            current_stretch.0 *= decay;
+            current_stretch.1 *= decay;
+            if current_stretch.0.abs() < 0.5 && current_stretch.1.abs() < 0.5 {
+                *current_stretch = (0.0, 0.0);
+                return false;
+            }
+            true
+        })
+        .await;
+    });
+    *slot.borrow_mut() = Some(task);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restart_fling(
+    fling_slot: &Rc<RefCell<Option<Task>>>,
+    activity_slot: &Rc<RefCell<Option<Task>>>,
+    axes: ScrollAxes,
+    offset: State<(f32, f32)>,
+    dragging: State<bool>,
+    shown: State<Eased>,
+    extents: Rc<Cell<Extents>>,
+    velocity: ScrollVelocity,
+) {
+    if velocity.is_zero() {
+        fling_slot.borrow_mut().take();
+        return;
+    }
+    let activity_slot = activity_slot.clone();
+    let task = spawn_local(async move {
+        if !shown.is_alive() || !offset.is_alive() {
+            return;
+        }
+        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
+        let mut moved = false;
+        let mut inertia = ExponentialInertia::new(0.0, 0.0, velocity, INERTIA_DECAY);
+        let mut last = None;
+        run_frames(offset, |current_offset, now| {
+            if dragging.is_alive() && dragging.get() {
+                return false;
+            }
+            let Some(prev) = last.replace(now) else {
+                return true;
+            };
+            let dt = now.saturating_duration_since(prev);
+            if dt.is_zero() {
+                return true;
+            }
+            let step = inertia.advance(dt);
+            let (max_x, max_y) = extents.get().max_offset();
+            let (mut next_x, mut next_y) = *current_offset;
+            if axes.horizontal() {
+                let (nx, _, rem_x) = scroll_axis(next_x, 0.0, step.x, max_x, false);
+                next_x = nx;
+                if rem_x.abs() > f32::EPSILON {
+                    inertia.velocity_x = 0.0;
+                }
+            } else {
+                inertia.velocity_x = 0.0;
+            }
+            if axes.vertical() {
+                let (ny, _, rem_y) = scroll_axis(next_y, 0.0, step.y, max_y, false);
+                next_y = ny;
+                if rem_y.abs() > f32::EPSILON {
+                    inertia.velocity_y = 0.0;
+                }
+            } else {
+                inertia.velocity_y = 0.0;
+            }
+            if (next_x, next_y) != *current_offset {
+                *current_offset = (next_x, next_y);
+                moved = true;
+            }
+            inertia.velocity_x.hypot(inertia.velocity_y) >= STOP_FLING_SPEED
+        })
+        .await;
+        if moved && shown.is_alive() {
+            restart_activity(&activity_slot, shown);
+        }
+    });
+    *fling_slot.borrow_mut() = Some(task);
+}
+
 #[derive(Clone)]
 struct Scrollers {
     axes: ScrollAxes,
-    offset: (f32, f32),
+    offset: State<(f32, f32)>,
+    shown: State<Eased>,
+    shows_indicators: bool,
+    dark: bool,
     extents: Rc<Cell<Extents>>,
-    color: Color,
     separator_color: Color,
     edge: Option<(ScrollEdgeEffectStyle, Color)>,
 }
@@ -316,7 +441,9 @@ impl PartialEq for Scrollers {
     fn eq(&self, other: &Self) -> bool {
         self.axes == other.axes
             && self.offset == other.offset
-            && self.color == other.color
+            && self.shown == other.shown
+            && self.shows_indicators == other.shows_indicators
+            && self.dark == other.dark
             && self.separator_color == other.separator_color
             && self.edge == other.edge
             && Rc::ptr_eq(&self.extents, &other.extents)
@@ -347,9 +474,10 @@ impl DrawModifierNode for Scrollers {
     ) {
         content.draw(context.render_input);
         let extents = self.extents.get();
+        let offset = self.offset.get();
         if let Some((style, background)) = self.edge
             && style != ScrollEdgeEffectStyle::None
-            && self.offset.1 > 0.0
+            && offset.1 > 0.0
         {
             let height = Dp::from_pixels_f32(extents.viewport.1).0;
             let mut metadata = context.render_input.metadata_mut();
@@ -385,7 +513,18 @@ impl DrawModifierNode for Scrollers {
                 });
             }
         }
-        if self.color.a <= 0.0 {
+        let alpha = if self.shows_indicators {
+            self.shown.with(Eased::value)
+        } else {
+            0.0
+        };
+        let color = if self.dark {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        }
+        .with_alpha(0.5 * alpha);
+        if color.a <= 0.0 {
             return;
         }
         let (max_x, max_y) = extents.max_offset();
@@ -396,9 +535,9 @@ impl DrawModifierNode for Scrollers {
         if self.axes.vertical() && max_y > 0.0 && extents.content.1 > 0.0 {
             let length = (height * f64::from(extents.viewport.1 / extents.content.1)).max(18.0);
             let travel = (height - length - 4.0).max(0.0);
-            let top = 2.0 + travel * f64::from(self.offset.1.clamp(0.0, max_y) / max_y);
+            let top = 2.0 + travel * f64::from(offset.1.clamp(0.0, max_y) / max_y);
             fragment.push_draw_command(thumb(
-                self.color,
+                color,
                 [
                     Dp(top),
                     Dp(2.0),
@@ -410,9 +549,9 @@ impl DrawModifierNode for Scrollers {
         if self.axes.horizontal() && max_x > 0.0 && extents.content.0 > 0.0 {
             let length = (width * f64::from(extents.viewport.0 / extents.content.0)).max(18.0);
             let travel = (width - length - 4.0).max(0.0);
-            let left = 2.0 + travel * f64::from(self.offset.0.clamp(0.0, max_x) / max_x);
+            let left = 2.0 + travel * f64::from(offset.0.clamp(0.0, max_x) / max_x);
             fragment.push_draw_command(thumb(
-                self.color,
+                color,
                 [
                     Dp((height - 9.0).max(0.0)),
                     Dp((width - left - length).max(0.0)),
@@ -477,102 +616,11 @@ pub fn scroll_view(
     let offset = remember(|| (0.0f32, 0.0f32));
     let stretch = remember(|| (0.0f32, 0.0f32));
     let dragging = remember(|| false);
-    let activity = remember(|| 0u64);
-    let stretching = remember(|| 0u64);
-    let fling = remember(|| (0u64, ScrollVelocity::default()));
+    let activity_task = remember(|| Rc::new(RefCell::new(None::<Task>))).get();
+    let stretch_task = remember(|| Rc::new(RefCell::new(None::<Task>))).get();
+    let fling_task = remember(|| Rc::new(RefCell::new(None::<Task>))).get();
     let extents = remember(|| Rc::new(Cell::new(Extents::default()))).get();
     let shown = remember(|| Eased::new(0.0, SCROLLER_FADE));
-
-    let count = activity.get();
-    launch(count, async move {
-        if count == 0 {
-            return;
-        }
-        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
-        wait_delay(SCROLLER_HOLD).await;
-        animate_to(shown, 0.0).await;
-    });
-
-    let pulls = stretching.get();
-    launch(pulls, async move {
-        if pulls == 0 {
-            return;
-        }
-        wait_delay(STRETCH_HOLD).await;
-        let mut last = None;
-        run_frames(stretch, move |current_stretch, now| {
-            if dragging.is_alive() && dragging.get() {
-                return false;
-            }
-            let elapsed = last
-                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-                .unwrap_or(0.0);
-            last = Some(now);
-            let decay = (-STRETCH_DECAY * elapsed).exp();
-            current_stretch.0 *= decay;
-            current_stretch.1 *= decay;
-            if current_stretch.0.abs() < 0.5 && current_stretch.1.abs() < 0.5 {
-                *current_stretch = (0.0, 0.0);
-                return false;
-            }
-            true
-        })
-        .await;
-    });
-
-    let (fling_id, fling_velocity) = fling.get();
-    let fling_extents = extents.clone();
-    launch(fling_id, async move {
-        if fling_id == 0 || fling_velocity.is_zero() {
-            return;
-        }
-        shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
-        let mut moved = false;
-        let mut inertia = ExponentialInertia::new(0.0, 0.0, fling_velocity, INERTIA_DECAY);
-        let mut last = None;
-        run_frames(offset, |current_offset, now| {
-            if dragging.is_alive() && dragging.get() {
-                return false;
-            }
-            let Some(prev) = last.replace(now) else {
-                return true;
-            };
-            let dt = now.saturating_duration_since(prev);
-            if dt.is_zero() {
-                return true;
-            }
-            let step = inertia.advance(dt);
-            let (max_x, max_y) = fling_extents.get().max_offset();
-            let (mut next_x, mut next_y) = *current_offset;
-            if axes.horizontal() {
-                let (nx, _, rem_x) = scroll_axis(next_x, 0.0, step.x, max_x, false);
-                next_x = nx;
-                if rem_x.abs() > f32::EPSILON {
-                    inertia.velocity_x = 0.0;
-                }
-            } else {
-                inertia.velocity_x = 0.0;
-            }
-            if axes.vertical() {
-                let (ny, _, rem_y) = scroll_axis(next_y, 0.0, step.y, max_y, false);
-                next_y = ny;
-                if rem_y.abs() > f32::EPSILON {
-                    inertia.velocity_y = 0.0;
-                }
-            } else {
-                inertia.velocity_y = 0.0;
-            }
-            if (next_x, next_y) != *current_offset {
-                *current_offset = (next_x, next_y);
-                moved = true;
-            }
-            inertia.velocity_x.hypot(inertia.velocity_y) >= STOP_FLING_SPEED
-        })
-        .await;
-        if moved && activity.is_alive() {
-            activity.set(activity.get() + 1);
-        }
-    });
 
     let theme = match use_context::<CupertinoTheme>() {
         Some(theme) => theme.get(),
@@ -583,17 +631,21 @@ pub fn scroll_view(
         None => CupertinoIdiom::default(),
     };
     let dark = theme.appearance == Appearance::Dark;
-    let alpha = if shows_indicators.unwrap_or(true) {
-        shown.with(Eased::value)
-    } else {
-        0.0
-    };
-    let color = if dark { Color::WHITE } else { Color::BLACK }.with_alpha(0.5 * alpha);
+    let shows_indicators = shows_indicators.unwrap_or(true);
 
     let wheel_extents = extents.clone();
     let drag_extents = extents.clone();
     let key_extents = extents.clone();
     let reveal_extents = extents.clone();
+    let key_activity = activity_task.clone();
+    let key_fling = fling_task.clone();
+    let wheel_activity = activity_task.clone();
+    let wheel_stretch = stretch_task.clone();
+    let wheel_fling = fling_task.clone();
+    let drag_activity = activity_task.clone();
+    let drag_stretch = stretch_task.clone();
+    let drag_fling = fling_task.clone();
+    let reveal_activity = activity_task.clone();
 
     let modifier = modifier
         .unwrap_or_default()
@@ -602,12 +654,16 @@ pub fn scroll_view(
             axes,
             offset,
             stretch,
-            activity,
-            fling,
+            shown,
+            activity_task: key_activity,
+            fling_task: key_fling,
             extents: key_extents,
         })
         .pointer_input(axes, move |mut scope| {
             let wheel_extents = wheel_extents.clone();
+            let wheel_activity = wheel_activity.clone();
+            let wheel_stretch = wheel_stretch.clone();
+            let wheel_fling = wheel_fling.clone();
             async move {
                 detect_scroll_gestures(
                     &mut scope,
@@ -616,10 +672,7 @@ pub fn scroll_view(
                         if !event.is_pointer_inside() {
                             return;
                         }
-                        let (id, vel) = fling.get();
-                        if !vel.is_zero() {
-                            fling.set((id + 1, ScrollVelocity::default()));
-                        }
+                        wheel_fling.borrow_mut().take();
                         let (max_x, max_y) = wheel_extents.get().max_offset();
                         let (dx, dy) = scroll.pixel_delta();
                         let precise = scroll.unit == ScrollDeltaUnit::Pixel;
@@ -638,12 +691,12 @@ pub fn scroll_view(
                         let (used_x, used_y) = (dx - remaining_x, dy - remaining_y);
                         if (next_x, next_y) != (x, y) {
                             offset.set((next_x, next_y));
-                            activity.set(activity.get() + 1);
+                            restart_activity(&wheel_activity, shown);
                         }
                         let next_stretch = (next_stretch_x, next_stretch_y);
                         if next_stretch != (stretch_x, stretch_y) {
                             stretch.set(next_stretch);
-                            stretching.set(stretching.get() + 1);
+                            restart_stretch_decay(&wheel_stretch, stretch, dragging);
                         }
                         if remaining_x.abs() < f32::EPSILON && remaining_y.abs() < f32::EPSILON {
                             scroll.delta_x = 0.0;
@@ -661,6 +714,9 @@ pub fn scroll_view(
         })
         .pointer_input(axes, move |mut scope| {
             let drag_extents = drag_extents.clone();
+            let drag_activity = drag_activity.clone();
+            let drag_stretch = drag_stretch.clone();
+            let drag_fling = drag_fling.clone();
             async move {
                 let drag_axis = match axes {
                     ScrollAxes::Vertical => Some(DragAxis::Vertical),
@@ -681,10 +737,7 @@ pub fn scroll_view(
                             Duration::from_millis(50),
                         ));
                         dragging.set(true);
-                        let (id, vel) = fling.get();
-                        if !vel.is_zero() {
-                            fling.set((id + 1, ScrollVelocity::default()));
-                        }
+                        drag_fling.borrow_mut().take();
                     },
                     |_event, change, delta| {
                         let (max_x, max_y) = drag_extents.get().max_offset();
@@ -702,7 +755,7 @@ pub fn scroll_view(
                         };
                         if (nx, ny) != (x, y) {
                             offset.set((nx, ny));
-                            activity.set(activity.get() + 1);
+                            restart_activity(&drag_activity, shown);
                         }
                         if (nsx, nsy) != (sx, sy) {
                             stretch.set((nsx, nsy));
@@ -726,10 +779,18 @@ pub fn scroll_view(
                             .unwrap_or_default();
                         let (sx, sy) = stretch.get();
                         if sx.abs() > 0.0 || sy.abs() > 0.0 {
-                            stretching.set(stretching.get() + 1);
+                            restart_stretch_decay(&drag_stretch, stretch, dragging);
                         } else if velocity.x.hypot(velocity.y) >= MIN_FLING_SPEED {
-                            let (id, _) = fling.get();
-                            fling.set((id + 1, velocity));
+                            restart_fling(
+                                &drag_fling,
+                                &drag_activity,
+                                axes,
+                                offset,
+                                dragging,
+                                shown,
+                                drag_extents.clone(),
+                                velocity,
+                            );
                         }
                     },
                     || {
@@ -737,11 +798,8 @@ pub fn scroll_view(
                         if dragging.is_alive() && dragging.get() {
                             dragging.set(false);
                         }
-                        if stretch.is_alive()
-                            && stretch.get() != (0.0, 0.0)
-                            && stretching.is_alive()
-                        {
-                            stretching.set(stretching.get() + 1);
+                        if stretch.is_alive() && stretch.get() != (0.0, 0.0) {
+                            restart_stretch_decay(&drag_stretch, stretch, dragging);
                         }
                     },
                 )
@@ -770,7 +828,7 @@ pub fn scroll_view(
                 return false;
             }
             offset.set(next);
-            activity.set(activity.get() + 1);
+            restart_activity(&reveal_activity, shown);
             true
         }));
 
@@ -782,9 +840,11 @@ pub fn scroll_view(
     };
     let scrollers = Scrollers {
         axes,
-        offset: offset.get(),
+        offset,
+        shown,
+        shows_indicators,
+        dark,
         extents: extents.clone(),
-        color,
         separator_color: theme.separator_color(),
         edge: (resolved_edge_style != ScrollEdgeEffectStyle::None)
             .then_some((resolved_edge_style, edge_background)),
@@ -796,8 +856,8 @@ pub fn scroll_view(
     };
     layout(ScrollLayout {
         axes,
-        offset: offset.get(),
-        stretch: stretch.get(),
+        offset,
+        stretch,
         extents,
     })
     .modifier(modifier)
