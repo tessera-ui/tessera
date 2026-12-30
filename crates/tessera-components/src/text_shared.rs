@@ -29,6 +29,21 @@ pub(crate) struct TextMetrics {
     pub point_size: Option<f32>,
 }
 
+impl TextMetrics {
+    fn format(self, perceptual: bool) -> TextFormat {
+        TextFormat::new(
+            self.font_size,
+            self.line_height,
+            self.weight,
+            self.letter_spacing,
+            self.family,
+        )
+        .with_optical_size(self.optical_size)
+        .with_point_size(self.point_size)
+        .with_native_rasterization(perceptual)
+    }
+}
+
 #[tessera]
 pub(crate) fn text_node(
     content: Arc<str>,
@@ -48,7 +63,6 @@ pub(crate) fn text_node(
     };
     // A draw-only rebuild can reuse measurement and its glyph buffer.
     let shaped = remember(|| Arc::new(Mutex::new(None))).get();
-    let font_family = metrics.family;
     layout(TextLayout {
         text: content.clone(),
         single_line,
@@ -59,7 +73,7 @@ pub(crate) fn text_node(
     .draw(TextDraw {
         color,
         text: content,
-        font_family,
+        metrics,
         shaped,
         perceptual,
         underline,
@@ -118,16 +132,7 @@ impl PartialEq for TextLayout {
 impl TextLayout {
     fn measure_text(&self, constraint: TextConstraint) -> TextMeasureInfo {
         let fonts = crate::fonts::prepare(&self.text, self.metrics.family);
-        let format = TextFormat::new(
-            self.metrics.font_size,
-            self.metrics.line_height,
-            self.metrics.weight,
-            self.metrics.letter_spacing,
-            self.metrics.family,
-        )
-        .with_optical_size(self.metrics.optical_size)
-        .with_point_size(self.metrics.point_size)
-        .with_native_rasterization(self.perceptual);
+        let format = self.metrics.format(self.perceptual);
         let mut cache = self.shaped.lock();
         match cache.as_mut() {
             Some(cached)
@@ -195,7 +200,7 @@ impl tessera_ui::LayoutPolicy for TextLayout {
 struct TextDraw {
     color: Color,
     text: Arc<str>,
-    font_family: Option<&'static str>,
+    metrics: TextMetrics,
     shaped: Arc<Mutex<Option<CachedText>>>,
     perceptual: bool,
     underline: Option<(Dp, Dp)>,
@@ -206,7 +211,7 @@ impl PartialEq for TextDraw {
         self.color == other.color
             && self.underline == other.underline
             && self.perceptual == other.perceptual
-            && self.font_family == other.font_family
+            && self.metrics == other.metrics
             && self.text == other.text
             && Arc::ptr_eq(&self.shaped, &other.shaped)
     }
@@ -219,16 +224,25 @@ impl tessera_ui::DrawModifierNode for TextDraw {
         content: &mut dyn tessera_ui::DrawModifierContent,
     ) {
         let input = &mut *ctx.render_input;
-        let Some(mut text_data) = self
-            .shaped
-            .lock()
-            .as_ref()
-            .filter(|cached| cached.fonts.is_some())
-            .map(|cached| cached.data.clone())
-        else {
-            let _ = crate::fonts::prepare(&self.text, self.font_family);
+        let Some(fonts) = crate::fonts::prepare(&self.text, self.metrics.family) else {
             return;
         };
+        let format = self.metrics.format(self.perceptual);
+        let mut cache = self.shaped.lock();
+        if let Some(cached) = cache.as_mut()
+            && (cached.fonts != Some(fonts) || !cached.data.matches_text(&self.text, format))
+        {
+            let constraint = cached.constraint.clone();
+            *cached = CachedText {
+                fonts: Some(fonts),
+                constraint: constraint.clone(),
+                data: TextData::shape_prepared(self.text.clone(), Color::WHITE, format, constraint),
+            };
+        }
+        let Some(mut text_data) = cache.as_ref().map(|cached| cached.data.clone()) else {
+            return;
+        };
+        drop(cache);
         text_data.set_color(self.color);
         if let Some((offset, thickness)) = self.underline {
             let info = text_data.measure_info();
