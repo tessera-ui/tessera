@@ -264,8 +264,8 @@ fn lod_for(blur: f32) -> f32 {
 fn level_sample(level: i32, uv: vec2<f32>) -> vec4<f32> {
     let entry = params.levels[level];
     let t = clamp(uv / exp2(f32(level)), vec2(0.5), entry.zw - 0.5);
-    let atlas = vec2<f32>(textureDimensions(surface_texture));
-    return textureSampleLevel(surface_texture, surface_sampler, (entry.xy + t) / atlas, 0.0);
+    let mip_size = vec2<f32>(textureDimensions(surface_texture, level));
+    return textureSampleLevel(surface_texture, surface_sampler, t / mip_size, f32(level));
 }
 
 // Trilinear sample of the chain at level-0 texel coordinates with an explicit level of detail.
@@ -274,6 +274,9 @@ fn backdrop(uv: vec2<f32>, lod: f32) -> vec4<f32> {
     let level = clamp(lod, 0.0, f32(top));
     let l0 = i32(floor(level));
     let l1 = min(l0 + 1, top);
+    if l0 == l1 || level == f32(l0) {
+        return level_sample(l0, uv);
+    }
     return mix(level_sample(l0, uv), level_sample(l1, uv), level - f32(l0));
 }
 
@@ -304,6 +307,13 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 
 fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+}
+
+fn scene_srgb(px: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(scene_texture));
+    let pixel = clamp(vec2<i32>(floor(px - params.target_scene.zw)), vec2(0), size - 1);
+    let stored = textureLoad(scene_texture, pixel, 0);
+    return vec4(srgb_encode(stored.rgb), stored.a);
 }
 
 struct GlassEval {
@@ -379,7 +389,12 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
     if coverage > 0.0 {
         let disp = refraction_offset(params.refraction.y, params.refraction.x, d);
         let shift = vec2(grad.x, -grad.y) * params.sampling.x;
-        let base = backdrop(uv0 + disp * shift, lod_for(blur_amount(disp + d)));
+        var base: vec4<f32>;
+        if params.surface.z <= 0.0 {
+            base = scene_srgb(px);
+        } else {
+            base = backdrop(uv0 + disp * shift, lod_for(blur_amount(disp + d)));
+        }
         let a_rgb = unpremultiply(base);
         var colour = vec4(a_rgb, 1.0);
         if params.blur.z > 0.0 {
@@ -393,13 +408,15 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
         }
         let opacity = params.mix_opacity.z;
         if opacity > 0.0 {
-            let disp_o = refraction_offset(params.refraction.w, params.refraction.z, d);
-            let so = backdrop(uv0 + disp_o * shift, lod_for(blur_amount(disp_o + d)));
-            let outer = vec4(select(so.rgb, vec3(0.0), abs(so.rgb) < vec3(1e-6)), so.a);
             let t0 = params.mix_opacity.x;
             let t1 = params.mix_opacity.y;
             let weight = clamp((d - t0) / (t1 - t0), 0.0, 1.0) * opacity;
-            colour = colour + (outer - colour) * weight;
+            if weight > 0.0 {
+                let disp_o = refraction_offset(params.refraction.w, params.refraction.z, d);
+                let so = backdrop(uv0 + disp_o * shift, lod_for(blur_amount(disp_o + d)));
+                let outer = vec4(select(so.rgb, vec3(0.0), abs(so.rgb) < vec3(1e-6)), so.a);
+                colour = colour + (outer - colour) * weight;
+            }
         }
         let face = params.mix_opacity.w;
         if face > 0.0 {
@@ -436,7 +453,13 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
 
     if highlight > 1e-6 || light_tint_rim {
         let a = out.a;
-        let ub = unpremultiply(backdrop(uv0, 0.0));
+        var base_hl: vec4<f32>;
+        if params.surface.z <= 0.0 {
+            base_hl = scene_srgb(px);
+        } else {
+            base_hl = backdrop(uv0, 0.0);
+        }
+        let ub = unpremultiply(base_hl);
         var tinted = ub;
         let face = params.mix_opacity.w;
         if face > 0.0 && highlight > 1e-6 {
@@ -545,11 +568,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dst1 = glass + dst0 * (1.0 - glass.a);
     var dst2 = dst1;
     if needs_diffuse {
-        let diffuse_field = select(
-            group_field(p, params.field.z),
-            eval.field,
-            u32(params.field.w) == 1u,
-        );
+        var diffuse_field = eval.field;
+        if params.field.y < params.field.z && u32(params.field.w) != 1u {
+            diffuse_field = group_field(p, params.field.z);
+        }
         dst2 = diffuse_highlight_with_width(p, dst1, diffuse_field, eval.aa);
     }
     let result = mix(dst0, dst2, params.origin_scale.w);

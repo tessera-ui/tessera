@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use etagere::{AllocId, AtlasAllocator, size2};
 use lru::LruCache;
 use parley::{FontData, Layout, PositionedLayoutItem};
 use skrifa::instance::NormalizedCoord;
@@ -31,6 +32,9 @@ mod drawing_tests;
 const MASK_BYTES: u64 = 32 * 1024 * 1024;
 const GLYPH_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_FRAMES: u64 = 1200;
+const ATLAS_SIZE: u32 = 4096;
+const ATLAS_MAX_ENTRY: u32 = 1024;
+const INITIAL_ATLAS_INSTANCES: usize = 2048;
 
 fn quantize_subpixel_8(pos: f32) -> (i32, u8) {
     let floor = pos.floor();
@@ -240,10 +244,174 @@ impl Mask {
     }
 }
 
+type AtlasInstanceData = [[f32; 4]; 5];
+
+struct AtlasMask {
+    layout: Weak<Layout<TextBrush>>,
+    alloc_id: AllocId,
+    origin: [u32; 2],
+    size: [u32; 2],
+    frame: u64,
+}
+
+enum PreparedMask {
+    Atlas { origin: [u32; 2], size: [u32; 2] },
+    Standalone(MaskKey),
+}
+
+struct CoverageAtlas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    allocator: AtlasAllocator,
+    entries: LruCache<MaskKey, AtlasMask>,
+}
+
+impl CoverageAtlas {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Perceptual text atlas"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Self {
+            texture,
+            view,
+            allocator: AtlasAllocator::new(size2(size as i32, size as i32)),
+            entries: LruCache::new(NonZeroUsize::new(4096).expect("nonzero atlas capacity")),
+        }
+    }
+
+    fn purge_dead_layouts(&mut self) {
+        let dead_keys: Vec<MaskKey> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| entry.layout.upgrade().is_none().then_some(*key))
+            .collect();
+        for key in dead_keys {
+            if let Some(entry) = self.entries.pop(&key) {
+                self.allocator.deallocate(entry.alloc_id);
+            }
+        }
+    }
+
+    fn begin_frame(&mut self, frame: u64) {
+        while self
+            .entries
+            .peek_lru()
+            .is_some_and(|(_, entry)| frame.saturating_sub(entry.frame) > IDLE_FRAMES)
+        {
+            if let Some((_, entry)) = self.entries.pop_lru() {
+                self.allocator.deallocate(entry.alloc_id);
+            }
+        }
+        if frame.is_multiple_of(30) {
+            self.purge_dead_layouts();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_and_upload(
+        &mut self,
+        key: MaskKey,
+        layout: &Arc<Layout<TextBrush>>,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        frame: u64,
+        queue: &wgpu::Queue,
+    ) -> Option<([u32; 2], [u32; 2])> {
+        if width > ATLAS_MAX_ENTRY || height > ATLAS_MAX_ENTRY {
+            return None;
+        }
+        let req = size2(width as i32, height as i32);
+        let mut alloc = self.allocator.allocate(req);
+        if alloc.is_none() {
+            self.purge_dead_layouts();
+            alloc = self.allocator.allocate(req);
+        }
+        if alloc.is_none() {
+            // Evict only stale entries from earlier frames; otherwise fall back to standalone masks.
+            while let Some((_, oldest)) = self.entries.peek_lru() {
+                if frame.saturating_sub(oldest.frame) <= 60 {
+                    break;
+                }
+                let (_, removed) = self.entries.pop_lru().expect("peeked entry");
+                self.allocator.deallocate(removed.alloc_id);
+                alloc = self.allocator.allocate(req);
+                if alloc.is_some() {
+                    break;
+                }
+            }
+        }
+        let alloc = alloc?;
+        let min = alloc.rectangle.min;
+        let origin = [min.x as u32, min.y as u32];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: origin[0],
+                    y: origin[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if self.entries.len() == self.entries.cap().get()
+            && let Some((_, evicted)) = self.entries.pop_lru()
+        {
+            self.allocator.deallocate(evicted.alloc_id);
+        }
+        if let Some(old) = self.entries.put(
+            key,
+            AtlasMask {
+                layout: Arc::downgrade(layout),
+                alloc_id: alloc.id,
+                origin,
+                size: [width, height],
+                frame,
+            },
+        ) {
+            self.allocator.deallocate(old.alloc_id);
+        }
+        Some((origin, [width, height]))
+    }
+}
+
 pub(crate) struct PerceptualTextPipeline {
     pipeline: wgpu::RenderPipeline,
+    atlas_pipeline: wgpu::RenderPipeline,
     pass_layout: wgpu::BindGroupLayout,
     mask_layout: wgpu::BindGroupLayout,
+    atlas_layout: wgpu::BindGroupLayout,
+    atlas: CoverageAtlas,
+    atlas_buffer: wgpu::Buffer,
+    atlas_capacity: usize,
+    atlas_instances: Vec<AtlasInstanceData>,
+    atlas_overflow: Vec<AtlasInstanceData>,
+    atlas_high_water: usize,
     masks: LruCache<MaskKey, Mask>,
     glyphs: GlyphCache,
     transparent: wgpu::TextureView,
@@ -374,10 +542,97 @@ impl PerceptualTextPipeline {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Perceptual text atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let atlas_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Perceptual text atlas"),
+                bind_group_layouts: &[Some(&atlas_layout)],
+                immediate_size: 0,
+            });
+        let atlas_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Perceptual text atlas"),
+            layout: Some(&atlas_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_atlas"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_atlas"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: tessera_ui::render::ui_stencil_state(),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        let atlas_size = ATLAS_SIZE.min(device.limits().max_texture_dimension_2d);
+        let max_instances = (device.limits().max_storage_buffer_binding_size as usize)
+            / std::mem::size_of::<AtlasInstanceData>();
+        let atlas_capacity = INITIAL_ATLAS_INSTANCES.min(max_instances).max(1);
+        let atlas_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Perceptual text atlas instances"),
+            size: (atlas_capacity * std::mem::size_of::<AtlasInstanceData>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             pipeline,
+            atlas_pipeline,
             pass_layout,
             mask_layout,
+            atlas_layout,
+            atlas: CoverageAtlas::new(device, atlas_size),
+            atlas_buffer,
+            atlas_capacity,
+            atlas_instances: Vec::new(),
+            atlas_overflow: Vec::new(),
+            atlas_high_water: 0,
             masks: LruCache::new(NonZeroUsize::new(2048).expect("nonzero capacity")),
             glyphs: GlyphCache::new(),
             transparent,
@@ -394,15 +649,89 @@ impl PerceptualTextPipeline {
         }
     }
 
+    fn flush_atlas<T: DrawCommand>(
+        &mut self,
+        context: &mut DrawContext<'_, '_, '_, T>,
+        persistent_start: &mut usize,
+    ) {
+        let persistent_end = self.atlas_instances.len();
+        if persistent_end > *persistent_start {
+            let bindings = context
+                .graphics
+                .cached_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Perceptual text atlas"),
+                    layout: &self.atlas_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.atlas_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                context.scene_texture_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                        },
+                    ],
+                });
+            context.render_pass.set_pipeline(&self.atlas_pipeline);
+            context.render_pass.set_bind_group(0, &bindings, &[]);
+            context
+                .render_pass
+                .draw(0..6, *persistent_start as u32..persistent_end as u32);
+            *persistent_start = persistent_end;
+        }
+        if !self.atlas_overflow.is_empty() {
+            let buffer = context.graphics.frame_buffer(
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(&self.atlas_overflow),
+            );
+            let bindings = context
+                .graphics
+                .cached_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Perceptual text atlas overflow"),
+                    layout: &self.atlas_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                context.scene_texture_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                        },
+                    ],
+                });
+            context.render_pass.set_pipeline(&self.atlas_pipeline);
+            context.render_pass.set_bind_group(0, &bindings, &[]);
+            context
+                .render_pass
+                .draw(0..6, 0..self.atlas_overflow.len() as u32);
+            self.atlas_overflow.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn mask(
         &mut self,
         data: &TextData,
         origin: PxPosition,
         scale: f32,
         size: PxSize,
+        allow_atlas: bool,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Option<(MaskKey, [f32; 2])> {
+    ) -> Option<(PreparedMask, [f32; 2], bool)> {
         let (base_x, bin_x, frac_x) = quantize_origin_8(origin.x);
         let base_y = origin.y.round();
         let bin_y = 0u8;
@@ -420,11 +749,25 @@ impl PerceptualTextPipeline {
             position: [bin_x, bin_y],
             bounds: [size.width.positive(), size.height.positive()],
         };
+        if allow_atlas
+            && let Some(entry) = self.atlas.entries.get_mut(&key)
+            && entry.layout.upgrade().is_some()
+        {
+            entry.frame = self.frame;
+            return Some((
+                PreparedMask::Atlas {
+                    origin: entry.origin,
+                    size: entry.size,
+                },
+                base,
+                true,
+            ));
+        }
         if let Some(mask) = self.masks.get_mut(&key)
             && mask.layout.upgrade().is_some()
         {
             mask.frame = self.frame;
-            return Some((key, base));
+            return Some((PreparedMask::Standalone(key), base, true));
         }
         let width = (data.layout.measure.size[0].min(key.bounds[0]) as f32 * scale + fraction[0])
             .ceil() as u32;
@@ -548,6 +891,27 @@ impl PerceptualTextPipeline {
                 }
             }
         }
+        if allow_atlas
+            && !self.scratch.has_intrinsic
+            && let Some((atlas_origin, atlas_size)) = self.atlas.allocate_and_upload(
+                key,
+                &data.layout.layout,
+                width,
+                height,
+                &self.scratch.coverage,
+                self.frame,
+                queue,
+            )
+        {
+            return Some((
+                PreparedMask::Atlas {
+                    origin: atlas_origin,
+                    size: atlas_size,
+                },
+                base,
+                false,
+            ));
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Perceptual text coverage"),
             size: wgpu::Extent3d {
@@ -641,14 +1005,33 @@ impl PerceptualTextPipeline {
             self.bytes -= old.bytes();
         }
         self.bytes += bytes;
-        Some((key, base))
+        Some((PreparedMask::Standalone(key), base, false))
     }
 }
 
 impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
-    fn begin_frame(&mut self, _: &FrameContext<'_>) {
+    fn begin_frame(&mut self, context: &FrameContext<'_>) {
         self.frame += 1;
         self.glyphs.begin_frame(self.frame);
+        self.atlas.begin_frame(self.frame);
+        if self.atlas_high_water > self.atlas_capacity {
+            let max_instances = (context.device.limits().max_storage_buffer_binding_size as usize)
+                / std::mem::size_of::<AtlasInstanceData>();
+            let next_capacity = self.atlas_high_water.next_power_of_two().min(max_instances);
+            if next_capacity > self.atlas_capacity {
+                // Drop the previous buffer without destroying it so in-flight frames remain valid.
+                self.atlas_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Perceptual text atlas instances"),
+                    size: (next_capacity * std::mem::size_of::<AtlasInstanceData>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.atlas_capacity = next_capacity;
+            }
+        }
+        self.atlas_instances.clear();
+        self.atlas_overflow.clear();
+        self.atlas_high_water = 0;
         while self
             .masks
             .peek_lru()
@@ -658,32 +1041,88 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
         }
     }
 
+    fn end_frame(&mut self, context: &FrameContext<'_>) {
+        if !self.atlas_instances.is_empty() {
+            context.queue.write_buffer(
+                &self.atlas_buffer,
+                0,
+                bytemuck::cast_slice(&self.atlas_instances),
+            );
+        }
+    }
+
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualTextCommand>) {
         if context.commands.is_empty() {
             return;
         }
-        context.render_pass.set_pipeline(&self.pipeline);
+        let mut persistent_start = self.atlas_instances.len();
         let mut cached_pass: Option<(wgpu::Buffer, wgpu::BindGroup)> = None;
+        let mut standalone_pipeline_bound = false;
         for (command, geometry) in context.commands {
             let origin = geometry.local_to_window.map_point(PxPosition::ZERO);
             let scale = geometry.local_to_window.scale();
-            let Some((key, base)) = self.mask(
-                &command.data,
-                origin,
-                scale,
-                geometry.local_size,
-                context.device,
-                context.queue,
-            ) else {
-                continue;
-            };
-            let mask = self.masks.get(&key).expect("prepared coverage");
             let (tint_color, tint_rects) = command
                 .tint
                 .as_ref()
                 .map_or((Color::TRANSPARENT, &[][..]), |(color, rects)| {
                     (*color, rects.as_slice())
                 });
+            let allow_atlas = tint_rects.is_empty();
+            let Some((prepared, base, _cache_hit)) = self.mask(
+                &command.data,
+                origin,
+                scale,
+                geometry.local_size,
+                allow_atlas,
+                context.device,
+                context.queue,
+            ) else {
+                continue;
+            };
+            if let PreparedMask::Atlas {
+                origin: atlas_origin,
+                size: mask_size,
+            } = prepared
+            {
+                let [win_w, win_h] = geometry.window_size();
+                let instance = [
+                    [base[0], base[1], mask_size[0] as f32, mask_size[1] as f32],
+                    [
+                        context.target_size.width.to_f32(),
+                        context.target_size.height.to_f32(),
+                        context.scene_rect.x.to_f32(),
+                        context.scene_rect.y.to_f32(),
+                    ],
+                    command.data.current_color.to_array(),
+                    [origin.x, origin.y, win_w, win_h],
+                    [atlas_origin[0] as f32, atlas_origin[1] as f32, 0.0, 0.0],
+                ];
+                if self.atlas_instances.len() < self.atlas_capacity {
+                    self.atlas_instances.push(instance);
+                } else {
+                    if self.atlas_instances.len() > persistent_start {
+                        self.flush_atlas(context, &mut persistent_start);
+                        standalone_pipeline_bound = false;
+                    }
+                    self.atlas_overflow.push(instance);
+                }
+                self.atlas_high_water = self
+                    .atlas_high_water
+                    .max(self.atlas_instances.len() + self.atlas_overflow.len());
+                continue;
+            }
+            let PreparedMask::Standalone(key) = prepared else {
+                unreachable!();
+            };
+            if self.atlas_instances.len() > persistent_start || !self.atlas_overflow.is_empty() {
+                self.flush_atlas(context, &mut persistent_start);
+                standalone_pipeline_bound = false;
+            }
+            if !standalone_pipeline_bound {
+                context.render_pass.set_pipeline(&self.pipeline);
+                standalone_pipeline_bound = true;
+            }
+            let mask = self.masks.get(&key).expect("prepared coverage");
             let uniform = [
                 [
                     base[0],
@@ -789,6 +1228,7 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
             }
             context.render_pass.draw(0..6, 0..1);
         }
+        self.flush_atlas(context, &mut persistent_start);
     }
 }
 

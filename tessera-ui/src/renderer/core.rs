@@ -55,6 +55,9 @@ struct FrameTargets {
     msaa_texture: Option<wgpu::Texture>,
     msaa_view: Option<wgpu::TextureView>,
     stencil: wgpu::TextureView,
+    // Lazily allocated exact-size stencil for direct-to-swapchain rendering
+    // when `stencil` is larger due to `retained_dimension` rounding.
+    direct_stencil: Option<wgpu::TextureView>,
     sample_count: u32,
 }
 
@@ -158,6 +161,8 @@ pub struct RenderCore {
 
     targets: FrameTargets,
     blit: BlitState,
+    surface_supports_draw_format_view: bool,
+    offscreen_valid: bool,
     frame_index: u64,
     previous_graph: Option<crate::render::RenderGraph>,
     #[cfg(target_os = "android")]

@@ -83,6 +83,15 @@ impl LiquidGlassMaterial {
         self.blur_fill.iter().any(|opacity| *opacity > 0.0)
     }
 
+    /// Returns whether this material samples a captured backdrop blur chain.
+    pub(super) fn needs_backdrop_chain(self) -> bool {
+        self.blur_radius > 0.0
+            || self.blur_fill_enabled()
+            || self.inner_refraction != [0.0, 0.0]
+            || self.outer_refraction != [0.0, 0.0]
+            || self.refraction_opacity > 0.0
+    }
+
     /// Number of chain levels needed by the deepest blur this material samples.
     pub(super) fn levels(self, scale: f32) -> usize {
         let body = blur_lod(self.blur_radius_px(scale) * self.blur_opacity[0].max(1.0));
@@ -135,6 +144,7 @@ pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> Glass
     let diffuse_amount = compression(DIFFUSE_AMOUNT * DIFFUSE_AMOUNT_SCALE);
     let spread_cos = DIFFUSE_SPREAD.cos();
     let diffuse_cos = (DIFFUSE_SPREAD * DIFFUSE_SPREAD_SCALE).cos();
+    let has_vibrant = m.vibrant.iter().flatten().any(|&v| v != 0.0);
     let vibrant = |row: usize| {
         Vec4::new(
             m.vibrant[row][0],
@@ -203,7 +213,12 @@ pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> Glass
             diffuse_amount,
             diffuse_amount,
         ),
-        diffuse_tone: Vec4::new(1.0, 1.0, 1.0, 0.0),
+        diffuse_tone: Vec4::new(
+            f32::from(u8::from(has_vibrant)),
+            f32::from(u8::from(has_vibrant)),
+            1.0,
+            0.0,
+        ),
         vibrant0: vibrant(0),
         vibrant1: vibrant(1),
         vibrant2: vibrant(2),

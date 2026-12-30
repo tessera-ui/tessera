@@ -1,6 +1,7 @@
 use std::{ops::Deref, sync::Arc};
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 /// How a scratch texture's size relates to the requested size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +28,8 @@ pub struct ScratchTextureDescriptor {
     pub usage: wgpu::TextureUsages,
     /// MSAA sample count.
     pub sample_count: u32,
+    /// Number of mip levels. Values below 1 are treated as 1.
+    pub mip_level_count: u32,
     /// Size rounding.
     pub fit: ScratchFit,
 }
@@ -38,15 +41,21 @@ struct Key {
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
     sample_count: u32,
+    mip_level_count: u32,
 }
 
 impl Key {
     fn bytes(self) -> u64 {
-        let (width, height) = self.format.block_dimensions();
-        u64::from(self.width.div_ceil(width))
-            * u64::from(self.height.div_ceil(height))
-            * u64::from(self.format.block_copy_size(None).unwrap_or(8))
-            * u64::from(self.sample_count)
+        let (bw, bh) = self.format.block_dimensions();
+        let copy_size = u64::from(self.format.block_copy_size(None).unwrap_or(8));
+        let samples = u64::from(self.sample_count);
+        let mut total = 0u64;
+        for level in 0..self.mip_level_count {
+            let w = (self.width >> level).max(1);
+            let h = (self.height >> level).max(1);
+            total += u64::from(w.div_ceil(bw)) * u64::from(h.div_ceil(bh)) * copy_size * samples;
+        }
+        total
     }
 }
 
@@ -55,6 +64,8 @@ struct Entry {
     key: Key,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    // Per-mip views created only when `mip_level_count > 1`.
+    mip_views: SmallVec<[wgpu::TextureView; 6]>,
     last_used: u64,
 }
 
@@ -130,6 +141,17 @@ impl ScratchTexture {
         (key.width, key.height)
     }
 
+    /// Returns a single-mip view for `level`.
+    pub fn mip_view(&self, level: u32) -> &wgpu::TextureView {
+        let entry = self.entry();
+        if entry.mip_views.is_empty() {
+            assert_eq!(level, 0, "single-mip scratch texture only has level 0");
+            &entry.view
+        } else {
+            &entry.mip_views[level as usize]
+        }
+    }
+
     fn entry(&self) -> &Entry {
         self.entry.as_ref().expect("scratch texture is leased")
     }
@@ -169,12 +191,14 @@ impl crate::render::GraphicsDevice {
                 approx_dimension(descriptor.height).min(limit),
             ),
         };
+        let mip_level_count = descriptor.mip_level_count.max(1);
         let key = Key {
             width,
             height,
             format: descriptor.format,
             usage: descriptor.usage,
             sample_count: descriptor.sample_count,
+            mip_level_count,
         };
         let reused = {
             let mut pool = self.scratch.lock();
@@ -193,7 +217,7 @@ impl crate::render::GraphicsDevice {
                         height,
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: 1,
+                    mip_level_count: key.mip_level_count,
                     sample_count: key.sample_count,
                     dimension: wgpu::TextureDimension::D2,
                     format: key.format,
@@ -202,10 +226,24 @@ impl crate::render::GraphicsDevice {
                 },
             );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mip_views = if key.mip_level_count > 1 {
+                (0..key.mip_level_count)
+                    .map(|level| {
+                        texture.create_view(&wgpu::TextureViewDescriptor {
+                            base_mip_level: level,
+                            mip_level_count: Some(1),
+                            ..Default::default()
+                        })
+                    })
+                    .collect()
+            } else {
+                SmallVec::new()
+            };
             Entry {
                 key,
                 texture,
                 view,
+                mip_views,
                 last_used: 0,
             }
         });
@@ -252,6 +290,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             sample_count: 1,
+            mip_level_count: 1,
             fit: ScratchFit::Approx,
         };
         let first = graphics.scratch_texture(descriptor);

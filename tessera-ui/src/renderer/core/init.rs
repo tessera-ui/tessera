@@ -424,6 +424,31 @@ impl RenderCore {
                 } else {
                     format
                 };
+                let draw_srgb_format = match format {
+                    TextureFormat::Rgba8Unorm => TextureFormat::Rgba8UnormSrgb,
+                    TextureFormat::Bgra8Unorm => TextureFormat::Bgra8UnormSrgb,
+                    other => other,
+                };
+                let surface_view_formats = if draw_srgb_format != format
+                    && !cfg!(target_arch = "wasm32")
+                    && adapter
+                        .get_downlevel_capabilities()
+                        .flags
+                        .contains(wgpu::DownlevelFlags::VIEW_FORMATS)
+                {
+                    let features = adapter.get_texture_format_features(draw_srgb_format);
+                    if features
+                        .allowed_usages
+                        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                        && features.flags.sample_count_supported(1)
+                    {
+                        vec![draw_srgb_format]
+                    } else {
+                        vec![]
+                    }
+                } else {
+                    vec![]
+                };
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     format,
@@ -432,7 +457,7 @@ impl RenderCore {
                     height: size.height.max(1),
                     present_mode,
                     alpha_mode,
-                    view_formats: vec![],
+                    view_formats: surface_view_formats,
                     desired_maximum_frame_latency: 2,
                 };
                 surface.configure(&device, &config);
@@ -656,12 +681,16 @@ impl RenderCore {
             compute_registry: ComputePipelineRegistry::new(),
         };
 
+        let surface_supports_draw_format_view = surface.is_some()
+            && (draw_config.format == config.format
+                || config.view_formats.contains(&draw_config.format));
         let targets = FrameTargets {
             offscreen: offscreen_texture,
             offscreen_copy: offscreen_copy_texture,
             msaa_texture,
             msaa_view,
             stencil: Self::create_stencil(&device, &draw_config, sample_count),
+            direct_stencil: None,
             sample_count,
         };
 
@@ -730,6 +759,8 @@ impl RenderCore {
             web_slice_surfaces: Vec::new(),
             targets,
             blit,
+            surface_supports_draw_format_view,
+            offscreen_valid: false,
             frame_index: 0,
             previous_graph: None,
             #[cfg(target_os = "android")]
@@ -778,7 +809,7 @@ impl RenderCore {
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
-    fn create_stencil(
+    pub(super) fn create_stencil(
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
         sample_count: u32,
@@ -865,6 +896,10 @@ impl RenderCore {
 
     fn rebuild_pass_targets(&mut self, force: bool) {
         self.previous_graph = None;
+        self.offscreen_valid = false;
+        if let Some(view) = self.targets.direct_stencil.take() {
+            view.texture().destroy();
+        }
         self.draw_config.width = self.size.width;
         self.draw_config.height = self.size.height;
         let limit = self.device.limits().max_texture_dimension_2d;

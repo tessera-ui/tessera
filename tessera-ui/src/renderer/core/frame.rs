@@ -111,10 +111,23 @@ impl RenderCore {
             self.render_into_view(
                 graph,
                 &output_view,
+                None,
                 #[cfg(feature = "debug-dirty-overlay")]
                 dirty_overlay_rects,
                 std::time::Duration::ZERO,
             );
+            return RenderSurfaceOutcome::Presented;
+        }
+
+        #[cfg(all(target_family = "wasm", not(feature = "debug-dirty-overlay")))]
+        if !self.size_changed
+            && !graph.has_platform_views()
+            && let Some(damage) = graph.damage_since(self.previous_graph.as_ref())
+            && (damage.width <= Px::ZERO || damage.height <= Px::ZERO)
+        {
+            self.frame_index = self.frame_index.wrapping_add(1);
+            self.previous_graph = Some(graph);
+            self.last_render_breakdown = Some(RenderTimingBreakdown::default());
             return RenderSurfaceOutcome::Presented;
         }
 
@@ -506,10 +519,12 @@ impl RenderCore {
         let output_view = output_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let allow_direct = !graph.has_platform_views();
 
         self.render_into_view(
             graph,
             &output_view,
+            allow_direct.then_some(&output_frame.texture),
             #[cfg(feature = "debug-dirty-overlay")]
             dirty_overlay_rects,
             acquire,
@@ -624,6 +639,7 @@ impl RenderCore {
             &base
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default()),
+            None,
             #[cfg(feature = "debug-dirty-overlay")]
             dirty_overlay_rects,
             acquire,
@@ -661,6 +677,7 @@ impl RenderCore {
             self.render_into_view(
                 graph,
                 &view,
+                None,
                 #[cfg(feature = "debug-dirty-overlay")]
                 if index == 0 { dirty_overlay_rects } else { &[] },
                 acquire,
@@ -695,6 +712,7 @@ impl RenderCore {
         self.render_into_view(
             graph,
             &output_view,
+            None,
             #[cfg(feature = "debug-dirty-overlay")]
             &[],
             std::time::Duration::ZERO,
@@ -706,6 +724,7 @@ impl RenderCore {
         &mut self,
         graph: RenderGraph,
         output_view: &wgpu::TextureView,
+        direct_texture: Option<&wgpu::Texture>,
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
         acquire: std::time::Duration,
     ) {
@@ -724,7 +743,16 @@ impl RenderCore {
             Px(texture_size.width as i32),
             Px(texture_size.height as i32),
         );
-        let damage = graph.damage_since(self.previous_graph.as_ref());
+        let raw_damage = graph.damage_since(self.previous_graph.as_ref());
+        let damage = if self.offscreen_valid || self.surface.is_none() {
+            raw_damage
+        } else {
+            None
+        };
+        let raw_is_full = raw_damage.is_none_or(|d| {
+            d.intersection(&target_rect)
+                .is_some_and(|rect| rect == target_rect)
+        });
         let has_damage =
             damage.is_some_and(|damage| damage.width > Px::ZERO && damage.height > Px::ZERO);
         let local_graph = damage
@@ -804,6 +832,44 @@ impl RenderCore {
             );
         }
 
+        let has_scene_read_or_compute = pass_graph.iter_passes().any(|pass| match pass {
+            RenderPassRef::Compute(_) => true,
+            RenderPassRef::Draw { reads_scene, .. } => reads_scene,
+        });
+        let use_direct = !cfg!(feature = "debug-dirty-overlay")
+            && self.surface_supports_draw_format_view
+            && self.targets.msaa_view.is_none()
+            && self.config.width == self.draw_config.width
+            && self.config.height == self.draw_config.height
+            && raw_is_full
+            && (full_redraw || damage == target_rect)
+            && !has_scene_read_or_compute
+            && direct_texture.is_some();
+        let direct_view = if use_direct
+            && self.draw_config.format != self.config.format
+            && let Some(tex) = direct_texture
+        {
+            Some(tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(self.draw_config.format),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
+        if use_direct
+            && self.targets.stencil.texture().size() != texture_size
+            && self
+                .targets
+                .direct_stencil
+                .as_ref()
+                .is_none_or(|view| view.texture().size() != texture_size)
+        {
+            if let Some(old) = self.targets.direct_stencil.take() {
+                old.texture().destroy();
+            }
+            self.targets.direct_stencil =
+                Some(Self::create_stencil(&self.device, &self.draw_config, 1));
+        }
         let mut state = RenderCoreFrameState {
             graphics: &self.graphics,
             device: &self.device,
@@ -813,8 +879,22 @@ impl RenderCore {
             pipelines: &mut self.pipelines,
             blit: &self.blit,
         };
+        let direct_target = use_direct.then(|| {
+            let color = direct_view.as_ref().unwrap_or(output_view);
+            let stencil = if state.targets.stencil.texture().size() == texture_size {
+                &state.targets.stencil
+            } else {
+                state
+                    .targets
+                    .direct_stencil
+                    .as_ref()
+                    .expect("direct stencil allocated when sizes differ")
+            };
+            (color, stencil)
+        });
         // Sampling must see this frame's empty scene, not the retained predecessor.
-        let clear_before_sampling = full_redraw
+        let clear_before_sampling = !use_direct
+            && full_redraw
             && pass_graph
                 .iter_passes()
                 .next()
@@ -822,7 +902,7 @@ impl RenderCore {
                     RenderPassRef::Compute(_) => true,
                     RenderPassRef::Draw { reads_scene, .. } => reads_scene,
                 });
-        if (!full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
+        if (!use_direct && !full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
             || clear_before_sampling
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -867,7 +947,7 @@ impl RenderCore {
         );
 
         let mut filtered_scene = None;
-        let mut scene_written = !full_redraw || clear_before_sampling;
+        let mut scene_written = (!use_direct && !full_redraw) || clear_before_sampling;
         let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
         let mut passes = pass_graph.iter_passes().peekable();
         while let Some(pass) = passes.next() {
@@ -886,6 +966,7 @@ impl RenderCore {
                 resolve_msaa,
                 &mut clip_stack,
                 damage,
+                direct_target,
             );
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             if let Some(timing) = &mut self.gpu_timing {
@@ -907,16 +988,36 @@ impl RenderCore {
         drop(passes);
         drop(filtered_scene);
 
-        RenderCore::blit_to_view(BlitParams {
-            encoder: &mut encoder,
-            graphics: state.graphics,
-            source: &state.targets.offscreen,
-            target: output_view,
-            bind_group_layout: &state.blit.bind_group_layout,
-            sampler: &state.blit.sampler,
-            pipeline: &state.blit.present_pipeline,
-            source_origin: PxPosition::ZERO,
-        });
+        if use_direct && !scene_written {
+            // An empty direct frame still needs to clear the acquired swapchain image.
+            let (color, _) = direct_target.expect("direct target present");
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Direct Clear Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        if !use_direct {
+            RenderCore::blit_to_view(BlitParams {
+                encoder: &mut encoder,
+                graphics: state.graphics,
+                source: &state.targets.offscreen,
+                target: output_view,
+                bind_group_layout: &state.blit.bind_group_layout,
+                sampler: &state.blit.sampler,
+                pipeline: &state.blit.present_pipeline,
+                source_origin: PxPosition::ZERO,
+            });
+        }
+        self.offscreen_valid = !use_direct;
         #[cfg(feature = "debug-dirty-overlay")]
         Self::render_dirty_overlay(
             &mut encoder,
@@ -1079,6 +1180,7 @@ impl RenderCore {
         resolve_msaa: bool,
         clip_stack: &mut SmallVec<[PxRect; 16]>,
         damage: PxRect,
+        direct_target: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
     ) {
         match pass {
             RenderPassRef::Compute(items) => {
@@ -1096,26 +1198,32 @@ impl RenderCore {
                     Some(match filtered_scene.as_ref() {
                         Some(FilteredScene { texture, rect }) => (&**texture, *rect),
                         None => {
-                            let rect =
-                                scene_sampling_rect(draws, target_size).unwrap_or_else(|| {
-                                    PxRect::from_position_size(PxPosition::ZERO, target_size)
-                                });
-                            sample_copy = Self::copy_scene_region(state, encoder, rect);
+                            let (rect, copy_rects) = collect_scene_copy_rects(draws, target_size);
+                            sample_copy =
+                                Self::copy_scene_region(state, encoder, rect, &copy_rects);
                             (&*sample_copy, rect)
                         }
                     })
                 } else {
                     None
                 };
+                let (write_target, stencil_view, msaa_view) = match direct_target {
+                    Some((color, stencil)) => (color, stencil, None),
+                    None => (
+                        &state.targets.offscreen,
+                        &state.targets.stencil,
+                        state.targets.msaa_view.as_ref(),
+                    ),
+                };
                 render_current_pass(RenderPassParams {
-                    msaa_view: state.targets.msaa_view.as_ref(),
+                    msaa_view,
                     resolve_msaa,
-                    stencil_view: &state.targets.stencil,
+                    stencil_view,
                     clipper: &mut state.pipelines.clipper,
                     clear_target: !*scene_written,
                     damage,
                     encoder,
-                    write_target: &state.targets.offscreen,
+                    write_target,
                     commands_in_pass: draws,
                     scene: sampled,
                     drawer: &mut state.pipelines.drawer,
@@ -1155,11 +1263,14 @@ impl RenderCore {
         }
     }
 
-    /// Copies the scene pixels that a sampling pass reads.
+    /// Copies the scene pixels that a sampling pass reads into a scratch
+    /// texture anchored at `rect`. Disjoint `copy_rects` skip unused regions
+    /// inside the bounding box.
     fn copy_scene_region(
         state: &RenderCoreFrameState<'_>,
         encoder: &mut wgpu::CommandEncoder,
         rect: PxRect,
+        copy_rects: &[PxRect],
     ) -> ScratchTexture {
         let size = wgpu::Extent3d {
             width: rect.width.positive(),
@@ -1172,22 +1283,43 @@ impl RenderCore {
             format: state.config.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             sample_count: 1,
+            mip_level_count: 1,
             fit: ScratchFit::Approx,
         });
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: state.targets.offscreen.texture(),
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: rect.x.positive(),
-                    y: rect.y.positive(),
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            texture.texture().as_image_copy(),
-            size,
-        );
+        if size.width > 0 && size.height > 0 {
+            for &copy in copy_rects {
+                if copy.width <= Px::ZERO || copy.height <= Px::ZERO {
+                    continue;
+                }
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: state.targets.offscreen.texture(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: copy.x.positive(),
+                            y: copy.y.positive(),
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: texture.texture(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: (copy.x - rect.x).positive(),
+                            y: (copy.y - rect.y).positive(),
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: copy.width.positive(),
+                        height: copy.height.positive(),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
         texture
     }
 
@@ -1219,6 +1351,7 @@ impl RenderCore {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             sample_count: 1,
+            mip_level_count: 1,
             fit: ScratchFit::Approx,
         };
         let mut front = state.graphics.scratch_texture(descriptor);
@@ -1485,10 +1618,15 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
         write_target,
         PxRect::from_position_size(PxPosition::ZERO, target_size),
     ));
+    let mut prepared_pipelines: SmallVec<[std::any::TypeId; 4]> = SmallVec::new();
     for op in commands_in_pass.iter() {
         if let DrawOrClip::Draw(draw) = op
             && draw.draw_rect.intersection(&damage).is_some()
         {
+            let type_id = draw.command.as_any().type_id();
+            if !prepared_pipelines.contains(&type_id) {
+                prepared_pipelines.push(type_id);
+            }
             drawer.pipeline_registry.prepare(
                 ErasedDrawPreparationContext {
                     graphics,
@@ -1504,6 +1642,21 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                 draw.geometry,
             );
         }
+    }
+    for type_id in prepared_pipelines {
+        drawer.pipeline_registry.finish_prepare_pass(
+            type_id,
+            ErasedDrawPreparationContext {
+                graphics,
+                device,
+                queue,
+                config,
+                target_size,
+                encoder,
+                scene_texture_view: scene.0,
+                scene_rect: scene.1,
+            },
+        );
     }
     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Render Pass"),
@@ -1744,25 +1897,89 @@ fn merge_batch_rect(current: Option<PxRect>, next: PxRect) -> PxRect {
     current.map(|dr| dr.union(&next)).unwrap_or(next)
 }
 
-fn scene_sampling_rect(commands: &[DrawOrClip<'_>], target_size: PxSize) -> Option<PxRect> {
+fn rect_area(rect: PxRect) -> i64 {
+    i64::from(rect.width.0.max(0)) * i64::from(rect.height.0.max(0))
+}
+
+fn collect_scene_copy_rects(
+    commands: &[DrawOrClip<'_>],
+    target_size: PxSize,
+) -> (PxRect, SmallVec<[PxRect; 8]>) {
+    const MAX_COPY_RECTS: usize = 8;
+    const MAX_MERGE_WASTE_PX: i64 = 32_768;
+
     let target = PxRect::new(Px::ZERO, Px::ZERO, target_size.width, target_size.height);
-    let mut captured = None;
+    let mut bbox: Option<PxRect> = None;
+    let mut clusters: SmallVec<[PxRect; 8]> = SmallVec::new();
     for command in commands {
         let DrawOrClip::Draw(command) = command else {
             continue;
         };
-        let rect = match command.command.sample_region()? {
-            SampleRegion::Global => return Some(target),
+        let Some(region) = command.command.sample_region() else {
+            continue;
+        };
+        let rect = match region {
+            SampleRegion::Global => {
+                let mut single = SmallVec::new();
+                single.push(target);
+                return (target, single);
+            }
             SampleRegion::Absolute(rect) => rect,
             SampleRegion::PaddedLocal(padding) => {
                 command.geometry.padded_window_bounds(padding).outward()
             }
         };
-        if let Some(rect) = rect.intersection(&target) {
-            captured = Some(merge_batch_rect(captured, rect));
+        let Some(rect) = rect.intersection(&target) else {
+            continue;
+        };
+        if rect.width <= Px::ZERO || rect.height <= Px::ZERO {
+            continue;
+        }
+        bbox = Some(merge_batch_rect(bbox, rect));
+        let area = rect_area(rect);
+        let best_merge = clusters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &existing)| {
+                let union = existing.union(&rect);
+                let waste = (rect_area(union) - rect_area(existing) - area).max(0);
+                (waste <= MAX_MERGE_WASTE_PX).then_some((waste, index, union))
+            })
+            .min_by_key(|&(waste, _, _)| waste);
+        if let Some((_, index, union)) = best_merge {
+            clusters[index] = union;
+        } else if clusters.len() < MAX_COPY_RECTS {
+            clusters.push(rect);
+        } else if let Some((index, union)) = clusters
+            .iter()
+            .enumerate()
+            .map(|(index, &existing)| {
+                let union = existing.union(&rect);
+                let growth = rect_area(union) - rect_area(existing);
+                (growth, index, union)
+            })
+            .min_by_key(|&(growth, _, _)| growth)
+            .map(|(_, index, union)| (index, union))
+        {
+            clusters[index] = union;
         }
     }
-    Some(captured.unwrap_or(PxRect::ZERO))
+    let Some(bbox) = bbox else {
+        return (PxRect::ZERO, SmallVec::new());
+    };
+    let sum_area: i64 = clusters.iter().map(|&r| rect_area(r)).sum();
+    if clusters.len() > 1 && sum_area * 4 < rect_area(bbox) * 3 {
+        (bbox, clusters)
+    } else {
+        let mut single = SmallVec::new();
+        single.push(bbox);
+        (bbox, single)
+    }
+}
+
+#[cfg(test)]
+fn scene_sampling_rect(commands: &[DrawOrClip<'_>], target_size: PxSize) -> Option<PxRect> {
+    Some(collect_scene_copy_rects(commands, target_size).0)
 }
 
 #[cfg(test)]
@@ -1880,6 +2097,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             sample_count: 1,
+            mip_level_count: 1,
             fit: ScratchFit::Exact,
         });
         for (target, pipeline, expected) in [
@@ -2211,7 +2429,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_capture_preserves_global_and_undeclared_scene_reads() {
+    fn scene_capture_preserves_global_and_skips_non_reading_draws() {
         let _runtime_session = crate::RuntimeSession::new();
         let _runtime_scope = _runtime_session.enter();
         let target_size = PxSize::new(Px(400), Px(400));
@@ -2225,13 +2443,78 @@ mod tests {
             ),
             Some(PxRect::new(Px::ZERO, Px::ZERO, Px(400), Px(400)))
         );
+        let non_reading = SampleCommand(None);
+        let local = SampleCommand(Some(SampleRegion::uniform_padding_local(Px(10))));
+        assert_eq!(
+            scene_sampling_rect(&[sampled_draw(&non_reading, PxPosition::ZERO)], target_size),
+            Some(PxRect::ZERO)
+        );
         assert_eq!(
             scene_sampling_rect(
-                &[sampled_draw(&SampleCommand(None), PxPosition::ZERO)],
+                &[
+                    sampled_draw(&non_reading, PxPosition::ZERO),
+                    sampled_draw(&local, PxPosition::from_f32_xy(100.0, 200.0)),
+                ],
                 target_size
             ),
-            None
+            Some(PxRect::new(Px(90), Px(190), Px(70), Px(70)))
         );
+    }
+
+    #[test]
+    fn sparse_scene_copy_splits_disjoint_bands_and_merges_nearby_rects() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target_size = PxSize::new(Px(1440), Px(2700));
+        let top = SampleCommand(Some(SampleRegion::Absolute(PxRect::new(
+            Px(800),
+            Px(0),
+            Px(640),
+            Px(233),
+        ))));
+        let bottom = SampleCommand(Some(SampleRegion::Absolute(PxRect::new(
+            Px(0),
+            Px(2376),
+            Px(1440),
+            Px(324),
+        ))));
+        let (bbox, rects) = collect_scene_copy_rects(
+            &[
+                sampled_draw(&top, PxPosition::ZERO),
+                sampled_draw(&bottom, PxPosition::ZERO),
+            ],
+            target_size,
+        );
+        assert_eq!(bbox, PxRect::new(Px(0), Px(0), Px(1440), Px(2700)));
+        assert_eq!(
+            rects.as_slice(),
+            &[
+                PxRect::new(Px(800), Px(0), Px(640), Px(233)),
+                PxRect::new(Px(0), Px(2376), Px(1440), Px(324)),
+            ]
+        );
+
+        let near_a = SampleCommand(Some(SampleRegion::Absolute(PxRect::new(
+            Px(0),
+            Px(0),
+            Px(200),
+            Px(200),
+        ))));
+        let near_b = SampleCommand(Some(SampleRegion::Absolute(PxRect::new(
+            Px(180),
+            Px(0),
+            Px(200),
+            Px(200),
+        ))));
+        let (bbox, rects) = collect_scene_copy_rects(
+            &[
+                sampled_draw(&near_a, PxPosition::ZERO),
+                sampled_draw(&near_b, PxPosition::ZERO),
+            ],
+            target_size,
+        );
+        assert_eq!(bbox, PxRect::new(Px(0), Px(0), Px(380), Px(200)));
+        assert_eq!(rects.as_slice(), &[bbox]);
     }
 
     #[test]

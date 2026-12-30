@@ -79,6 +79,28 @@ pub struct DrawPreparationContext<'a, T> {
     pub scene_rect: PxRect,
 }
 
+/// Resources for finishing intermediate GPU preparation for one render pass
+/// after all commands in that pass have been submitted to
+/// [`DrawablePipeline::prepare`].
+pub struct DrawPreparationPassContext<'a> {
+    /// Renderer-owned uploads and pooled resources.
+    pub graphics: &'a crate::render::GraphicsDevice,
+    /// The WGPU device.
+    pub device: &'a wgpu::Device,
+    /// The WGPU queue.
+    pub queue: &'a wgpu::Queue,
+    /// The current surface configuration.
+    pub config: &'a wgpu::SurfaceConfiguration,
+    /// Target texture size for the upcoming pass.
+    pub target_size: PxSize,
+    /// Encoder for work consumed by the upcoming pass.
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    /// Scene pixels, valid only for commands declaring a sample region.
+    pub scene_texture_view: &'a wgpu::TextureView,
+    /// Window rectangle of valid pixels at the scene texture's origin.
+    pub scene_rect: PxRect,
+}
+
 pub(crate) struct ErasedDrawPreparationContext<'a> {
     pub graphics: &'a crate::render::GraphicsDevice,
     pub device: &'a wgpu::Device,
@@ -125,6 +147,10 @@ pub trait DrawablePipeline<T: DrawCommand> {
     /// Keep pooled resources alive until all draws consuming them are recorded.
     fn prepare(&mut self, context: &mut DrawPreparationContext<'_, T>) {}
 
+    /// Finishes intermediate GPU preparation for the upcoming render pass after
+    /// all commands in that pass have been submitted to [`Self::prepare`].
+    fn finish_prepare(&mut self, context: &mut DrawPreparationPassContext<'_>) {}
+
     /// Renders the command batch. Honor `clip_rect` when setting scissor bounds.
     /// The scene texture is available for commands that declare background sampling.
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, T>);
@@ -144,6 +170,7 @@ pub(crate) trait ErasedDrawablePipeline {
         command: &dyn DrawCommand,
         geometry: DrawGeometry,
     );
+    fn finish_prepare_erased(&mut self, context: ErasedDrawPreparationContext<'_>);
     /// Draws a batch of commands with type-erased dispatch.
     fn draw_erased(
         &mut self,
@@ -188,6 +215,20 @@ impl<T: DrawCommand + 'static, P: DrawablePipeline<T> + 'static> ErasedDrawableP
             scene_texture_view: context.scene_texture_view,
             scene_rect: context.scene_rect,
         });
+    }
+
+    fn finish_prepare_erased(&mut self, context: ErasedDrawPreparationContext<'_>) {
+        self.pipeline
+            .finish_prepare(&mut DrawPreparationPassContext {
+                graphics: context.graphics,
+                device: context.device,
+                queue: context.queue,
+                config: context.config,
+                target_size: context.target_size,
+                encoder: context.encoder,
+                scene_texture_view: context.scene_texture_view,
+                scene_rect: context.scene_rect,
+            });
     }
 
     fn draw_erased(
@@ -353,5 +394,16 @@ impl PipelineRegistry {
             .get_mut(&command.as_any().type_id())
             .expect("registered draw pipeline")
             .prepare_erased(context, command, geometry);
+    }
+
+    pub(crate) fn finish_prepare_pass(
+        &mut self,
+        type_id: TypeId,
+        context: ErasedDrawPreparationContext<'_>,
+    ) {
+        self.pipelines
+            .get_mut(&type_id)
+            .expect("registered draw pipeline")
+            .finish_prepare_erased(context);
     }
 }
