@@ -471,6 +471,7 @@ impl LayoutPolicy for MenuColumn {
 struct PanelBackground {
     radius: Dp,
     dark: bool,
+    treatment: super::glass::GlassTreatment,
 }
 
 impl DrawModifierNode for PanelBackground {
@@ -499,6 +500,7 @@ impl DrawModifierNode for PanelBackground {
                 self.radius.0 as f32,
                 scale,
                 self.dark,
+                self.treatment,
             ));
         }
         content.draw(context.render_input);
@@ -533,6 +535,9 @@ fn menu_panel(
     let dark = use_context::<CupertinoTheme>()
         .map(|theme| theme.get().appearance == Appearance::Dark)
         .unwrap_or(false);
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     let idiom = use_context::<CupertinoIdiom>()
         .map(|idiom| idiom.get())
         .unwrap_or_default();
@@ -545,7 +550,11 @@ fn menu_panel(
             dismiss: on_dismiss,
             arrow_left_dismiss,
         })
-        .push_draw(PanelBackground { radius, dark })
+        .push_draw(PanelBackground {
+            radius,
+            dark,
+            treatment,
+        })
         .semantics(SemanticsArgs {
             role: Some(Role::Menu),
             ..Default::default()

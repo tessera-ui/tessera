@@ -598,24 +598,24 @@ mod tests {
             snapshot
                 .nodes()
                 .iter()
-                .any(|(_, node)| crate::has_label(node, "Liquid Glass")
+                .any(|(_, node)| crate::has_label(node, "Components Gallery")
                     && node.role() == Role::Heading),
-            "the showcase opens on the Liquid Glass screen"
+            "the showcase opens on the Components Gallery screen"
         );
-        let settings = snapshot
-            .find("System Settings", Role::ListBoxOption)
+        let liquid_glass = snapshot
+            .find("Liquid Glass", Role::ListBoxOption)
             .map(|(id, _)| id)
-            .expect("System Settings sidebar option");
-        assert!(session.accessibility_action(settings, Action::Click));
+            .expect("Liquid Glass sidebar option");
+        assert!(session.accessibility_action(liquid_glass, Action::Click));
         session.advance(std::time::Duration::from_millis(300));
         let snapshot = session.inspect_accessibility().unwrap();
         assert!(
             snapshot
                 .nodes()
                 .iter()
-                .any(|(_, node)| crate::has_label(node, "System Settings")
+                .any(|(_, node)| crate::has_label(node, "Liquid Glass")
                     && node.role() == Role::Heading),
-            "clicking System Settings switches the detail pane"
+            "clicking Liquid Glass switches the detail pane"
         );
         let drawer = snapshot
             .find("Open navigation drawer", Role::Button)

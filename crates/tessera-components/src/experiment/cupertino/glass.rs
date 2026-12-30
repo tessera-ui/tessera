@@ -30,7 +30,7 @@ use crate::{
 use super::{
     glass_group::{GlassGroupChildConfig, GlassGroupChildData, GlassGroupContext},
     motion::mix,
-    theme::{Appearance, CupertinoTheme},
+    theme::{Appearance, CupertinoTheme, LiquidGlassPreference},
 };
 
 /// Selects how the glass filters its backdrop.
@@ -89,8 +89,161 @@ pub(super) fn color_to_srgba(color: Color) -> [f32; 4] {
     ]
 }
 
+/// Resolved Liquid Glass treatment for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GlassTreatment {
+    pub tint_amount: f32,
+    pub reduce_transparency: bool,
+}
+
+impl Default for GlassTreatment {
+    fn default() -> Self {
+        Self {
+            tint_amount: LiquidGlassPreference::DEFAULT_TINT_AMOUNT,
+            reduce_transparency: false,
+        }
+    }
+}
+
+pub(super) fn resolve_glass_treatment(preference: Option<LiquidGlassPreference>) -> GlassTreatment {
+    let preference = preference.unwrap_or_default();
+    GlassTreatment {
+        tint_amount: preference.resolve_tint_amount(),
+        reduce_transparency: preference.resolve_reduce_transparency(),
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_array<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
+    std::array::from_fn(|i| lerp_f32(a[i], b[i], t))
+}
+
+fn lerp_tone_matrix(a: ToneMatrix, b: ToneMatrix, t: f32) -> ToneMatrix {
+    ToneMatrix {
+        white: lerp_f32(a.white, b.white, t),
+        black: lerp_f32(a.black, b.black, t),
+        saturation: lerp_f32(a.saturation, b.saturation, t),
+        fill: lerp_array(a.fill, b.fill, t),
+    }
+}
+
+fn lerp_material(a: LiquidGlassMaterial, b: LiquidGlassMaterial, t: f32) -> LiquidGlassMaterial {
+    LiquidGlassMaterial {
+        margin: lerp_f32(a.margin, b.margin, t),
+        field_extent: lerp_f32(a.field_extent, b.field_extent, t),
+        inner_refraction: lerp_array(a.inner_refraction, b.inner_refraction, t),
+        outer_refraction: lerp_array(a.outer_refraction, b.outer_refraction, t),
+        refraction_distance: lerp_array(a.refraction_distance, b.refraction_distance, t),
+        refraction_opacity: lerp_f32(a.refraction_opacity, b.refraction_opacity, t),
+        blur_radius: lerp_f32(a.blur_radius, b.blur_radius, t),
+        blur_opacity: lerp_array(a.blur_opacity, b.blur_opacity, t),
+        blur_distance: lerp_array(a.blur_distance, b.blur_distance, t),
+        blur_fill_radius: lerp_f32(a.blur_fill_radius, b.blur_fill_radius, t),
+        blur_fill: lerp_array(a.blur_fill, b.blur_fill, t),
+        face: lerp_tone_matrix(a.face, b.face, t),
+        face_rows: None,
+        face_max_luma: lerp_f32(a.face_max_luma, b.face_max_luma, t),
+        face_opacity: lerp_f32(a.face_opacity, b.face_opacity, t),
+        shadow: lerp_tone_matrix(a.shadow, b.shadow, t),
+        shadow_opacity: lerp_f32(a.shadow_opacity, b.shadow_opacity, t),
+        shadow_radius: lerp_f32(a.shadow_radius, b.shadow_radius, t),
+        shadow_offset: lerp_f32(a.shadow_offset, b.shadow_offset, t),
+        ring: lerp_array(a.ring, b.ring, t),
+        highlight: lerp_array(a.highlight, b.highlight, t),
+        clamp: lerp_f32(a.clamp, b.clamp, t),
+        vibrant: std::array::from_fn(|row| lerp_array(a.vibrant[row], b.vibrant[row], t)),
+    }
+}
+
+fn reduced_transparency_optics(appearance: GlassAppearance) -> LiquidGlassMaterial {
+    let dark = appearance == GlassAppearance::Dark;
+    LiquidGlassMaterial {
+        margin: 1.0,
+        field_extent: 4.0,
+        inner_refraction: [0.0, 0.0],
+        outer_refraction: [0.0, 0.0],
+        refraction_distance: [-1.0, 0.0],
+        refraction_opacity: 0.0,
+        blur_radius: 0.0,
+        blur_opacity: [0.0; 4],
+        blur_distance: [-1.0, 0.0, 0.0, 0.0],
+        blur_fill_radius: 0.0,
+        blur_fill: [0.0; 3],
+        face: if dark {
+            ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [0.16, 0.16, 0.18, 0.96],
+            }
+        } else {
+            ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [0.96, 0.96, 0.97, 0.96],
+            }
+        },
+        face_rows: None,
+        face_max_luma: 1.0,
+        face_opacity: 1.0,
+        shadow: ToneMatrix {
+            white: 1.0,
+            black: 0.0,
+            saturation: 1.0,
+            fill: [0.0, 0.0, 0.0, 0.3],
+        },
+        shadow_opacity: 0.08,
+        shadow_radius: 4.0,
+        shadow_offset: 6.0,
+        ring: [0.0, 1.0, 1.0, 0.18, 1.0],
+        highlight: [
+            FRAC_PI_2,
+            1.0,
+            if dark { 1.308_997 } else { 1.850_049 },
+            0.15,
+            -1.0,
+            -0.25,
+        ],
+        clamp: if dark { 1.308_311 } else { 1.069_61 },
+        vibrant: [[0.0; 5]; 4],
+    }
+}
+
 impl GlassMaterial {
+    #[cfg(test)]
     pub(crate) fn optics(self, appearance: GlassAppearance) -> LiquidGlassMaterial {
+        self.optics_with_treatment(appearance, GlassTreatment::default())
+    }
+
+    pub(super) fn optics_with_treatment(
+        self,
+        appearance: GlassAppearance,
+        treatment: GlassTreatment,
+    ) -> LiquidGlassMaterial {
+        if treatment.reduce_transparency {
+            return reduced_transparency_optics(appearance);
+        }
+        let baseline = self.optics_baseline(appearance);
+        let t = treatment.tint_amount.clamp(0.0, 1.0);
+        if (t - 0.5).abs() <= f32::EPSILON {
+            return baseline;
+        }
+        if t < 0.5 {
+            lerp_material(self.optics_clear_end(appearance), baseline, t * 2.0)
+        } else {
+            lerp_material(
+                baseline,
+                self.optics_tinted_end(appearance),
+                (t - 0.5) * 2.0,
+            )
+        }
+    }
+
+    fn optics_baseline(self, appearance: GlassAppearance) -> LiquidGlassMaterial {
         match self {
             Self::Regular => {
                 let dark = appearance == GlassAppearance::Dark;
@@ -196,6 +349,118 @@ impl GlassMaterial {
                 ],
             },
         }
+    }
+
+    fn optics_clear_end(self, appearance: GlassAppearance) -> LiquidGlassMaterial {
+        let mut material = self.optics_baseline(appearance);
+        let dark = appearance == GlassAppearance::Dark;
+        match self {
+            Self::Regular => {
+                material.blur_radius = 2.5;
+                material.blur_fill_radius = 3.5;
+                material.blur_fill = if dark {
+                    [0.45, 0.0, 0.18]
+                } else {
+                    [0.0, 0.45, 0.18]
+                };
+                material.face = if dark {
+                    ToneMatrix {
+                        white: 1.08,
+                        black: 0.05,
+                        saturation: 1.15,
+                        fill: [0.0; 4],
+                    }
+                } else {
+                    ToneMatrix {
+                        white: 1.02,
+                        black: 0.14,
+                        saturation: 1.12,
+                        fill: [1.0, 1.0, 1.0, 0.04],
+                    }
+                };
+                material.face_max_luma = if dark { 0.82 } else { 0.98 };
+                material.shadow_opacity = 0.03;
+                material.ring = [8.0, 4.0, 5.0, 0.04, 1.0];
+            }
+            Self::Clear => {
+                material.blur_radius = 0.35;
+                material.face = ToneMatrix {
+                    white: 1.04,
+                    black: 0.05,
+                    saturation: 1.03,
+                    fill: [1.0, 1.0, 1.0, 0.0],
+                };
+                material.face_max_luma = 1.0;
+            }
+        }
+        material
+    }
+
+    fn optics_tinted_end(self, appearance: GlassAppearance) -> LiquidGlassMaterial {
+        let mut material = self.optics_baseline(appearance);
+        let dark = appearance == GlassAppearance::Dark;
+        match self {
+            Self::Regular => {
+                material.refraction_opacity = 0.25;
+                material.blur_radius = 14.0;
+                material.blur_opacity = [0.75, 0.75, 0.85, 1.0];
+                material.blur_fill_radius = 16.0;
+                material.blur_fill = if dark {
+                    [0.95, 0.0, 0.88]
+                } else {
+                    [0.0, 0.95, 0.88]
+                };
+                material.face = if dark {
+                    ToneMatrix {
+                        white: 0.92,
+                        black: 0.06,
+                        saturation: 1.10,
+                        fill: [0.10, 0.10, 0.12, 0.70],
+                    }
+                } else {
+                    ToneMatrix {
+                        white: 1.02,
+                        black: 0.62,
+                        saturation: 1.08,
+                        fill: [0.97, 0.97, 0.98, 0.68],
+                    }
+                };
+                material.face_max_luma = if dark { 0.45 } else { 0.98 };
+                material.shadow_opacity = 0.08;
+                material.ring = [8.0, 4.0, 5.0, 0.14, 1.0];
+            }
+            Self::Clear => {
+                material.margin = 16.0;
+                material.field_extent = 8.890_358;
+                material.blur_radius = 12.0;
+                material.blur_opacity = [1.0, 0.75, 0.85, 1.0];
+                material.blur_fill_radius = 14.0;
+                material.blur_fill = if dark {
+                    [0.70, 0.0, 0.72]
+                } else {
+                    [0.0, 0.70, 0.72]
+                };
+                material.face = if dark {
+                    ToneMatrix {
+                        white: 0.96,
+                        black: 0.08,
+                        saturation: 1.08,
+                        fill: [0.10, 0.10, 0.12, 0.56],
+                    }
+                } else {
+                    ToneMatrix {
+                        white: 1.03,
+                        black: 0.45,
+                        saturation: 1.05,
+                        fill: [0.97, 0.97, 0.98, 0.52],
+                    }
+                };
+                material.face_max_luma = if dark { 0.55 } else { 0.97 };
+                material.shadow_opacity = 0.04;
+                material.ring = [8.0, 4.0, 5.0, 0.10, 1.0];
+            }
+        }
+        material
     }
 
     #[cfg(test)]
@@ -371,9 +636,12 @@ pub fn glass(
             corner_radius,
         }));
     }
+    let treatment =
+        resolve_glass_treatment(use_context::<LiquidGlassPreference>().map(|ctx| ctx.get()));
     let policy = GlassLayout {
         material: material.unwrap_or_default(),
         appearance,
+        treatment,
         tint: resolved_tint,
         corner_radius,
         padding: padding.unwrap_or(Dp(0.0)),
@@ -409,6 +677,7 @@ pub fn glass(
 struct GlassLayout {
     material: GlassMaterial,
     appearance: GlassAppearance,
+    treatment: GlassTreatment,
     tint: Option<Color>,
     corner_radius: Option<Dp>,
     padding: Dp,
@@ -465,7 +734,9 @@ impl tessera_ui::DrawModifierNode for GlassLayout {
             };
             let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
             let command = LiquidGlassCommand {
-                material: self.material.optics(self.appearance),
+                material: self
+                    .material
+                    .optics_with_treatment(self.appearance, self.treatment),
                 elements: vec![LiquidGlassElement {
                     x: 0.0,
                     y: 0.0,
@@ -499,6 +770,7 @@ pub(super) fn regular_surface_command(
     radius: f32,
     scale: f32,
     dark: bool,
+    treatment: GlassTreatment,
 ) -> LiquidGlassCommand {
     let appearance = if dark {
         GlassAppearance::Dark
@@ -506,7 +778,7 @@ pub(super) fn regular_surface_command(
         GlassAppearance::Light
     };
     LiquidGlassCommand {
-        material: GlassMaterial::Regular.optics(appearance),
+        material: GlassMaterial::Regular.optics_with_treatment(appearance, treatment),
         elements: vec![LiquidGlassElement {
             x: 0.0,
             y: 0.0,
@@ -522,8 +794,42 @@ pub(super) fn regular_surface_command(
     }
 }
 
-/// Backdrop-aware sRGB subtractive darkening material matching Apple's active glass capsule pill.
-pub(crate) fn recessed_pill_material(dark: bool) -> LiquidGlassMaterial {
+/// Active capsule pill material adapted for reduced transparency.
+pub(super) fn recessed_pill_material_with_treatment(
+    dark: bool,
+    treatment: GlassTreatment,
+) -> LiquidGlassMaterial {
+    let face = if treatment.reduce_transparency {
+        if dark {
+            ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [0.28, 0.28, 0.31, 1.0],
+            }
+        } else {
+            ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [0.87, 0.87, 0.90, 1.0],
+            }
+        }
+    } else if dark {
+        ToneMatrix {
+            white: 0.914,
+            black: -0.086,
+            saturation: 1.12,
+            fill: [0.0; 4],
+        }
+    } else {
+        ToneMatrix {
+            white: 0.922,
+            black: -0.078,
+            saturation: 1.04,
+            fill: [0.0; 4],
+        }
+    };
     LiquidGlassMaterial {
         margin: 0.0,
         field_extent: 1.0,
@@ -536,21 +842,7 @@ pub(crate) fn recessed_pill_material(dark: bool) -> LiquidGlassMaterial {
         blur_distance: [-1.0, 0.0, 0.0, 0.0],
         blur_fill_radius: 0.0,
         blur_fill: [0.0; 3],
-        face: if dark {
-            ToneMatrix {
-                white: 0.914,
-                black: -0.086,
-                saturation: 1.12,
-                fill: [0.0; 4],
-            }
-        } else {
-            ToneMatrix {
-                white: 0.922,
-                black: -0.078,
-                saturation: 1.04,
-                fill: [0.0; 4],
-            }
-        },
+        face,
         face_rows: None,
         face_max_luma: 1.0,
         face_opacity: 1.0,

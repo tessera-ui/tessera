@@ -16,8 +16,10 @@ use tessera_ui::{
 use crate::pipelines::liquid_glass::{LiquidGlassCommand, LiquidGlassElement};
 
 use super::{
-    glass::{GlassAppearance, GlassMaterial, color_to_srgba},
-    theme::CupertinoTheme,
+    glass::{
+        GlassAppearance, GlassMaterial, GlassTreatment, color_to_srgba, resolve_glass_treatment,
+    },
+    theme::{CupertinoTheme, LiquidGlassPreference},
 };
 
 #[cfg(test)]
@@ -103,10 +105,13 @@ pub fn glass_group(
             None => GlassAppearance::Light,
         },
     };
+    let treatment =
+        resolve_glass_treatment(use_context::<LiquidGlassPreference>().map(|ctx| ctx.get()));
     let cache = remember(|| Rc::new(RefCell::new(Vec::new()))).get();
     let policy = GlassGroupLayout {
         material: material.unwrap_or_default(),
         appearance,
+        treatment,
         tint,
         spacing: spacing.unwrap_or(Dp(20.0)),
         gap: gap.unwrap_or(Dp(0.0)),
@@ -138,6 +143,7 @@ type ChildRects = Rc<RefCell<Vec<MeasuredElement>>>;
 struct GlassGroupLayout {
     material: GlassMaterial,
     appearance: GlassAppearance,
+    treatment: GlassTreatment,
     tint: Option<Color>,
     spacing: Dp,
     gap: Dp,
@@ -150,6 +156,7 @@ impl PartialEq for GlassGroupLayout {
         Rc::ptr_eq(&self.rects, &other.rects)
             && self.material == other.material
             && self.appearance == other.appearance
+            && self.treatment == other.treatment
             && self.tint == other.tint
             && self.spacing == other.spacing
             && self.gap == other.gap
@@ -215,7 +222,9 @@ pub(super) fn record_glass_command(command: &LiquidGlassCommand) {
 impl GlassGroupLayout {
     fn build_command(&self, scale: f32) -> LiquidGlassCommand {
         let measured = self.rects.borrow();
-        let material = self.material.optics(self.appearance);
+        let material = self
+            .material
+            .optics_with_treatment(self.appearance, self.treatment);
         let elements = measured
             .iter()
             .map(|entry| {

@@ -470,3 +470,286 @@ fn liquid_glass_renders_apple_hairline_rims_refraction_and_recessed_pills() {
         "expected active recessed pill to preserve teal chroma: active={active_tab:?}"
     );
 }
+
+#[test]
+fn liquid_glass_preference_optics_interpolate_and_honor_reduce_transparency() {
+    use super::super::glass::GlassTreatment;
+
+    for material in [GlassMaterial::Regular, GlassMaterial::Clear] {
+        for appearance in [GlassAppearance::Light, GlassAppearance::Dark] {
+            let clear = material.optics_with_treatment(
+                appearance,
+                GlassTreatment {
+                    tint_amount: 0.0,
+                    reduce_transparency: false,
+                },
+            );
+            let default = material.optics_with_treatment(
+                appearance,
+                GlassTreatment {
+                    tint_amount: 0.5,
+                    reduce_transparency: false,
+                },
+            );
+            let baseline = material.optics(appearance);
+            let tinted = material.optics_with_treatment(
+                appearance,
+                GlassTreatment {
+                    tint_amount: 1.0,
+                    reduce_transparency: false,
+                },
+            );
+            let reduced = material.optics_with_treatment(
+                appearance,
+                GlassTreatment {
+                    tint_amount: 0.0,
+                    reduce_transparency: true,
+                },
+            );
+
+            assert_eq!(default, baseline, "{material:?} {appearance:?}");
+            assert!(
+                clear.blur_radius < default.blur_radius && default.blur_radius < tinted.blur_radius,
+                "blur ordering failed for {material:?} {appearance:?}: clear={}, default={}, tinted={}",
+                clear.blur_radius,
+                default.blur_radius,
+                tinted.blur_radius
+            );
+            assert!(
+                clear.face.fill[3] <= default.face.fill[3]
+                    && default.face.fill[3] < tinted.face.fill[3],
+                "fill alpha ordering failed for {material:?} {appearance:?}: clear={}, default={}, tinted={}",
+                clear.face.fill[3],
+                default.face.fill[3],
+                tinted.face.fill[3]
+            );
+            assert_eq!(reduced.refraction_opacity, 0.0);
+            assert_eq!(reduced.blur_radius, 0.0);
+            assert!(reduced.face.fill[3] >= 0.95);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LiquidGlassPreferenceControls {
+    tint_amount: State<Option<f32>>,
+    reduce_override: State<Option<bool>>,
+}
+
+#[tessera]
+fn liquid_glass_preference_fixture(probe: TestProbe<Option<LiquidGlassPreferenceControls>>) {
+    use super::super::theme::LiquidGlassPreference;
+
+    let tint_amount = remember(|| None::<f32>);
+    let reduce_override = remember(|| None::<bool>);
+    probe.set(Some(LiquidGlassPreferenceControls {
+        tint_amount,
+        reduce_override,
+    }));
+    let preference = LiquidGlassPreference::default()
+        .with_tint_amount_override(tint_amount.get())
+        .with_reduce_transparency(reduce_override.get());
+    cupertino_theme()
+        .theme(CupertinoTheme {
+            appearance: Appearance::Light,
+        })
+        .liquid_glass(preference)
+        .child(|| {
+            glass_group().gap(Dp(6.0)).child(|| {
+                glass().child(|| {
+                    spacer().modifier(Modifier::new().size(Dp(44.0), Dp(28.0)));
+                });
+                glass().child(|| {
+                    spacer().modifier(Modifier::new().size(Dp(44.0), Dp(28.0)));
+                });
+            });
+        });
+}
+
+#[test]
+fn liquid_glass_preference_and_system_reduce_transparency_repaint_without_remeasuring() {
+    use tessera_ui::SystemThemeController;
+
+    super::TEST_GLASS_COMMANDS.with(|commands| commands.borrow_mut().clear());
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(240, 120)
+        .with_render_graph()
+        .content(|| liquid_glass_preference_fixture(probe.clone()));
+    ui.frame();
+    let controls = probe.get().expect("preference controls");
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        1
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+
+    let baseline_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("baseline glass command")
+            .material
+            .blur_radius
+    });
+
+    controls.tint_amount.set(Some(0.0));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let clear_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("clear glass command")
+            .material
+            .blur_radius
+    });
+    assert!(clear_blur < baseline_blur);
+
+    controls.tint_amount.set(Some(1.0));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let tinted_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("tinted glass command")
+            .material
+            .blur_radius
+    });
+    assert!(tinted_blur > baseline_blur);
+
+    ui.run(|| SystemThemeController::current().set_reduce_transparency(true));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let reduced_refraction = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("reduced glass command")
+            .material
+            .refraction_opacity
+    });
+    assert_eq!(reduced_refraction, 0.0);
+
+    controls.reduce_override.set(Some(false));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let override_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("override glass command")
+            .material
+            .blur_radius
+    });
+    assert_eq!(override_blur, tinted_blur);
+}
+
+#[test]
+fn liquid_glass_preference_follows_system_tint_and_repaints_without_remeasuring() {
+    use tessera_ui::SystemThemeController;
+
+    super::TEST_GLASS_COMMANDS.with(|commands| commands.borrow_mut().clear());
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(240, 120)
+        .with_render_graph()
+        .content(|| liquid_glass_preference_fixture(probe.clone()));
+    ui.frame();
+    let controls = probe.get().expect("preference controls");
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        1
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+
+    let baseline_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("baseline glass command")
+            .material
+            .blur_radius
+    });
+
+    ui.run(|| SystemThemeController::current().set_liquid_glass_tint(Some(0.85)));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let system_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("system tint glass command")
+            .material
+            .blur_radius
+    });
+    assert!(
+        system_blur > baseline_blur,
+        "expected system tint 0.85 blur ({system_blur}) > baseline ({baseline_blur})"
+    );
+
+    // Explicit override supersedes the OS tint value without re-measuring.
+    controls.tint_amount.set(Some(0.0));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Place), 0);
+    assert_eq!(ui.work().executed::<GlassGroupLayout>(WorkPhase::Paint), 1);
+    let override_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("explicit override glass command")
+            .material
+            .blur_radius
+    });
+    assert!(
+        override_blur < baseline_blur,
+        "expected explicit clear override blur ({override_blur}) < baseline ({baseline_blur})"
+    );
+
+    // OS updates while overridden do not change the resolved material.
+    ui.run(|| SystemThemeController::current().set_liquid_glass_tint(Some(1.0)));
+    ui.frame();
+    assert_eq!(
+        ui.work().executed::<GlassGroupLayout>(WorkPhase::Measure),
+        0
+    );
+    let still_override_blur = super::TEST_GLASS_COMMANDS.with(|commands| {
+        commands
+            .borrow()
+            .last()
+            .expect("still overridden glass command")
+            .material
+            .blur_radius
+    });
+    assert_eq!(still_override_blur, override_blur);
+}

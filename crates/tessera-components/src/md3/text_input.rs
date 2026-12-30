@@ -4825,7 +4825,12 @@ mod tests {
                 Some("hi你好^q")
             );
 
-            session.set_key_modifiers(ModifiersState::CONTROL);
+            let primary_modifier = if cfg!(target_os = "macos") {
+                ModifiersState::SUPER
+            } else {
+                ModifiersState::CONTROL
+            };
+            session.set_key_modifiers(primary_modifier);
             session.inject_key_event(KeyboardEvent {
                 physical_key: PhysicalKey::Code(KeyCode::KeyA),
                 logical_key: Key::Unidentified(NativeKey::Windows(0x41)),
@@ -4845,7 +4850,7 @@ mod tests {
             session.frames(2);
             assert_eq!(controller.with(|c| c.text()), "x");
 
-            session.set_key_modifiers(ModifiersState::CONTROL);
+            session.set_key_modifiers(primary_modifier);
             session.inject_key_event(KeyboardEvent {
                 physical_key: PhysicalKey::Code(KeyCode::KeyZ),
                 logical_key: Key::Character("я".into()),

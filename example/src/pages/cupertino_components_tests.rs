@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use tessera_components::experiment::cupertino::theme::{Appearance, CupertinoIdiom};
 use tessera_ui::{
     PxPosition,
-    accesskit::{Action, Node, Role},
+    accesskit::{Action, Node, Role, Toggled},
     testing::UiTest,
 };
 
@@ -42,15 +42,19 @@ fn has_heading(ui: &UiTest, label: &str) -> bool {
 }
 
 #[tessera]
-fn shell_fixture(appearance: Appearance, idiom: CupertinoIdiom) {
-    cupertino_showcase_preview(ShowcaseScreen::LiquidGlass, appearance, idiom);
+fn shell_fixture(destination: CupertinoDestination, appearance: Appearance, idiom: CupertinoIdiom) {
+    cupertino_showcase_preview(destination, appearance, idiom);
 }
 
 #[test]
-fn responsive_shell_switches_between_split_sidebar_and_floating_tab_bar() {
-    let mut ui = UiTest::new()
-        .viewport(1024, 768)
-        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
+fn responsive_shell_switches_between_split_sidebar_and_compact_tabs() {
+    let mut ui = UiTest::new().viewport(1080, 768).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
     setup(&ui);
     ui.frames(3);
     assert!(
@@ -58,116 +62,207 @@ fn responsive_shell_switches_between_split_sidebar_and_floating_tab_bar() {
             .unwrap()
             .nodes()
             .iter()
-            .any(|(_, node)| { crate::has_label(node, "Tessera Cupertino") })
+            .any(|(_, node)| crate::has_label(node, "Cupertino HIG"))
     );
-    assert!(has_heading(&ui, "Liquid Glass"));
+    assert!(has_heading(&ui, "Components Gallery"));
 
     ui.resize(402, 874);
     ui.frames(3);
-    assert!(
-        ui.inspect_accessibility()
-            .unwrap()
-            .nodes()
-            .iter()
-            .any(|(_, node)| { crate::has_label(node, "Catalog") })
-    );
-    assert!(has_heading(&ui, "Liquid Glass"));
+    for tab in ["Gallery", "Foundations", "Components", "Appearance"] {
+        find_node(&ui, tab, Role::Tab);
+    }
+    assert!(has_heading(&ui, "Components Gallery"));
 }
 
 #[test]
-fn sidebar_selects_all_seven_screens_and_settings_controls_update_theme() {
-    let mut ui = UiTest::new()
-        .viewport(1024, 1200)
-        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
+fn gallery_filters_and_opens_all_hig_pages_with_prev_next_and_tabs() {
+    let mut ui = UiTest::new().viewport(1280, 1200).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
     setup(&ui);
     ui.frames(3);
+    assert!(has_heading(&ui, "Components Gallery"));
 
-    for screen in ShowcaseScreen::ALL {
-        let title = ui.run(|| screen.title());
+    // Visit every HIG specification page via the sidebar.
+    for dest in CupertinoDestination::PAGES {
+        let title = ui.run(|| dest.title());
         let (row_id, _) = find_node(&ui, &title, Role::ListBoxOption);
         assert!(ui.accessibility_action(row_id, Action::Click));
         ui.frames(3);
         assert!(has_heading(&ui, &title), "missing heading for {title}");
     }
 
-    let (settings_id, _) = find_node(&ui, "System Settings", Role::ListBoxOption);
-    assert!(ui.accessibility_action(settings_id, Action::Click));
+    // Open Liquid Glass and verify article tabs switch cleanly.
+    let (glass_id, _) = find_node(&ui, "Liquid Glass", Role::ListBoxOption);
+    assert!(ui.accessibility_action(glass_id, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Liquid Glass"));
+
+    let (guidelines_id, _) = find_node(&ui, "Guidelines", Role::RadioButton);
+    assert!(ui.accessibility_action(guidelines_id, Action::Click));
+    ui.frames(2);
+    let (_, guidelines_btn) = find_node(&ui, "Guidelines", Role::RadioButton);
+    assert_eq!(guidelines_btn.toggled(), Some(Toggled::True));
+
+    let (a11y_id, _) = find_node(&ui, "Platform", Role::RadioButton);
+    assert!(ui.accessibility_action(a11y_id, Action::Click));
+    ui.frames(2);
+    let (_, a11y_btn) = find_node(&ui, "Platform", Role::RadioButton);
+    assert_eq!(a11y_btn.toggled(), Some(Toggled::True));
+
+    // Verify Next / Previous footer navigation.
+    let (next_id, _) = find_node(&ui, "Next: Color & Type", Role::Button);
+    assert!(ui.accessibility_action(next_id, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Color & Type"));
+
+    let (prev_id, _) = find_node(&ui, "Previous: Liquid Glass", Role::Button);
+    assert!(ui.accessibility_action(prev_id, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Liquid Glass"));
+
+    // Return to Gallery and exercise category filter chips.
+    let (gallery_id, _) = find_node(&ui, "Components Gallery", Role::ListBoxOption);
+    assert!(ui.accessibility_action(gallery_id, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Components Gallery"));
+    let (actions_chip, _) = find_node(&ui, "Actions", Role::Button);
+    assert!(ui.accessibility_action(actions_chip, Action::Click));
+    ui.frames(2);
+    find_node(&ui, "Open Buttons & Groups", Role::Button);
+    assert!(
+        !ui.inspect_accessibility()
+            .unwrap()
+            .nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Button
+                && crate::has_label(node, "Open Liquid Glass")),
+        "Actions filter should hide Liquid Glass card"
+    );
+    let (all_chip, _) = find_node(&ui, "All", Role::Button);
+    assert!(ui.accessibility_action(all_chip, Action::Click));
+    ui.frames(2);
+    find_node(&ui, "Open Liquid Glass", Role::Button);
+}
+
+#[test]
+fn environment_inspector_updates_appearance_idiom_and_liquid_glass() {
+    let mut ui = UiTest::new().viewport(1280, 960).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
+    setup(&ui);
     ui.frames(3);
 
-    let (airplane_id, _) = find_node(&ui, "Airplane Mode", Role::Switch);
-    assert!(ui.accessibility_action(airplane_id, Action::Click));
-    ui.frames(2);
-    let (_, airplane) = find_node(&ui, "Airplane Mode", Role::Switch);
-    assert_eq!(
-        airplane.toggled(),
-        Some(tessera_ui::accesskit::Toggled::True)
-    );
+    let (toggle_id, _) = find_node(&ui, "Customize Environment", Role::Button);
+    assert!(ui.accessibility_action(toggle_id, Action::Click));
+    ui.frames(3);
 
     let (dark_id, _) = find_node(&ui, "Dark", Role::RadioButton);
     assert!(ui.accessibility_action(dark_id, Action::Click));
     ui.frames(2);
-    let (_, dark) = find_node(&ui, "Dark", Role::RadioButton);
-    assert_eq!(dark.toggled(), Some(tessera_ui::accesskit::Toggled::True));
+    let (_, dark_btn) = find_node(&ui, "Dark", Role::RadioButton);
+    assert_eq!(dark_btn.toggled(), Some(Toggled::True));
+
+    let (desktop_id, _) = find_node(&ui, "Desktop", Role::RadioButton);
+    assert!(ui.accessibility_action(desktop_id, Action::Click));
+    ui.frames(2);
+    let (_, desktop_btn) = find_node(&ui, "Desktop", Role::RadioButton);
+    assert_eq!(desktop_btn.toggled(), Some(Toggled::True));
+
+    let (glass_slider_id, glass_slider) = find_node(&ui, "Liquid Glass", Role::Slider);
+    assert_eq!(glass_slider.numeric_value(), Some(0.5));
+    assert!(!glass_slider.is_disabled());
+    assert!(ui.accessibility_action(glass_slider_id, Action::Increment));
+    ui.frames(2);
+    let (_, glass_slider) = find_node(&ui, "Liquid Glass", Role::Slider);
+    assert!(
+        glass_slider.numeric_value().unwrap_or(0.0) > 0.5,
+        "incrementing Liquid Glass slider must raise tint_amount: {:?}",
+        glass_slider.numeric_value()
+    );
+
+    let (on_id, _) = find_node(&ui, "On", Role::RadioButton);
+    assert!(ui.accessibility_action(on_id, Action::Click));
+    ui.frames(2);
+    let (_, on_btn) = find_node(&ui, "On", Role::RadioButton);
+    assert_eq!(on_btn.toggled(), Some(Toggled::True));
+    let (_, slider_on) = find_node(&ui, "Liquid Glass", Role::Slider);
+    assert!(slider_on.is_disabled());
+
+    let (off_id, _) = find_node(&ui, "Off", Role::RadioButton);
+    assert!(ui.accessibility_action(off_id, Action::Click));
+    ui.frames(2);
+    let (_, slider_off) = find_node(&ui, "Liquid Glass", Role::Slider);
+    assert!(!slider_off.is_disabled());
+
+    let (sys_id, _) = find_node(&ui, "System", Role::RadioButton);
+    assert!(ui.accessibility_action(sys_id, Action::Click));
+    ui.frames(2);
+    let (_, sys_btn) = find_node(&ui, "System", Role::RadioButton);
+    assert_eq!(sys_btn.toggled(), Some(Toggled::True));
 }
 
 #[test]
-fn pointer_clicks_navigate_across_all_sidebar_and_compact_tab_screens() {
-    let mut ui = UiTest::new()
-        .viewport(2000, 1284)
-        .scale_factor(2.0)
-        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
+fn cupertino_language_switcher_translates_all_destinations_without_leaking_keys() {
+    let mut ui = UiTest::new().viewport(1280, 960).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
     setup(&ui);
     ui.frames(3);
+    assert!(has_heading(&ui, "Components Gallery"));
 
-    for screen in [
-        ShowcaseScreen::SystemSettings,
-        ShowcaseScreen::ControlsAndMenus,
-        ShowcaseScreen::SearchAndInputs,
-        ShowcaseScreen::Collections,
-        ShowcaseScreen::IndicatorsAndEmpty,
-        ShowcaseScreen::Presentations,
-        ShowcaseScreen::LiquidGlass,
-    ] {
-        let title = ui.run(|| screen.title());
-        click_node(&mut ui, &title, Role::ListBoxOption);
-        assert!(has_heading(&ui, &title), "missing heading for {title}");
-    }
-
-    click_node(&mut ui, "Hide Sidebar", Role::Button);
-    click_node(&mut ui, "Show Sidebar", Role::Button);
-    click_node(&mut ui, "System Settings", Role::ListBoxOption);
-    assert!(has_heading(&ui, "System Settings"));
-
-    ui.resize(780, 1688);
+    let (switch_id, _) = find_node(&ui, "Switch to Simplified Chinese", Role::Button);
+    assert!(ui.accessibility_action(switch_id, Action::Click));
     ui.frames(3);
+    assert_eq!(ui.run(|| I18n::current().locale()), langid!("zh-CN"));
 
-    for (tab, heading) in [
-        ("Settings", "System Settings"),
-        ("Controls", "Controls & Menus"),
-        ("Inputs", "Search & Inputs"),
-        ("Catalog", "Collections & Tables"),
-    ] {
-        click_node(&mut ui, tab, Role::Tab);
+    for dest in CupertinoDestination::ALL {
+        let zh_title = ui.run(|| dest.title());
+        let (row_id, _) = find_node(&ui, &zh_title, Role::ListBoxOption);
+        assert!(ui.accessibility_action(row_id, Action::Click));
+        ui.frames(3);
         assert!(
-            has_heading(&ui, heading),
-            "missing heading {heading} after clicking tab {tab}"
+            has_heading(&ui, &zh_title),
+            "missing zh-CN heading for {zh_title}"
         );
+        let snapshot = ui.inspect_accessibility().unwrap();
+        for (_, node) in snapshot.nodes() {
+            for candidate in [node.label(), node.value(), node.description()]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    !candidate.contains("ui-cupertino-") && !candidate.contains("cupertino-"),
+                    "raw localization key leaked on {}: {candidate}",
+                    dest.id()
+                );
+            }
+        }
     }
 
-    for (scope, heading) in [
-        ("Progress", "Progress & Gauges"),
-        ("Sheets", "Sheets & Alerts"),
-        ("Collections", "Collections & Tables"),
-    ] {
-        click_node(&mut ui, scope, Role::RadioButton);
-        assert!(
-            has_heading(&ui, heading),
-            "missing heading {heading} after clicking scope {scope}"
-        );
-    }
-
-    click_node(&mut ui, "Glass", Role::Tab);
-    assert!(has_heading(&ui, "Liquid Glass"));
+    let switch_back = ui.run(|| {
+        I18N.format(
+            "ui-switch-language",
+            [("language", I18N.text("ui-english").into())],
+        )
+    });
+    let (switch_back_id, _) = find_node(&ui, &switch_back, Role::Button);
+    assert!(ui.accessibility_action(switch_back_id, Action::Click));
+    ui.frames(3);
+    assert_eq!(ui.run(|| I18n::current().locale()), langid!("en"));
+    assert!(has_heading(&ui, "Sheets, Alerts & Popovers"));
 }
 
 #[test]
@@ -197,59 +292,9 @@ fn all_cupertino_symbols_are_well_formed_svgs() {
     }
 }
 
-#[test]
-fn cupertino_language_switcher_translates_all_seven_screens() {
-    let mut ui = UiTest::new()
-        .viewport(1280, 960)
-        .content(|| shell_fixture(Appearance::Light, CupertinoIdiom::Touch));
-    setup(&ui);
-    ui.frames(3);
-    assert!(has_heading(&ui, "Liquid Glass"));
-
-    // Click the Cupertino toolbar globe button to switch to Simplified Chinese.
-    let (switch_id, _) = find_node(&ui, "Switch to Simplified Chinese", Role::Button);
-    assert!(ui.accessibility_action(switch_id, Action::Click));
-    ui.frames(3);
-    assert_eq!(ui.run(|| I18n::current().locale()), langid!("zh-CN"));
-
-    for screen in ShowcaseScreen::ALL {
-        let zh_title = ui.run(|| screen.title());
-        let (row_id, _) = find_node(&ui, &zh_title, Role::ListBoxOption);
-        assert!(ui.accessibility_action(row_id, Action::Click));
-        ui.frames(3);
-        assert!(
-            has_heading(&ui, &zh_title),
-            "missing zh-CN heading for {zh_title}"
-        );
-        let snapshot = ui.inspect_accessibility().unwrap();
-        for (_, node) in snapshot.nodes() {
-            for candidate in [node.label(), node.value(), node.description()]
-                .into_iter()
-                .flatten()
-            {
-                assert!(
-                    !candidate.contains("ui-cupertino-") && !candidate.contains("cupertino-"),
-                    "raw localization key leaked on {}: {candidate}",
-                    screen.id()
-                );
-            }
-        }
-    }
-
-    // Switch back to English via the System Settings Language segmented picker.
-    let (settings_id, _) = find_node(&ui, "系统设置", Role::ListBoxOption);
-    assert!(ui.accessibility_action(settings_id, Action::Click));
-    ui.frames(3);
-    let (en_id, _) = find_node(&ui, "English", Role::RadioButton);
-    assert!(ui.accessibility_action(en_id, Action::Click));
-    ui.frames(3);
-    assert_eq!(ui.run(|| I18n::current().locale()), langid!("en"));
-    assert!(has_heading(&ui, "System Settings"));
-}
-
 #[cfg(not(target_family = "wasm"))]
 #[test]
-#[ignore = "requires a native GPU adapter to verify all 66 SVG symbols render"]
+#[ignore = "requires a native GPU adapter to verify all 68 SVG symbols render"]
 fn all_cupertino_symbols_render_visible_pixels() {
     const COLS: usize = 9;
     const CELL: usize = 44;
@@ -316,173 +361,13 @@ fn all_cupertino_symbols_render_visible_pixels() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn count_distinct_ink_pixels(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    rect: (usize, usize, usize, usize),
-) -> usize {
-    let x0 = rect.0.min(width.saturating_sub(1));
-    let y0 = rect.1.min(height.saturating_sub(1));
-    let x1 = rect.2.min(width.saturating_sub(1));
-    let y1 = rect.3.min(height.saturating_sub(1));
-    let mut rs = Vec::new();
-    let mut gs = Vec::new();
-    let mut bs = Vec::new();
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let idx = (y * width + x) * 4;
-            rs.push(pixels[idx]);
-            gs.push(pixels[idx + 1]);
-            bs.push(pixels[idx + 2]);
-        }
-    }
-    if rs.is_empty() {
-        return 0;
-    }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
-    let mid = rs.len() / 2;
-    let (mr, mg, mb) = (i32::from(rs[mid]), i32::from(gs[mid]), i32::from(bs[mid]));
-    let mut count = 0usize;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let idx = (y * width + x) * 4;
-            let dist = (i32::from(pixels[idx]) - mr).abs()
-                + (i32::from(pixels[idx + 1]) - mg).abs()
-                + (i32::from(pixels[idx + 2]) - mb).abs();
-            if dist >= 35 {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[test]
-#[ignore = "requires a native GPU adapter to verify compact floating tab icons stay visible during transitions"]
-fn compact_floating_tab_icons_stay_visible_during_press_and_switch() {
-    let (vw, vh) = (402usize, 480usize);
-    let session = tessera_ui::RuntimeSession::new();
-    let _session = session.enter();
-    let mut registry = tessera_ui::EntryRegistry::new();
-    registry.register_package(tessera_components::ComponentsPackage);
-    registry.register_package(crate::res::i18n());
-    registry.register_package(crate::pages::FONTS);
-    let mut ui = UiTest::new()
-        .viewport(vw as u32, vh as u32)
-        .scale_factor(1.0)
-        .samples(4)
-        .rendered(registry.finish())
-        .content(|| {
-            cupertino_showcase_preview(
-                ShowcaseScreen::LiquidGlass,
-                Appearance::Light,
-                CupertinoIdiom::Touch,
-            );
-        });
-    ui.frames(6);
-    for _ in 0..3 {
-        ui.frame();
-    }
-    let snapshot = ui.inspect_accessibility().expect("published semantics");
-    let mut tabs = Vec::new();
-    for label in ["Glass", "Settings", "Controls", "Inputs", "Catalog"] {
-        let (_, node) = snapshot
-            .nodes()
-            .iter()
-            .find(|(_, node)| node.role() == Role::Tab && crate::has_label(node, label))
-            .unwrap_or_else(|| panic!("missing tab {label}"));
-        let b = node.bounds().expect("tab bounds");
-        let icon_rect = (
-            (b.x0 as usize).saturating_add(12),
-            (b.y0 as usize).saturating_add(4),
-            (b.x1 as usize).saturating_sub(12),
-            (b.y0 + (b.y1 - b.y0) * 0.65) as usize,
-        );
-        let center =
-            PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
-        tabs.push((label, icon_rect, center));
-    }
-
-    let check_all_icons = |step: &str, pixels: &[u8]| {
-        for &(label, rect, _) in &tabs {
-            let ink = count_distinct_ink_pixels(pixels, vw, vh, rect);
-            assert!(
-                ink >= 12,
-                "tab icon {label} dropped out at {step}: only {ink} ink pixels in {rect:?}"
-            );
-        }
-    };
-
-    check_all_icons("rest", &ui.read_pixels());
-    ui.touch_start(7, tabs[0].2);
-    for frame in 0..4 {
-        ui.frame();
-        check_all_icons(&format!("press tab 0 frame {frame}"), &ui.read_pixels());
-    }
-    ui.touch_move(7, tabs[1].2);
-    for frame in 0..4 {
-        ui.frame();
-        check_all_icons(&format!("drag tab 1 frame {frame}"), &ui.read_pixels());
-    }
-    ui.touch_move(7, tabs[2].2);
-    for frame in 0..4 {
-        ui.frame();
-        check_all_icons(&format!("drag tab 2 frame {frame}"), &ui.read_pixels());
-    }
-    ui.touch_end(7);
-    ui.frames(75);
-    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[test]
-#[ignore = "requires a native GPU adapter for headless showcase renders"]
-fn render_all_seven_cupertino_showcase_screens_in_light_and_dark() {
-    let capture_dir = std::env::var("TESSERA_CUPERTINO_CAPTURE_DIR").ok();
-    if let Some(dir) = &capture_dir {
-        fs::create_dir_all(dir).expect("create capture directory");
-    }
-
-    for screen in ShowcaseScreen::ALL {
-        let light_pixels = render_screen_pixels(screen, Appearance::Light, 1668, 2388);
-        let dark_pixels = render_screen_pixels(screen, Appearance::Dark, 804, 1748);
-
-        assert!(
-            light_pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
-            "{} light render must not be empty",
-            screen.id()
-        );
-        assert!(
-            dark_pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
-            "{} dark render must not be empty",
-            screen.id()
-        );
-        assert_ne!(
-            &light_pixels[..400],
-            &dark_pixels[..400],
-            "{} light and dark renders should differ",
-            screen.id()
-        );
-
-        if let Some(dir) = &capture_dir {
-            let light_path = Path::new(dir).join(format!("ipad_{}_light.png", screen.id()));
-            let dark_path = Path::new(dir).join(format!("iphone_{}_dark.png", screen.id()));
-            write_rgba_png(&light_path, 1668, 2388, &light_pixels);
-            write_rgba_png(&dark_path, 804, 1748, &dark_pixels);
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn render_screen_pixels(
-    screen: ShowcaseScreen,
+fn render_destination_pixels(
+    destination: CupertinoDestination,
     appearance: Appearance,
     width: u32,
     height: u32,
+    open_inspector: bool,
+    open_tab: Option<&str>,
 ) -> Vec<u8> {
     let session = tessera_ui::RuntimeSession::new();
     let _session = session.enter();
@@ -495,13 +380,147 @@ fn render_screen_pixels(
         .scale_factor(2.0)
         .samples(4)
         .rendered(registry.finish())
-        .content(move || cupertino_showcase_preview(screen, appearance, CupertinoIdiom::Touch));
-    ui.frames(3);
-    // Allow progressive GPU texture uploads (4 MiB per-frame budget) to complete.
+        .content(move || {
+            cupertino_showcase_preview(destination, appearance, CupertinoIdiom::Touch)
+        });
+    ui.frames(4);
+    if let Some(tab_label) = open_tab {
+        click_node(&mut ui, tab_label, Role::Tab);
+        ui.advance(std::time::Duration::from_millis(800));
+    }
+    if open_inspector {
+        let (toggle_id, _) = find_node(&ui, "Customize Environment", Role::Button);
+        assert!(ui.accessibility_action(toggle_id, Action::Click));
+        ui.frames(2);
+        ui.advance(std::time::Duration::from_millis(800));
+    }
     for _ in 0..3 {
         ui.frame();
     }
     ui.read_pixels()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native GPU adapter for redesigned Cupertino HIG visual captures"]
+fn render_redesigned_cupertino_hig_showcase_captures() {
+    let capture_dir = std::env::var("TESSERA_CUPERTINO_CAPTURE_DIR").ok();
+    if let Some(dir) = &capture_dir {
+        fs::create_dir_all(dir).expect("create capture directory");
+    }
+
+    let cases: [(
+        &str,
+        CupertinoDestination,
+        Appearance,
+        u32,
+        u32,
+        bool,
+        Option<&str>,
+    ); 8] = [
+        (
+            "wide_gallery_light.png",
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            1668,
+            1200,
+            false,
+            None,
+        ),
+        (
+            "wide_gallery_dark.png",
+            CupertinoDestination::Gallery,
+            Appearance::Dark,
+            1668,
+            1200,
+            false,
+            None,
+        ),
+        (
+            "wide_gallery_inspector_light.png",
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            2200,
+            1280,
+            true,
+            None,
+        ),
+        (
+            "wide_liquid_glass_light.png",
+            CupertinoDestination::LiquidGlass,
+            Appearance::Light,
+            1668,
+            1200,
+            false,
+            None,
+        ),
+        (
+            "wide_buttons_light.png",
+            CupertinoDestination::Buttons,
+            Appearance::Light,
+            1668,
+            1200,
+            false,
+            None,
+        ),
+        (
+            "compact_gallery_light.png",
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            804,
+            1748,
+            false,
+            None,
+        ),
+        (
+            "compact_appearance_light.png",
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            804,
+            1748,
+            false,
+            Some("Appearance"),
+        ),
+        (
+            "compact_liquid_glass_light.png",
+            CupertinoDestination::LiquidGlass,
+            Appearance::Light,
+            804,
+            1748,
+            false,
+            None,
+        ),
+    ];
+
+    let mut light_gallery = None;
+    let mut dark_gallery = None;
+    for (filename, destination, appearance, width, height, open_inspector, open_tab) in cases {
+        let pixels = render_destination_pixels(
+            destination,
+            appearance,
+            width,
+            height,
+            open_inspector,
+            open_tab,
+        );
+        assert!(
+            pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
+            "{filename} render must not be empty"
+        );
+        if filename == "wide_gallery_light.png" {
+            light_gallery = Some(pixels.clone());
+        } else if filename == "wide_gallery_dark.png" {
+            dark_gallery = Some(pixels.clone());
+        }
+        if let Some(dir) = &capture_dir {
+            write_rgba_png(&Path::new(dir).join(filename), width, height, &pixels);
+        }
+    }
+    assert_ne!(
+        light_gallery.unwrap(),
+        dark_gallery.unwrap(),
+        "wide gallery light and dark renders must differ"
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]

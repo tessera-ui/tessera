@@ -7128,6 +7128,7 @@ name = "tessera-ui"
 version = "4.0.0"
 dependencies = [
  "accesskit",
+ "block2 0.6.2",
  "bumpalo",
  "bytemuck",
  "console_error_panic_hook",

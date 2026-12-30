@@ -61,23 +61,34 @@ wayland-protocols = { workspace = true, features = ["client"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true, features = ["alloc"] }
 objc2.workspace = true
 objc2-core-foundation.workspace = true
 objc2-app-kit = { workspace = true, features = [
+    "NSAccessibility",
     "NSApplication",
     "NSEvent",
     "NSResponder",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
     "objc2-quartz-core",
 ] }
-objc2-foundation = { workspace = true, features = ["NSString", "NSUserDefaults"] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "NSUserDefaults",
+    "block2",
+] }
 objc2-quartz-core = { workspace = true, features = [
     "CALayer",
     "CAMetalLayer",
@@ -95,7 +106,7 @@ parking_lot.workspace = true
 tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "tracing-log"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
+web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "MediaQueryList", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
 web-time.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -108,9 +119,26 @@ ndk-sys.workspace = true
 winit = { workspace = true, features = ["rwh_06", "android-game-activity"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
+block2 = { workspace = true, features = ["alloc"] }
 objc2.workspace = true
-objc2-core-foundation.workspace = true
-objc2-ui-kit = { workspace = true, features = ["UIControl", "UIEvent", "UIGeometry", "UIView", "UIWindow", "UIResponder", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide", "UIScrollView", "UITextField", "UITextView", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "CFBase",
+    "CFDictionary",
+    "CFNotificationCenter",
+    "CFString",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "NSNotification",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSString",
+    "NSUserDefaults",
+    "NSValue",
+    "block2",
+] }
+objc2-ui-kit = { workspace = true, features = ["UIAccessibility", "UIControl", "UIEvent", "UIGeometry", "UIView", "UIWindow", "UIResponder", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide", "UIScrollView", "UITextField", "UITextView", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "CATransaction"] }
 
 [dev-dependencies]

@@ -705,6 +705,7 @@ struct SlidingCapsulePillDraw {
     spec: FloatingLensSpec,
     presence: f32,
     dark: bool,
+    reduce_transparency: bool,
 }
 
 impl DrawModifierNode for SlidingCapsulePillDraw {
@@ -726,7 +727,11 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
             let left = Px((slot_w * clamped).round() as i32) + inset_px;
             let pill_w = (Px(slot_w.round() as i32) - inset_px * 2).max(Px::ZERO);
             let pill_h = (size.height - inset_px * 2).max(Px::ZERO);
-            let pill_opacity = self.presence * (1.0 - lift * 0.88);
+            let pill_opacity = if self.reduce_transparency {
+                self.presence
+            } else {
+                self.presence * (1.0 - lift * 0.88)
+            };
             if pill_w > Px::ZERO && pill_h > Px::ZERO && pill_opacity > 0.001 {
                 let mut metadata = context.render_input.metadata_mut();
                 let fragment = metadata.fragment_mut();
@@ -760,9 +765,10 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
                 fill_op.position_override = Some(PxPosition::new(left, inset_px));
                 fill_op.size_override = Some(PxSize::new(pill_w, pill_h));
             }
-            if let Some([lens_x, lens_y, lens_w, lens_h]) = self
-                .spec
-                .rect_dp(size.width.to_f32() / scale, size.height.to_f32() / scale)
+            if !self.reduce_transparency
+                && let Some([lens_x, lens_y, lens_w, lens_h]) = self
+                    .spec
+                    .rect_dp(size.width.to_f32() / scale, size.height.to_f32() / scale)
             {
                 let lens_size = PxSize::new(
                     Px((lens_w * scale).round() as i32).max(Px::ZERO),
@@ -1265,6 +1271,10 @@ pub(super) fn segmented_control(
             edge_overhang: CAPSULE_LENS_EDGE_OVERHANG,
             inset: metrics.pill_inset as f32,
         };
+        let reduce_transparency = super::glass::resolve_glass_treatment(
+            use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+        )
+        .reduce_transparency;
         if presence > 0.0 {
             let mut pill_color = if dark {
                 srgb(105, 105, 111)
@@ -1286,9 +1296,10 @@ pub(super) fn segmented_control(
                 spec,
                 presence,
                 dark,
+                reduce_transparency,
             });
         }
-        let lens_opacity = if presence > 0.0 && lift > 0.001 {
+        let lens_opacity = if !reduce_transparency && presence > 0.0 && lift > 0.001 {
             Some((lift * presence).clamp(0.0, 1.0))
         } else {
             None

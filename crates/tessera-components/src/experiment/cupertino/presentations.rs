@@ -126,6 +126,7 @@ fn surface_colors(dark: bool) -> (Color, Color) {
 struct CardSurfaceDraw {
     radius: Dp,
     dark: bool,
+    treatment: super::glass::GlassTreatment,
 }
 
 impl DrawModifierNode for CardSurfaceDraw {
@@ -155,6 +156,7 @@ impl DrawModifierNode for CardSurfaceDraw {
                     self.radius.0 as f32,
                     scale,
                     self.dark,
+                    self.treatment,
                 ));
             }
         }
@@ -598,6 +600,9 @@ fn popover_surface(
 
 #[tessera]
 fn popover_panel(content: RenderSlot, scope: FocusScopeNode, dark: bool) {
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     column()
         .modifier(
             Modifier::new()
@@ -605,6 +610,7 @@ fn popover_panel(content: RenderSlot, scope: FocusScopeNode, dark: bool) {
                 .push_draw(CardSurfaceDraw {
                     radius: POPOVER_RADIUS,
                     dark,
+                    treatment,
                 })
                 .padding_all(Dp(12.0)),
         )
@@ -1319,6 +1325,9 @@ fn touch_action_sheet_body(
         None => theme.tint_color(),
     };
     let dark = theme.appearance == Appearance::Dark;
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
     let secondary_color = theme.secondary_label_color();
     let destructive_color = theme.system_red();
 
@@ -1342,6 +1351,7 @@ fn touch_action_sheet_body(
                         .push_draw(CardSurfaceDraw {
                             radius: ACTION_SHEET_RADIUS,
                             dark,
+                            treatment,
                         })
                         .semantics(SemanticsArgs {
                             role: Some(Role::AlertDialog),
@@ -1408,6 +1418,7 @@ fn touch_action_sheet_body(
             .surface(CardSurfaceDraw {
                 radius: Dp(26.0),
                 dark,
+                treatment,
             });
         });
 }
