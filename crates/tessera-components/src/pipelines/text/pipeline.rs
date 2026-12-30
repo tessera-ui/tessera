@@ -47,7 +47,7 @@ impl TextEngine {
             .as_deref()
             .and_then(|raw| Language::parse(raw).ok());
         #[cfg_attr(
-            not(any(target_os = "android", target_family = "wasm")),
+            not(any(target_os = "android", target_vendor = "apple", target_family = "wasm")),
             allow(unused_mut)
         )]
         let mut font_cx = FontContext::new();
@@ -78,6 +78,11 @@ impl TextEngine {
         };
         #[cfg(target_os = "android")]
         super::android::configure_font_context(
+            &mut font_cx,
+            locale_str.as_deref().unwrap_or("en-US"),
+        );
+        #[cfg(target_vendor = "apple")]
+        super::apple::configure_font_context(
             &mut font_cx,
             locale_str.as_deref().unwrap_or("en-US"),
         );

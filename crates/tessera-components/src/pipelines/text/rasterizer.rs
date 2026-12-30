@@ -931,7 +931,33 @@ fn rasterize_glyph_inner(
         })
         .flatten();
     let path = outline_to_path(&font, gid, size, location, hinting.as_ref())
-        .or_else(|| outline_to_path(&font, gid, size, location, None))?;
+        .or_else(|| outline_to_path(&font, gid, size, location, None));
+    #[cfg(target_vendor = "apple")]
+    let path = match path {
+        Some(path) => Some(path),
+        None => match super::apple::outline_to_path(
+            font_data,
+            &font,
+            gid,
+            font_size,
+            normalized_coords,
+            hash_coords(normalized_coords),
+        ) {
+            super::apple::AppleOutline::Path(path) => Some(path),
+            super::apple::AppleOutline::Empty => {
+                return Some(RasterizedGlyph {
+                    content_type: ContentType::Mask,
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                });
+            }
+            super::apple::AppleOutline::NotHvgl => None,
+        },
+    };
+    let path = path?;
 
     // Parley synthesis skew is negative for forward-leaning oblique/italic glyphs;
     // since skrifa outlines are Y-up and atlas pixels are Y-down, negate the tan.

@@ -43,6 +43,12 @@ wuff = { workspace = true, features = ["brotli"] }
 libc.workspace = true
 roxmltree.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+memmap2.workspace = true
+objc2-core-foundation = { workspace = true, features = ["CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL", "std"] }
+objc2-core-graphics = { workspace = true, features = ["CGAffineTransform", "CGFont", "CGGeometry", "CGPath"] }
+objc2-core-text = { workspace = true, features = ["CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "objc2-core-graphics"] }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 sys-locale = { workspace = true, features = ["js"] }
