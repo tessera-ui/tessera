@@ -195,6 +195,8 @@ impl LiquidLensPipeline {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        pass.set_viewport(0.0, 0.0, params.levels[0].z, params.levels[0].w, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, params.levels[0].z as u32, params.levels[0].w as u32);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         pass.draw(0..6, 0..1);
@@ -225,7 +227,7 @@ impl LiquidLensPipeline {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                 sample_count: 1,
                 mip_level_count: 1,
-                fit: ScratchFit::Exact,
+                fit: ScratchFit::Approx,
             })
         };
         let original = lease(context, wgpu::TextureUsages::STORAGE_BINDING);

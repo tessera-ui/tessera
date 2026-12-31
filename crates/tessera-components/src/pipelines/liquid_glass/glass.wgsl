@@ -372,11 +372,13 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
 
     var shadow_amount = 0.0;
     if coverage < 1.0 && params.blur.w > 0.0 {
-        let shadow_field = select(
-            group_field(p - params.shadow.xy, params.field.y),
-            ring_field,
-            ring_computed && all(params.shadow.xy == params.ring.xy),
-        );
+        // Explicit branch avoids WGSL's eager evaluation of both `select` arms.
+        var shadow_field: vec4<f32>;
+        if ring_computed && all(params.shadow.xy == params.ring.xy) {
+            shadow_field = ring_field;
+        } else {
+            shadow_field = group_field(p - params.shadow.xy, params.field.y);
+        }
         shadow_amount = params.blur.w * shadow_field.w * gauss_tail(shadow_field.x * params.shadow.z);
     }
     let shadow = shadow_amount * params.shadow_colour;
@@ -605,7 +607,7 @@ struct RegionPixel {
 // Maps a fragment of a region texture to its target pixel; texture row r holds the r-th pixel
 // row counted from the bottom of the region.
 fn region_pixel(position: vec2<f32>) -> RegionPixel {
-    let size = vec2<f32>(textureDimensions(scene_texture));
+    let size = params.levels[0].zw;
     var out: RegionPixel;
     out.px = vec2(params.target_scene.z + position.x, params.target_scene.w + size.y - position.y);
     out.texel = vec2<i32>(floor(position));
@@ -614,7 +616,7 @@ fn region_pixel(position: vec2<f32>) -> RegionPixel {
 
 // Bottom-up texel coordinates of a target pixel inside the lens region.
 fn lens_uv(px: vec2<f32>) -> vec2<f32> {
-    let size = vec2<f32>(textureDimensions(scene_texture));
+    let size = params.levels[0].zw;
     return vec2(px.x - params.target_scene.z, params.target_scene.w + size.y - px.y);
 }
 
@@ -646,7 +648,12 @@ fn fs_lens_displace(in: VertexOutput) -> @location(0) vec4<f32> {
     let inner = clamp((height - depth) / fw + 0.5, 0.0, 1.0);
     let v = (1.0 - s) * n * inner;
     let size = vec2<f32>(textureDimensions(surface_texture));
-    let uv = vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y);
+    let logical_size = params.levels[0].zw;
+    let uv = clamp(
+        vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y),
+        vec2(0.5),
+        logical_size - 0.5,
+    );
     let displaced = textureSampleLevel(surface_texture, surface_sampler, uv / size, 0.0);
     return displaced * mask + base * (1.0 - mask);
 }
@@ -663,10 +670,12 @@ fn fs_lens_background(in: VertexOutput) -> @location(0) vec4<f32> {
 // Seven-tap colour separation along `offset`, unpremultiplied per tap.
 fn aberrate(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(surface_texture));
+    let max_uv = params.levels[0].zw - 0.5;
     var acc = vec4(0.0);
     for (var i = 0; i < 3; i++) {
         let w = 1.0 - f32(i) / 3.0;
-        let s = textureSampleLevel(surface_texture, surface_sampler, (uv + w * offset) / size, 0.0);
+        let sample_uv = clamp(uv + w * offset, vec2(0.5), max_uv);
+        let s = textureSampleLevel(surface_texture, surface_sampler, sample_uv / size, 0.0);
         let a = max(s.a, 1e-4);
         acc.r += w * s.r / a;
         acc.g += (1.0 - w) * s.g / a;
@@ -674,7 +683,8 @@ fn aberrate(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
     }
     for (var i = 0; i < 4; i++) {
         let w = f32(i) / 3.0;
-        let s = textureSampleLevel(surface_texture, surface_sampler, (uv - w * offset) / size, 0.0);
+        let sample_uv = clamp(uv - w * offset, vec2(0.5), max_uv);
+        let s = textureSampleLevel(surface_texture, surface_sampler, sample_uv / size, 0.0);
         let a = max(s.a, 1e-4);
         acc.g += (1.0 - w) * s.g / a;
         acc.b += w * s.b / a;
@@ -711,7 +721,11 @@ fn lens_foreground(px: vec2<f32>, p: vec2<f32>) -> vec4<f32> {
 fn fs_lens(in: VertexOutput) -> @location(0) vec4<f32> {
     let px = in.position.xy;
     let p = (px - params.origin_scale.xy) / params.origin_scale.z;
-    let texel = vec2<i32>(floor(lens_uv(px)));
+    let texel = clamp(
+        vec2<i32>(floor(lens_uv(px))),
+        vec2(0),
+        vec2<i32>(params.levels[0].zw) - 1,
+    );
     let dst = textureLoad(scene_texture, texel, 0);
     let foreground = lens_foreground(px, p);
     let composed = diffuse_highlight(p, foreground + dst * (1.0 - foreground.a));

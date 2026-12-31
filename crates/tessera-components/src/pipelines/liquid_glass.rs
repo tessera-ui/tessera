@@ -142,8 +142,12 @@ impl DrawCommand for LiquidGlassCommand {
     }
 
     fn sample_region(&self) -> Option<SampleRegion> {
-        let padding = (self.material.margin + 2.0)
-            .max(self.field_padding() + self.material.shadow_offset.abs());
+        let base_padding = self.field_padding() + self.material.shadow_offset.abs();
+        let padding = if self.material.needs_backdrop_chain() {
+            (self.material.margin + 2.0).max(base_padding)
+        } else {
+            base_padding
+        };
         Some(SampleRegion::uniform_padding_local(Px(
             (padding * self.pixels_per_point).ceil() as i32 + 2,
         )))
@@ -151,5 +155,61 @@ impl DrawCommand for LiquidGlassCommand {
 
     fn apply_opacity(&mut self, opacity: f32) {
         self.opacity *= opacity.clamp(0.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_blur_material_sample_region_omits_backdrop_margin() {
+        let material = LiquidGlassMaterial {
+            margin: 24.0,
+            field_extent: 4.0,
+            inner_refraction: [0.0, 0.0],
+            outer_refraction: [0.0, 0.0],
+            refraction_distance: [0.0, 0.0],
+            refraction_opacity: 0.0,
+            blur_radius: 0.0,
+            blur_opacity: [0.0; 4],
+            blur_distance: [0.0; 4],
+            blur_fill_radius: 0.0,
+            blur_fill: [0.0; 3],
+            face: ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [1.0, 1.0, 1.0, 0.2],
+            },
+            face_rows: None,
+            face_max_luma: 1.0,
+            face_opacity: 1.0,
+            shadow: ToneMatrix {
+                white: 0.0,
+                black: 0.0,
+                saturation: 0.0,
+                fill: [0.0; 4],
+            },
+            shadow_opacity: 0.0,
+            shadow_radius: 0.0,
+            shadow_offset: 0.0,
+            ring: [0.0; 5],
+            highlight: [0.0; 6],
+            clamp: 0.0,
+            vibrant: [[0.0; 5]; 4],
+        };
+        let command = LiquidGlassCommand {
+            material,
+            elements: Vec::new(),
+            smoothness: 0.0,
+            pixels_per_point: 3.0,
+            opacity: 1.0,
+            dark: false,
+        };
+        assert_eq!(
+            command.sample_region(),
+            Some(SampleRegion::uniform_padding_local(Px(14)))
+        );
     }
 }

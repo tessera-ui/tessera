@@ -299,7 +299,9 @@ fn shape_row(y: f32, half_size: vec2f, corner_radii: vec4f, corner_g2: vec4f) ->
         left_inset = corner_inset(ay - half_size.y + left_radius, left_radius, left_k);
     }
     var right_inset: f32;
-    if right_k < 0.0 {
+    if left_radius == right_radius && left_k == right_k {
+        right_inset = left_inset;
+    } else if right_k < 0.0 {
         right_inset = continuous_corner_inset_from_edge(edge_dy, right_radius, half_size);
     } else {
         right_inset = corner_inset(ay - half_size.y + right_radius, right_radius, right_k);
@@ -315,8 +317,40 @@ fn shadow_coverage(p: vec2f, half_size: vec2f, corner_radii: vec4f, corner_g2: v
     if high <= low {
         return 0.0;
     }
-    let step = (high - low) / f32(SHADOW_ROWS);
     let scale = 0.70710678 / sigma;
+    if !is_ellipse(corner_radii) {
+        let max_r = min(half_size.x, half_size.y);
+        let s_tl = min(corner_radii.x, max_r) * select(1.0, 1.52866495, corner_g2.x < 0.0);
+        let s_tr = min(corner_radii.y, max_r) * select(1.0, 1.52866495, corner_g2.y < 0.0);
+        let s_br = min(corner_radii.z, max_r) * select(1.0, 1.52866495, corner_g2.z < 0.0);
+        let s_bl = min(corner_radii.w, max_r) * select(1.0, 1.52866495, corner_g2.w < 0.0);
+        let top_span_y = min(max(s_tl, s_tr), half_size.y);
+        let bot_span_y = min(max(s_bl, s_br), half_size.y);
+        let left_span_x = min(max(s_tl, s_bl), half_size.x);
+        let right_span_x = min(max(s_tr, s_br), half_size.x);
+        let margin = 3.5 * sigma;
+        let inside_x = p.x >= -half_size.x + left_span_x + margin
+            && p.x <= half_size.x - right_span_x - margin;
+        if inside_x
+            && p.y >= -half_size.y + top_span_y + margin
+            && p.y <= half_size.y - bot_span_y - margin
+        {
+            return 1.0;
+        }
+        if low >= -half_size.y + top_span_y && high <= half_size.y - bot_span_y {
+            let fx = 0.5 * (erf((p.x + half_size.x) * scale) - erf((p.x - half_size.x) * scale));
+            let fy = 0.5 * (erf((p.y + half_size.y) * scale) - erf((p.y - half_size.y) * scale));
+            return clamp(fx * fy, 0.0, 1.0);
+        }
+        if inside_x {
+            return clamp(
+                0.5 * (erf((p.y + half_size.y) * scale) - erf((p.y - half_size.y) * scale)),
+                0.0,
+                1.0,
+            );
+        }
+    }
+    let step = (high - low) / f32(SHADOW_ROWS);
     var sum = 0.0;
     for (var i = 0; i < SHADOW_ROWS; i++) {
         let y = low + (f32(i) + 0.5) * step;
