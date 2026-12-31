@@ -65,6 +65,14 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
         DrawBlendSpace::Linear
     }
 
+    /// Returns whether this command can also execute inside a
+    /// [`DrawBlendSpace::Srgb`] render pass to avoid splitting passes around
+    /// sRGB-blending neighbors. Purely linear scenes keep it in
+    /// [`DrawBlendSpace::Linear`].
+    fn supports_srgb_blend(&self) -> bool {
+        false
+    }
+
     /// Returns whether this command still samples the scene texture when
     /// scheduled in [`DrawBlendSpace::Srgb`].
     fn samples_scene_in_srgb_blend(&self) -> bool {
@@ -96,6 +104,12 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
     /// The default implementation returns `None`, which falls back to the draw
     /// region derived from the command size and position.
     fn ordering_rect(&self, _geometry: DrawGeometry) -> Option<PxRect> {
+        None
+    }
+
+    /// Returns an inscribed window-space rectangle that this command fills with
+    /// fully opaque pixels (`alpha == 1.0`), when known conservatively.
+    fn opaque_rect(&self, _geometry: DrawGeometry) -> Option<PxRect> {
         None
     }
 }

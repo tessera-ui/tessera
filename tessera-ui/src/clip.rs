@@ -43,6 +43,69 @@ impl ClipRegion {
         PxRect::enclosing_f32(self.position, self.size)
     }
 
+    /// Returns a conservative window-space rectangle guaranteed to lie inside
+    /// the clipping shape, when one can be determined cheaply.
+    pub(crate) fn inscribed_opaque_rect(self) -> Option<crate::PxRect> {
+        let [width, height] = self.size;
+        if !self.position.x.is_finite()
+            || !self.position.y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return None;
+        }
+        let max_radius = (width * 0.5).min(height * 0.5).max(0.0);
+        let [left, right, top, bottom] = match self.shape {
+            ClipShape::Ellipse => return None,
+            ClipShape::ContinuousRoundedRectangle { radii } => {
+                let inset = |raw: f32| {
+                    let r = finite_radius(raw, max_radius);
+                    if r <= 0.0 {
+                        1.0
+                    } else {
+                        (0.30 * r).ceil() + 2.0
+                    }
+                };
+                let [tl, tr, br, bl] = radii.map(inset);
+                [tl.max(bl), tr.max(br), tl.max(tr), bl.max(br)]
+            }
+            ClipShape::RoundedRectangle { radii, exponents } => {
+                let inset = |raw: f32, raw_exp: f32| {
+                    let r = finite_radius(raw, max_radius);
+                    if r <= 0.0 {
+                        1.0
+                    } else if finite_exponent(raw_exp) < 2.0 {
+                        r.ceil() + 2.0
+                    } else {
+                        (0.30 * r).ceil() + 2.0
+                    }
+                };
+                let tl = inset(radii[0], exponents[0]);
+                let tr = inset(radii[1], exponents[1]);
+                let br = inset(radii[2], exponents[2]);
+                let bl = inset(radii[3], exponents[3]);
+                [tl.max(bl), tr.max(br), tl.max(tr), bl.max(br)]
+            }
+        };
+        let x0 = (self.position.x + left).ceil();
+        let y0 = (self.position.y + top).ceil();
+        let x1 = (self.position.x + width - right).floor();
+        let y1 = (self.position.y + height - bottom).floor();
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(PxRect::new(
+            crate::Px(x0 as i32),
+            crate::Px(y0 as i32),
+            crate::Px(w as i32),
+            crate::Px(h as i32),
+        ))
+    }
+
     /// Tests whether an absolute point lies inside the clipping shape.
     pub fn contains(self, position: PxPosition) -> bool {
         let local = position - self.position;
@@ -255,5 +318,47 @@ mod tests {
         assert!(!region.contains(PxPosition::from_f32_xy(0.0, 0.5)));
         assert!(region.contains(PxPosition::from_f32_xy(0.0, 0.8)));
         assert!(!region.contains(PxPosition::from_f32_xy(19.8, 5.0)));
+    }
+
+    #[test]
+    fn inscribed_opaque_rect_stays_strictly_inside_clip_shape() {
+        let assert_contained = |region: ClipRegion| {
+            let rect = region
+                .inscribed_opaque_rect()
+                .expect("expected inscribed rect");
+            let x0 = rect.x.0 as f32;
+            let y0 = rect.y.0 as f32;
+            let x1 = (rect.x.0 + rect.width.0) as f32;
+            let y1 = (rect.y.0 + rect.height.0) as f32;
+            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                assert!(
+                    region.contains(PxPosition::from_f32_xy(x, y)),
+                    "corner ({x}, {y}) must lie inside {region:?}"
+                );
+            }
+        };
+
+        assert_contained(ClipRegion {
+            position: PxPosition::from_f32_xy(24.0, 1290.0),
+            size: [1236.0, 1464.0],
+            shape: ClipShape::ContinuousRoundedRectangle { radii: [114.0; 4] },
+        });
+        assert_contained(ClipRegion {
+            position: PxPosition::from_f32_xy(10.25, 20.5),
+            size: [300.0, 200.0],
+            shape: ClipShape::RoundedRectangle {
+                radii: [60.0, 20.0, 0.0, 40.0],
+                exponents: [1.0, 2.0, 2.0, 3.0],
+            },
+        });
+        assert_eq!(
+            ClipRegion {
+                position: PxPosition::from_f32_xy(0.0, 0.0),
+                size: [100.0, 100.0],
+                shape: ClipShape::Ellipse,
+            }
+            .inscribed_opaque_rect(),
+            None
+        );
     }
 }

@@ -47,6 +47,7 @@ struct DrawLayer<'a> {
     sampling_bounds: Option<PxRect>,
     reads_scene: bool,
     blend_space: DrawBlendSpace,
+    all_srgb_capable: bool,
     after_compute: bool,
     has_internal_overlap: bool,
 }
@@ -58,15 +59,17 @@ impl<'a> RenderPassGraph<'a> {
         partial_damage: Option<PxRect>,
         srgb_blend_enabled: bool,
     ) -> Self {
-        let ops = ops.into_iter();
+        let ops_vec: Vec<&'a RenderGraphOp> = ops.into_iter().collect();
         let target_rect = PxRect::new(
             Px::ZERO,
             Px::ZERO,
             Px(texture_size.width as i32),
             Px(texture_size.height as i32),
         );
+        let culled =
+            compute_opaque_culling(&ops_vec, texture_size, target_rect, srgb_blend_enabled);
         let mut passes = Vec::new();
-        let mut draws = Vec::with_capacity(ops.size_hint().0);
+        let mut draws = Vec::with_capacity(ops_vec.len());
         let mut computes = Vec::new();
         let mut compute_start = 0usize;
         let mut input_clips: SmallVec<[ClipItem; 8]> = SmallVec::new();
@@ -77,7 +80,7 @@ impl<'a> RenderPassGraph<'a> {
         let mut current_clip_path_id: Option<usize> = None;
         let mut segment_after_compute = false;
 
-        for op in ops {
+        for (op_index, op) in ops_vec.into_iter().enumerate() {
             let RenderGraphOp {
                 command,
                 geometry,
@@ -88,6 +91,9 @@ impl<'a> RenderPassGraph<'a> {
 
             match command {
                 Command::Draw(cmd) => {
+                    if culled[op_index] {
+                        continue;
+                    }
                     let active_clip = active_rect_clips.last().copied().unwrap_or(target_rect);
                     let draw_rect = extract_draw_rect(cmd.draw_region(), geometry, texture_size);
                     let Some(visible_draw_rect) = draw_rect.intersection(&active_clip) else {
@@ -105,15 +111,11 @@ impl<'a> RenderPassGraph<'a> {
                         segment_after_compute = true;
                     }
 
-                    let blend_space =
-                        if srgb_blend_enabled && cmd.blend_space() == DrawBlendSpace::Srgb {
-                            DrawBlendSpace::Srgb
-                        } else {
-                            DrawBlendSpace::Linear
-                        };
-                    let sampling_rect = if blend_space == DrawBlendSpace::Srgb
-                        && !cmd.samples_scene_in_srgb_blend()
-                    {
+                    let wants_srgb =
+                        srgb_blend_enabled && cmd.blend_space() == DrawBlendSpace::Srgb;
+                    let can_srgb = srgb_blend_enabled && (wants_srgb || cmd.supports_srgb_blend());
+                    let can_linear = !wants_srgb;
+                    let sampling_rect = if wants_srgb && !cmd.samples_scene_in_srgb_blend() {
                         None
                     } else {
                         cmd.sample_region().map(|region| {
@@ -184,10 +186,14 @@ impl<'a> RenderPassGraph<'a> {
                                 .iter()
                                 .any(|s| !s.is_orthogonal(&visible_draw_rect));
                         if waw || war {
-                            if layer.blend_space != blend_space {
-                                min_layer = min_layer.max(k + 1);
-                            } else {
+                            let can_share_layer = match layer.blend_space {
+                                DrawBlendSpace::Srgb => can_srgb,
+                                DrawBlendSpace::Linear => can_linear || layer.all_srgb_capable,
+                            };
+                            if can_share_layer {
                                 min_layer = min_layer.max(k);
+                            } else {
+                                min_layer = min_layer.max(k + 1);
                             }
                         }
                     }
@@ -197,7 +203,13 @@ impl<'a> RenderPassGraph<'a> {
                         .enumerate()
                         .skip(min_layer)
                         .find_map(|(idx, layer)| {
-                            let compatible = layer.blend_space == blend_space
+                            let blend_ok = match layer.blend_space {
+                                DrawBlendSpace::Srgb => can_srgb,
+                                DrawBlendSpace::Linear => {
+                                    can_linear || (wants_srgb && layer.all_srgb_capable)
+                                }
+                            };
+                            let compatible = blend_ok
                                 && if layer.after_compute {
                                     reads_scene
                                 } else {
@@ -211,7 +223,12 @@ impl<'a> RenderPassGraph<'a> {
                             segment_after_compute = false;
                             segment_layers.push(DrawLayer {
                                 reads_scene,
-                                blend_space,
+                                blend_space: if wants_srgb {
+                                    DrawBlendSpace::Srgb
+                                } else {
+                                    DrawBlendSpace::Linear
+                                },
+                                all_srgb_capable: can_srgb,
                                 after_compute,
                                 ..DrawLayer::default()
                             });
@@ -219,6 +236,10 @@ impl<'a> RenderPassGraph<'a> {
                         });
 
                     let target_layer = &mut segment_layers[target];
+                    if wants_srgb && target_layer.blend_space == DrawBlendSpace::Linear {
+                        target_layer.blend_space = DrawBlendSpace::Srgb;
+                    }
+                    target_layer.all_srgb_capable &= can_srgb;
                     if !target_layer.has_internal_overlap {
                         // Only write-after-write draw overlaps depend on order
                         // within a single pass; sample reads share the
@@ -1707,4 +1728,689 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn pure_linear_srgb_capable_commands_stay_in_linear_pass() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct FlexShape;
+        impl DrawCommand for FlexShape {
+            fn supports_srgb_blend(&self) -> bool {
+                true
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct FlexIcon;
+        impl DrawCommand for FlexIcon {
+            fn supports_srgb_blend(&self) -> bool {
+                true
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(FlexShape)),
+                type_id: std::any::TypeId::of::<FlexShape>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(0), Px(0)),
+                    PxSize::new(Px(200), Px(200)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(FlexIcon)),
+                type_id: std::any::TypeId::of::<FlexIcon>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(16), Px(16)),
+                    PxSize::new(Px(24), Px(24)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        assert_eq!(plan.passes().len(), 1);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                blend_space: DrawBlendSpace::Linear,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn linear_srgb_capable_layers_promote_and_merge_to_two_srgb_passes_with_glass() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct FlexShape;
+        impl DrawCommand for FlexShape {
+            fn supports_srgb_blend(&self) -> bool {
+                true
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbFill;
+        impl DrawCommand for SrgbFill {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct FlexIcon;
+        impl DrawCommand for FlexIcon {
+            fn supports_srgb_blend(&self) -> bool {
+                true
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbText;
+        impl DrawCommand for SrgbText {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbGlass;
+        impl DrawCommand for SrgbGlass {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn samples_scene_in_srgb_blend(&self) -> bool {
+                true
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+
+        let make =
+            |cmd: Command, id: std::any::TypeId, seq: usize, x: i32, y: i32, w: i32, h: i32| {
+                RenderGraphOp {
+                    command: cmd,
+                    type_id: id,
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(x), Px(y)),
+                        PxSize::new(Px(w), Px(h)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                }
+            };
+        let ops = [
+            make(
+                Command::Draw(std::sync::Arc::new(FlexShape)),
+                std::any::TypeId::of::<FlexShape>(),
+                0,
+                0,
+                0,
+                300,
+                300,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(SrgbFill)),
+                std::any::TypeId::of::<SrgbFill>(),
+                1,
+                10,
+                10,
+                200,
+                60,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(FlexIcon)),
+                std::any::TypeId::of::<FlexIcon>(),
+                2,
+                20,
+                20,
+                24,
+                24,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(SrgbText)),
+                std::any::TypeId::of::<SrgbText>(),
+                3,
+                50,
+                20,
+                80,
+                24,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(SrgbGlass)),
+                std::any::TypeId::of::<SrgbGlass>(),
+                4,
+                10,
+                40,
+                220,
+                60,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(FlexIcon)),
+                std::any::TypeId::of::<FlexIcon>(),
+                5,
+                20,
+                50,
+                24,
+                24,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(SrgbText)),
+                std::any::TypeId::of::<SrgbText>(),
+                6,
+                50,
+                50,
+                80,
+                24,
+            ),
+        ];
+
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        assert_eq!(plan.passes().len(), 2);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                blend_space: DrawBlendSpace::Srgb,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                blend_space: DrawBlendSpace::Srgb,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn opaque_rect_culls_fully_covered_earlier_draws_including_reads_scene() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct EarlierGlass;
+        impl DrawCommand for EarlierGlass {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn samples_scene_in_srgb_blend(&self) -> bool {
+                true
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct OpaqueSheet;
+        impl DrawCommand for OpaqueSheet {
+            fn apply_opacity(&mut self, _: f32) {}
+            fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+                let o = geometry.window_origin();
+                let [w, h] = geometry.window_size();
+                Some(PxRect::new(
+                    Px(o.x as i32),
+                    Px(o.y as i32),
+                    Px(w as i32),
+                    Px(h as i32),
+                ))
+            }
+        }
+        let make =
+            |cmd: Command, id: std::any::TypeId, seq: usize, x: i32, y: i32, w: i32, h: i32| {
+                RenderGraphOp {
+                    command: cmd,
+                    type_id: id,
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(x), Px(y)),
+                        PxSize::new(Px(w), Px(h)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                }
+            };
+        let ops = [
+            make(
+                Command::Draw(std::sync::Arc::new(EarlierGlass)),
+                std::any::TypeId::of::<EarlierGlass>(),
+                0,
+                50,
+                50,
+                100,
+                100,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(OpaqueSheet)),
+                std::any::TypeId::of::<OpaqueSheet>(),
+                1,
+                0,
+                0,
+                300,
+                300,
+            ),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        assert_eq!(plan.passes().len(), 1);
+        assert_eq!(plan.draws().len(), 1);
+    }
+
+    #[test]
+    fn intermediate_reads_scene_keeps_covered_earlier_draw_alive() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct EarlierDraw;
+        impl DrawCommand for EarlierDraw {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct MidSampler;
+        impl DrawCommand for MidSampler {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct OpaqueSheet;
+        impl DrawCommand for OpaqueSheet {
+            fn apply_opacity(&mut self, _: f32) {}
+            fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+                let o = geometry.window_origin();
+                let [w, h] = geometry.window_size();
+                Some(PxRect::new(
+                    Px(o.x as i32),
+                    Px(o.y as i32),
+                    Px(w as i32),
+                    Px(h as i32),
+                ))
+            }
+        }
+        let make =
+            |cmd: Command, id: std::any::TypeId, seq: usize, x: i32, y: i32, w: i32, h: i32| {
+                RenderGraphOp {
+                    command: cmd,
+                    type_id: id,
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(x), Px(y)),
+                        PxSize::new(Px(w), Px(h)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                }
+            };
+        let ops = [
+            make(
+                Command::Draw(std::sync::Arc::new(EarlierDraw)),
+                std::any::TypeId::of::<EarlierDraw>(),
+                0,
+                50,
+                50,
+                100,
+                100,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(MidSampler)),
+                std::any::TypeId::of::<MidSampler>(),
+                1,
+                50,
+                50,
+                300,
+                100,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(OpaqueSheet)),
+                std::any::TypeId::of::<OpaqueSheet>(),
+                2,
+                0,
+                0,
+                300,
+                300,
+            ),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        let draw_count = plan
+            .draws()
+            .iter()
+            .filter(|op| matches!(op, DrawOrClip::Draw(_)))
+            .count();
+        assert_eq!(draw_count, 3);
+    }
+
+    #[test]
+    fn sampler_after_opaque_sheet_still_culls_draw_before_sheet() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct EarlierDraw;
+        impl DrawCommand for EarlierDraw {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct OpaqueSheet;
+        impl DrawCommand for OpaqueSheet {
+            fn apply_opacity(&mut self, _: f32) {}
+            fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+                let o = geometry.window_origin();
+                let [w, h] = geometry.window_size();
+                Some(PxRect::new(
+                    Px(o.x as i32),
+                    Px(o.y as i32),
+                    Px(w as i32),
+                    Px(h as i32),
+                ))
+            }
+        }
+        #[derive(Clone)]
+        struct TopSampler;
+        impl DrawCommand for TopSampler {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let make =
+            |cmd: Command, id: std::any::TypeId, seq: usize, x: i32, y: i32, w: i32, h: i32| {
+                RenderGraphOp {
+                    command: cmd,
+                    type_id: id,
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(x), Px(y)),
+                        PxSize::new(Px(w), Px(h)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                }
+            };
+        let ops = [
+            make(
+                Command::Draw(std::sync::Arc::new(EarlierDraw)),
+                std::any::TypeId::of::<EarlierDraw>(),
+                0,
+                50,
+                50,
+                100,
+                100,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(OpaqueSheet)),
+                std::any::TypeId::of::<OpaqueSheet>(),
+                1,
+                0,
+                0,
+                300,
+                300,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(TopSampler)),
+                std::any::TypeId::of::<TopSampler>(),
+                2,
+                50,
+                50,
+                100,
+                100,
+            ),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        let draw_count = plan
+            .draws()
+            .iter()
+            .filter(|op| matches!(op, DrawOrClip::Draw(_)))
+            .count();
+        assert_eq!(draw_count, 2);
+    }
+
+    #[test]
+    fn opaque_draw_inside_shape_clip_occludes_inscribed_interior_only() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct UnderDraw;
+        impl DrawCommand for UnderDraw {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct OpaqueRounded;
+        impl DrawCommand for OpaqueRounded {
+            fn apply_opacity(&mut self, _: f32) {}
+            fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+                let o = geometry.window_origin();
+                let [w, h] = geometry.window_size();
+                Some(PxRect::new(
+                    Px(o.x as i32),
+                    Px(o.y as i32),
+                    Px(w as i32),
+                    Px(h as i32),
+                ))
+            }
+        }
+        let make =
+            |cmd: Command, id: std::any::TypeId, seq: usize, x: i32, y: i32, w: i32, h: i32| {
+                RenderGraphOp {
+                    command: cmd,
+                    type_id: id,
+                    geometry: DrawGeometry::from_position_size(
+                        PxPosition::new(Px(x), Px(y)),
+                        PxSize::new(Px(w), Px(h)),
+                    ),
+                    opacity: 1.0,
+                    sequence_index: seq,
+                }
+            };
+        let shape = crate::render::ClipRegion {
+            position: PxPosition::from_f32_xy(0.0, 0.0),
+            size: [300.0, 300.0],
+            shape: crate::render::ClipShape::ContinuousRoundedRectangle { radii: [80.0; 4] },
+        };
+        // Corner inset for r=80 is ceil(0.30 * 80) + 2 = 26 px, so safe rect is [26..274, 26..274].
+        let ops = [
+            make(
+                Command::Draw(std::sync::Arc::new(UnderDraw)),
+                std::any::TypeId::of::<UnderDraw>(),
+                0,
+                100,
+                100,
+                80,
+                80,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(UnderDraw)),
+                std::any::TypeId::of::<UnderDraw>(),
+                1,
+                0,
+                0,
+                40,
+                40,
+            ),
+            make(
+                Command::ShapeClipPush(shape),
+                std::any::TypeId::of::<Command>(),
+                2,
+                0,
+                0,
+                300,
+                300,
+            ),
+            make(
+                Command::Draw(std::sync::Arc::new(OpaqueRounded)),
+                std::any::TypeId::of::<OpaqueRounded>(),
+                3,
+                0,
+                0,
+                300,
+                300,
+            ),
+            make(
+                Command::ClipPop,
+                std::any::TypeId::of::<Command>(),
+                4,
+                0,
+                0,
+                0,
+                0,
+            ),
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        let kept: Vec<Px> = plan
+            .draws()
+            .iter()
+            .filter_map(|op| match op {
+                DrawOrClip::Draw(draw) => Some(draw.draw_rect.x),
+                DrawOrClip::Clip(_) => None,
+            })
+            .collect();
+        // Interior UnderDraw (x=100) is culled; corner UnderDraw (x=0) and OpaqueRounded stay.
+        assert_eq!(kept, vec![Px(0), Px(0)]);
+    }
+}
+
+fn rect_contains(outer: PxRect, inner: PxRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+fn compute_opaque_culling(
+    ops: &[&RenderGraphOp],
+    texture_size: wgpu::Extent3d,
+    target_rect: PxRect,
+    srgb_blend_enabled: bool,
+) -> Vec<bool> {
+    let mut culled = vec![false; ops.len()];
+    if ops.is_empty() {
+        return culled;
+    }
+    let mut rect_clips: SmallVec<[PxRect; 8]> = SmallVec::new();
+    let mut opaque_clip_stack: SmallVec<[Option<PxRect>; 8]> = SmallVec::new();
+    let mut clip_state: Vec<(PxRect, Option<PxRect>)> = Vec::with_capacity(ops.len());
+
+    for op in ops {
+        let active_clip = rect_clips.last().copied().unwrap_or(target_rect);
+        let active_opaque_clip = opaque_clip_stack
+            .last()
+            .copied()
+            .unwrap_or(Some(target_rect));
+        clip_state.push((active_clip, active_opaque_clip));
+        match &op.command {
+            Command::ClipPush(rect) => {
+                rect_clips.push(active_clip.intersection(rect).unwrap_or(PxRect::ZERO));
+                opaque_clip_stack.push(active_opaque_clip.and_then(|cur| cur.intersection(rect)));
+            }
+            Command::ShapeClipPush(region) => {
+                rect_clips.push(
+                    active_clip
+                        .intersection(&region.bounds())
+                        .unwrap_or(PxRect::ZERO),
+                );
+                opaque_clip_stack.push(active_opaque_clip.and_then(|cur| {
+                    region
+                        .inscribed_opaque_rect()
+                        .and_then(|r| cur.intersection(&r))
+                }));
+            }
+            Command::ClipPop => {
+                rect_clips.pop();
+                opaque_clip_stack.pop();
+            }
+            _ => {}
+        }
+    }
+
+    const MIN_OCCLUDER_AREA: i64 = 64 * 64;
+    let mut occluders: SmallVec<[(PxRect, SmallVec<[PxRect; 8]>); 4]> = SmallVec::new();
+
+    for i in (0..ops.len()).rev() {
+        let op = ops[i];
+        match &op.command {
+            Command::Compute(_) | Command::PlatformView(_) => {
+                occluders.clear();
+            }
+            Command::Draw(cmd) => {
+                let (active_clip, active_opaque_clip) = clip_state[i];
+                let draw_rect = extract_draw_rect(cmd.draw_region(), op.geometry, texture_size);
+                let Some(visible_draw_rect) = draw_rect.intersection(&active_clip) else {
+                    continue;
+                };
+                if visible_draw_rect.width <= Px::ZERO || visible_draw_rect.height <= Px::ZERO {
+                    continue;
+                }
+                let is_occluded = occluders.iter().any(|(occ_rect, samples)| {
+                    rect_contains(*occ_rect, visible_draw_rect)
+                        && samples.iter().all(|s| s.is_orthogonal(&visible_draw_rect))
+                });
+                if is_occluded {
+                    culled[i] = true;
+                    continue;
+                }
+                let wants_srgb = srgb_blend_enabled && cmd.blend_space() == DrawBlendSpace::Srgb;
+                let sampling_rect = if wants_srgb && !cmd.samples_scene_in_srgb_blend() {
+                    None
+                } else {
+                    cmd.sample_region().map(|region| {
+                        extract_sampling_rect(Some(region), op.geometry, texture_size)
+                    })
+                };
+                if let Some(sample) = sampling_rect {
+                    for (occ_rect, samples) in &mut occluders {
+                        if !occ_rect.is_orthogonal(&sample) {
+                            samples.push(sample);
+                        }
+                    }
+                }
+                if let Some(opaque_clip) = active_opaque_clip
+                    && let Some(raw_occ) = cmd.opaque_rect(op.geometry)
+                    && let Some(occ) = raw_occ.intersection(&opaque_clip)
+                {
+                    let area = i64::from(occ.width.0.max(0)) * i64::from(occ.height.0.max(0));
+                    if area >= MIN_OCCLUDER_AREA {
+                        if occluders.len() < 4 {
+                            occluders.push((occ, SmallVec::new()));
+                        } else if let Some((min_idx, (min_rect, _))) =
+                            occluders.iter().enumerate().min_by_key(|(_, (r, _))| {
+                                i64::from(r.width.0.max(0)) * i64::from(r.height.0.max(0))
+                            })
+                        {
+                            let min_area = i64::from(min_rect.width.0.max(0))
+                                * i64::from(min_rect.height.0.max(0));
+                            if area > min_area {
+                                occluders[min_idx] = (occ, SmallVec::new());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    culled
 }

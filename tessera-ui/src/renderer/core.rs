@@ -83,6 +83,15 @@ pub(crate) struct RenderTimingBreakdown {
     pub submit: Duration,
     /// Time spent presenting the swapchain image.
     pub present: Duration,
+    /// Total draw passes executed in the frame.
+    #[cfg(feature = "profiling")]
+    pub render_passes: u32,
+    /// Draw passes executed in `DrawBlendSpace::Srgb`.
+    #[cfg(feature = "profiling")]
+    pub srgb_passes: u32,
+    /// Draw passes that snapshot/read the scene texture.
+    #[cfg(feature = "profiling")]
+    pub reads_scene_passes: u32,
 }
 
 /// Error returned when reading back an offscreen frame fails.

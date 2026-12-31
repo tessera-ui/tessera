@@ -98,6 +98,7 @@ struct SubmitBatchParams<'a, 'b> {
     clip_stack: &'b [PxRect],
     current_batch_draw_rect: &'a mut Option<PxRect>,
     damage: PxRect,
+    blend_space: DrawBlendSpace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -901,6 +902,12 @@ impl RenderCore {
                 encode: std::time::Duration::ZERO,
                 submit: std::time::Duration::ZERO,
                 present: std::time::Duration::ZERO,
+                #[cfg(feature = "profiling")]
+                render_passes: 0,
+                #[cfg(feature = "profiling")]
+                srgb_passes: 0,
+                #[cfg(feature = "profiling")]
+                reads_scene_passes: 0,
             });
             return Ok(None);
         }
@@ -940,6 +947,29 @@ impl RenderCore {
                 }
             )
         });
+        #[cfg(feature = "profiling")]
+        let (render_passes, srgb_passes, reads_scene_passes) = {
+            let mut total = 0u32;
+            let mut srgb = 0u32;
+            let mut reads = 0u32;
+            for pass in pass_graph.iter_passes() {
+                if let RenderPassRef::Draw {
+                    reads_scene,
+                    blend_space,
+                    ..
+                } = pass
+                {
+                    total = total.saturating_add(1);
+                    if blend_space == DrawBlendSpace::Srgb {
+                        srgb = srgb.saturating_add(1);
+                    }
+                    if reads_scene {
+                        reads = reads.saturating_add(1);
+                    }
+                }
+            }
+            (total, srgb, reads)
+        };
         let has_srgb_blend = pass_graph.iter_passes().any(|pass| {
             matches!(
                 pass,
@@ -1353,6 +1383,12 @@ impl RenderCore {
             encode,
             submit,
             present: std::time::Duration::ZERO,
+            #[cfg(feature = "profiling")]
+            render_passes,
+            #[cfg(feature = "profiling")]
+            srgb_passes,
+            #[cfg(feature = "profiling")]
+            reads_scene_passes,
         });
         Ok(acquired_frame)
     }
@@ -1920,12 +1956,12 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
     let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
     let (prepare_scene, draw_scene) = match scene {
         Some((linear, srgb_blend, rect)) => {
-            let draw_view = if blend_space == DrawBlendSpace::Srgb {
+            let view = if blend_space == DrawBlendSpace::Srgb {
                 srgb_blend.unwrap_or(linear)
             } else {
                 linear
             };
-            ((linear, rect), (draw_view, rect))
+            ((view, rect), (view, rect))
         }
         None => {
             let full = (
@@ -2027,6 +2063,7 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                     clip_stack: clip_stack.as_slice(),
                     current_batch_draw_rect: &mut current_batch_draw_rect,
                     damage,
+                    blend_space,
                 },
                 &mut buffer,
             )
@@ -2108,6 +2145,7 @@ fn submit_buffered_commands(
         clip_stack,
         current_batch_draw_rect,
         damage,
+        blend_space,
     } = params;
     let (current_clip_rect, anything_to_submit) =
         apply_clip_to_batch_rect(clip_stack, current_batch_draw_rect, target_size);
@@ -2130,6 +2168,7 @@ fn submit_buffered_commands(
                         .and_then(|clip| clip.intersection(&damage))
                         .unwrap_or(damage),
                 ),
+                blend_space,
             },
             buffer.as_slice(),
         );

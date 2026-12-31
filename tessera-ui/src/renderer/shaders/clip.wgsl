@@ -36,6 +36,12 @@ fn continuous_rounded_rect_sdf(point: vec2f, half_size: vec2f, radius: f32) -> f
         return max(ap.x - half_size.x, ap.y - half_size.y);
     }
     let len = r * c0;
+    if half_size.x >= len
+        && half_size.y >= len
+        && (ap.x <= half_size.x - len || ap.y <= half_size.y - len)
+    {
+        return max(ap.x - half_size.x, ap.y - half_size.y);
+    }
     let wx = select(clamp((len - half_size.x) / (len - r), 0.0, 1.0), 0.0, len == r);
     let wy = select(clamp((len - half_size.y) / (len - r), 0.0, 1.0), 0.0, len == r);
     let extent = len + (r - len) * max(wx, wy);
@@ -69,7 +75,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         var corner = select(2u, 1u, point.y < 0.0);
         if point.x < 0.0 { corner = select(3u, 0u, point.y < 0.0); }
         let radius = mask.radii[corner];
-        if radius > 0.0 && continuous_rounded_rect_sdf(point, half_size, radius) > 0.0 {
+        let len = radius * 1.52866495;
+        let ap = abs(point);
+        if radius > 0.0
+            && !(half_size.x >= len
+                && half_size.y >= len
+                && (ap.x <= half_size.x - len || ap.y <= half_size.y - len))
+            && continuous_rounded_rect_sdf(point, half_size, radius) > 0.0
+        {
             discard;
         }
     } else {
