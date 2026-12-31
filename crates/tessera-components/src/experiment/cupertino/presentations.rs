@@ -568,6 +568,7 @@ fn presented_popover(
     }
     popup(PopoverPositionPolicy { anchor })
         .modal(false)
+        .interactive(open)
         .dismiss_on_outside_press(open)
         .dismiss_on_escape(open)
         .dismiss_on_back(open)
@@ -1453,13 +1454,16 @@ fn presented_touch_action_sheet(
     let dark = use_context::<CupertinoTheme>()
         .is_some_and(|theme| theme.get().appearance == Appearance::Dark);
     let scrim_alpha = if dark { 0.40 } else { 0.22 } * visibility;
-    modal_scrim(scrim_alpha);
+    if open {
+        modal_scrim(scrim_alpha);
+    }
 
     popup(SurfacePositionPolicy {
         anchor: FloatRect::ZERO,
         placement: PopupPlacement::Center,
     })
     .modal(false)
+    .interactive(open)
     .dismiss_on_outside_press(open)
     .dismiss_on_escape(open)
     .dismiss_on_back(open)

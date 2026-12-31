@@ -39,7 +39,7 @@ const POPUP_FADE: Duration = Duration::from_millis(180);
 /// Distance a desktop top-centred sheet slides while appearing.
 const SHEET_SLIDE: f64 = 56.0;
 /// Distance a touch bottom-centred sheet slides while appearing.
-const TOUCH_SHEET_SLIDE: f64 = 420.0;
+const TOUCH_SHEET_SLIDE: f64 = 600.0;
 /// Critically damped spring calibrated for touch bottom sheets.
 const TOUCH_SHEET_SPRING: (f32, f32) = (24.0, 1.0);
 /// Critically damped spring calibrated for desktop top sheets.
@@ -353,6 +353,7 @@ fn legacy_popup_layer(popup_item: Popup, closing: bool, presentations: Presentat
         placement: popup_item.placement,
     })
     .modal(!closing && popup_item.modal)
+    .interactive(!closing)
     .dismiss_on_outside_press(false)
     .dismiss_on_escape(!closing)
     .dismiss_on_back(!closing)
@@ -410,6 +411,7 @@ pub(super) fn present_surface(
 #[tessera]
 pub(super) fn modal_scrim(alpha: f32) {
     popup(WindowOrigin)
+        .interactive(false)
         .dismiss_on_outside_press(false)
         .dismiss_on_escape(false)
         .dismiss_on_back(false)
@@ -493,7 +495,15 @@ fn presented_surface(
         focus::defer_keyboard_until_layout();
         scope.request_focus();
     }
-    let alpha = if is_bottom_sheet { 1.0 } else { visibility };
+    let alpha = if is_bottom_sheet {
+        if closing {
+            (visibility / 0.25).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        visibility
+    };
     let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
@@ -501,7 +511,7 @@ fn presented_surface(
             ..Default::default()
         });
     }
-    if style.modal && is_touch && (is_center || is_bottom_sheet) {
+    if open && style.modal && is_touch && (is_center || is_bottom_sheet) {
         let scrim_alpha = if dark { 0.40 } else { 0.22 } * visibility;
         modal_scrim(scrim_alpha);
     }
@@ -510,6 +520,7 @@ fn presented_surface(
         placement: style.placement,
     })
     .modal(open && style.modal)
+    .interactive(open)
     .dismiss_on_outside_press(open && (!style.modal || (is_touch && is_bottom_sheet)))
     .dismiss_on_escape(open)
     .dismiss_on_back(open)

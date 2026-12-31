@@ -437,3 +437,86 @@ fn floating_bar_held_and_switching_tab_renders_protruding_liquid_lens() {
         check_floating_bar_liquid_lens,
     );
 }
+
+#[tessera]
+fn four_tab_floating_fixture(probe: TestProbe<Option<State<usize>>>) {
+    let page = remember(|| 0usize);
+    probe.set(Some(page));
+    tab_view(
+        page.get(),
+        vec![
+            "Gallery".into(),
+            "Foundations".into(),
+            "Components".into(),
+            "Appearance".into(),
+        ],
+    )
+    .style(TabViewStyle::FloatingBar)
+    .modifier(Modifier::new().fill_max_size())
+    .on_select(move |index| page.set(index))
+    .content(|index| {
+        text(format!("Page {index}"));
+    });
+}
+
+#[test]
+fn floating_tab_bar_fast_scrub_with_vertical_arc_and_reversal_never_drops() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(428, 926)
+        .scale_factor(1.0)
+        .content(|| four_tab_floating_fixture(probe.clone()));
+    ui.frames(2);
+    let page = probe.get().expect("page state");
+    let center = |ui: &UiTest, label: &str| {
+        let snapshot = ui.inspect_accessibility().expect("semantics");
+        let (_, node) = snapshot.find(label, Role::Tab).expect("tab");
+        let b = node.bounds().expect("bounds");
+        PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    };
+    let gallery = center(&ui, "Gallery");
+    let foundations = center(&ui, "Foundations");
+    let appearance = center(&ui, "Appearance");
+
+    // Fast horizontal drag -> vertical arc (|dy| > |dx|) -> reversal (dx == 0, dy != 0)
+    // -> drift far above the bar -> release on Appearance.
+    ui.touch_start(21, gallery);
+    ui.frames(1);
+    ui.touch_move(21, PxPosition::from_f32_xy(foundations.x, gallery.y));
+    ui.frames(1);
+    ui.touch_move(
+        21,
+        PxPosition::from_f32_xy(foundations.x + 2.0, gallery.y - 30.0),
+    );
+    ui.frames(1);
+    ui.touch_move(21, PxPosition::from_f32_xy(appearance.x, gallery.y - 30.0));
+    ui.frames(1);
+    ui.touch_move(21, PxPosition::from_f32_xy(appearance.x, gallery.y - 120.0));
+    ui.frames(1);
+    ui.touch_end(21);
+    ui.frames(60);
+    assert_eq!(
+        page.get(),
+        3,
+        "fast scrub with vertical arc and out-of-bounds release must stay locked and select Appearance"
+    );
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+
+    // Reverse scrub back to Foundations with a pure vertical jitter step.
+    ui.touch_start(22, appearance);
+    ui.frames(1);
+    ui.touch_move(22, PxPosition::from_f32_xy(foundations.x, appearance.y));
+    ui.frames(1);
+    ui.touch_move(
+        22,
+        PxPosition::from_f32_xy(foundations.x, appearance.y - 18.0),
+    );
+    ui.frames(1);
+    ui.touch_end(22);
+    ui.frames(60);
+    assert_eq!(
+        page.get(),
+        1,
+        "vertical jitter during scrub must not drop selection back to the previous tab"
+    );
+}

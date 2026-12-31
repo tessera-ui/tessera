@@ -591,3 +591,131 @@ fn adler32(data: &[u8]) -> u32 {
     }
     (s2 << 16) | s1
 }
+
+#[test]
+fn bug1_repro_dismiss_environment_sheet_then_tap_floating_tab() {
+    let mut ui = UiTest::new().viewport(428, 926).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
+    setup(&ui);
+    ui.frames(3);
+    assert!(has_heading(&ui, "Components Gallery"));
+
+    // Open Environment bottom sheet via Customize Environment button.
+    let (_, btn) = find_node(&ui, "Customize Environment", Role::Button);
+    let b = btn.bounds().expect("customize env bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((b.x0 + b.x1) * 0.5) as f32,
+        ((b.y0 + b.y1) * 0.5) as f32,
+    ));
+    ui.frames(4);
+    find_node(&ui, "Environment", Role::Dialog);
+
+    // Dismiss via scrim tap above the sheet.
+    ui.click_at(PxPosition::from_f32_xy(214.0, 200.0));
+    ui.frames(2);
+
+    // (a) Immediately tap Appearance tab while sheet is still closing.
+    let (_, tab) = find_node(&ui, "Appearance", Role::Tab);
+    let tb = tab.bounds().expect("appearance tab bounds");
+    let pos = PxPosition::from_f32_xy(
+        ((tb.x0 + tb.x1) * 0.5) as f32,
+        ((tb.y0 + tb.y1) * 0.5) as f32,
+    );
+    ui.pointer_press(1, pos, tessera_ui::PressKeyEventType::Left);
+    ui.frames(3);
+    ui.pointer_release(1, pos, tessera_ui::PressKeyEventType::Left);
+    ui.frames(5);
+    assert!(
+        has_heading(&ui, "Appearance"),
+        "(a) expected Appearance tab heading immediately after closing sheet"
+    );
+
+    // (b) Return to Gallery, reopen Environment sheet, dismiss, settle fully, then tap Appearance.
+    let (_, gallery_tab) = find_node(&ui, "Gallery", Role::Tab);
+    let gb = gallery_tab.bounds().expect("gallery tab bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((gb.x0 + gb.x1) * 0.5) as f32,
+        ((gb.y0 + gb.y1) * 0.5) as f32,
+    ));
+    ui.frames(3);
+    let (_, btn2) = find_node(&ui, "Customize Environment", Role::Button);
+    let b2 = btn2.bounds().expect("customize env bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((b2.x0 + b2.x1) * 0.5) as f32,
+        ((b2.y0 + b2.y1) * 0.5) as f32,
+    ));
+    ui.frames(4);
+    ui.click_at(PxPosition::from_f32_xy(214.0, 200.0));
+    ui.frames(2);
+    ui.advance(std::time::Duration::from_millis(800));
+    ui.frames(10);
+    let (_, tab2) = find_node(&ui, "Appearance", Role::Tab);
+    let tb2 = tab2.bounds().expect("appearance tab bounds");
+    let pos2 = PxPosition::from_f32_xy(
+        ((tb2.x0 + tb2.x1) * 0.5) as f32,
+        ((tb2.y0 + tb2.y1) * 0.5) as f32,
+    );
+    ui.pointer_press(2, pos2, tessera_ui::PressKeyEventType::Left);
+    ui.frames(3);
+    ui.pointer_release(2, pos2, tessera_ui::PressKeyEventType::Left);
+    ui.frames(5);
+    assert!(
+        has_heading(&ui, "Appearance"),
+        "(b) expected Appearance tab heading after sheet fully settled"
+    );
+}
+
+#[test]
+fn components_tab_navigation_next_previous_back_and_tab_roundtrip() {
+    let mut ui = UiTest::new().viewport(428, 926).content(|| {
+        shell_fixture(
+            CupertinoDestination::Gallery,
+            Appearance::Light,
+            CupertinoIdiom::Touch,
+        )
+    });
+    setup(&ui);
+    ui.frames(3);
+
+    // Switch to Components tab and open Buttons & Groups.
+    let (comp_tab_id, _) = find_node(&ui, "Components", Role::Tab);
+    assert!(ui.accessibility_action(comp_tab_id, Action::Click));
+    ui.frames(3);
+    let (buttons_row, _) = find_node(&ui, "Buttons & Groups", Role::ListBoxOption);
+    assert!(ui.accessibility_action(buttons_row, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Buttons & Groups"));
+
+    // Navigate forward via Next and backward via Previous inside Components tab.
+    let (next_btn, _) = find_node(&ui, "Next: Menus & Edit Actions", Role::Button);
+    assert!(ui.accessibility_action(next_btn, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Menus & Edit Actions"));
+
+    // Switch away to Appearance and back to Components; Menus & Edit Actions must persist.
+    let (app_tab, _) = find_node(&ui, "Appearance", Role::Tab);
+    assert!(ui.accessibility_action(app_tab, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Appearance"));
+    let (comp_tab_again, _) = find_node(&ui, "Components", Role::Tab);
+    assert!(ui.accessibility_action(comp_tab_again, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Menus & Edit Actions"));
+
+    let (prev_btn, _) = find_node(&ui, "Previous: Buttons & Groups", Role::Button);
+    assert!(ui.accessibility_action(prev_btn, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Buttons & Groups"));
+
+    // Back button returns to the Components directory list.
+    let (back_btn, _) = find_node(&ui, "Components", Role::Button);
+    assert!(ui.accessibility_action(back_btn, Action::Click));
+    ui.frames(3);
+    assert!(has_heading(&ui, "Components"));
+    find_node(&ui, "Menus & Edit Actions", Role::ListBoxOption);
+}

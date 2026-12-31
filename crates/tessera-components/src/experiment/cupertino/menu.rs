@@ -378,6 +378,7 @@ fn presented_menu(
     }
     popup(anchor)
         .modal(open && modal)
+        .interactive(open)
         .dismiss_on_outside_press(open)
         .dismiss_on_escape(open)
         .dismiss_on_back(open)

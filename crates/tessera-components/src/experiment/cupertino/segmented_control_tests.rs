@@ -851,3 +851,94 @@ fn touch_capsule_hold_renders_protruding_liquid_lens() {
         check_touch_capsule_liquid_lens,
     );
 }
+
+#[tessera]
+fn five_segment_narrow_fixture(selected_probe: TestProbe<Option<State<usize>>>) {
+    let selected = remember(|| 2usize);
+    selected_probe.set(Some(selected));
+    cupertino_theme()
+        .idiom(CupertinoIdiom::Touch)
+        .child(move || {
+            segmented_control(vec![
+                Segment::new("Mini"),
+                Segment::new("Small"),
+                Segment::new("Regular"),
+                Segment::new("Large"),
+                Segment::new("XL"),
+            ])
+            .selected(selected.get())
+            .accessibility_label("Control Size")
+            .modifier(Modifier::new().width(Dp(352.0)))
+            .on_select(move |idx| selected.set(idx));
+        });
+}
+
+#[test]
+fn narrow_five_segment_touch_control_shrinks_padding_and_handles_cancel() {
+    let selected_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(428, 120)
+        .scale_factor(1.0)
+        .content(|| five_segment_narrow_fixture(selected_probe.clone()));
+    ui.frame();
+    let selected = selected_probe.get().expect("selected state");
+    for (idx, label) in ["Mini", "Small", "Regular", "Large", "XL"]
+        .iter()
+        .enumerate()
+    {
+        ui.click_at(center(&ui, label));
+        ui.frames(2);
+        assert_eq!(selected.get(), idx, "segment {label} should be selectable");
+    }
+    let mini = center(&ui, "Mini");
+    ui.touch_start(11, mini);
+    ui.frames(2);
+    ui.touch_cancel(11);
+    ui.frames(60);
+    assert_eq!(selected.get(), 4, "cancelled press must not change segment");
+    assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[test]
+fn capsule_segmented_control_fast_scrub_survives_vertical_drift_and_arc() {
+    let selected_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 200)
+        .scale_factor(1.0)
+        .content(|| touch_tabs_fixture(selected_probe.clone()));
+    ui.frame();
+    let selected = selected_probe.get().expect("selected state");
+    let light = center(&ui, "Light");
+    let dark = center(&ui, "Dark");
+    let auto = center(&ui, "Automatic");
+
+    // Lock horizontally first, then drift 60dp above the 32dp track before releasing on Automatic.
+    ui.touch_start(15, light);
+    ui.frames(1);
+    ui.touch_move(15, PxPosition::from_f32_xy(dark.x, light.y));
+    ui.frames(1);
+    ui.touch_move(15, PxPosition::from_f32_xy(dark.x + 2.0, light.y - 60.0));
+    ui.frames(1);
+    ui.touch_move(15, PxPosition::from_f32_xy(auto.x, light.y - 60.0));
+    ui.frames(1);
+    ui.touch_end(15);
+    ui.frames(60);
+    assert_eq!(
+        selected.get(),
+        2,
+        "locked horizontal scrub must survive vertical drift above the track and commit Automatic"
+    );
+
+    // Pure initial vertical drag must yield instead of selecting a segment.
+    ui.touch_start(16, light);
+    ui.frames(1);
+    ui.touch_move(16, PxPosition::from_f32_xy(light.x, light.y - 40.0));
+    ui.frames(1);
+    ui.touch_end(16);
+    ui.frames(20);
+    assert_eq!(
+        selected.get(),
+        2,
+        "initial vertical drag should yield without changing the selected segment"
+    );
+}

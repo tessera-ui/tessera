@@ -326,3 +326,128 @@ fn floating_capsule_picker_supports_click_drag_scrub_and_radio_semantics() {
     assert_eq!(controls.selection.get(), 0);
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
 }
+
+#[tessera]
+fn floating_capsule_enable_fixture(
+    enabled_probe: TestProbe<Option<State<bool>>>,
+    selection_probe: TestProbe<Option<State<usize>>>,
+) {
+    let enabled = remember(|| true);
+    let selection = remember(|| 0usize);
+    enabled_probe.set(Some(enabled));
+    selection_probe.set(Some(selection));
+    picker(
+        selection.get(),
+        vec!["One".into(), "Two".into(), "Three".into()],
+    )
+    .style(PickerStyle::FloatingCapsule)
+    .enabled(enabled.get())
+    .accessibility_label("Mode")
+    .modifier(Modifier::new().width(Dp(300.0)).height(Dp(36.0)))
+    .on_select(move |index| selection.set(index));
+}
+
+#[test]
+fn floating_capsule_picker_clears_stale_press_when_disabled_mid_scrub() {
+    let enabled_probe = TestProbe::default();
+    let selection_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(360, 120)
+        .scale_factor(1.0)
+        .content(|| {
+            floating_capsule_enable_fixture(enabled_probe.clone(), selection_probe.clone())
+        });
+    ui.frames(2);
+    let enabled = enabled_probe.get().expect("enabled state");
+    let selection = selection_probe.get().expect("selection state");
+    let snapshot = ui.inspect_accessibility().expect("semantics");
+    let (_, one) = snapshot.find("One", Role::RadioButton).expect("One");
+    let (_, three) = snapshot.find("Three", Role::RadioButton).expect("Three");
+    let center = |node: &tessera_ui::accesskit::Node| {
+        let b = node.bounds().expect("bounds");
+        PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    };
+
+    ui.touch_start(8, center(one));
+    ui.frames(2);
+    ui.touch_move(8, center(three));
+    ui.frames(2);
+    assert_eq!(selection.get(), 2, "live drag scrub selects Three");
+    enabled.set(false);
+    ui.frames(2);
+    enabled.set(true);
+    ui.frames(60);
+    assert_eq!(
+        ui.frame_clock_diagnostics().waiting_tasks,
+        0,
+        "lens must settle cleanly after disable/re-enable without stale press"
+    );
+    // A late release from the pre-disable pointer must not trigger another selection change.
+    selection.set(0);
+    ui.frames(2);
+    ui.touch_end(8);
+    ui.frames(10);
+    assert_eq!(
+        selection.get(),
+        0,
+        "stale touch_end must not overwrite selection"
+    );
+}
+
+#[test]
+fn floating_capsule_picker_fast_scrub_survives_vertical_arc_after_lock_and_yields_to_vertical_scroll()
+ {
+    let enabled_probe = TestProbe::default();
+    let selection_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(360, 200)
+        .scale_factor(1.0)
+        .content(|| {
+            floating_capsule_enable_fixture(enabled_probe.clone(), selection_probe.clone())
+        });
+    ui.frames(2);
+    let selection = selection_probe.get().expect("selection state");
+    let snapshot = ui.inspect_accessibility().expect("semantics");
+    let (_, one) = snapshot.find("One", Role::RadioButton).expect("One");
+    let (_, two) = snapshot.find("Two", Role::RadioButton).expect("Two");
+    let (_, three) = snapshot.find("Three", Role::RadioButton).expect("Three");
+    let center = |node: &tessera_ui::accesskit::Node| {
+        let b = node.bounds().expect("bounds");
+        PxPosition::from_f32_xy(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32)
+    };
+    let p1 = center(one);
+    let p2 = center(two);
+    let p3 = center(three);
+
+    // Lock horizontally, then arc vertically and finish on Three.
+    ui.touch_start(19, p1);
+    ui.frames(1);
+    ui.touch_move(19, PxPosition::from_f32_xy(p2.x, p1.y));
+    ui.frames(1);
+    ui.touch_move(19, PxPosition::from_f32_xy(p2.x + 1.0, p1.y - 45.0));
+    ui.frames(1);
+    ui.touch_move(19, PxPosition::from_f32_xy(p3.x, p1.y - 45.0));
+    ui.frames(1);
+    ui.touch_end(19);
+    ui.frames(60);
+    assert_eq!(
+        selection.get(),
+        2,
+        "locked horizontal scrub must survive vertical arc"
+    );
+
+    // Initial vertical scroll gesture must yield and leave selection unchanged.
+    ui.touch_start(20, p1);
+    ui.frames(1);
+    ui.touch_move(20, PxPosition::from_f32_xy(p1.x, p1.y - 40.0));
+    ui.frames(1);
+    ui.touch_move(20, PxPosition::from_f32_xy(p2.x, p1.y - 50.0));
+    ui.frames(1);
+    ui.touch_end(20);
+    ui.frames(20);
+    assert_eq!(
+        selection.get(),
+        2,
+        "initial vertical drag on picker must yield to vertical scrolling"
+    );
+}

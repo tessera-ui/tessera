@@ -358,3 +358,31 @@ fn menus_fade_in_and_out() {
         check_menu_fades,
     );
 }
+
+#[test]
+fn closing_menu_does_not_occlude_button_underneath() {
+    let probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 300)
+        .content(|| fixture(probe.clone()));
+    ui.frames(2);
+    let controls = probe.get().expect("controls");
+    let (_, behind_node) = ui.accessibility_node("Behind");
+    let behind_bounds = behind_node.bounds().expect("behind bounds");
+    let (actions_id, _) = ui.accessibility_node("Actions");
+    assert!(ui.accessibility_action(actions_id, Action::Click));
+    ui.frames(4);
+    // Dismiss menu with Escape, then immediately click the Behind button while exit animation runs.
+    ui.press_key(NamedKey::Escape);
+    ui.frames(1);
+    ui.click_at(PxPosition::from_f32_xy(
+        ((behind_bounds.x0 + behind_bounds.x1) * 0.5) as f32,
+        ((behind_bounds.y0 + behind_bounds.y1) * 0.5) as f32,
+    ));
+    ui.frames(2);
+    assert_eq!(
+        controls.behind.get(),
+        1,
+        "closing menu must not occlude underlying controls"
+    );
+}

@@ -8,7 +8,7 @@ use tessera_ui::{
 
 use crate::column::column;
 
-use super::{CalendarDate, DatePickerStyle, date_picker};
+use super::{super::button::button, CalendarDate, DatePickerStyle, date_picker};
 
 fn date(year: i32, month: u8, day: u8) -> CalendarDate {
     CalendarDate::new(year, month, day).expect("valid date")
@@ -235,4 +235,42 @@ fn compact_pill_without_explicit_today_opens_calendar_using_current_utc_date() {
     assert!(ui.accessibility_action(day, Action::Click));
     ui.frames(3);
     assert_eq!(selection.get(), date(2026, 11, 25));
+}
+
+#[tessera]
+fn closing_date_popover_fixture(clicks: TestProbe<usize>) {
+    let selection = remember(|| date(2026, 11, 21));
+    column().children(move || {
+        date_picker(selection.get())
+            .label("Schedule")
+            .style(DatePickerStyle::Compact)
+            .on_change(move |next| selection.set(next));
+        button("Below").on_click(move || clicks.with_mut(|n| *n += 1));
+    });
+}
+
+#[test]
+fn closing_date_picker_popover_does_not_occlude_button_underneath() {
+    let clicks = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 420)
+        .content(|| closing_date_popover_fixture(clicks.clone()));
+    ui.frame();
+    let (pill_id, _) = ui.accessibility_node("Schedule");
+    assert!(ui.accessibility_action(pill_id, Action::Click));
+    ui.frames(4);
+    ui.press_key(NamedKey::Escape);
+    ui.frames(1);
+    let (_, below) = ui.accessibility_node("Below");
+    let b = below.bounds().expect("below bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((b.x0 + b.x1) * 0.5) as f32,
+        ((b.y0 + b.y1) * 0.5) as f32,
+    ));
+    ui.frames(2);
+    assert_eq!(
+        clicks.get(),
+        1,
+        "closing date picker popover must not block button click underneath"
+    );
 }

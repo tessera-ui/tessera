@@ -839,6 +839,18 @@ fn compact_tab_shell(
         .items(items)
         .style(TabViewStyle::FloatingBar)
         .on_select(move |index| {
+            let previous_tab = active_tab.get();
+            if previous_tab == 2 && index != 2 {
+                let current_dest = env.destination.get();
+                if !matches!(
+                    current_dest,
+                    CupertinoDestination::Gallery
+                        | CupertinoDestination::Foundations
+                        | CupertinoDestination::LiquidGlass
+                ) {
+                    compact_component.set(Some(current_dest));
+                }
+            }
             active_tab.set(index);
             match index {
                 0 => env.destination.set(CupertinoDestination::Gallery),
@@ -872,8 +884,18 @@ fn compact_tab_shell(
                 }
             }
             2 => {
-                if let Some(page) = compact_component.get() {
-                    let detail = showcase_detail_stack(env, theme, page, false);
+                if let Some(selected) = compact_component.get() {
+                    let shown = match env.destination.get() {
+                        CupertinoDestination::Gallery
+                        | CupertinoDestination::Foundations
+                        | CupertinoDestination::LiquidGlass => selected,
+                        other => other,
+                    };
+                    let detail = showcase_detail_stack(env, theme, shown, false)
+                        .back_label(I18N.text("ui-cupertino-tab-components"))
+                        .on_back(move || {
+                            compact_component.set(None);
+                        });
                     if let Some(opener) = drawer_opener {
                         detail.drawer_opener_shared(opener);
                     }
@@ -1158,10 +1180,17 @@ fn showcase_detail_stack(
     current: CupertinoDestination,
     drawer_opener: Option<Callback>,
     show_foundations_switch: bool,
+    #[prop(into)] back_label: Option<String>,
+    on_back: Option<Callback>,
 ) {
     let is_compact = env.is_compact();
     let show_search = current == CupertinoDestination::Gallery && !is_compact;
     let gallery_title = CupertinoDestination::Gallery.title();
+    let back_title = back_label.unwrap_or_else(|| gallery_title.clone());
+    let back_action = match on_back {
+        Some(callback) => callback,
+        None => Callback::new(move || env.open_destination(CupertinoDestination::Gallery)),
+    };
     let path = if current == CupertinoDestination::Gallery || show_foundations_switch {
         Vec::new()
     } else {
@@ -1170,7 +1199,7 @@ fn showcase_detail_stack(
     let root_title = if show_foundations_switch {
         current.title()
     } else {
-        gallery_title.clone()
+        back_title.clone()
     };
 
     column()
@@ -1182,8 +1211,8 @@ fn showcase_detail_stack(
         .children(move || {
             let mut stack = navigation_stack(root_title.clone())
                 .path(path.clone())
-                .back_label(gallery_title.clone())
-                .on_back(move || env.open_destination(CupertinoDestination::Gallery))
+                .back_label(back_title.clone())
+                .on_back_shared(back_action)
                 .title_display_mode(NavigationTitleDisplayMode::Large)
                 .actions(move || {
                     showcase_toolbar_actions(env, theme, show_search);

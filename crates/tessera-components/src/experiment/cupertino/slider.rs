@@ -258,6 +258,10 @@ impl PointerInputModifierNode for SliderInput {
                 value.notify_editing(false);
                 continue;
             }
+            if matches!(change.content, CursorEventContent::Scroll(_)) {
+                change.consume();
+                continue;
+            }
             if matches!(
                 change.content,
                 CursorEventContent::Pressed(PressKeyEventType::Left)

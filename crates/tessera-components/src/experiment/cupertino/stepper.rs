@@ -195,7 +195,13 @@ struct StepperPointer {
 
 impl PointerInputModifierNode for StepperPointer {
     fn on_pointer_input(&self, input: PointerInput<'_>) {
-        if input.pass != PointerEventPass::Main || !self.value.get().enabled {
+        if input.pass != PointerEventPass::Main {
+            return;
+        }
+        if !self.value.get().enabled {
+            if self.held.get().is_some() {
+                self.held.set(None);
+            }
             return;
         }
         for change in input.pointer_changes.iter_mut() {
@@ -245,12 +251,7 @@ impl PointerInputModifierNode for StepperPointer {
             else {
                 continue;
             };
-            if change.is_consumed()
-                || matches!(
-                    change.content,
-                    CursorEventContent::Cancelled(PressKeyEventType::Left)
-                )
-            {
+            if change.is_consumed() || matches!(change.content, CursorEventContent::Cancelled(_)) {
                 self.held.set(None);
             } else if matches!(
                 change.content,

@@ -622,6 +622,7 @@ fn pop_up_overlay(
     }
     popup(PopUpPositionPolicy { selection, count })
         .modal(open)
+        .interactive(open)
         .on_dismiss_request(dismiss)
         .modifier(modifier)
         .child(move || {
@@ -711,6 +712,9 @@ fn floating_capsule_picker(
     let max_index = count.saturating_sub(1);
     let rest_index = selection.min(max_index) as f32;
     let press = remember(|| None::<TabScrubPress>);
+    if !enabled && press.get().is_some() {
+        press.set(None);
+    }
     let scrub = if enabled { press.get() } else { None };
     let lens_target = match scrub {
         Some(active) => TabLensTarget {
@@ -779,6 +783,7 @@ fn floating_capsule_picker(
                     inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
                         press,
                         count,
+                        allow_vertical_scroll_yield: true,
                         on_select,
                     });
                 }

@@ -685,6 +685,9 @@ pub(super) struct TabScrubPress {
     pub index: usize,
     pub position: f32,
     pub committed: Option<usize>,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub scrubbing: bool,
 }
 
 fn scrub_metrics(rel_x: f32, width: f32, count: usize) -> (usize, f32) {
@@ -701,6 +704,7 @@ fn scrub_metrics(rel_x: f32, width: f32, count: usize) -> (usize, f32) {
 pub(super) struct FloatingTabPointer {
     pub press: State<Option<TabScrubPress>>,
     pub count: usize,
+    pub allow_vertical_scroll_yield: bool,
     pub on_select: Option<CallbackWith<usize>>,
 }
 
@@ -747,6 +751,9 @@ impl PointerInputModifierNode for FloatingTabPointer {
                                 index,
                                 position: scrub_pos,
                                 committed: None,
+                                start_x: x,
+                                start_y: y,
+                                scrubbing: false,
                             });
                         }
                     }
@@ -754,21 +761,42 @@ impl PointerInputModifierNode for FloatingTabPointer {
                 CursorEventContent::Moved(_) => {
                     if let Some(active) = press.as_mut() {
                         if let Some(sample_pos) = sample_pos {
-                            let (index, scrub_pos) = scrub_metrics(sample_pos.x, width, self.count);
-                            active.position = scrub_pos;
-                            if change.gesture_state == GestureState::Dragged {
-                                change.consume();
-                                if index != active.index {
-                                    active.index = index;
-                                    active.committed = Some(index);
-                                    if let Some(on_select) = self.on_select {
-                                        on_select.call(index);
+                            let mut yielded = false;
+                            if change.gesture_state == GestureState::Dragged && !active.scrubbing {
+                                if self.allow_vertical_scroll_yield {
+                                    let dx = (sample_pos.x - active.start_x).abs();
+                                    let dy = (sample_pos.y - active.start_y).abs();
+                                    if dy > dx {
+                                        press = None;
+                                        yielded = true;
+                                    } else {
+                                        active.scrubbing = true;
                                     }
+                                } else {
+                                    active.scrubbing = true;
                                 }
-                            } else {
-                                active.index = index;
+                            }
+                            if !yielded && let Some(active) = press.as_mut() {
+                                let (index, scrub_pos) =
+                                    scrub_metrics(sample_pos.x, width, self.count);
+                                active.position = scrub_pos;
+                                if change.gesture_state == GestureState::Dragged {
+                                    change.consume();
+                                    if index != active.index {
+                                        active.index = index;
+                                        active.committed = Some(index);
+                                        if let Some(on_select) = self.on_select {
+                                            on_select.call(index);
+                                        }
+                                    }
+                                } else {
+                                    active.index = index;
+                                }
                             }
                         } else if change.gesture_state == GestureState::Dragged {
+                            if !self.allow_vertical_scroll_yield {
+                                active.scrubbing = true;
+                            }
                             change.consume();
                         }
                     }
@@ -787,7 +815,11 @@ impl PointerInputModifierNode for FloatingTabPointer {
                     }
                 }
                 CursorEventContent::Scroll(ref scroll) if press.is_some() => {
-                    if scroll.delta_x.abs() >= scroll.delta_y.abs() {
+                    let active = press.expect("checked is_some");
+                    if !self.allow_vertical_scroll_yield
+                        || active.scrubbing
+                        || scroll.delta_x.abs() >= scroll.delta_y.abs()
+                    {
                         change.consume();
                     } else {
                         press = None;
@@ -1213,6 +1245,7 @@ fn floating_tab_capsule(
                                 .push_pointer_input(FloatingTabPointer {
                                     press,
                                     count,
+                                    allow_vertical_scroll_yield: false,
                                     on_select,
                                 })
                                 .push_draw(FloatingTabPillDraw {

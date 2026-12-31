@@ -388,3 +388,64 @@ fn touch_capsule_splits_minus_and_plus_horizontally_and_aligns_trailing_with_lab
     ui.click_at(plus);
     assert_eq!(retries.get(), 4.0);
 }
+
+#[tessera]
+fn stepper_disable_fixture(
+    enabled_probe: TestProbe<Option<State<bool>>>,
+    value_probe: TestProbe<Option<State<f64>>>,
+) {
+    let enabled = remember(|| true);
+    let value = remember(|| 2.0);
+    enabled_probe.set(Some(enabled));
+    value_probe.set(Some(value));
+    cupertino_theme()
+        .idiom(CupertinoIdiom::Touch)
+        .child(move || {
+            stepper(value.get())
+                .range(0.0..=10.0)
+                .wraps(false)
+                .enabled(enabled.get())
+                .accessibility_label("Count")
+                .on_value_change(move |next| value.set(next));
+        });
+}
+
+#[test]
+fn stepper_clears_held_state_when_disabled_or_cancelled_mid_press() {
+    let enabled_probe = TestProbe::default();
+    let value_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(200, 80)
+        .scale_factor(1.0)
+        .content(|| stepper_disable_fixture(enabled_probe.clone(), value_probe.clone()));
+    ui.frame();
+    let enabled = enabled_probe.get().expect("enabled state");
+    let value = value_probe.get().expect("value state");
+    let (_, node) = ui.accessibility_node("Count");
+    let bounds = node.bounds().expect("stepper bounds");
+    let plus = PxPosition::from_f32_xy(
+        (bounds.x0 + (bounds.x1 - bounds.x0) * 0.75) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    // Hold plus, cancel touch, ensure autorepeat does not continue incrementing.
+    ui.touch_start(4, plus);
+    ui.frame();
+    assert_eq!(value.get(), 3.0);
+    ui.touch_cancel(4);
+    ui.frame();
+    ui.advance(Duration::from_millis(800));
+    ui.frames(3);
+    assert_eq!(value.get(), 3.0);
+
+    // Hold plus, disable mid-press, re-enable later — must not autorepeat stale hold.
+    ui.touch_start(5, plus);
+    ui.frame();
+    assert_eq!(value.get(), 4.0);
+    enabled.set(false);
+    ui.frames(2);
+    enabled.set(true);
+    ui.advance(Duration::from_millis(800));
+    ui.frames(3);
+    assert_eq!(value.get(), 4.0);
+}

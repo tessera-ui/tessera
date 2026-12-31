@@ -1,14 +1,18 @@
 use tessera_ui::{
-    Color, State,
+    Color, PxPosition, State,
     accesskit::{Action, Role},
     remember, tessera,
     testing::{TestProbe, UiTest},
+    winit::keyboard::NamedKey,
 };
 
 use crate::column::column;
 
 use super::{
-    super::theme::{CupertinoIdiom, cupertino_theme},
+    super::{
+        button::button,
+        theme::{CupertinoIdiom, cupertino_theme},
+    },
     color_picker, palette,
 };
 
@@ -72,4 +76,41 @@ fn touch_idiom_uses_28dp_circular_spectrum_well() {
     let bounds = node.bounds().expect("touch well bounds");
     assert!((bounds.x1 - bounds.x0 - 28.0).abs() < 1.0);
     assert!((bounds.y1 - bounds.y0 - 28.0).abs() < 1.0);
+}
+
+#[tessera]
+fn closing_color_popover_fixture(clicks: TestProbe<usize>) {
+    let color = remember(|| Color::WHITE);
+    column().children(move || {
+        color_picker(color.get())
+            .label("Highlight")
+            .on_change(move |next| color.set(next));
+        button("Below").on_click(move || clicks.with_mut(|n| *n += 1));
+    });
+}
+
+#[test]
+fn closing_color_picker_popover_does_not_occlude_button_underneath() {
+    let clicks = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(400, 300)
+        .content(|| closing_color_popover_fixture(clicks.clone()));
+    ui.frame();
+    let (well, _) = ui.accessibility_node("Highlight");
+    assert!(ui.accessibility_action(well, Action::Click));
+    ui.frames(4);
+    ui.press_key(NamedKey::Escape);
+    ui.frames(1);
+    let (_, below) = ui.accessibility_node("Below");
+    let b = below.bounds().expect("below bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((b.x0 + b.x1) * 0.5) as f32,
+        ((b.y0 + b.y1) * 0.5) as f32,
+    ));
+    ui.frames(2);
+    assert_eq!(
+        clicks.get(),
+        1,
+        "closing color picker popover must not block button click underneath"
+    );
 }
