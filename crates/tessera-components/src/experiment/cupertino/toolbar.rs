@@ -11,8 +11,9 @@ use glam::Vec2;
 use tessera_foundation::modifier::{ClickableArgs, InteractionState, ModifierExt as _};
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, Color, ComputedData, Constraint, Dp,
-    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, SemanticsModifierNode,
+    DrawModifierContent, DrawModifierContext, DrawModifierNode, FocusRequester, Insets,
+    LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot,
+    SemanticsModifierNode, WindowInsets,
     accesskit::{Role, Toggled},
     launch,
     layout::{MeasureScope, Stack, layout},
@@ -53,9 +54,10 @@ use super::{
 mod tests;
 
 const HEIGHT: Dp = Dp(52.0);
+const TOUCH_HEIGHT: Dp = Dp(54.0);
 const CONTROLS_WIDTH: f64 = 92.0;
 const ITEM_SIZE: Dp = Dp(36.0);
-const TOUCH_ITEM_SIZE: Dp = Dp(40.0);
+const TOUCH_ITEM_SIZE: Dp = Dp(44.0);
 const ITEM_SPACING: Dp = Dp(8.0);
 
 /// Chrome treatment for a [`toolbar`].
@@ -182,38 +184,52 @@ pub fn toolbar(
     } else {
         AppTitleBar::None
     };
+    let is_touch = idiom.is_touch();
     let has_navigation = navigation.is_some();
     let leading = match title_bar {
         AppTitleBar::None => {
-            if floating && idiom.is_touch() {
-                Dp(12.0)
+            if floating && is_touch {
+                Dp(16.0)
             } else {
                 Dp(4.0)
             }
         }
         _ => Dp(CONTROLS_WIDTH),
     };
-    let trailing_edge = if floating && idiom.is_touch() {
-        Dp(16.0)
+    let trailing_edge = if floating && is_touch {
+        Dp(20.0)
     } else {
         ITEM_SPACING
     };
-    let action_spacing = if floating && idiom.is_touch() {
+    let action_spacing = if floating && is_touch {
         Dp(12.0)
     } else {
         ITEM_SPACING
     };
+    let row_height = if is_touch { TOUCH_HEIGHT } else { HEIGHT };
+    let center_title = floating && is_touch;
     let label_color = theme.primary_label_color(idiom);
+    let mut outer_modifier = modifier.unwrap_or_default().fill_max_width();
+    if title_bar == AppTitleBar::None {
+        let sys = WindowInsets::SystemBars.get();
+        outer_modifier = outer_modifier.window_insets_padding(WindowInsets::Fixed(Insets::new(
+            sys.left,
+            sys.top,
+            sys.right,
+            Dp::ZERO,
+        )));
+    }
 
     if floating {
         let row = toolbar_row(
             title_bar,
             has_navigation,
+            center_title,
             leading,
             trailing_edge,
             action_spacing,
             label_color,
-            modifier.unwrap_or_default().fill_max_width().height(HEIGHT),
+            outer_modifier.height(row_height),
         )
         .title_optional(title);
         if let Some(navigation) = navigation {
@@ -229,21 +245,17 @@ pub fn toolbar(
     }
 
     column()
-        .modifier(
-            modifier
-                .unwrap_or_default()
-                .fill_max_width()
-                .background(window_background(theme.appearance)),
-        )
+        .modifier(outer_modifier.background(window_background(theme.appearance)))
         .children(move || {
             let row = toolbar_row(
                 title_bar,
                 has_navigation,
+                center_title,
                 leading,
                 trailing_edge,
                 action_spacing,
                 label_color,
-                Modifier::new().fill_max_width().height(HEIGHT),
+                Modifier::new().fill_max_width().height(row_height),
             )
             .title_optional(title.clone());
             if let Some(navigation) = navigation {
@@ -268,64 +280,93 @@ fn toolbar_row(
     search: Option<RenderSlot>,
     title_bar: AppTitleBar,
     has_navigation: bool,
+    center_title: bool,
     leading: Dp,
     trailing_edge: Dp,
     action_spacing: Dp,
     label_color: Color,
     modifier: Modifier,
 ) {
-    row()
-        .cross_axis_alignment(CrossAxisAlignment::Center)
-        .modifier(modifier)
-        .children(move || {
-            let title = title.clone();
+    let centered_title = if center_title { title.clone() } else { None };
+    let inline_title = if center_title { None } else { title };
+    let row_content = RenderSlot::new(move || {
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(Modifier::new().fill_max_size())
+            .children(move || {
+                let inline_title = inline_title.clone();
+                boxed()
+                    .alignment(Alignment::CenterStart)
+                    .modifier(Modifier::new().width(leading).fill_max_height())
+                    .children(move || {
+                        if title_bar == AppTitleBar::Custom {
+                            window_controls();
+                        }
+                    });
+                if let Some(navigation) = navigation {
+                    spacer().modifier(Modifier::new().width(Dp(4.0)));
+                    flow_row()
+                        .item_spacing(ITEM_SPACING)
+                        .children_shared(navigation);
+                }
+                boxed()
+                    .alignment(Alignment::CenterStart)
+                    .modifier(
+                        Modifier::new()
+                            .weight(1.0)
+                            .fill_max_height()
+                            .padding_symmetric(
+                                Dp(if has_navigation { 12.0 } else { 16.0 }),
+                                Dp::ZERO,
+                            )
+                            .window_drag_region(),
+                    )
+                    .children(move || {
+                        if let Some(title) = inline_title.clone() {
+                            text(title)
+                                .single_line(true)
+                                .style(TextStyle {
+                                    font_size: Dp(15.0),
+                                    line_height: Dp(19.0),
+                                    font_weight: 600,
+                                    ..Default::default()
+                                })
+                                .color(label_color);
+                        }
+                    });
+                if let Some(actions) = actions {
+                    flow_row()
+                        .item_spacing(action_spacing)
+                        .children_shared(actions);
+                }
+                if let Some(search) = search {
+                    spacer().modifier(Modifier::new().width(ITEM_SPACING));
+                    toolbar_search(search);
+                }
+                spacer().modifier(Modifier::new().width(trailing_edge));
+            });
+    });
+
+    if let Some(centered_title) = centered_title {
+        layout(Stack).modifier(modifier).child(move || {
             boxed()
-                .alignment(Alignment::CenterStart)
-                .modifier(Modifier::new().width(leading).fill_max_height())
-                .children(move || {
-                    if title_bar == AppTitleBar::Custom {
-                        window_controls();
-                    }
-                });
-            if let Some(navigation) = navigation {
-                spacer().modifier(Modifier::new().width(Dp(4.0)));
-                flow_row()
-                    .item_spacing(ITEM_SPACING)
-                    .children_shared(navigation);
-            }
-            boxed()
-                .alignment(Alignment::CenterStart)
+                .alignment(Alignment::Center)
                 .modifier(
                     Modifier::new()
-                        .weight(1.0)
-                        .fill_max_height()
-                        .padding_symmetric(Dp(if has_navigation { 12.0 } else { 16.0 }), Dp::ZERO)
-                        .window_drag_region(),
+                        .fill_max_size()
+                        .padding_symmetric(Dp(72.0), Dp::ZERO),
                 )
                 .children(move || {
-                    if let Some(title) = title.clone() {
-                        text(title)
-                            .single_line(true)
-                            .style(TextStyle {
-                                font_size: Dp(15.0),
-                                line_height: Dp(19.0),
-                                font_weight: 600,
-                                ..Default::default()
-                            })
-                            .color(label_color);
-                    }
+                    text(centered_title.clone())
+                        .single_line(true)
+                        .style(TextStyle::headline())
+                        .color(label_color);
                 });
-            if let Some(actions) = actions {
-                flow_row()
-                    .item_spacing(action_spacing)
-                    .children_shared(actions);
-            }
-            if let Some(search) = search {
-                spacer().modifier(Modifier::new().width(ITEM_SPACING));
-                toolbar_search(search);
-            }
-            spacer().modifier(Modifier::new().width(trailing_edge));
+            row_content.render();
         });
+    } else {
+        layout(Stack).modifier(modifier).child(row_content);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -517,8 +558,8 @@ pub fn toolbar_group(
     };
     let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
     let gap = gap.unwrap_or(if is_touch { Dp(8.0) } else { Dp(2.0) });
-    let inset = if is_touch { Dp(6.0) } else { Dp(4.0) };
-    let vertical_inset = if is_touch { Dp(2.0) } else { Dp::ZERO };
+    let inset = Dp(4.0);
+    let vertical_inset = Dp::ZERO;
     glass()
         .material(GlassMaterial::Regular)
         .appearance(GlassAppearance::from(theme.appearance))

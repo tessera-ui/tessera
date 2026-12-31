@@ -7,14 +7,14 @@
 use std::{sync::OnceLock, time::Duration};
 
 use tessera_foundation::modifier::{
-    ClickableArgs, InteractionState, ModifierExt as _, SemanticsArgs,
+    ClickableArgs, InteractionState, ModifierExt as _, Padding, SemanticsArgs,
 };
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, AxisConstraint, Callback, CallbackWith, Color,
     ComputedData, Constraint, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-    FloatRect, FocusRequester, FocusScopeNode, LayoutPolicy, LayoutResult, MeasurementError,
-    Modifier, PointerEventPass, PointerInput, PointerInputModifierNode, Px, PxPosition, RenderSlot,
-    SemanticsModifierNode, State,
+    FloatRect, FocusRequester, FocusScopeNode, Insets, LayoutPolicy, LayoutResult,
+    MeasurementError, Modifier, PointerEventPass, PointerInput, PointerInputModifierNode, Px,
+    PxPosition, RenderSlot, SemanticsModifierNode, State, WindowInsets,
     accesskit::Role,
     focus, launch,
     layout::{MeasureScope, Stack, layout},
@@ -45,12 +45,11 @@ use super::{
     button::{ButtonRole, ButtonScope, ButtonStyle, button, button_scope},
     divider::divider,
     motion::Eased,
-    presentation::{PopupPlacement, SurfaceStyle, present_surface},
-    text::text,
-    theme::{
-        AccentColor, Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle, srgb,
-        srgba,
+    presentation::{
+        PopupPlacement, SurfacePositionPolicy, SurfaceStyle, modal_scrim, present_surface,
     },
+    text::text,
+    theme::{Appearance, ControlSize, CupertinoIdiom, CupertinoTheme, TextStyle, srgb, srgba},
     toggle::{ToggleStyle, toggle},
 };
 
@@ -76,9 +75,11 @@ const POPOVER_BEAK_HEIGHT: Dp = Dp(7.0);
 const ALERT_INNER_WIDTH: Dp = Dp(272.0);
 const ALERT_PADDING: Dp = Dp(20.0);
 const ALERT_RADIUS: Dp = Dp(22.0);
-const ACTION_SHEET_WIDTH: Dp = Dp(360.0);
-const ACTION_SHEET_RADIUS: Dp = Dp(20.0);
-const ACTION_SHEET_ROW_HEIGHT: Dp = Dp(52.0);
+const TOUCH_ALERT_WIDTH: Dp = Dp(320.0);
+const TOUCH_ALERT_RADIUS: Dp = Dp(34.0);
+const TOUCH_ALERT_BUTTON_HEIGHT: Dp = Dp(48.0);
+const TOUCH_SHEET_OUTER_MARGIN: Dp = Dp(8.0);
+const TOUCH_SHEET_RADIUS: Dp = Dp(38.0);
 
 fn caution_triangle_vector() -> Option<ImageVectorData> {
     static VECTOR: OnceLock<Option<ImageVectorData>> = OnceLock::new();
@@ -567,6 +568,7 @@ fn presented_popover(
     }
     popup(PopoverPositionPolicy { anchor })
         .modal(false)
+        .interactive(open)
         .dismiss_on_outside_press(open)
         .dismiss_on_escape(open)
         .dismiss_on_back(open)
@@ -764,6 +766,10 @@ pub fn alert(
         .iter()
         .find(|action| action.role == Some(ButtonRole::Cancel))
         .map(|action| action.action);
+    let idiom = use_context::<CupertinoIdiom>()
+        .map(|idiom| idiom.get())
+        .unwrap_or_default();
+    let is_touch = idiom.is_touch();
     let escape = Callback::new(move || {
         if let Some(cancel) = cancel {
             cancel.call();
@@ -776,8 +782,12 @@ pub fn alert(
         SurfaceStyle {
             placement: PopupPlacement::Center,
             modal: true,
-            radius: ALERT_RADIUS,
-            padding: ALERT_PADDING,
+            radius: if is_touch {
+                TOUCH_ALERT_RADIUS
+            } else {
+                ALERT_RADIUS
+            },
+            padding: if is_touch { Dp::ZERO } else { ALERT_PADDING },
             focus: true,
         },
         RenderSlot::new(move || {
@@ -804,11 +814,71 @@ fn alert_body(
         Some(idiom) => idiom.get(),
         None => CupertinoIdiom::default(),
     };
+    let is_touch = idiom.is_touch();
     let title_color = theme.primary_label_color(idiom);
     let message_color = theme.secondary_label_color();
     let default = actions
         .iter()
         .rposition(|action| action.role != Some(ButtonRole::Cancel));
+    if is_touch {
+        column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .modifier(
+                Modifier::new()
+                    .width(TOUCH_ALERT_WIDTH)
+                    .semantics(SemanticsArgs {
+                        role: Some(Role::AlertDialog),
+                        label: Some(title.clone()),
+                        description: message.clone(),
+                        modal: true,
+                        ..Default::default()
+                    }),
+            )
+            .children(move || {
+                let title = title.clone();
+                let message = message.clone();
+                let extras = extras.clone();
+                let actions = actions.clone();
+                column()
+                    .cross_axis_alignment(CrossAxisAlignment::Start)
+                    .modifier(Modifier::new().fill_max_width().padding(Padding {
+                        left: Dp(30.0),
+                        right: Dp(30.0),
+                        top: Dp(22.0),
+                        bottom: Dp(8.0),
+                    }))
+                    .children(move || {
+                        if extras.icon.is_some() || extras.critical {
+                            alert_icon(extras.critical, theme).icon_optional(extras.icon);
+                            spacer().modifier(Modifier::new().height(Dp(12.0)));
+                        }
+                        text(title.clone())
+                            .style(TextStyle::headline())
+                            .color(title_color);
+                        if let Some(message) = message.clone() {
+                            spacer().modifier(Modifier::new().height(Dp(8.0)));
+                            text(message)
+                                .style(TextStyle::subheadline())
+                                .color(message_color);
+                        }
+                        if let Some(suppression) = extras.suppression.clone() {
+                            spacer().modifier(Modifier::new().height(Dp(14.0)));
+                            let checkbox = toggle(suppression.suppressed)
+                                .style(ToggleStyle::Checkbox)
+                                .label(suppression.title);
+                            if let Some(on_change) = suppression.on_change {
+                                checkbox.on_value_change_shared(on_change);
+                            }
+                        }
+                    });
+                boxed()
+                    .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                    .children(move || {
+                        touch_alert_buttons(actions.clone(), dismiss, theme, idiom);
+                    });
+            });
+        return;
+    }
     column()
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .modifier(
@@ -1000,6 +1070,124 @@ fn alert_action_button(
 }
 
 #[tessera]
+fn touch_alert_pill_button(
+    action: AlertAction,
+    weight: u16,
+    dismiss: Callback,
+    theme: CupertinoTheme,
+    idiom: CupertinoIdiom,
+) {
+    let focus_requester = remember(FocusRequester::new).get();
+    let interaction = remember(InteractionState::new);
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, ROW_PRESS_FADE));
+    launch(
+        pressed,
+        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
+    );
+    let press_t = press_motion.with(Eased::value);
+    let base_fill = theme.secondary_system_fill();
+    let fill = if press_t > 0.0 {
+        super::motion::mix(base_fill, theme.system_fill(), press_t)
+    } else {
+        base_fill
+    };
+    let ink = if action.role == Some(ButtonRole::Destructive) {
+        theme.system_red()
+    } else {
+        theme.primary_label_color(idiom)
+    };
+    let callback = action.action;
+    let label = action.title;
+    let click = Callback::new(move || {
+        callback.call();
+        dismiss.call();
+    });
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(
+            Modifier::new()
+                .fill_max_width()
+                .height(TOUCH_ALERT_BUTTON_HEIGHT)
+                .background_with_shape(fill, Shape::CAPSULE)
+                .clickable(ClickableArgs {
+                    on_click: click,
+                    role: Some(Role::Button),
+                    label: Some(label.clone()),
+                    focus_requester: Some(focus_requester),
+                    interaction_state: Some(interaction),
+                    ..Default::default()
+                }),
+        )
+        .children(move || {
+            text(label.clone())
+                .single_line(true)
+                .style(TextStyle::body().with_weight(weight))
+                .color(ink)
+                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }));
+        });
+}
+
+#[tessera]
+fn touch_alert_buttons(
+    actions: Vec<AlertAction>,
+    dismiss: Callback,
+    theme: CupertinoTheme,
+    idiom: CupertinoIdiom,
+) {
+    if actions.len() == 2 {
+        let indices = if actions[1].role == Some(ButtonRole::Cancel)
+            && actions[0].role != Some(ButtonRole::Cancel)
+        {
+            [1usize, 0usize]
+        } else {
+            [0usize, 1usize]
+        };
+        let leading_action = actions[indices[0]].clone();
+        let trailing_action = actions[indices[1]].clone();
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .modifier(Modifier::new().fill_max_width())
+            .children(move || {
+                let leading_action = leading_action.clone();
+                let trailing_action = trailing_action.clone();
+                boxed()
+                    .modifier(Modifier::new().weight(1.0))
+                    .children(move || {
+                        touch_alert_pill_button(leading_action.clone(), 600, dismiss, theme, idiom);
+                    });
+                spacer().modifier(Modifier::new().width(Dp(8.0)));
+                boxed()
+                    .modifier(Modifier::new().weight(1.0))
+                    .children(move || {
+                        touch_alert_pill_button(
+                            trailing_action.clone(),
+                            600,
+                            dismiss,
+                            theme,
+                            idiom,
+                        );
+                    });
+            });
+        return;
+    }
+
+    column()
+        .modifier(Modifier::new().fill_max_width())
+        .children(move || {
+            for (index, action) in actions.iter().cloned().enumerate() {
+                if index > 0 {
+                    spacer().modifier(Modifier::new().height(Dp(8.0)));
+                }
+                touch_alert_pill_button(action, 600, dismiss, theme, idiom);
+            }
+        });
+}
+
+#[tessera]
 fn alert_buttons(
     actions: Vec<AlertAction>,
     dismiss: Callback,
@@ -1059,27 +1247,6 @@ fn alert_buttons(
                 alert_action_button(action, Some(index) == default, dismiss, scope);
             }
         });
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BottomSheetOffsetPolicy {
-    bottom_margin: Dp,
-}
-
-impl PopupPositionPolicy for BottomSheetOffsetPolicy {
-    fn position(&self, input: &PopupPositionInput) -> PxPosition {
-        let bounds = input.bounds;
-        let popup_w = input.popup_size.width.to_f32();
-        let popup_h = input.popup_size.height.to_f32();
-        let margin = self.bottom_margin.to_pixels_f32();
-        let x = (bounds.x + (bounds.width - popup_w) * 0.5)
-            .clamp(bounds.x, (bounds.x + bounds.width - popup_w).max(bounds.x))
-            .round();
-        let y = (bounds.y + bounds.height - popup_h - margin)
-            .clamp(bounds.y, (bounds.y + bounds.height - popup_h).max(bounds.y))
-            .round();
-        PxPosition::from_f32_xy(x, y)
-    }
 }
 
 /// # confirmation_dialog
@@ -1284,10 +1451,19 @@ fn presented_touch_action_sheet(
         });
     }
 
-    popup(BottomSheetOffsetPolicy {
-        bottom_margin: Dp(12.0),
+    let dark = use_context::<CupertinoTheme>()
+        .is_some_and(|theme| theme.get().appearance == Appearance::Dark);
+    let scrim_alpha = if dark { 0.40 } else { 0.22 } * visibility;
+    if open {
+        modal_scrim(scrim_alpha);
+    }
+
+    popup(SurfacePositionPolicy {
+        anchor: FloatRect::ZERO,
+        placement: PopupPlacement::Center,
     })
     .modal(false)
+    .interactive(open)
     .dismiss_on_outside_press(open)
     .dismiss_on_escape(open)
     .dismiss_on_back(open)
@@ -1320,175 +1496,87 @@ fn touch_action_sheet_body(
         Some(theme) => theme.get(),
         None => CupertinoTheme::default(),
     };
-    let tint_color = match use_context::<AccentColor>() {
-        Some(accent) => accent.get().0,
-        None => theme.tint_color(),
-    };
+    let idiom = use_context::<CupertinoIdiom>()
+        .map(|idiom| idiom.get())
+        .unwrap_or_default();
     let dark = theme.appearance == Appearance::Dark;
     let treatment = super::glass::resolve_glass_treatment(
         use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
     );
+    let title_color = theme.primary_label_color(idiom);
     let secondary_color = theme.secondary_label_color();
-    let destructive_color = theme.system_red();
 
     column()
-        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .cross_axis_alignment(CrossAxisAlignment::Start)
         .modifier(
             Modifier::new()
-                .width(ACTION_SHEET_WIDTH)
-                .focus_scope(Some(scope)),
+                .width(TOUCH_ALERT_WIDTH)
+                .focus_scope(Some(scope))
+                .push_draw(CardSurfaceDraw {
+                    radius: TOUCH_ALERT_RADIUS,
+                    dark,
+                    treatment,
+                })
+                .semantics(SemanticsArgs {
+                    role: Some(Role::AlertDialog),
+                    label: Some(title.clone()),
+                    description: message.clone(),
+                    modal: true,
+                    ..Default::default()
+                }),
         )
         .children(move || {
             let title = title.clone();
             let message = message.clone();
             let primary_actions = primary_actions.clone();
+            let cancel_action = cancel_action.clone();
             let extras = extras.clone();
             column()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .modifier(
-                    Modifier::new()
-                        .fill_max_width()
-                        .push_draw(CardSurfaceDraw {
-                            radius: ACTION_SHEET_RADIUS,
-                            dark,
-                            treatment,
-                        })
-                        .semantics(SemanticsArgs {
-                            role: Some(Role::AlertDialog),
-                            label: Some(title.clone()),
-                            description: message.clone(),
-                            modal: true,
-                            ..Default::default()
-                        }),
-                )
+                .cross_axis_alignment(CrossAxisAlignment::Start)
+                .modifier(Modifier::new().fill_max_width().padding(Padding {
+                    left: Dp(30.0),
+                    right: Dp(30.0),
+                    top: Dp(22.0),
+                    bottom: Dp(4.0),
+                }))
                 .children(move || {
-                    let title = title.clone();
-                    let message = message.clone();
-                    let extras = extras.clone();
-                    column()
-                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .modifier(
-                            Modifier::new()
-                                .fill_max_width()
-                                .padding_symmetric(Dp(16.0), Dp(14.0)),
-                        )
-                        .children(move || {
-                            if extras.icon.is_some() || extras.critical {
-                                alert_icon(extras.critical, theme).icon_optional(extras.icon);
-                                spacer().modifier(Modifier::new().height(Dp(8.0)));
-                            }
-                            text(title.clone())
-                                .style(TextStyle::footnote().with_weight(600))
-                                .color(secondary_color);
-                            if let Some(msg) = message.clone() {
-                                spacer().modifier(Modifier::new().height(Dp(4.0)));
-                                text(msg)
-                                    .style(TextStyle::footnote())
-                                    .color(secondary_color);
-                            }
-                            if let Some(suppression) = extras.suppression.clone() {
-                                spacer().modifier(Modifier::new().height(Dp(10.0)));
-                                let checkbox = toggle(suppression.suppressed)
-                                    .style(ToggleStyle::Checkbox)
-                                    .label(suppression.title);
-                                if let Some(on_change) = suppression.on_change {
-                                    checkbox.on_value_change_shared(on_change);
-                                }
-                            }
-                        });
-                    for action in primary_actions.iter().cloned() {
-                        divider();
-                        let row_ink = if action.role == Some(ButtonRole::Destructive) {
-                            destructive_color
-                        } else {
-                            tint_color
-                        };
-                        action_sheet_row(action.title, row_ink, false, action.action, dismiss);
+                    if extras.icon.is_some() || extras.critical {
+                        alert_icon(extras.critical, theme).icon_optional(extras.icon);
+                        spacer().modifier(Modifier::new().height(Dp(8.0)));
+                    }
+                    text(title.clone())
+                        .style(TextStyle::headline())
+                        .color(title_color);
+                    if let Some(msg) = message.clone() {
+                        spacer().modifier(Modifier::new().height(Dp(8.0)));
+                        text(msg)
+                            .style(TextStyle::subheadline())
+                            .color(secondary_color);
+                    }
+                    if let Some(suppression) = extras.suppression.clone() {
+                        spacer().modifier(Modifier::new().height(Dp(10.0)));
+                        let checkbox = toggle(suppression.suppressed)
+                            .style(ToggleStyle::Checkbox)
+                            .label(suppression.title);
+                        if let Some(on_change) = suppression.on_change {
+                            checkbox.on_value_change_shared(on_change);
+                        }
                     }
                 });
-
-            spacer().modifier(Modifier::new().height(Dp(12.0)));
-            action_sheet_row(
-                cancel_action.title.clone(),
-                tint_color,
-                true,
-                cancel_action.action,
-                dismiss,
-            )
-            .surface(CardSurfaceDraw {
-                radius: Dp(26.0),
-                dark,
-                treatment,
-            });
-        });
-}
-
-#[tessera]
-fn action_sheet_row(
-    label: String,
-    ink: Color,
-    emphasized: bool,
-    action: Callback,
-    dismiss: Callback,
-    surface: Option<CardSurfaceDraw>,
-) {
-    let focus_requester = remember(FocusRequester::new).get();
-    let interaction = remember(InteractionState::new);
-    let pressed = interaction.with(InteractionState::is_pressed);
-    let press_motion = remember(|| Eased::new(if pressed { 1.0 } else { 0.0 }, ROW_PRESS_FADE));
-    launch(
-        pressed,
-        animate_to(press_motion, if pressed { 1.0 } else { 0.0 }),
-    );
-    let press_t = press_motion.with(Eased::value);
-    let dark = use_context::<CupertinoTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
-    let click = Callback::new(move || {
-        action.call();
-        dismiss.call();
-    });
-    let mut modifier = Modifier::new()
-        .fill_max_width()
-        .height(ACTION_SHEET_ROW_HEIGHT);
-    if let Some(surface) = surface {
-        modifier = modifier.push_draw(surface);
-    }
-    if press_t > 0.0 {
-        let overlay = if dark {
-            Color::WHITE.with_alpha(0.10 * press_t)
-        } else {
-            Color::BLACK.with_alpha(0.06 * press_t)
-        };
-        modifier = modifier.background_with_shape(
-            overlay,
-            Shape::continuous_rounded_rectangle(if emphasized { Dp(26.0) } else { Dp::ZERO }),
-        );
-    }
-    modifier = modifier.clickable(ClickableArgs {
-        on_click: click,
-        role: Some(Role::Button),
-        label: Some(label.clone()),
-        focus_requester: Some(focus_requester),
-        interaction_state: Some(interaction),
-        ..Default::default()
-    });
-    boxed()
-        .alignment(Alignment::Center)
-        .modifier(modifier)
-        .children(move || {
-            text(label.clone())
-                .single_line(true)
-                .style(if emphasized {
-                    TextStyle::headline()
-                } else {
-                    TextStyle::body()
-                })
-                .color(ink)
-                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-                    hidden: true,
-                    ..Default::default()
-                }));
+            column()
+                .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                .children(move || {
+                    for (index, action) in primary_actions.iter().cloned().enumerate() {
+                        if index > 0 {
+                            spacer().modifier(Modifier::new().height(Dp(8.0)));
+                        }
+                        touch_alert_pill_button(action, 500, dismiss, theme, idiom);
+                    }
+                    if !primary_actions.is_empty() {
+                        spacer().modifier(Modifier::new().height(Dp(8.0)));
+                    }
+                    touch_alert_pill_button(cancel_action.clone(), 600, dismiss, theme, idiom);
+                });
         });
 }
 
@@ -1507,7 +1595,7 @@ pub enum SheetDetent {
 fn sheet_detent_ratio(detent: SheetDetent) -> f32 {
     match detent {
         SheetDetent::Automatic => 0.0,
-        SheetDetent::Medium => 0.50,
+        SheetDetent::Medium => 0.527,
         SheetDetent::Large => 0.88,
     }
 }
@@ -1517,6 +1605,7 @@ struct SheetDetentLayout {
     detent_ratio: f32,
     touch: bool,
     padding: Dp,
+    sys_top: Dp,
 }
 
 impl LayoutPolicy for SheetDetentLayout {
@@ -1524,10 +1613,11 @@ impl LayoutPolicy for SheetDetentLayout {
         let parent = *scope.parent_constraint().as_ref();
         let pad_px = Px::from(self.padding) * 2;
         let width = if self.touch {
+            let outer_margin = Px::from(TOUCH_SHEET_OUTER_MARGIN) * 2;
             parent
                 .width
                 .resolve_max()
-                .map(|max_w| max_w.min(Px::from(Dp(420.0)) - pad_px).max(Px::ZERO))
+                .map(|max_w| (max_w - outer_margin - pad_px).max(Px::ZERO))
                 .unwrap_or(Px::from(Dp(360.0)))
         } else {
             parent
@@ -1538,29 +1628,39 @@ impl LayoutPolicy for SheetDetentLayout {
         };
 
         let ratio = self.detent_ratio.clamp(0.0, 1.0);
+        let max_avail_h = parent.height.resolve_max().map(|avail| {
+            if self.touch {
+                (avail - Px::from(Dp(self.sys_top.0 + 10.0))).max(Px::ZERO)
+            } else {
+                avail
+            }
+        });
         let target_min_h = if ratio <= 0.0 {
             Px::ZERO
         } else {
             match parent.height.resolve_max() {
                 Some(avail) => {
                     let full = avail + pad_px;
-                    (Px((full.to_f32() * ratio).round() as i32) - pad_px).clamp(Px::ZERO, avail)
+                    let max_h = max_avail_h.unwrap_or(avail);
+                    (Px((full.to_f32() * ratio).round() as i32) - pad_px).clamp(Px::ZERO, max_h)
                 }
                 None => {
-                    let height_dp = if ratio <= 0.50 {
-                        220.0 * (f64::from(ratio) / 0.50)
+                    let height_dp = if ratio <= 0.527 {
+                        220.0 * (f64::from(ratio) / 0.527)
                     } else {
-                        220.0 + (420.0 - 220.0) * (f64::from(ratio) - 0.50) / 0.38
+                        220.0 + (420.0 - 220.0) * (f64::from(ratio) - 0.527) / (0.88 - 0.527)
                     };
                     Px::from(Dp(height_dp))
                 }
             }
         };
 
-        let child_constraint = Constraint::new(
-            AxisConstraint::exact(width),
-            AxisConstraint::new(target_min_h, parent.height.resolve_max()),
-        );
+        let height_constraint = if ratio > 0.0 && max_avail_h.is_some() {
+            AxisConstraint::exact(target_min_h)
+        } else {
+            AxisConstraint::new(target_min_h, max_avail_h)
+        };
+        let child_constraint = Constraint::new(AxisConstraint::exact(width), height_constraint);
         let mut content_h = target_min_h;
         let children = scope.children();
         if let Some(&child) = children.first() {
@@ -1643,7 +1743,13 @@ pub fn sheet(
     let touch = idiom.is_touch();
     let grabber = show_grabber.unwrap_or(touch);
     let resolved_detent = detent.unwrap_or_default();
-    let padding = if grabber { Dp(16.0) } else { Dp(20.0) };
+    let padding = if touch {
+        Dp::ZERO
+    } else if grabber {
+        Dp(16.0)
+    } else {
+        Dp(20.0)
+    };
     let content_slot = match content {
         Some(slot) => slot,
         None => RenderSlot::empty(),
@@ -1653,12 +1759,12 @@ pub fn sheet(
         FloatRect::ZERO,
         SurfaceStyle {
             placement: if touch {
-                PopupPlacement::BottomCenter
+                PopupPlacement::BottomCenterInset(TOUCH_SHEET_OUTER_MARGIN)
             } else {
                 PopupPlacement::TopCenter
             },
             modal: true,
-            radius: if touch { Dp(24.0) } else { Dp(16.0) },
+            radius: if touch { TOUCH_SHEET_RADIUS } else { Dp(16.0) },
             padding,
             focus: true,
         },
@@ -1700,35 +1806,69 @@ fn sheet_body(
     let detent_ratio = ratio_motion.with(SpringMotion::value);
     let grabber_color = theme.tertiary_label_color();
     let title_color = theme.primary_label_color(idiom);
+    let sys_top = WindowInsets::SystemBars.get().top;
     layout(SheetDetentLayout {
         detent_ratio,
         touch,
         padding,
+        sys_top,
     })
-    .modifier(Modifier::new().semantics(SemanticsArgs {
-        role: Some(Role::Dialog),
-        label: title.clone(),
-        modal: true,
-        ..Default::default()
-    }))
+    .modifier(
+        Modifier::new()
+            .consume_window_insets(WindowInsets::Fixed(Insets::top(sys_top)))
+            .semantics(SemanticsArgs {
+                role: Some(Role::Dialog),
+                label: title.clone(),
+                modal: true,
+                ..Default::default()
+            }),
+    )
     .child(move || {
         let title = title.clone();
         column()
-            .modifier(Modifier::new().fill_max_width())
+            .modifier(Modifier::new().fill_max_width().padding(if touch {
+                Padding {
+                    left: Dp::ZERO,
+                    right: Dp::ZERO,
+                    top: Dp(6.0),
+                    bottom: Dp(16.0),
+                }
+            } else {
+                Padding::default()
+            }))
             .children(move || {
                 if grabber {
                     sheet_grabber(grabber_color);
-                    spacer().modifier(Modifier::new().height(Dp(10.0)));
+                    spacer().modifier(Modifier::new().height(Dp(if touch { 14.0 } else { 10.0 })));
                 }
                 if let Some(header_slot) = header {
-                    header_slot.render();
+                    if touch {
+                        boxed()
+                            .modifier(
+                                Modifier::new()
+                                    .fill_max_width()
+                                    .padding_symmetric(Dp(20.0), Dp::ZERO),
+                            )
+                            .children_shared(header_slot);
+                    } else {
+                        header_slot.render();
+                    }
                     spacer().modifier(Modifier::new().height(Dp(12.0)));
-                    divider();
-                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    if !touch {
+                        divider();
+                        spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    }
                 } else if let Some(title_text) = title.clone() {
+                    let title_modifier = if touch {
+                        Modifier::new()
+                            .fill_max_width()
+                            .padding_symmetric(Dp(20.0), Dp::ZERO)
+                    } else {
+                        Modifier::new().fill_max_width()
+                    };
                     boxed()
                         .alignment(Alignment::Center)
-                        .modifier(Modifier::new().fill_max_width())
+                        .modifier(title_modifier)
                         .children(move || {
                             text(title_text.clone())
                                 .single_line(true)
@@ -1740,8 +1880,10 @@ fn sheet_body(
                                 }));
                         });
                     spacer().modifier(Modifier::new().height(Dp(12.0)));
-                    divider();
-                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    if !touch {
+                        divider();
+                        spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    }
                 }
                 content.render();
             });

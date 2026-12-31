@@ -81,7 +81,7 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 tick_room: 0.0,
             },
             ControlSize::Regular => SliderMetrics {
-                row_height: 28.0,
+                row_height: 34.0,
                 thumb_w: 37.0,
                 thumb_h: 24.0,
                 lift_w: 21.0,
@@ -90,7 +90,7 @@ fn slider_metrics(idiom: CupertinoIdiom, control_size: ControlSize) -> SliderMet
                 tick_room: 0.0,
             },
             ControlSize::Large | ControlSize::ExtraLarge => SliderMetrics {
-                row_height: 32.0,
+                row_height: 36.0,
                 thumb_w: 42.0,
                 thumb_h: 28.0,
                 lift_w: 24.0,
@@ -256,6 +256,10 @@ impl PointerInputModifierNode for SliderInput {
             if matches!(change.content, CursorEventContent::Cancelled(_)) || change.is_consumed() {
                 self.drag.set(None);
                 value.notify_editing(false);
+                continue;
+            }
+            if matches!(change.content, CursorEventContent::Scroll(_)) {
+                change.consume();
                 continue;
             }
             if matches!(

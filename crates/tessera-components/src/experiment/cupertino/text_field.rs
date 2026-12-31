@@ -333,10 +333,10 @@ fn resolve_field_metrics(
             if touch {
                 FieldMetrics {
                     min_height: single_height,
-                    shape: Shape::continuous_rounded_rectangle(Dp(7.0)),
-                    ring_radius: Dp(9.0),
+                    shape: Shape::continuous_rounded_rectangle(Dp(5.0)),
+                    ring_radius: Dp(7.0),
                     fill: Some(theme.system_background()),
-                    border: Some((Dp(0.5), theme.separator_color())),
+                    border: Some((Dp::from_pixels_f32(1.0), theme.separator_color())),
                     horizontal_pad: Dp(10.0),
                     vertical_pad: Dp(4.0),
                     text_color,
@@ -397,11 +397,10 @@ fn resolve_field_metrics(
         FieldKind::Search => {
             let min_height = if touch {
                 match size {
-                    ControlSize::Mini => Dp(30.0),
-                    ControlSize::Small => Dp(32.0),
-                    ControlSize::Regular => Dp(36.0),
-                    ControlSize::Large => Dp(40.0),
-                    ControlSize::ExtraLarge => Dp(44.0),
+                    ControlSize::Mini => Dp(34.0),
+                    ControlSize::Small => Dp(36.0),
+                    ControlSize::Regular => Dp(44.0),
+                    ControlSize::Large | ControlSize::ExtraLarge => Dp(48.0),
                 }
             } else {
                 match size {
@@ -422,7 +421,7 @@ fn resolve_field_metrics(
                 } else {
                     Some((Dp(0.5), theme.separator_color()))
                 },
-                horizontal_pad: if touch { Dp(32.0) } else { Dp(26.0) },
+                horizontal_pad: if touch { Dp(38.0) } else { Dp(26.0) },
                 vertical_pad: Dp(3.0),
                 text_color,
                 placeholder_color,
@@ -1159,7 +1158,7 @@ impl DrawModifierNode for SearchMagnifier {
             let width = Dp::from_pixels_f32(size.width.to_f32()).0;
             let height = Dp::from_pixels_f32(size.height.to_f32()).0;
             let (glyph_size, lens_size, stroke_w, left) = if self.touch {
-                (14.5, 11.0, 1.6, 10.0)
+                (16.0, 12.0, 1.75, 12.0)
             } else {
                 (12.0, 9.0, 1.5, 8.0)
             };

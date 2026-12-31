@@ -3,6 +3,7 @@ use tessera_ui::{
     CursorEventContent, Dp, FocusRequester, GestureState, KeyboardEvent, MOUSE_POINTER_ID,
     Modifier, PointerChange, PressKeyEventType, PxPosition, State,
     accesskit::{Action, Role},
+    modifier::ModifierCapabilityExt as _,
     remember, scaled_box, tessera,
     testing::{TestProbe, UiTest},
     time::Instant,
@@ -410,8 +411,8 @@ fn touch_stadium_thumb_editing_callbacks_and_accessory_labels_layout_cleanly() {
     let (_, node) = ui.accessibility_node("Brightness");
     assert!(node.supports_action(Action::SetValue));
     let track_bounds = node.bounds().expect("track bounds");
-    // Touch stepped slider stays 28dp tall without external tick dots below the track.
-    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+    // Touch stepped slider uses the iOS 27 34dp row height without external tick dots below the track.
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 34.0);
     assert!(
         track_bounds.x0 > 0.0,
         "leading minimum label precedes track"
@@ -575,7 +576,7 @@ fn touch_tick_marks_stay_continuous_within_28dp_and_honor_reduce_transparency() 
         .1
         .bounds()
         .expect("track bounds");
-    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 34.0);
 
     // Drag to 25% of track travel; tick_marks must NOT snap to 0.0 / 0.5 / 1.0.
     let travel_start = track_bounds.x0 + 18.5;
@@ -594,5 +595,68 @@ fn touch_tick_marks_stay_continuous_within_28dp_and_honor_reduce_transparency() 
     assert!(
         value > 0.18 && value < 0.32,
         "tick_marks must remain continuous, got {value}"
+    );
+}
+
+struct ScrollLeakObserver(TestProbe<usize>);
+
+impl tessera_ui::PointerInputModifierNode for ScrollLeakObserver {
+    fn on_pointer_input(&self, input: tessera_ui::PointerInput<'_>) {
+        if input.pass != tessera_ui::PointerEventPass::Final {
+            return;
+        }
+        for change in input.pointer_changes.iter() {
+            if matches!(change.content, CursorEventContent::Scroll(_)) && !change.is_consumed() {
+                self.0.with_mut(|count| *count += 1);
+            }
+        }
+    }
+}
+
+#[tessera]
+fn slider_scroll_observer_fixture(
+    value_probe: TestProbe<Option<State<f64>>>,
+    leaked_scrolls: TestProbe<usize>,
+) {
+    let current = remember(|| 0.5);
+    value_probe.set(Some(current));
+    column()
+        .modifier(Modifier::new().push_pointer_input(ScrollLeakObserver(leaked_scrolls)))
+        .children(move || {
+            slider(current.get())
+                .accessibility_label("Volume")
+                .modifier(Modifier::new().width(Dp(240.0)))
+                .on_value_change(move |next| current.set(next));
+        });
+}
+
+#[test]
+fn slider_consumes_touch_scroll_while_dragging() {
+    let value_probe = TestProbe::default();
+    let leaked_scrolls = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(320, 100)
+        .scale_factor(1.0)
+        .content(|| slider_scroll_observer_fixture(value_probe.clone(), leaked_scrolls.clone()));
+    ui.frame();
+    let bounds = ui
+        .accessibility_node("Volume")
+        .1
+        .bounds()
+        .expect("slider bounds");
+    let start = PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    ui.touch_start(30, start);
+    ui.frames(1);
+    ui.touch_move(30, PxPosition::from_f32_xy(start.x + 40.0, start.y + 30.0));
+    ui.frames(1);
+    ui.touch_end(30);
+    ui.frames(2);
+    assert_eq!(
+        leaked_scrolls.get(),
+        0,
+        "dragging a slider must consume touch scroll events"
     );
 }

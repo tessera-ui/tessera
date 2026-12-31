@@ -141,8 +141,8 @@ fn floating_toolbar_omits_divider_and_fuses_grouped_buttons_with_active_toggle_s
     let share = bounds(&ui, "Share");
     assert_eq!(
         filter.y1 - filter.y0,
-        40.0,
-        "touch toolbar buttons use 40dp height"
+        44.0,
+        "touch toolbar buttons use 44dp height"
     );
     assert_eq!(
         share.x0 - filter.x1,

@@ -135,8 +135,8 @@ fn touch_automatic_and_grouped_sections_apply_cupertino_insets_footers_and_secon
     let hdr = frame.node("hdr").bounds();
     assert_eq!(
         hdr.x.0 + hdr.width.0,
-        360 - 16,
-        "grouped section card insets trailing controls by 16dp"
+        360 - 20,
+        "grouped section card insets trailing controls by 20dp"
     );
     let value = frame.node("value").bounds();
     assert!(

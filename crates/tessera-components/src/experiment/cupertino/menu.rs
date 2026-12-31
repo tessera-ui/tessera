@@ -92,7 +92,7 @@ fn clamp_axis(value: f32, start: f32, available: f32, extent: f32) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAnchor {
-    BelowTrigger,
+    BelowTrigger(Dp),
     ContextOffset(PxPosition),
     Submenu,
     Legacy(SurfacePositionPolicy),
@@ -104,9 +104,9 @@ impl PopupPositionPolicy for MenuAnchor {
         let popup_w = input.popup_size.width.to_f32();
         let popup_h = input.popup_size.height.to_f32();
         match *self {
-            Self::BelowTrigger => {
+            Self::BelowTrigger(gap_dp) => {
                 let anchor = input.anchor.window_bounds();
-                let gap = Dp(4.0).to_pixels_f32();
+                let gap = gap_dp.to_pixels_f32();
                 let below = anchor.y + anchor.height + gap;
                 let above = anchor.y - gap - popup_h;
                 let y = if below + popup_h > bounds.y + bounds.height && above >= bounds.y {
@@ -236,6 +236,9 @@ pub fn menu(
         open.set(false);
     }
     let is_open = open.get() && enabled;
+    let is_touch = idiom.is_touch();
+    let trigger_gap = Dp(if is_touch { 8.0 } else { 4.0 });
+    let min_width = Dp(if is_touch { 250.0 } else { 120.0 });
     layout(Stack)
         .modifier(modifier.unwrap_or_default())
         .child(move || {
@@ -260,13 +263,13 @@ pub fn menu(
                 .accessibility_description_optional(accessibility_description.clone());
             present_menu(
                 is_open,
-                MenuAnchor::BelowTrigger,
+                MenuAnchor::BelowTrigger(trigger_gap),
                 true,
                 content,
                 dismiss,
                 dismiss,
                 scope,
-                Dp(120.0),
+                min_width,
             );
         });
 }
@@ -375,6 +378,7 @@ fn presented_menu(
     }
     popup(anchor)
         .modal(open && modal)
+        .interactive(open)
         .dismiss_on_outside_press(open)
         .dismiss_on_escape(open)
         .dismiss_on_back(open)
@@ -431,6 +435,7 @@ impl KeyboardInputModifierNode for MenuKeys {
 #[derive(Clone, Copy, PartialEq)]
 struct MenuColumn {
     min_width: Dp,
+    inset: Dp,
 }
 
 impl LayoutPolicy for MenuColumn {
@@ -440,7 +445,7 @@ impl LayoutPolicy for MenuColumn {
         for child in &children {
             width = width.max(child.probe_intrinsic(scope, &Constraint::NONE)?.width);
         }
-        let inset = Px::from(Dp(f64::from(PANEL_INSET)));
+        let inset = Px::from(self.inset);
         let mut y = inset;
         let mut placed = Vec::with_capacity(children.len());
         for child in &children {
@@ -541,7 +546,13 @@ fn menu_panel(
     let idiom = use_context::<CupertinoIdiom>()
         .map(|idiom| idiom.get())
         .unwrap_or_default();
-    let radius = Dp(if idiom.is_touch() { 16.0 } else { 13.0 });
+    let is_touch = idiom.is_touch();
+    let radius = Dp(if is_touch { 26.0 } else { 13.0 });
+    let inset = Dp(if is_touch {
+        11.0
+    } else {
+        f64::from(PANEL_INSET)
+    });
     let modifier = Modifier::new()
         .focus_scope(Some(scope))
         .focus_group(None)
@@ -564,7 +575,7 @@ fn menu_panel(
             dismiss: item_dismiss,
         },
         move || {
-            layout(MenuColumn { min_width })
+            layout(MenuColumn { min_width, inset })
                 .modifier(modifier.clone())
                 .child(content);
         },
@@ -572,7 +583,21 @@ fn menu_panel(
 }
 
 #[derive(Clone, PartialEq)]
-struct ItemBackground(Color);
+struct ItemBackground {
+    color: Color,
+    radius: Dp,
+    horizontal_inset: Dp,
+}
+
+impl ItemBackground {
+    fn desktop(color: Color) -> Self {
+        Self {
+            color,
+            radius: Dp(5.0),
+            horizontal_inset: Dp(5.0),
+        }
+    }
+}
 
 impl DrawModifierNode for ItemBackground {
     fn draw(
@@ -580,15 +605,20 @@ impl DrawModifierNode for ItemBackground {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        if self.0.a > 0.0 {
+        if self.color.a > 0.0 {
             context
                 .render_input
                 .metadata_mut()
                 .fragment_mut()
                 .push_draw_command(fill(
-                    self.0,
-                    Dp(5.0),
-                    [Dp::ZERO, Dp(5.0), Dp::ZERO, Dp(5.0)],
+                    self.color,
+                    self.radius,
+                    [
+                        Dp::ZERO,
+                        self.horizontal_inset,
+                        Dp::ZERO,
+                        self.horizontal_inset,
+                    ],
                 ));
         }
         content.draw(context.render_input);
@@ -596,7 +626,10 @@ impl DrawModifierNode for ItemBackground {
 }
 
 #[derive(Clone, PartialEq)]
-struct CheckGlyph(Color);
+struct CheckGlyph {
+    color: Color,
+    width: Dp,
+}
 
 impl DrawModifierNode for CheckGlyph {
     fn draw(
@@ -611,8 +644,8 @@ impl DrawModifierNode for CheckGlyph {
             .push_draw_command(PerceptualFillCommand {
                 stroke: Some(PerceptualStroke {
                     raster_mask: false,
-                    color: self.0,
-                    width: Dp(1.6),
+                    color: self.color,
+                    width: self.width,
                     points: [[0.15, 0.55], [0.4, 0.8], [0.85, 0.2]],
                 }),
                 ..fill(Color::TRANSPARENT, Dp::ZERO, [Dp::ZERO; 4])
@@ -622,11 +655,13 @@ impl DrawModifierNode for CheckGlyph {
 }
 
 #[tessera]
-fn check_glyph(color: Color) {
+fn check_glyph(color: Color, is_touch: bool) {
+    let size = Dp(if is_touch { 12.0 } else { 10.0 });
+    let width = Dp(if is_touch { 1.8 } else { 1.6 });
     layout(Stack).modifier(
         Modifier::new()
-            .size(Dp(10.0), Dp(10.0))
-            .push_draw(CheckGlyph(color)),
+            .size(size, size)
+            .push_draw(CheckGlyph { color, width }),
     );
 }
 
@@ -725,11 +760,17 @@ fn submenu_item(
     let scope = remember(FocusScopeNode::new).get();
     let interaction = remember(InteractionState::new);
     let hovered = interaction.with(InteractionState::is_hovered);
-    if enabled && hovered && !requester.is_focused() && !open.get() {
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let is_touch = idiom.is_touch();
+    if !is_touch && enabled && hovered && !requester.is_focused() && !open.get() {
         requester.request_focus();
     }
     let is_open = open.get() && enabled;
-    let selected = enabled && (hovered || is_open || requester.is_focus_visible());
+    let selected = if is_touch {
+        enabled && (pressed || is_open || requester.is_focus_visible())
+    } else {
+        enabled && (hovered || is_open || requester.is_focus_visible())
+    };
     let close_submenu = Callback::new(move || {
         if open.get() {
             open.set(false);
@@ -743,23 +784,41 @@ fn submenu_item(
         parent_dismiss.call();
     });
     let base_tint = if dark { Color::WHITE } else { Color::BLACK };
-    let ink = if selected {
+    let ink = if !is_touch && selected {
         Color::WHITE
     } else if enabled {
         theme.primary_label_color(idiom)
     } else {
         base_tint.with_alpha(0.25)
     };
-    let chevron_color = if selected {
+    let chevron_color = if !is_touch && selected {
         Color::WHITE.with_alpha(0.85)
     } else {
         base_tint.with_alpha(if enabled { 0.5 } else { 0.25 })
     };
     let highlight = if selected {
-        inherited_accent.unwrap_or_else(|| theme.tint_color())
+        if is_touch {
+            theme.tertiary_system_fill()
+        } else {
+            inherited_accent.unwrap_or_else(|| theme.tint_color())
+        }
     } else {
         Color::TRANSPARENT
     };
+    let row_bg = if is_touch {
+        ItemBackground {
+            color: highlight,
+            radius: Dp(10.0),
+            horizontal_inset: Dp(8.0),
+        }
+    } else {
+        ItemBackground::desktop(highlight)
+    };
+    let row_height = Dp(if is_touch {
+        42.0
+    } else {
+        f64::from(ITEM_HEIGHT)
+    });
     let row_modifier = Modifier::new()
         .push_keyboard_input(SubmenuTriggerKeys { enabled, open })
         .clickable(ClickableArgs {
@@ -780,8 +839,8 @@ fn submenu_item(
             ..Default::default()
         })
         .push_semantics(SubmenuRowSemantics(is_open))
-        .height(Dp(f64::from(ITEM_HEIGHT)))
-        .push_draw(ItemBackground(highlight));
+        .height(row_height)
+        .push_draw(row_bg);
     layout(Stack)
         .modifier(modifier.unwrap_or_default())
         .child(move || {
@@ -789,18 +848,35 @@ fn submenu_item(
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(row_modifier.clone())
                 .children(move || {
-                    spacer().modifier(Modifier::new().width(Dp(24.0)));
+                    spacer().modifier(Modifier::new().width(Dp(if is_touch {
+                        36.0
+                    } else {
+                        24.0
+                    })));
                     if let Some(icon) = icon {
                         provide_context(ContentColor(ink), move || {
                             icon.render();
                         });
-                        spacer().modifier(Modifier::new().width(Dp(6.0)));
+                        spacer().modifier(Modifier::new().width(Dp(if is_touch {
+                            12.0
+                        } else {
+                            6.0
+                        })));
                     }
-                    item_text(label.clone(), ink, 13.0);
+                    item_text(
+                        label.clone(),
+                        ink,
+                        if is_touch { 17.0 } else { 13.0 },
+                        if is_touch { 22.0 } else { 16.0 },
+                    );
                     spacer().modifier(Modifier::new().width(Dp(20.0)));
                     spacer().modifier(Modifier::new().weight(1.0));
                     submenu_chevron(chevron_color);
-                    spacer().modifier(Modifier::new().width(Dp(10.0)));
+                    spacer().modifier(Modifier::new().width(Dp(if is_touch {
+                        20.0
+                    } else {
+                        10.0
+                    })));
                 });
             present_menu(
                 is_open,
@@ -810,18 +886,18 @@ fn submenu_item(
                 close_submenu,
                 dismiss_all,
                 scope,
-                Dp(120.0),
+                Dp(if is_touch { 220.0 } else { 120.0 }),
             )
             .arrow_left_dismiss_shared(close_submenu);
         });
 }
 
 #[tessera]
-fn item_text(content: String, color: Color, size: f64) {
+fn item_text(content: String, color: Color, size: f64, line_height: f64) {
     text(content)
         .style(TextStyle {
             font_size: Dp(size),
-            line_height: Dp(16.0),
+            line_height: Dp(line_height),
             ..Default::default()
         })
         .color(color)
@@ -898,11 +974,18 @@ pub fn menu_item(
     let requester = remember(FocusRequester::new).get();
     let interaction = remember(InteractionState::new);
     let hovered = interaction.with(InteractionState::is_hovered);
-    if enabled && hovered && !requester.is_focused() {
+    let pressed = interaction.with(InteractionState::is_pressed);
+    let is_touch = idiom.is_touch();
+    if !is_touch && enabled && hovered && !requester.is_focused() {
         requester.request_focus();
     }
-    // Keyboard selection shows once the keyboard is used; the pointer selects by hovering.
-    let selected = enabled && (hovered || requester.is_focus_visible());
+    // Keyboard selection shows once the keyboard is used; the pointer selects by hovering on
+    // desktop and by pressing on touch.
+    let selected = if is_touch {
+        enabled && (pressed || requester.is_focus_visible())
+    } else {
+        enabled && (hovered || requester.is_focus_visible())
+    };
     let action = on_click.unwrap_or_else(Callback::noop);
     let activate = Callback::new(move || {
         if let Some(context) = context {
@@ -911,7 +994,7 @@ pub fn menu_item(
         action.call();
     });
     let tint = if dark { Color::WHITE } else { Color::BLACK };
-    let ink = if selected {
+    let ink = if !is_touch && selected {
         Color::WHITE
     } else if !enabled {
         tint.with_alpha(0.25)
@@ -920,7 +1003,7 @@ pub fn menu_item(
     } else {
         theme.primary_label_color(idiom)
     };
-    let secondary = if selected {
+    let secondary = if !is_touch && selected {
         Color::WHITE.with_alpha(0.75)
     } else if enabled && destructive {
         theme.system_red().with_alpha(0.75)
@@ -928,7 +1011,9 @@ pub fn menu_item(
         tint.with_alpha(if enabled { 0.5 } else { 0.25 })
     };
     let highlight = if selected {
-        if destructive {
+        if is_touch {
+            theme.tertiary_system_fill()
+        } else if destructive {
             theme.system_red()
         } else {
             inherited_accent.unwrap_or_else(|| theme.tint_color())
@@ -936,6 +1021,20 @@ pub fn menu_item(
     } else {
         Color::TRANSPARENT
     };
+    let row_bg = if is_touch {
+        ItemBackground {
+            color: highlight,
+            radius: Dp(10.0),
+            horizontal_inset: Dp(8.0),
+        }
+    } else {
+        ItemBackground::desktop(highlight)
+    };
+    let row_height = Dp(if is_touch {
+        42.0
+    } else {
+        f64::from(ITEM_HEIGHT)
+    });
     let ax_role = if checked.is_some() {
         Role::MenuItemCheckBox
     } else {
@@ -953,32 +1052,43 @@ pub fn menu_item(
             ..Default::default()
         })
         .push_semantics(ItemSemantics(checked))
-        .height(Dp(f64::from(ITEM_HEIGHT)))
-        .push_draw(ItemBackground(highlight));
+        .height(row_height)
+        .push_draw(row_bg);
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .modifier(modifier)
         .children(move || {
-            spacer().modifier(Modifier::new().width(Dp(9.0)));
-            if checked == Some(true) {
-                check_glyph(ink);
+            if is_touch {
+                spacer().modifier(Modifier::new().width(Dp(12.0)));
+                if checked == Some(true) {
+                    check_glyph(ink, true);
+                } else {
+                    spacer().modifier(Modifier::new().width(Dp(12.0)));
+                }
+                spacer().modifier(Modifier::new().width(Dp(12.0)));
             } else {
-                spacer().modifier(Modifier::new().width(Dp(10.0)));
+                spacer().modifier(Modifier::new().width(Dp(9.0)));
+                if checked == Some(true) {
+                    check_glyph(ink, false);
+                } else {
+                    spacer().modifier(Modifier::new().width(Dp(10.0)));
+                }
+                spacer().modifier(Modifier::new().width(Dp(5.0)));
             }
-            spacer().modifier(Modifier::new().width(Dp(5.0)));
             if let Some(icon) = icon {
                 provide_context(ContentColor(ink), move || {
                     icon.render();
                 });
-                spacer().modifier(Modifier::new().width(Dp(6.0)));
+                spacer().modifier(Modifier::new().width(Dp(if is_touch { 12.0 } else { 6.0 })));
             }
-            item_text(title.clone(), ink, 13.0);
+            let (font_size, line_height) = if is_touch { (17.0, 22.0) } else { (13.0, 16.0) };
+            item_text(title.clone(), ink, font_size, line_height);
             if let Some(shortcut) = shortcut.clone() {
                 spacer().modifier(Modifier::new().width(Dp(24.0)));
                 spacer().modifier(Modifier::new().weight(1.0));
-                item_text(shortcut, secondary, 13.0);
+                item_text(shortcut, secondary, font_size, line_height);
             }
-            spacer().modifier(Modifier::new().width(Dp(14.0)));
+            spacer().modifier(Modifier::new().width(Dp(if is_touch { 20.0 } else { 14.0 })));
         });
 }
 
@@ -1021,20 +1131,35 @@ impl SemanticsModifierNode for ItemSemantics {
 /// ```
 #[tessera]
 pub fn menu_divider() {
-    let dark = use_context::<CupertinoTheme>()
-        .map(|theme| theme.get().appearance == Appearance::Dark)
-        .unwrap_or(false);
+    let theme = use_context::<CupertinoTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let dark = theme.appearance == Appearance::Dark;
     let tint = if dark { Color::WHITE } else { Color::BLACK };
+    let (height, color, inset_x) = if is_touch {
+        (Dp(19.0), theme.separator_color(), Dp(18.0))
+    } else {
+        (Dp(11.0), tint.with_alpha(0.1), Dp(14.0))
+    };
     layout(Stack).modifier(
         Modifier::new()
-            .height(Dp(11.0))
-            .push_draw(ItemBackground(Color::TRANSPARENT))
-            .push_draw(DividerLine(tint.with_alpha(0.1))),
+            .height(height)
+            .push_draw(ItemBackground::desktop(Color::TRANSPARENT))
+            .push_draw(DividerLine {
+                color,
+                inset_x,
+                hairline: is_touch,
+            }),
     );
 }
 
 #[derive(Clone, PartialEq)]
-struct DividerLine(Color);
+struct DividerLine {
+    color: Color,
+    inset_x: Dp,
+    hairline: bool,
+}
 
 impl DrawModifierNode for DividerLine {
     fn draw(
@@ -1042,15 +1167,21 @@ impl DrawModifierNode for DividerLine {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        context
-            .render_input
-            .metadata_mut()
+        let mut metadata = context.render_input.metadata_mut();
+        let insets = if self.hairline {
+            let total_h = metadata
+                .computed_data()
+                .map_or(19.0, |size| Dp::from_pixels_f32(size.height.to_f32()).0);
+            let h = Dp::from_pixels_f32(1.0).0;
+            let top = ((total_h - h) * 0.5).max(0.0);
+            let bottom = (total_h - top - h).max(0.0);
+            [Dp(top), self.inset_x, Dp(bottom), self.inset_x]
+        } else {
+            [Dp(5.0), self.inset_x, Dp(5.0), self.inset_x]
+        };
+        metadata
             .fragment_mut()
-            .push_draw_command(fill(
-                self.0,
-                Dp::ZERO,
-                [Dp(5.0), Dp(14.0), Dp(5.0), Dp(14.0)],
-            ));
+            .push_draw_command(fill(self.color, Dp::ZERO, insets));
         content.draw(context.render_input);
     }
 }
@@ -1100,11 +1231,16 @@ pub fn menu_section(#[prop(into)] header: Option<String>, content: Option<Render
 
 #[tessera]
 fn section_header(header: String, color: Color) {
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
     row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .modifier(
             Modifier::new()
-                .height(Dp(f64::from(ITEM_HEIGHT)))
+                .height(Dp(if is_touch {
+                    32.0
+                } else {
+                    f64::from(ITEM_HEIGHT)
+                }))
                 .semantics(SemanticsArgs {
                     role: Some(Role::Heading),
                     label: Some(header.clone()),
@@ -1112,8 +1248,13 @@ fn section_header(header: String, color: Color) {
                 }),
         )
         .children(move || {
-            spacer().modifier(Modifier::new().width(Dp(14.0)));
-            item_text(header.clone(), color, 11.0);
+            spacer().modifier(Modifier::new().width(Dp(if is_touch { 20.0 } else { 14.0 })));
+            item_text(
+                header.clone(),
+                color,
+                if is_touch { 13.0 } else { 11.0 },
+                16.0,
+            );
         });
 }
 
@@ -1287,6 +1428,7 @@ pub fn context_menu(
         if let Some(child) = child {
             child.render();
         }
+        let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
         present_menu(
             is_open,
             MenuAnchor::ContextOffset(offset.get()),
@@ -1295,7 +1437,7 @@ pub fn context_menu(
             dismiss,
             dismiss,
             scope,
-            Dp::ZERO,
+            if is_touch { Dp(220.0) } else { Dp::ZERO },
         );
     });
 }

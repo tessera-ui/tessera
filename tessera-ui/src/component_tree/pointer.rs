@@ -157,8 +157,15 @@ fn popup_contains(metadatas: &ComponentNodeMetaDatas, popup: NodeId, position: P
     })
 }
 
-/// Whether a modal popup, or the topmost popup under `position`, hides
-/// `node_id` from pointer input at that position.
+fn popup_is_interactive(tree: &ComponentNodeTree, popup: NodeId) -> bool {
+    tree.get(popup)
+        .and_then(|node| node.get().popup())
+        .is_none_or(|config| config.interactive)
+}
+
+/// Whether a modal popup, or the topmost interactive popup under `position`,
+/// hides `node_id` from pointer input at that position. Nodes inside a
+/// non-interactive popup are always occluded.
 pub(super) fn pointer_occluded(
     tree: &ComponentNodeTree,
     metadatas: &ComponentNodeMetaDatas,
@@ -167,11 +174,19 @@ pub(super) fn pointer_occluded(
     node_id: NodeId,
     position: PxPosition,
 ) -> bool {
+    if node_id
+        .ancestors(tree)
+        .any(|id| !popup_is_interactive(tree, id))
+    {
+        return true;
+    }
     blocked_by_modal(tree, modal, node_id)
         || popups
             .iter()
             .rev()
-            .find(|&&popup| popup_contains(metadatas, popup, position))
+            .find(|&&popup| {
+                popup_is_interactive(tree, popup) && popup_contains(metadatas, popup, position)
+            })
             .is_some_and(|&popup| !node_id.ancestors(tree).any(|id| id == popup))
 }
 
@@ -204,7 +219,9 @@ impl PointerIndex {
         self.grid_removals = 0;
         if self.removed.is_empty()
             && self.changed.is_empty()
-            && (self.eligible.is_empty() || metadatas.geometry_changed.is_empty())
+            && (self.eligible.is_empty()
+                || (metadatas.geometry_changed.is_empty()
+                    && metadatas.placement_order_changed.is_empty()))
         {
             return 0;
         }
@@ -216,6 +233,7 @@ impl PointerIndex {
         let mut updates = std::mem::take(&mut self.updates_scratch);
         updates.clear();
         let geometry = &metadatas.geometry_changed;
+        let order_changed = &metadatas.placement_order_changed;
         // Retire removals before registering current structural nodes.
         // A tree reset can reuse identities present in both journals.
         for &id in &removed {
@@ -240,15 +258,25 @@ impl PointerIndex {
             }
         }
         let has_structural = !structural.is_empty();
-        if self.eligible.len() < geometry.len() {
+        if self.eligible.len() < geometry.len() + order_changed.len() {
             for &id in &self.eligible {
-                if geometry.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                if (geometry.contains(&id) || order_changed.contains(&id))
+                    && (!has_structural || !structural.contains(&id))
+                {
                     updates.push(id);
                 }
             }
         } else {
             for &id in geometry {
                 if self.eligible.contains(&id) && (!has_structural || !structural.contains(&id)) {
+                    updates.push(id);
+                }
+            }
+            for &id in order_changed {
+                if self.eligible.contains(&id)
+                    && !geometry.contains(&id)
+                    && (!has_structural || !structural.contains(&id))
+                {
                     updates.push(id);
                 }
             }
@@ -318,7 +346,10 @@ impl PointerIndex {
             let was_exposed = previous_coverage != Coverage::Hidden;
             let retained = previous.filter(|_| !structural.contains(&id));
             let (retained_plan, retained_order) = match retained {
-                Some(entry) => (Some(entry.plan), Some(entry.order)),
+                Some(entry) => (
+                    Some(entry.plan),
+                    (!order_changed.contains(&id)).then_some(entry.order),
+                ),
                 None => (None, None),
             };
             let Some(context) = resolve_node_input_context(tree, metadatas, id) else {
@@ -1037,5 +1068,250 @@ mod tests {
                     .contains(&current)
             );
         });
+    }
+
+    #[derive(Clone, Default, PartialEq)]
+    struct NonInteractivePopupProbe {
+        under_clicks: crate::testing::TestProbe<usize>,
+        popup_clicks: crate::testing::TestProbe<usize>,
+        interactive: crate::testing::TestProbe<Option<State<bool>>>,
+    }
+
+    struct PressCounter(crate::testing::TestProbe<usize>);
+
+    impl PointerInputModifierNode for PressCounter {
+        fn on_pointer_input(&self, input: crate::PointerInput<'_>) {
+            if input.pass != crate::PointerEventPass::Main {
+                return;
+            }
+            for change in input.pointer_changes.iter_mut() {
+                if matches!(
+                    change.content,
+                    crate::CursorEventContent::Pressed(crate::PressKeyEventType::Left)
+                ) && !change.is_consumed()
+                {
+                    change.consume();
+                    self.0.with_mut(|count| *count += 1);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct FixedBox(i32, i32);
+
+    impl LayoutPolicy for FixedBox {
+        fn measure(
+            &self,
+            scope: &mut MeasureScope<'_>,
+        ) -> Result<LayoutResult, crate::MeasurementError> {
+            let size = ComputedData {
+                width: Px(self.0),
+                height: Px(self.1),
+            };
+            let mut result = LayoutResult::new(size);
+            if let Some(&child) = scope.children().first() {
+                child.measure(scope, &Constraint::exact(size.width, size.height))?;
+                result.place_child(child, PxPosition::ZERO);
+            }
+            Ok(result)
+        }
+    }
+
+    #[tessera]
+    fn non_interactive_popup_fixture(probe: NonInteractivePopupProbe) {
+        let interactive = remember(|| false);
+        probe.interactive.set(Some(interactive));
+        let under_clicks = probe.under_clicks.clone();
+        let popup_clicks = probe.popup_clicks.clone();
+        layout(FixedBox(100, 100))
+            .modifier(Modifier::new().push_pointer_input(PressCounter(under_clicks)))
+            .child(move || {
+                let popup_clicks = popup_clicks.clone();
+                crate::popup::popup(crate::popup::WindowOrigin)
+                    .modal(interactive.get())
+                    .interactive(interactive.get())
+                    .child(move || {
+                        layout(FixedBox(100, 100)).modifier(
+                            Modifier::new().push_pointer_input(PressCounter(popup_clicks)),
+                        );
+                    });
+            });
+    }
+
+    #[test]
+    fn non_interactive_popup_does_not_occlude_or_intercept_underneath() {
+        let probe = NonInteractivePopupProbe::default();
+        let fixture_probe = probe.clone();
+        let mut ui = UiTest::new()
+            .viewport(100, 100)
+            .content(move || non_interactive_popup_fixture(fixture_probe.clone()));
+        ui.frame();
+        let center = PxPosition::new(Px(50), Px(50));
+        ui.click_at(center);
+        ui.frame();
+        assert_eq!(probe.under_clicks.get(), 1);
+        assert_eq!(probe.popup_clicks.get(), 0);
+
+        probe
+            .interactive
+            .get()
+            .expect("interactive state")
+            .set(true);
+        ui.frame();
+        ui.click_at(center);
+        ui.frame();
+        assert_eq!(probe.under_clicks.get(), 1);
+        assert_eq!(probe.popup_clicks.get(), 1);
+
+        probe
+            .interactive
+            .get()
+            .expect("interactive state")
+            .set(false);
+        ui.frame();
+        ui.click_at(center);
+        ui.frame();
+        assert_eq!(probe.under_clicks.get(), 2);
+        assert_eq!(probe.popup_clicks.get(), 1);
+    }
+
+    struct BlockBubbling;
+
+    impl PointerInputModifierNode for BlockBubbling {
+        fn receives_consumed(&self) -> bool {
+            true
+        }
+
+        fn on_pointer_input(&self, mut input: crate::PointerInput<'_>) {
+            if input.pass == crate::PointerEventPass::Main {
+                input.block_cursor();
+            }
+        }
+    }
+
+    struct ChildPressTracker {
+        pressed: State<bool>,
+        press_count: crate::testing::TestProbe<usize>,
+        release_count: crate::testing::TestProbe<usize>,
+    }
+
+    impl PointerInputModifierNode for ChildPressTracker {
+        fn on_pointer_input(&self, input: crate::PointerInput<'_>) {
+            if input.pass != crate::PointerEventPass::Main {
+                return;
+            }
+            for change in input.pointer_changes.iter_mut() {
+                if change.is_consumed() {
+                    continue;
+                }
+                match change.content {
+                    crate::CursorEventContent::Pressed(crate::PressKeyEventType::Left) => {
+                        self.press_count.with_mut(|n| *n += 1);
+                        self.pressed.set(true);
+                    }
+                    crate::CursorEventContent::Released(crate::PressKeyEventType::Left) => {
+                        change.consume();
+                        self.release_count.with_mut(|n| *n += 1);
+                        self.pressed.set(false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Default, PartialEq)]
+    struct SiblingPopupOrderProbe {
+        show_popup: crate::testing::TestProbe<Option<State<bool>>>,
+        press_count: crate::testing::TestProbe<usize>,
+        release_count: crate::testing::TestProbe<usize>,
+    }
+
+    #[tessera]
+    fn sibling_popup_child(
+        press_count: crate::testing::TestProbe<usize>,
+        release_count: crate::testing::TestProbe<usize>,
+    ) {
+        let pressed = remember(|| false);
+        let _active = pressed.get();
+        layout(FixedBox(100, 60)).modifier(Modifier::new().push_pointer_input(ChildPressTracker {
+            pressed,
+            press_count,
+            release_count,
+        }));
+    }
+
+    #[tessera]
+    fn dummy_popup() {
+        crate::popup::popup(crate::popup::WindowOrigin)
+            .interactive(false)
+            .child(|| {
+                layout(FixedBox(10, 10));
+            });
+    }
+
+    #[tessera]
+    fn sibling_popup_parent(
+        press_count: crate::testing::TestProbe<usize>,
+        release_count: crate::testing::TestProbe<usize>,
+    ) {
+        layout(FixedBox(100, 60))
+            .modifier(Modifier::new().push_pointer_input(BlockBubbling))
+            .child(move || {
+                sibling_popup_child(press_count.clone(), release_count.clone());
+            });
+    }
+
+    #[tessera]
+    fn sibling_popup_order_fixture(probe: SiblingPopupOrderProbe) {
+        let show_popup = remember(|| false);
+        probe.show_popup.set(Some(show_popup));
+        let press_count = probe.press_count.clone();
+        let release_count = probe.release_count.clone();
+        layout(FixedBox(100, 100)).child(move || {
+            if show_popup.get() {
+                dummy_popup();
+                dummy_popup();
+            }
+            sibling_popup_parent(press_count.clone(), release_count.clone());
+        });
+    }
+
+    #[test]
+    fn sibling_popup_mount_and_unmount_keeps_pointer_order_consistent_when_child_rebuilds() {
+        let probe = SiblingPopupOrderProbe::default();
+        let fixture_probe = probe.clone();
+        let mut ui = UiTest::new()
+            .viewport(100, 100)
+            .content(move || sibling_popup_order_fixture(fixture_probe.clone()));
+        ui.frame();
+        let show_popup = probe.show_popup.get().expect("show_popup state");
+
+        // Mount then unmount sibling popups before the blocking parent container so its
+        // sibling_index shifts 0 -> 2 -> 0.
+        show_popup.set(true);
+        ui.frames(2);
+        show_popup.set(false);
+        ui.frames(2);
+
+        let center = PxPosition::new(Px(50), Px(30));
+        ui.pointer_press(1, center, crate::PressKeyEventType::Left);
+        ui.frames(2);
+        ui.pointer_release(1, center, crate::PressKeyEventType::Left);
+        ui.frames(2);
+        assert_eq!(probe.press_count.get(), 1);
+        assert_eq!(
+            probe.release_count.get(),
+            1,
+            "parent block_cursor must not run before the child after sibling popup unmount"
+        );
+
+        ui.pointer_press(2, center, crate::PressKeyEventType::Left);
+        ui.frames(2);
+        ui.pointer_release(2, center, crate::PressKeyEventType::Left);
+        ui.frames(2);
+        assert_eq!(probe.press_count.get(), 2);
+        assert_eq!(probe.release_count.get(), 2);
     }
 }

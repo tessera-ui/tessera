@@ -44,7 +44,7 @@ use super::{
 mod tests;
 
 const INSET_GROUPED_RADIUS: Dp = Dp(26.0);
-const INSET_GROUPED_HORIZONTAL: Dp = Dp(16.0);
+const INSET_GROUPED_HORIZONTAL: Dp = Dp(20.0);
 
 /// The appearance of a [`list`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,9 +201,10 @@ impl DrawModifierNode for SectionCardDraw {
         }
         let mut metadata = context.render_input.metadata_mut();
         let total_height_dp = Dp::from_pixels_f32(computed.height.to_f32());
+        let hairline = Dp::from_pixels_f32(1.0);
         for &sep_y in self.separators.0.borrow().iter() {
-            let top = Dp((Dp::from_pixels_f32(sep_y.to_f32()).0 - 0.25).max(0.0));
-            let bottom = Dp((total_height_dp.0 - top.0 - 0.5).max(0.0));
+            let top = Dp((Dp::from_pixels_f32(sep_y.to_f32()).0 - hairline.0 * 0.5).max(0.0));
+            let bottom = Dp((total_height_dp.0 - top.0 - hairline.0).max(0.0));
             metadata
                 .fragment_mut()
                 .push_draw_command(PerceptualFillCommand {
@@ -212,7 +213,7 @@ impl DrawModifierNode for SectionCardDraw {
                     path: None,
                     color: self.separator_color,
                     radii: [Dp::ZERO; 2],
-                    insets: [top, Dp::ZERO, bottom, self.separator_inset],
+                    insets: [top, self.separator_inset, bottom, self.separator_inset],
                     clip_radius: None,
                     line: None,
                     edge_smoothness: 1.0,
@@ -466,7 +467,7 @@ pub fn list_row(
                 Dp(32.0)
             }
         }
-        ListStyle::InsetGrouped => Dp(44.0),
+        ListStyle::InsetGrouped => Dp(52.0),
         ListStyle::Plain | ListStyle::Inset | ListStyle::Bordered | ListStyle::Automatic => {
             if touch { Dp(44.0) } else { Dp(28.0) }
         }
@@ -488,7 +489,7 @@ pub fn list_row(
                 Shape::continuous_rounded_rectangle(Dp(12.0))
             },
             INSET_GROUPED_HORIZONTAL,
-            Dp(10.0),
+            Dp(12.0),
         ),
         ListStyle::Inset | ListStyle::Bordered | ListStyle::Automatic => (
             Dp(10.0),
@@ -632,7 +633,7 @@ pub fn list_section(
                 if let Some(header) = header.clone() {
                     section_header(
                         header,
-                        TextStyle::subheadline_emphasized(),
+                        TextStyle::headline(),
                         secondary,
                         INSET_GROUPED_HORIZONTAL,
                     );
@@ -684,7 +685,7 @@ fn section_header(header: String, style: TextStyle, color: Color, inset: Dp) {
                     left: inset,
                     right: inset,
                     top: Dp(4.0),
-                    bottom: Dp(4.0),
+                    bottom: Dp(7.0),
                 })
                 .semantics(SemanticsArgs {
                     role: Some(Role::Heading),

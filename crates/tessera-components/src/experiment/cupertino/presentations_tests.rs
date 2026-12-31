@@ -310,13 +310,17 @@ fn confirmation_dialogs_add_a_cancel_button_and_present_bottom_action_sheet_on_t
         .bounds()
         .expect("touch cancel bounds");
     assert!(
-        cancel_rect.y0 >= delete_rect.y1 + 11.0,
-        "touch action sheet separates the Cancel capsule below the action group"
+        cancel_rect.y0 >= delete_rect.y1 + 7.0,
+        "iOS 27 action sheet stacks the Cancel capsule below the action capsules"
     );
     assert!(
-        cancel_rect.y1 > 800.0,
-        "touch action sheet anchors at BottomCenter: {}",
-        cancel_rect.y1
+        cancel_rect.x0 == delete_rect.x0 && cancel_rect.x1 == delete_rect.x1,
+        "action sheet capsules share the same card width"
+    );
+    assert!(
+        cancel_rect.y0 > 200.0 && cancel_rect.y1 < 680.0,
+        "iOS 27 action sheet floats centered in the window: {:?}",
+        cancel_rect
     );
     let (touch_delete, _) = touch_ui.accessibility_node("Delete");
     assert!(touch_ui.accessibility_action(touch_delete, Action::Click));
@@ -528,5 +532,108 @@ fn alerts_without_suppression_have_no_checkbox() {
             .nodes()
             .iter()
             .all(|(_, node)| node.role() != Role::CheckBox)
+    );
+}
+
+#[tessera]
+fn sheet_scrim_and_reopen_fixture(
+    open_probe: TestProbe<Option<State<bool>>>,
+    detent_probe: TestProbe<Option<State<SheetDetent>>>,
+    taps_probe: TestProbe<Option<State<u32>>>,
+) {
+    let open = remember(|| false);
+    let detent = remember(|| SheetDetent::Medium);
+    let taps = remember(|| 0u32);
+    open_probe.set(Some(open));
+    detent_probe.set(Some(detent));
+    taps_probe.set(Some(taps));
+    cupertino_theme()
+        .idiom(CupertinoIdiom::Touch)
+        .child(move || {
+            crate::column::column().children(move || {
+                crate::experiment::cupertino::button::button("Underlying")
+                    .on_click(move || taps.set(taps.get() + 1));
+                sheet(open.get())
+                    .title("Inspector")
+                    .detent(detent.get())
+                    .on_dismiss(move || open.set(false))
+                    .content(|| {
+                        text("Sheet Content");
+                    });
+            });
+        });
+}
+
+#[test]
+fn touch_sheet_unmounts_scrim_on_close_supports_immediate_reopen_and_live_detent_switch() {
+    let open_probe = TestProbe::default();
+    let detent_probe = TestProbe::default();
+    let taps_probe = TestProbe::default();
+    let mut ui = UiTest::new()
+        .viewport(428, 926)
+        .scale_factor(1.0)
+        .content(|| {
+            sheet_scrim_and_reopen_fixture(
+                open_probe.clone(),
+                detent_probe.clone(),
+                taps_probe.clone(),
+            )
+        });
+    ui.frames(2);
+    let open = open_probe.get().expect("open state");
+    let detent = detent_probe.get().expect("detent state");
+    let taps = taps_probe.get().expect("taps state");
+
+    // Open sheet, switch detent live Medium -> Large -> Medium.
+    open.set(true);
+    ui.frames(30);
+    let med_bounds = ui
+        .inspect_accessibility()
+        .expect("semantics")
+        .find("Inspector", Role::Dialog)
+        .expect("dialog")
+        .1
+        .bounds()
+        .expect("bounds");
+    detent.set(SheetDetent::Large);
+    ui.frames(30);
+    let large_bounds = ui
+        .inspect_accessibility()
+        .expect("semantics")
+        .find("Inspector", Role::Dialog)
+        .expect("dialog")
+        .1
+        .bounds()
+        .expect("bounds");
+    assert!(large_bounds.y1 - large_bounds.y0 > med_bounds.y1 - med_bounds.y0 + 150.0);
+    detent.set(SheetDetent::Medium);
+    ui.frames(30);
+
+    // Dismiss via scrim, then immediately tap the underlying button while sheet is still closing.
+    ui.click_at(PxPosition::from_f32_xy(214.0, 100.0));
+    ui.frames(2);
+    assert!(!open.get(), "scrim tap dismisses touch bottom sheet");
+    let (_, underlying) = ui.accessibility_node("Underlying");
+    let ub = underlying.bounds().expect("underlying bounds");
+    ui.click_at(PxPosition::from_f32_xy(
+        ((ub.x0 + ub.x1) * 0.5) as f32,
+        ((ub.y0 + ub.y1) * 0.5) as f32,
+    ));
+    ui.frames(2);
+    assert_eq!(
+        taps.get(),
+        1,
+        "closing sheet scrim must not block underlying clicks"
+    );
+
+    // Reopen mid-close animation and verify it stays open cleanly.
+    open.set(true);
+    ui.frames(20);
+    assert!(open.get());
+    assert!(
+        ui.inspect_accessibility()
+            .expect("semantics")
+            .find("Inspector", Role::Dialog)
+            .is_some()
     );
 }

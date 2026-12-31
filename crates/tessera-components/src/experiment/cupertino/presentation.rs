@@ -23,13 +23,15 @@ use tessera_ui::{
 use crate::{
     animation::{Animatable, SpringMotion, animate_to},
     column::column,
+    modifier::ModifierExt as _,
     pipelines::shape::command::ShapeCommand,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
+    spacer::spacer,
 };
 
 use super::{
     motion::Eased,
-    theme::{Appearance, CupertinoTheme, cupertino_theme},
+    theme::{Appearance, CupertinoIdiom, CupertinoTheme, cupertino_theme},
 };
 
 /// Duration of a popup fading in or out.
@@ -37,7 +39,7 @@ const POPUP_FADE: Duration = Duration::from_millis(180);
 /// Distance a desktop top-centred sheet slides while appearing.
 const SHEET_SLIDE: f64 = 56.0;
 /// Distance a touch bottom-centred sheet slides while appearing.
-const TOUCH_SHEET_SLIDE: f64 = 420.0;
+const TOUCH_SHEET_SLIDE: f64 = 600.0;
 /// Critically damped spring calibrated for touch bottom sheets.
 const TOUCH_SHEET_SPRING: (f32, f32) = (24.0, 1.0);
 /// Critically damped spring calibrated for desktop top sheets.
@@ -64,6 +66,8 @@ pub(super) enum PopupPlacement {
     TopCenter,
     /// Centred horizontally at the bottom of the available bounds.
     BottomCenter,
+    /// Centred horizontally at the bottom of the available bounds with an outer margin.
+    BottomCenterInset(Dp),
 }
 
 /// Positions a Cupertino surface or menu popup in window coordinates.
@@ -95,6 +99,10 @@ impl PopupPositionPolicy for SurfacePositionPolicy {
             PopupPlacement::BottomCenter => (
                 bounds.x + (bounds.width - popup_w) * 0.5,
                 bounds.y + bounds.height - popup_h,
+            ),
+            PopupPlacement::BottomCenterInset(inset) => (
+                bounds.x + (bounds.width - popup_w) * 0.5,
+                bounds.y + bounds.height - popup_h - inset.to_pixels_f32(),
             ),
         };
         let clamp = |value: f32, start: f32, available: f32, extent: f32| {
@@ -345,6 +353,7 @@ fn legacy_popup_layer(popup_item: Popup, closing: bool, presentations: Presentat
         placement: popup_item.placement,
     })
     .modal(!closing && popup_item.modal)
+    .interactive(!closing)
     .dismiss_on_outside_press(false)
     .dismiss_on_escape(!closing)
     .dismiss_on_back(!closing)
@@ -398,6 +407,28 @@ pub(super) fn present_surface(
     }
 }
 
+/// Renders a full-window translucent modal scrim without intercepting outside presses.
+#[tessera]
+pub(super) fn modal_scrim(alpha: f32) {
+    popup(WindowOrigin)
+        .interactive(false)
+        .dismiss_on_outside_press(false)
+        .dismiss_on_escape(false)
+        .dismiss_on_back(false)
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .background(Color::BLACK.with_alpha(alpha))
+                .clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }),
+        )
+        .child(|| {
+            spacer().modifier(Modifier::new().fill_max_size());
+        });
+}
+
 #[tessera]
 fn presented_surface(
     open: bool,
@@ -412,8 +443,14 @@ fn presented_surface(
     let target = if closing { 0.0 } else { 1.0 };
     let initial = if !animate_entry && open { 1.0 } else { 0.0 };
     let is_center = style.placement == PopupPlacement::Center;
-    let is_bottom_sheet = style.placement == PopupPlacement::BottomCenter;
+    let is_bottom_sheet = matches!(
+        style.placement,
+        PopupPlacement::BottomCenter | PopupPlacement::BottomCenterInset(_)
+    );
     let is_top_sheet = style.placement == PopupPlacement::TopCenter;
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let dark = use_context::<CupertinoTheme>()
+        .is_some_and(|theme| theme.get().appearance == Appearance::Dark);
     let shown = remember(|| Eased::new(initial, POPUP_FADE));
     let spring_spec = if is_center {
         ALERT_SPRING
@@ -442,7 +479,9 @@ fn presented_surface(
     };
     let slide = match style.placement {
         PopupPlacement::TopCenter => Dp(-SHEET_SLIDE * f64::from(1.0 - visibility)),
-        PopupPlacement::BottomCenter => Dp(TOUCH_SHEET_SLIDE * f64::from(1.0 - visibility)),
+        PopupPlacement::BottomCenter | PopupPlacement::BottomCenterInset(_) => {
+            Dp(TOUCH_SHEET_SLIDE * f64::from(1.0 - visibility))
+        }
         _ => Dp::ZERO,
     };
     let scope = remember(FocusScopeNode::new).get();
@@ -456,7 +495,15 @@ fn presented_surface(
         focus::defer_keyboard_until_layout();
         scope.request_focus();
     }
-    let alpha = if is_bottom_sheet { 1.0 } else { visibility };
+    let alpha = if is_bottom_sheet {
+        if closing {
+            (visibility / 0.25).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        visibility
+    };
     let mut modifier = Modifier::new().offset(Dp::ZERO, slide).alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
@@ -464,12 +511,17 @@ fn presented_surface(
             ..Default::default()
         });
     }
+    if open && style.modal && is_touch && (is_center || is_bottom_sheet) {
+        let scrim_alpha = if dark { 0.40 } else { 0.22 } * visibility;
+        modal_scrim(scrim_alpha);
+    }
     popup(SurfacePositionPolicy {
         anchor,
         placement: style.placement,
     })
     .modal(open && style.modal)
-    .dismiss_on_outside_press(open && !style.modal)
+    .interactive(open)
+    .dismiss_on_outside_press(open && (!style.modal || (is_touch && is_bottom_sheet)))
     .dismiss_on_escape(open)
     .dismiss_on_back(open)
     .on_dismiss_request(dismiss)
@@ -498,6 +550,7 @@ struct SurfaceBackground {
     radius: Dp,
     dark: bool,
     treatment: super::glass::GlassTreatment,
+    opaque_sheet: bool,
 }
 
 impl DrawModifierNode for SurfaceBackground {
@@ -509,15 +562,40 @@ impl DrawModifierNode for SurfaceBackground {
         let mut metadata = context.render_input.metadata_mut();
         let size = metadata.computed_data();
         let fragment = metadata.fragment_mut();
+        let shape = ResolvedShape::Rounded {
+            corner_radii: [self.radius.to_pixels_f32(); 4],
+            corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
+        };
         fragment.push_draw_command(ShapeCommand::Shadow {
             color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
-            shape: ResolvedShape::Rounded {
-                corner_radii: [self.radius.to_pixels_f32(); 4],
-                corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
-            },
+            shape,
             smoothness: Dp(30.0).to_pixels_f32(),
         });
-        if let Some(size) = size {
+        if self.opaque_sheet {
+            let fill = if self.dark {
+                super::theme::srgb(0x1C, 0x1C, 0x1E)
+            } else {
+                super::theme::srgb(0xF2, 0xF2, 0xF7)
+            };
+            let stroke = if self.dark {
+                Color::WHITE.with_alpha(0.14)
+            } else {
+                Color::BLACK.with_alpha(0.06)
+            };
+            let corner_radii = [self.radius.to_pixels_f32(); 4];
+            let corner_g2 = [CONTINUOUS_G2_K_VALUE; 4];
+            fragment.push_draw_command(ShapeCommand::Rect {
+                color: fill,
+                corner_radii,
+                corner_g2,
+            });
+            fragment.push_draw_command(ShapeCommand::OutlinedRect {
+                color: stroke,
+                corner_radii,
+                corner_g2,
+                border_width: 1.0,
+            });
+        } else if let Some(size) = size {
             let scale = Dp(1.0).to_pixels_f32();
             let (width, height) = (size.width.to_f32() / scale, size.height.to_f32() / scale);
             fragment.push_draw_command(super::glass::regular_surface_command(
@@ -538,19 +616,29 @@ fn surface_panel(content: RenderSlot, style: SurfaceStyle, scope: FocusScopeNode
     let dark = use_context::<CupertinoTheme>()
         .map(|theme| theme.get().appearance == Appearance::Dark)
         .unwrap_or(false);
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let opaque_sheet = is_touch
+        && matches!(
+            style.placement,
+            PopupPlacement::BottomCenter | PopupPlacement::BottomCenterInset(_)
+        );
     let treatment = super::glass::resolve_glass_treatment(
         use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
     );
+    let mut modifier = Modifier::new()
+        .focus_scope(Some(scope))
+        .push_draw(SurfaceBackground {
+            radius: style.radius,
+            dark,
+            treatment,
+            opaque_sheet,
+        });
+    if opaque_sheet {
+        modifier = modifier.clip_shape(crate::shape_def::Shape::continuous_rounded_rectangle(
+            style.radius,
+        ));
+    }
     column()
-        .modifier(
-            Modifier::new()
-                .focus_scope(Some(scope))
-                .push_draw(SurfaceBackground {
-                    radius: style.radius,
-                    dark,
-                    treatment,
-                })
-                .padding_all(style.padding),
-        )
+        .modifier(modifier.padding_all(style.padding))
         .children_shared(content);
 }

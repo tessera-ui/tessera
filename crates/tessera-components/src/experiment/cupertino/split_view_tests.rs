@@ -138,3 +138,35 @@ fn horizontal_and_vertical_splits_clamp_to_custom_min_and_max_extents() {
     let frame = ui.frames(2);
     assert_eq!(frame.node("top").bounds().height.0, 140);
 }
+
+#[test]
+fn divider_drag_clears_on_cancel_and_ignores_other_pointer_release() {
+    let mut ui = UiTest::new().viewport(400, 240).content(clamped_fixture);
+    ui.frame();
+
+    // Start dragging with touch pointer 1, then cancel it.
+    let start = PxPosition::from_f32_xy(120.5, 120.0);
+    ui.touch_start(1, start);
+    ui.frame();
+    ui.touch_move(1, PxPosition::from_f32_xy(150.5, 120.0));
+    ui.frame();
+    assert_eq!(ui.frame().node("leading").bounds().width.0, 150);
+    ui.touch_cancel(1);
+    ui.frame();
+
+    // Subsequent moves without pressing must not drag the divider.
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(180.0, 120.0));
+    ui.frame();
+    assert_eq!(ui.frame().node("leading").bounds().width.0, 150);
+
+    // Start dragging again with pointer 2; releasing pointer 3 must not cancel pointer 2.
+    ui.touch_start(2, PxPosition::from_f32_xy(150.5, 120.0));
+    ui.frame();
+    ui.touch_end(3);
+    ui.frame();
+    ui.touch_move(2, PxPosition::from_f32_xy(170.5, 120.0));
+    ui.frame();
+    assert_eq!(ui.frame().node("leading").bounds().width.0, 170);
+    ui.touch_end(2);
+    ui.frame();
+}

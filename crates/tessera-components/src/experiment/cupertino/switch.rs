@@ -831,10 +831,16 @@ fn track_color(
     } else if is_touch {
         match (enabled, value) {
             (true, false) => {
-                if pressed {
-                    theme.system_fill()
+                if dark {
+                    if pressed {
+                        theme.system_fill()
+                    } else {
+                        theme.secondary_system_fill()
+                    }
+                } else if pressed {
+                    super::theme::srgba(0x3C, 0x3C, 0x43, 0.36)
                 } else {
-                    theme.secondary_system_fill()
+                    theme.tertiary_label_color()
                 }
             }
             (true, true) => theme.system_fill(),

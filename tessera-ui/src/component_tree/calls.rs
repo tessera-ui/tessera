@@ -866,6 +866,7 @@ impl ComponentTree {
         self.tree[id].get_mut().extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
             position,
             modal: false,
+            interactive: true,
             dismiss_on_outside_press: true,
             dismiss_on_escape: true,
             dismiss_on_back: true,

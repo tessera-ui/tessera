@@ -275,7 +275,34 @@ impl CursorState {
         self.handle_touch_end_at(touch_id, Instant::now());
     }
 
+    #[cfg(any(
+        test,
+        feature = "testing",
+        all(feature = "headless", not(target_family = "wasm"))
+    ))]
     pub(crate) fn handle_touch_end_at(&mut self, touch_id: u64, now: Instant) {
+        self.finish_touch(touch_id, false, now);
+    }
+
+    pub(crate) fn handle_touch_end_at_position(
+        &mut self,
+        touch_id: u64,
+        position: PxPosition,
+        now: Instant,
+    ) {
+        if let Some(touch_state) = self.touch_points.get_mut(&touch_id) {
+            touch_state.last_position = position;
+            touch_state.last_update_time = now;
+            let distance = (position.x - touch_state.start_position.x)
+                .hypot(position.y - touch_state.start_position.y);
+            let min_move_threshold = self.touch_scroll_config.min_move_threshold.to_pixels_f32();
+            if self.touch_scroll_config.enabled
+                && !touch_state.generated_scroll_event
+                && distance >= min_move_threshold
+            {
+                touch_state.generated_scroll_event = true;
+            }
+        }
         self.finish_touch(touch_id, false, now);
     }
 
@@ -808,5 +835,23 @@ mod tests {
             events.last().map(|event| event.gesture_state),
             Some(GestureState::Dragged)
         );
+    }
+
+    #[test]
+    fn touch_end_at_position_preserves_final_coordinates_and_drag_state() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let mut cursor = CursorState::default();
+        let now = super::Instant::now();
+        cursor.handle_touch_start_at(1, position(0), now);
+        cursor.handle_touch_end_at_position(1, position(64), now);
+        let events = cursor.take_events();
+        let last = events.last().expect("released event");
+        assert!(matches!(
+            last.content,
+            CursorEventContent::Released(super::PressKeyEventType::Left)
+        ));
+        assert_eq!(last.position(), Some(position(64)));
+        assert_eq!(last.gesture_state, GestureState::Dragged);
     }
 }

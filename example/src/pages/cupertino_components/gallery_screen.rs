@@ -53,8 +53,8 @@ pub(crate) fn gallery_screen(env: ShowcaseEnv, theme: CupertinoTheme) {
     } else {
         3
     };
-    let horizontal_pad = if compact { Dp(16.0) } else { Dp(28.0) };
-    let bottom_pad = if compact { Dp(98.0) } else { Dp(44.0) };
+    let horizontal_pad = if compact { Dp(20.0) } else { Dp(28.0) };
+    let bottom_pad = if compact { Dp(104.0) } else { Dp(44.0) };
 
     scroll_view()
         .modifier(Modifier::new().fill_max_size())

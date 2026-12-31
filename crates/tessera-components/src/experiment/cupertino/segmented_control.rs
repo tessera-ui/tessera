@@ -243,6 +243,8 @@ struct TrackingPress {
     pointer: PointerId,
     target: Option<usize>,
     scrub: Option<f32>,
+    start_pos: PxPosition,
+    scrubbing: bool,
 }
 
 struct SelectionPointer {
@@ -268,8 +270,9 @@ impl PointerInputModifierNode for SelectionPointer {
                 press = None;
                 continue;
             }
+            let sample_pos = change.position().or(position);
             let target = || {
-                position.and_then(|position| {
+                sample_pos.and_then(|position| {
                     self.bounds.with(|bounds| {
                         bounds
                             .iter()
@@ -280,45 +283,104 @@ impl PointerInputModifierNode for SelectionPointer {
                     })
                 })
             };
-            let scrub = || {
-                position.and_then(|position| {
-                    self.bounds.with(|bounds| {
-                        let count = bounds.len();
-                        if count == 0 {
-                            return None;
-                        }
-                        let mut min_x = f32::INFINITY;
-                        let mut max_x = f32::NEG_INFINITY;
-                        for rect in bounds.iter().flatten() {
-                            min_x = min_x.min(rect.x);
-                            max_x = max_x.max(rect.x + rect.width);
-                        }
-                        if !min_x.is_finite() || max_x <= min_x {
-                            return None;
-                        }
-                        let ratio = ((position.x - min_x) / (max_x - min_x)).clamp(0.0, 1.0);
-                        Some((ratio * count as f32 - 0.5).clamp(0.0, (count - 1) as f32))
-                    })
+            let target_by_x = |x: f32| {
+                self.bounds.with(|bounds| {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for rect in bounds.iter().flatten() {
+                        min_x = min_x.min(rect.x);
+                        max_x = max_x.max(rect.x + rect.width);
+                    }
+                    if !min_x.is_finite() || max_x <= min_x {
+                        return None;
+                    }
+                    let clamped_x = x.clamp(min_x, max_x);
+                    bounds
+                        .iter()
+                        .zip(&self.enabled)
+                        .enumerate()
+                        .filter_map(|(index, (rect, enabled))| {
+                            let rect = (*rect)?;
+                            if !*enabled {
+                                return None;
+                            }
+                            let dist = if clamped_x < rect.x {
+                                rect.x - clamped_x
+                            } else if clamped_x > rect.x + rect.width {
+                                clamped_x - (rect.x + rect.width)
+                            } else {
+                                0.0
+                            };
+                            Some((dist, index))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                        .map(|(_, index)| index)
+                })
+            };
+            let scrub = |pos: PxPosition| {
+                self.bounds.with(|bounds| {
+                    let count = bounds.len();
+                    if count == 0 {
+                        return None;
+                    }
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for rect in bounds.iter().flatten() {
+                        min_x = min_x.min(rect.x);
+                        max_x = max_x.max(rect.x + rect.width);
+                    }
+                    if !min_x.is_finite() || max_x <= min_x {
+                        return None;
+                    }
+                    let ratio = ((pos.x - min_x) / (max_x - min_x)).clamp(0.0, 1.0);
+                    Some((ratio * count as f32 - 0.5).clamp(0.0, (count - 1) as f32))
                 })
             };
             match change.content {
                 CursorEventContent::Pressed(PressKeyEventType::Left) if press.is_none() => {
                     if let Some(target) = target()
+                        && let Some(start_pos) = sample_pos
                         && change.claim_tap_press()
                     {
                         press = Some(TrackingPress {
                             pointer: change.pointer_id,
                             target: Some(target),
-                            scrub: self.choosing.then(|| scrub().unwrap_or(target as f32)),
+                            scrub: self
+                                .choosing
+                                .then(|| scrub(start_pos).unwrap_or(target as f32)),
+                            start_pos,
+                            scrubbing: false,
                         });
                     }
                 }
                 CursorEventContent::Moved(_) => {
                     if let Some(active) = press.as_mut() {
                         if self.choosing {
-                            active.target = target();
-                            active.scrub = active.target.and_then(|_| scrub());
-                            if change.gesture_state == GestureState::Dragged {
+                            if let Some(pos) = sample_pos {
+                                let mut yielded = false;
+                                if change.gesture_state == GestureState::Dragged
+                                    && !active.scrubbing
+                                {
+                                    let dx = (pos.x - active.start_pos.x).abs();
+                                    let dy = (pos.y - active.start_pos.y).abs();
+                                    if dy > dx {
+                                        press = None;
+                                        yielded = true;
+                                    } else {
+                                        active.scrubbing = true;
+                                    }
+                                }
+                                if !yielded && let Some(active) = press.as_mut() {
+                                    if active.scrubbing {
+                                        active.target = target_by_x(pos.x);
+                                        active.scrub = active.target.and_then(|_| scrub(pos));
+                                        change.consume();
+                                    } else {
+                                        active.target = target();
+                                        active.scrub = active.target.and_then(|_| scrub(pos));
+                                    }
+                                }
+                            } else if change.gesture_state == GestureState::Dragged {
                                 change.consume();
                             }
                         } else {
@@ -331,23 +393,36 @@ impl PointerInputModifierNode for SelectionPointer {
                         }
                     }
                 }
-                CursorEventContent::Released(PressKeyEventType::Left) if press.take().is_some() => {
-                    if (self.choosing || change.gesture_state == GestureState::TapCandidate)
-                        && let Some(target) = target()
-                    {
-                        change.consume();
-                        self.activate.call(target);
+                CursorEventContent::Released(PressKeyEventType::Left) => {
+                    if let Some(active) = press.take() {
+                        if self.choosing && active.scrubbing {
+                            if let Some(target) = sample_pos
+                                .and_then(|pos| target_by_x(pos.x))
+                                .or(active.target)
+                            {
+                                change.consume();
+                                self.activate.call(target);
+                            }
+                        } else if (self.choosing
+                            || change.gesture_state == GestureState::TapCandidate)
+                            && let Some(target) = target()
+                        {
+                            change.consume();
+                            self.activate.call(target);
+                        }
                     }
                 }
                 CursorEventContent::Scroll(ref scroll) if press.is_some() => {
-                    if self.choosing && scroll.delta_x.abs() >= scroll.delta_y.abs() {
+                    let active = press.expect("checked is_some");
+                    if self.choosing
+                        && (active.scrubbing || scroll.delta_x.abs() >= scroll.delta_y.abs())
+                    {
                         change.consume();
                     } else {
                         press = None;
                     }
                 }
-                CursorEventContent::Cancelled(PressKeyEventType::Left)
-                | CursorEventContent::Scroll(_) => {
+                CursorEventContent::Cancelled(_) | CursorEventContent::Scroll(_) => {
                     press = None;
                 }
                 _ => {}
@@ -534,8 +609,17 @@ impl LayoutPolicy for SegmentLayout {
 
     fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
         let parent = *scope.parent_constraint().as_ref();
-        let padding: Px = self.padding_x.into();
+        let full_padding: Px = self.padding_x.into();
+        let min_padding: Px = Dp(self.padding_x.0.min(4.0)).into();
         let child = scope.children()[0];
+        let padding = match parent.width.resolve_max() {
+            Some(max) => {
+                let intrinsic_w = child.probe_intrinsic(scope, &Constraint::NONE)?.width;
+                let slack = (max - intrinsic_w) / 2;
+                slack.clamp(min_padding, full_padding)
+            }
+            None => full_padding,
+        };
         let size = child.measure(
             scope,
             &Constraint::new(

@@ -10,8 +10,8 @@ use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     AxisConstraint, Color, ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent,
     DrawModifierContext, DrawModifierNode, LayoutPolicy, LayoutResult, MeasurementError, Modifier,
-    PointerEventPass, PointerInput, PointerInputModifierNode, PressKeyEventType, Px, PxPosition,
-    RenderSlot, State,
+    PointerEventPass, PointerId, PointerInput, PointerInputModifierNode, PressKeyEventType, Px,
+    PxPosition, RenderSlot, State,
     accesskit::Role,
     layout::{MeasureScope, Stack, layout},
     modifier::{CursorModifierExt as _, ModifierCapabilityExt as _},
@@ -150,7 +150,7 @@ impl LayoutPolicy for SplitLayout {
 struct DividerDrag {
     axis: SplitAxis,
     first: State<f64>,
-    anchor: State<Option<(f32, f64)>>,
+    anchor: State<Option<(PointerId, f32, f64)>>,
     bounds: Rc<Cell<(f64, f64)>>,
 }
 
@@ -159,32 +159,61 @@ impl PointerInputModifierNode for DividerDrag {
         if input.pass != PointerEventPass::Main {
             return;
         }
-        let Some(position) = input.cursor_position_abs() else {
-            return;
-        };
-        let along = if self.axis == SplitAxis::Horizontal {
-            position.x
-        } else {
-            position.y
-        };
+        let cursor_along = input.cursor_position_abs().map(|position| {
+            if self.axis == SplitAxis::Horizontal {
+                position.x
+            } else {
+                position.y
+            }
+        });
         let (lower, upper) = self.bounds.get();
         for change in input.pointer_changes.iter_mut() {
+            let change_along = change
+                .position()
+                .map(|position| {
+                    if self.axis == SplitAxis::Horizontal {
+                        position.x
+                    } else {
+                        position.y
+                    }
+                })
+                .or(cursor_along);
+            let active = self.anchor.get();
+            if change.is_consumed() {
+                if active.is_some_and(|(pointer, _, _)| pointer == change.pointer_id) {
+                    self.anchor.set(None);
+                }
+                continue;
+            }
             match change.content {
-                CursorEventContent::Pressed(PressKeyEventType::Left) if !change.is_consumed() => {
-                    self.anchor
-                        .set(Some((along, self.first.get().clamp(lower, upper))));
-                    change.consume();
+                CursorEventContent::Pressed(PressKeyEventType::Left) => {
+                    if active.is_none()
+                        && let Some(along) = change_along
+                    {
+                        self.anchor.set(Some((
+                            change.pointer_id,
+                            along,
+                            self.first.get().clamp(lower, upper),
+                        )));
+                        change.consume();
+                    }
                 }
                 CursorEventContent::Released(PressKeyEventType::Left)
-                    if self.anchor.get().is_some() =>
-                {
-                    self.anchor.set(None);
-                    change.consume();
+                | CursorEventContent::Cancelled(_) => {
+                    if active.is_some_and(|(pointer, _, _)| pointer == change.pointer_id) {
+                        self.anchor.set(None);
+                        if matches!(
+                            change.content,
+                            CursorEventContent::Released(PressKeyEventType::Left)
+                        ) {
+                            change.consume();
+                        }
+                    }
                 }
                 _ => {}
             }
         }
-        if let Some((start, first)) = self.anchor.get() {
+        if let (Some((_, start, first)), Some(along)) = (self.anchor.get(), cursor_along) {
             let moved = Dp::from_pixels_f32(along - start).0;
             let clamped = (first + moved).clamp(lower, upper);
             if (self.first.get() - clamped).abs() > f64::EPSILON {
@@ -249,7 +278,7 @@ pub(super) fn split(
         None => CupertinoTheme::default(),
     };
     let color = theme.separator_color();
-    let anchor = remember(|| None);
+    let anchor = remember(|| None::<(PointerId, f32, f64)>);
     let bounds = remember(|| Rc::new(Cell::new((min, f64::INFINITY)))).get();
     let effective_reveal = match reveal {
         Some(value) => value.clamp(0.0, 1.0),
@@ -291,7 +320,7 @@ fn pane(content: RenderSlot) {
 fn divider(
     axis: SplitAxis,
     first: State<f64>,
-    anchor: State<Option<(f32, f64)>>,
+    anchor: State<Option<(PointerId, f32, f64)>>,
     bounds: Rc<Cell<(f64, f64)>>,
     color: Color,
     interactive: bool,

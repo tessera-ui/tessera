@@ -27,12 +27,15 @@ use crate::{
 
 use super::{
     progress_indeterminate_bar::{IndeterminateBarSize, indeterminate_progress_bar},
-    progress_spinner::{SpinnerSize, progress_spinner},
+    progress_spinner::progress_spinner,
     theme::{
         AccentColor, Appearance, ContentColor, ControlSize, CupertinoIdiom, CupertinoTheme,
         TextStyle, srgb,
     },
 };
+
+#[cfg(test)]
+use super::progress_spinner::SpinnerSize;
 
 #[cfg(test)]
 #[path = "progress_tests.rs"]
@@ -390,7 +393,7 @@ pub fn progress_view(
         let Some((clamped, total, ratio)) = fraction else {
             if circular {
                 progress_spinner(true)
-                    .size(SpinnerSize::from(size))
+                    .control_size(size)
                     .tint_optional(tint)
                     .modifier(modifier)
                     .accessibility_label_optional(accessibility_label)
@@ -442,7 +445,7 @@ pub fn progress_view(
                         .tint_optional(accent_tint);
                 } else {
                     progress_spinner(true)
-                        .size(SpinnerSize::from(size))
+                        .control_size(size)
                         .tint_optional(tint)
                         .include_semantics(false);
                 }

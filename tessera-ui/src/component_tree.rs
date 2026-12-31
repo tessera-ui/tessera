@@ -3557,7 +3557,7 @@ impl ComponentTree {
                 && self.tree[*id]
                     .get()
                     .popup()
-                    .is_some_and(|popup| popup.modal)
+                    .is_some_and(|popup| popup.modal && popup.interactive)
         });
         for &id in &self.popup_layers.ordered {
             let popup = self.tree[id].get().popup().expect("popup root");

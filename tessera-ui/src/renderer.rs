@@ -2074,7 +2074,7 @@ where
             }
             winit::event::TouchPhase::Ended => {
                 self.cursor_state
-                    .handle_touch_end_at(touch_event.id, event_time);
+                    .handle_touch_end_at_position(touch_event.id, pos, event_time);
             }
             winit::event::TouchPhase::Cancelled => {
                 self.cursor_state
