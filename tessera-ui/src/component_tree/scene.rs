@@ -2161,6 +2161,7 @@ mod tests {
             node.extras_mut().popup = Some(Box::new(crate::popup::PopupConfig {
                 position: Box::new(crate::popup::WindowOrigin),
                 modal: false,
+                interactive: true,
                 dismiss_on_outside_press: true,
                 dismiss_on_escape: true,
                 dismiss_on_back: true,

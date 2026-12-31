@@ -58,6 +58,7 @@ impl<P: PopupPositionPolicy> ErasedPopupPosition for P {
 pub(crate) struct PopupConfig {
     pub(crate) position: Box<dyn ErasedPopupPosition>,
     pub(crate) modal: bool,
+    pub(crate) interactive: bool,
     pub(crate) dismiss_on_outside_press: bool,
     pub(crate) dismiss_on_escape: bool,
     pub(crate) dismiss_on_back: bool,
@@ -146,6 +147,15 @@ impl PopupNode {
     /// closes while it holds focus.
     pub fn modal(self, modal: bool) -> Self {
         self.configure(|config| config.modal = modal)
+    }
+
+    /// Controls whether the popup and its subtree receive pointer input and
+    /// occlude content beneath them. Defaults to `true`.
+    ///
+    /// Pass `false` while a popup plays an exit animation or renders a purely
+    /// visual overlay so underlying controls remain interactive immediately.
+    pub fn interactive(self, interactive: bool) -> Self {
+        self.configure(|config| config.interactive = interactive)
     }
 
     /// Requests dismissal when a press lands outside the popup and the popups
