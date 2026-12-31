@@ -53,6 +53,25 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4(decode(color) * output_alpha, output_alpha);
 }
 
+@fragment
+fn fs_main_srgb(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if any(position.xy < uniforms.bounds.xy) || any(position.xy >= uniforms.bounds.xy + uniforms.bounds.zw) { discard; }
+    let pixel = vec2<i32>(floor(position.xy - uniforms.rect.xy));
+    let mask = textureLoad(coverage, pixel, 0).r;
+    let intrinsic = textureLoad(intrinsic_color, pixel, 0);
+    let alpha = (mask + intrinsic.a) * uniforms.color.a;
+    if alpha == 0.0 { discard; }
+    var ink = uniforms.color.rgb;
+    for (var index = 0u; index < arrayLength(&tint_bounds); index++) {
+        let bounds = tint_bounds[index];
+        if all(position.xy >= bounds.xy) && all(position.xy < bounds.zw) {
+            ink = uniforms.tint.rgb;
+            break;
+        }
+    }
+    return vec4((encode(ink) * mask + intrinsic.rgb) * uniforms.color.a, alpha);
+}
+
 struct AtlasInstance {
     rect: vec4<f32>,
     viewport_scene: vec4<f32>,
@@ -107,6 +126,9 @@ fn fs_atlas(in: AtlasVertexOut) -> @location(0) vec4<f32> {
     if alpha == 0.0 {
         discard;
     }
+    if alpha >= 1.0 {
+        return vec4(in.color.rgb, 1.0);
+    }
     let scene_pixel = vec2<i32>(floor(position.xy - in.scene_atlas.xy));
     let background = textureLoad(atlas_backdrop, scene_pixel, 0);
     let foreground = encode(in.color.rgb) * alpha;
@@ -114,4 +136,23 @@ fn fs_atlas(in: AtlasVertexOut) -> @location(0) vec4<f32> {
     let output_alpha = background.a + alpha * (1.0 - background.a);
     let color = (foreground + background_color * background.a * (1.0 - alpha)) / output_alpha;
     return vec4(decode(color) * output_alpha, output_alpha);
+}
+
+@fragment
+fn fs_atlas_srgb(in: AtlasVertexOut) -> @location(0) vec4<f32> {
+    let position = in.position;
+    if any(position.xy < in.bounds.xy) || any(position.xy >= in.bounds.xy + in.bounds.zw) {
+        discard;
+    }
+    let pixel = vec2<i32>(floor(position.xy - in.rect.xy));
+    if any(pixel < vec2(0)) || any(pixel >= vec2<i32>(in.rect.zw)) {
+        discard;
+    }
+    let atlas_pixel = vec2<i32>(in.scene_atlas.zw) + pixel;
+    let mask = textureLoad(coverage_atlas, atlas_pixel, 0).r;
+    let alpha = mask * in.color.a;
+    if alpha == 0.0 {
+        discard;
+    }
+    return vec4(encode(in.color.rgb) * alpha, alpha);
 }

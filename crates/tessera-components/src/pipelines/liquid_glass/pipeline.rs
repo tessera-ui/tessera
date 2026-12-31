@@ -168,8 +168,8 @@ impl LiquidGlassPipeline {
         let scene = [context.scene_rect.x.0, context.scene_rect.y.0];
 
         let mut glass = params::material_params(command, scale);
-        let field_padding = command.field_padding() + command.material.shadow_offset.abs();
-        let pad = field_padding * scale;
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            command.draw_padding().map(|side| side * scale);
         glass.origin_scale = Vec4::new(origin.x, origin.y, scale, command.opacity);
         glass.target_scene = Vec4::new(
             target[0] as f32,
@@ -178,10 +178,10 @@ impl LiquidGlassPipeline {
             scene[1] as f32,
         );
         glass.draw_rect = Vec4::new(
-            (left - pad).floor().max(0.0),
-            (top - pad).floor().max(0.0),
-            (right + pad).ceil().min(target[0] as f32),
-            (bottom + pad).ceil().min(height),
+            (left - pad_left).floor().max(0.0),
+            (top - pad_top).floor().max(0.0),
+            (right + pad_right).ceil().min(target[0] as f32),
+            (bottom + pad_bottom).ceil().min(height),
         );
 
         if !command.material.needs_backdrop_chain() {

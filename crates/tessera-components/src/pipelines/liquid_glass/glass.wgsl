@@ -118,6 +118,13 @@ fn element_field(p: vec2<f32>, element: Element) -> vec3<f32> {
     let r = max(abs(element.corner.x), 1e-4);
     let weights = element.corner.yz;
     let len = r * C0;
+    if weights.x == 0.0 && weights.y == 0.0 && ap.x <= half_size.x - len && ap.y <= half_size.y - len {
+        let q = ap - half_size;
+        let distance = max(q.x, q.y);
+        let g = select(vec2(0.0, 1.0), vec2(1.0, 0.0), q.x > q.y)
+            * select(vec2(-1.0), vec2(1.0), local >= vec2(0.0));
+        return vec3(distance, g);
+    }
     let extent = len + (r - len) * max(weights.x, weights.y);
     let qe = ap - half_size + extent;
     let u = max(vec2(0.0), (ap - half_size + len) / len);
@@ -147,8 +154,17 @@ fn element_field(p: vec2<f32>, element: Element) -> vec3<f32> {
 // Field of the group at p: distance, gradient, coverage flag (0 outside every element quad).
 fn group_field(p: vec2<f32>, padding: f32) -> vec4<f32> {
     let smoothness = params.field.x;
-    var field = vec4(10000.0, 0.0, 0.0, 0.0);
     let count = u32(params.field.w);
+    if count == 1u {
+        let element = elements[0];
+        let half_size = element.rect.zw * 0.5;
+        let local = p - (element.rect.xy + half_size);
+        if any(abs(local) > half_size + padding) {
+            return vec4(10000.0, 0.0, 0.0, 0.0);
+        }
+        return vec4(element_field(p, element), 1.0);
+    }
+    var field = vec4(10000.0, 0.0, 0.0, 0.0);
     for (var i = 0u; i < count; i++) {
         let element = elements[i];
         let half_size = element.rect.zw * 0.5;
@@ -178,12 +194,21 @@ struct FieldTint {
 // that only transitions across a 4pt band where differently tinted shapes physically meet.
 fn group_field_with_tint(p: vec2<f32>, padding: f32) -> FieldTint {
     let smoothness = params.field.x;
+    let count = u32(params.field.w);
+    if count == 1u {
+        let element = elements[0];
+        let half_size = element.rect.zw * 0.5;
+        let local = p - (element.rect.xy + half_size);
+        if any(abs(local) > half_size + padding) {
+            return FieldTint(vec4(10000.0, 0.0, 0.0, 0.0), vec4(0.0));
+        }
+        return FieldTint(vec4(element_field(p, element), 1.0), element.tint);
+    }
     var field = vec4(10000.0, 0.0, 0.0, 0.0);
     var best_d = 10000.0;
     var best_tint = vec4(0.0);
     var second_d = 10000.0;
     var second_tint = vec4(0.0);
-    let count = u32(params.field.w);
     for (var i = 0u; i < count; i++) {
         let element = elements[i];
         let half_size = element.rect.zw * 0.5;
@@ -261,23 +286,14 @@ fn lod_for(blur: f32) -> f32 {
     return max(0.0, log2(max(arg, 1e-30)));
 }
 
-fn level_sample(level: i32, uv: vec2<f32>) -> vec4<f32> {
-    let entry = params.levels[level];
-    let t = clamp(uv / exp2(f32(level)), vec2(0.5), entry.zw - 0.5);
-    let mip_size = vec2<f32>(textureDimensions(surface_texture, level));
-    return textureSampleLevel(surface_texture, surface_sampler, t / mip_size, f32(level));
-}
-
-// Trilinear sample of the chain at level-0 texel coordinates with an explicit level of detail.
+// Hardware trilinear sample of the chain at level-0 texel coordinates with an explicit LOD.
 fn backdrop(uv: vec2<f32>, lod: f32) -> vec4<f32> {
-    let top = i32(params.surface.z) - 1;
-    let level = clamp(lod, 0.0, f32(top));
-    let l0 = i32(floor(level));
-    let l1 = min(l0 + 1, top);
-    if l0 == l1 || level == f32(l0) {
-        return level_sample(l0, uv);
-    }
-    return mix(level_sample(l0, uv), level_sample(l1, uv), level - f32(l0));
+    let top = params.surface.z - 1.0;
+    let level = clamp(lod, 0.0, top);
+    let half_tex = exp2(ceil(level)) * 0.5;
+    let clamped = clamp(uv, vec2(half_tex), params.levels[0].zw - half_tex);
+    let base_size = vec2<f32>(textureDimensions(surface_texture, 0));
+    return textureSampleLevel(surface_texture, surface_sampler, clamped / base_size, level);
 }
 
 fn unpremultiply(c: vec4<f32>) -> vec3<f32> {
@@ -361,13 +377,17 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
     let ring_opacity = params.ring_clamp.x;
     let ring_mask = params.ring_clamp.y;
     if ring_opacity > 0.0 && (coverage > 0.0 || ring_mask < 1.0) {
-        ring_field = group_field(p - params.ring.xy, params.field.y);
-        ring_computed = true;
-        let inv_r = 1.0 / max(params.ring.w, 1e-5);
-        let a = inv_r * ring_field.x;
-        let b = a + params.ring.z * inv_r;
-        let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
-        ring = ring_opacity * ring_field.w * band * (1.0 + (coverage - 1.0) * ring_mask);
+        let ring_shift = length(params.ring.xy);
+        let ring_reach = 4.5 * params.ring.w;
+        if d + ring_shift + params.ring.z >= -ring_reach && d - ring_shift <= ring_reach {
+            ring_field = group_field(p - params.ring.xy, params.field.y);
+            ring_computed = true;
+            let inv_r = 1.0 / max(params.ring.w, 1e-5);
+            let a = inv_r * ring_field.x;
+            let b = a + params.ring.z * inv_r;
+            let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
+            ring = ring_opacity * ring_field.w * band * (1.0 + (coverage - 1.0) * ring_mask);
+        }
     }
 
     var shadow_amount = 0.0;
@@ -401,8 +421,7 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
         var colour = vec4(a_rgb, 1.0);
         if params.blur.z > 0.0 {
             let lod2 = lod_for(params.blur.y);
-            let o = vec2(lod2 * 0.25);
-            let fill = unpremultiply((backdrop(uv0 + o, lod2) + backdrop(uv0 - o, lod2)) * 0.5);
+            let fill = unpremultiply(backdrop(uv0, lod2));
             let darken = params.blur_fill.x;
             let lighten = params.blur_fill.y;
             let mixed = darken * min(a_rgb, fill) + lighten * max(a_rgb, fill) + (1.0 - darken - lighten) * a_rgb;
@@ -562,9 +581,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let scene_pixel = vec2<i32>(floor(px - params.target_scene.zw));
-    let stored = textureLoad(scene_texture, scene_pixel, 0);
-    let dst0 = vec4(srgb_encode(stored.rgb), stored.a);
+    var dst0 = vec4(0.0);
+    if eval.colour.a < 1.0 || params.origin_scale.w < 1.0 {
+        let scene_pixel = vec2<i32>(floor(px - params.target_scene.zw));
+        let stored = textureLoad(scene_texture, scene_pixel, 0);
+        dst0 = vec4(srgb_encode(stored.rgb), stored.a);
+    }
 
     let glass = eval.colour;
     let dst1 = glass + dst0 * (1.0 - glass.a);

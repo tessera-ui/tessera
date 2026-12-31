@@ -94,13 +94,14 @@ impl LiquidGlassMaterial {
 
     /// Number of chain levels needed by the deepest blur this material samples.
     pub(super) fn levels(self, scale: f32) -> usize {
+        const MAX_CHAIN_LEVELS: usize = 5;
         let body = blur_lod(self.blur_radius_px(scale) * self.blur_opacity[0].max(1.0));
         let fill = if self.blur_fill_enabled() {
             blur_lod(self.blur_fill_radius_px(scale))
         } else {
             0.0
         };
-        (body.max(fill).ceil() as usize + 1).min(MAX_LEVELS)
+        (body.max(fill).ceil() as usize + 1).min(MAX_CHAIN_LEVELS)
     }
 }
 

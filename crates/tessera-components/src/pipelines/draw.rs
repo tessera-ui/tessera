@@ -25,6 +25,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualSweepPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -32,6 +33,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualFillPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -39,6 +41,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualDialPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -46,6 +49,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualSpokesPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -107,6 +111,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualTextPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });

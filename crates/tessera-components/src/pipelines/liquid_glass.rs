@@ -127,6 +127,20 @@ impl LiquidGlassCommand {
     fn field_padding(&self) -> f32 {
         self.material.field_extent + self.smoothness
     }
+
+    /// Asymmetric draw padding `[top, right, bottom, left]` in points.
+    pub(crate) fn draw_padding(&self) -> [f32; 4] {
+        let base = self.field_padding();
+        let y_up = (-self.material.shadow_offset)
+            .max(0.0)
+            .max((-self.material.ring[0]).max(0.0));
+        let y_down = self
+            .material
+            .shadow_offset
+            .max(0.0)
+            .max(self.material.ring[0].max(0.0));
+        [base + y_up, base, base + y_down, base]
+    }
 }
 
 impl DrawCommand for LiquidGlassCommand {
@@ -135,22 +149,33 @@ impl DrawCommand for LiquidGlassCommand {
     }
 
     fn draw_region(&self) -> DrawRegion {
-        let padding = self.field_padding() + self.material.shadow_offset.abs();
-        DrawRegion::PaddedLocal(PaddingRect::uniform(Px(
-            (padding * self.pixels_per_point).ceil() as i32,
-        )))
+        let [top, right, bottom, left] = self
+            .draw_padding()
+            .map(|side| Px((side * self.pixels_per_point).ceil() as i32));
+        DrawRegion::PaddedLocal(PaddingRect {
+            top,
+            right,
+            bottom,
+            left,
+        })
     }
 
     fn sample_region(&self) -> Option<SampleRegion> {
-        let base_padding = self.field_padding() + self.material.shadow_offset.abs();
-        let padding = if self.material.needs_backdrop_chain() {
-            (self.material.margin + 2.0).max(base_padding)
+        let needs_chain = self.material.needs_backdrop_chain();
+        let min_margin = if needs_chain {
+            self.material.margin + 2.0
         } else {
-            base_padding
+            0.0
         };
-        Some(SampleRegion::uniform_padding_local(Px(
-            (padding * self.pixels_per_point).ceil() as i32 + 2,
-        )))
+        let [top, right, bottom, left] = self
+            .draw_padding()
+            .map(|side| Px((min_margin.max(side) * self.pixels_per_point).ceil() as i32 + 2));
+        Some(SampleRegion::PaddedLocal(PaddingRect {
+            top,
+            right,
+            bottom,
+            left,
+        }))
     }
 
     fn apply_opacity(&mut self, opacity: f32) {
@@ -210,6 +235,62 @@ mod tests {
         assert_eq!(
             command.sample_region(),
             Some(SampleRegion::uniform_padding_local(Px(14)))
+        );
+    }
+
+    #[test]
+    fn draw_region_uses_asymmetric_shadow_and_ring_padding() {
+        let material = LiquidGlassMaterial {
+            margin: 16.0,
+            field_extent: 4.0,
+            inner_refraction: [0.0, 0.0],
+            outer_refraction: [0.0, 0.0],
+            refraction_distance: [0.0, 0.0],
+            refraction_opacity: 0.0,
+            blur_radius: 0.0,
+            blur_opacity: [0.0; 4],
+            blur_distance: [0.0; 4],
+            blur_fill_radius: 0.0,
+            blur_fill: [0.0; 3],
+            face: ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [1.0, 1.0, 1.0, 0.2],
+            },
+            face_rows: None,
+            face_max_luma: 1.0,
+            face_opacity: 1.0,
+            shadow: ToneMatrix {
+                white: 0.0,
+                black: 0.0,
+                saturation: 0.0,
+                fill: [0.0; 4],
+            },
+            shadow_opacity: 0.1,
+            shadow_radius: 4.0,
+            shadow_offset: 8.0,
+            ring: [8.0, 4.0, 5.0, 0.1, 1.0],
+            highlight: [0.0; 6],
+            clamp: 0.0,
+            vibrant: [[0.0; 5]; 4],
+        };
+        let command = LiquidGlassCommand {
+            material,
+            elements: Vec::new(),
+            smoothness: 0.0,
+            pixels_per_point: 3.0,
+            opacity: 1.0,
+            dark: false,
+        };
+        assert_eq!(
+            command.draw_region(),
+            DrawRegion::PaddedLocal(PaddingRect {
+                top: Px(12),
+                right: Px(12),
+                bottom: Px(36),
+                left: Px(12),
+            })
         );
     }
 }

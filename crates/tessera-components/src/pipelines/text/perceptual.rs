@@ -12,8 +12,8 @@ use tessera_ui::{
     Color, Px, PxPosition, PxSize,
     px::PxRect,
     render::{
-        DrawCommand, DrawContext, DrawRegion, DrawablePipeline, FrameContext, PaddingRect,
-        SampleRegion,
+        DrawBlendSpace, DrawCommand, DrawContext, DrawRegion, DrawablePipeline, FrameContext,
+        PaddingRect, SampleRegion,
     },
     wgpu,
 };
@@ -202,6 +202,10 @@ pub(crate) struct PerceptualTextCommand {
 impl DrawCommand for PerceptualTextCommand {
     fn supports_partial_redraw(&self) -> bool {
         true
+    }
+
+    fn blend_space(&self) -> DrawBlendSpace {
+        DrawBlendSpace::Srgb
     }
 
     fn sample_region(&self) -> Option<SampleRegion> {
@@ -406,6 +410,7 @@ pub(crate) struct PerceptualTextPipeline {
     pass_layout: wgpu::BindGroupLayout,
     mask_layout: wgpu::BindGroupLayout,
     atlas_layout: wgpu::BindGroupLayout,
+    srgb_blend: bool,
     atlas: CoverageAtlas,
     atlas_buffer: wgpu::Buffer,
     atlas_capacity: usize,
@@ -422,32 +427,53 @@ pub(crate) struct PerceptualTextPipeline {
 }
 
 impl PerceptualTextPipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
-        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Perceptual text pass"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(80),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+        samples: u32,
+    ) -> Self {
+        let srgb_blend = srgb_blend_format.is_some();
+        let (target_format, main_entry, atlas_entry, blend) = match srgb_blend_format {
+            Some(srgb_format) => (
+                srgb_format,
+                "fs_main_srgb",
+                "fs_atlas_srgb",
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            None => (format, "fs_main", "fs_atlas", None),
+        };
+        let pass_uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(80),
+            },
+            count: None,
+        };
+        let pass_backdrop_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let pass_layout = if srgb_blend {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Perceptual text pass"),
+                entries: &[pass_uniform_entry],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Perceptual text pass"),
+                entries: &[pass_uniform_entry, pass_backdrop_entry],
+            })
+        };
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Perceptual text mask"),
             entries: &[
@@ -503,10 +529,10 @@ impl PerceptualTextPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(main_entry),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
+                    format: target_format,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -542,41 +568,51 @@ impl PerceptualTextPipeline {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Perceptual text atlas"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let atlas_instances_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let atlas_backdrop_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let atlas_coverage_entry = wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let atlas_layout = if srgb_blend {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Perceptual text atlas"),
+                entries: &[atlas_instances_entry, atlas_coverage_entry],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Perceptual text atlas"),
+                entries: &[
+                    atlas_instances_entry,
+                    atlas_backdrop_entry,
+                    atlas_coverage_entry,
+                ],
+            })
+        };
         let atlas_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Perceptual text atlas"),
@@ -594,10 +630,10 @@ impl PerceptualTextPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_atlas"),
+                entry_point: Some(atlas_entry),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
+                    format: target_format,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -627,6 +663,7 @@ impl PerceptualTextPipeline {
             pass_layout,
             mask_layout,
             atlas_layout,
+            srgb_blend,
             atlas: CoverageAtlas::new(device, atlas_size),
             atlas_buffer,
             atlas_capacity,
@@ -656,28 +693,47 @@ impl PerceptualTextPipeline {
     ) {
         let persistent_end = self.atlas_instances.len();
         if persistent_end > *persistent_start {
-            let bindings = context
-                .graphics
-                .cached_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Perceptual text atlas"),
-                    layout: &self.atlas_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.atlas_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                context.scene_texture_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.atlas.view),
-                        },
-                    ],
-                });
+            let bindings = if self.srgb_blend {
+                context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text atlas"),
+                        layout: &self.atlas_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.atlas_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                            },
+                        ],
+                    })
+            } else {
+                context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text atlas"),
+                        layout: &self.atlas_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.atlas_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    context.scene_texture_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                            },
+                        ],
+                    })
+            };
             context.render_pass.set_pipeline(&self.atlas_pipeline);
             context.render_pass.set_bind_group(0, &bindings, &[]);
             context
@@ -690,28 +746,47 @@ impl PerceptualTextPipeline {
                 wgpu::BufferUsages::STORAGE,
                 bytemuck::cast_slice(&self.atlas_overflow),
             );
-            let bindings = context
-                .graphics
-                .cached_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Perceptual text atlas overflow"),
-                    layout: &self.atlas_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buffer.binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                context.scene_texture_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.atlas.view),
-                        },
-                    ],
-                });
+            let bindings = if self.srgb_blend {
+                context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text atlas overflow"),
+                        layout: &self.atlas_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                            },
+                        ],
+                    })
+            } else {
+                context
+                    .graphics
+                    .cached_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Perceptual text atlas overflow"),
+                        layout: &self.atlas_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    context.scene_texture_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                            },
+                        ],
+                    })
+            };
             context.render_pass.set_pipeline(&self.atlas_pipeline);
             context.render_pass.set_bind_group(0, &bindings, &[]);
             context
@@ -1154,28 +1229,39 @@ impl DrawablePipeline<PerceptualTextCommand> for PerceptualTextPipeline {
             {
                 group
             } else {
-                let group = context
-                    .graphics
-                    .cached_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Perceptual text pass"),
-                        layout: &self.pass_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: uniform_buffer,
-                                    offset: 0,
-                                    size: Some(uniform_size),
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    context.scene_texture_view,
-                                ),
-                            },
-                        ],
-                    });
+                let uniform_entry = wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniform_buffer,
+                        offset: 0,
+                        size: Some(uniform_size),
+                    }),
+                };
+                let group = if self.srgb_blend {
+                    context
+                        .graphics
+                        .cached_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Perceptual text pass"),
+                            layout: &self.pass_layout,
+                            entries: &[uniform_entry],
+                        })
+                } else {
+                    context
+                        .graphics
+                        .cached_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Perceptual text pass"),
+                            layout: &self.pass_layout,
+                            entries: &[
+                                uniform_entry,
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        context.scene_texture_view,
+                                    ),
+                                },
+                            ],
+                        })
+                };
                 &cached_pass.insert((uniform_buffer.clone(), group)).1
             };
             context
