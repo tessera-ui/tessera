@@ -219,6 +219,14 @@ cupertino-cancel = Cancel
 
 cupertino-ok = OK
 
+cupertino-cut = Cut
+
+cupertino-copy = Copy
+
+cupertino-paste = Paste
+
+cupertino-select-all = Select All
+
 cupertino-done = Done
 
 cupertino-back = Back

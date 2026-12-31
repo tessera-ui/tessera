@@ -9,32 +9,50 @@ use std::time::Duration;
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Callback, CallbackWith, Color, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
-    FocusProperties, Modifier, Px, PxPosition, PxSize, State,
+    FocusProperties, ImeRequest, KeyboardType, Modifier, Px, PxPosition, PxSize, State,
     accesskit::Role,
     launch,
     layout::{Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
-    remember, tessera, use_context,
+    popup::popup,
+    remember, scaled_box, tessera,
+    time::Instant,
+    use_context, winit,
 };
 
 use crate::{
-    alignment::Alignment,
+    alignment::{Alignment, CrossAxisAlignment},
     animation::animate_to,
     boxed::boxed,
+    column::column,
     modifier::ModifierExt as _,
     pipelines::{
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
+        shape::command::ShapeCommand,
         text::pipeline::{TextData, TextFormat},
     },
     res::I18N,
-    shape_def::Shape,
-    text_edit_core::{SecureBulletStyle, TextStyle as EditorTextStyle, text_edit_core},
-    text_edit_input::{TextEditInput, TextEditInsets, attach_text_edit_input},
+    shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape, Shape},
+    text_edit_core::{
+        SecureBulletStyle, TextStyle as EditorTextStyle, text_edit_core, text_magnifier_slice,
+    },
+    text_edit_input::{TextEditInput, TextEditInsets, attach_text_edit_non_pointer_input},
+    text_edit_overlay::{
+        EditorTouchMemory, EditorTouchSession, FallbackMenuCallbacks, FieldGeometry,
+        FieldPointerConfig, TOUCH_CURSOR_HANDLE_AUTO_HIDE_DURATION, TOUCH_HANDLE_BOX_SIZE,
+        TOUCH_HANDLE_ENTRANCE_DURATION, TOUCH_MAGNIFIER_EDGE_MARGIN, TOUCH_MAGNIFIER_ZOOM,
+        TextEditContextMenuPolicy, TextEditMenuAction, TouchHandleAnchor, TouchHandleKind,
+        TouchHandlePopupPosition, TouchMagnifierPopupPosition, TouchSelectionUiState,
+        apply_text_edit_menu_action, hidden_overlay_semantics, prepare_editor_touch_session,
+        resolve_handle_slot_endpoint, resolve_handle_tip_window, resolve_magnifier_target,
+        touch_handle_drag_detector,
+    },
 };
 
 pub use crate::text_edit_core::TextEditorController as TextFieldController;
 
 use super::{
+    menu::{menu_item, present_text_context_menu},
     motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for},
     text::text,
     theme::{
@@ -48,6 +66,570 @@ mod tests;
 
 const FOCUS_OUTSET: Dp = Dp(3.0);
 const DEFAULT_EDITOR_MIN_HEIGHT: Dp = Dp(84.0);
+const CUPERTINO_HANDLE_DOT_SIZE: Dp = Dp(10.0);
+const CUPERTINO_HANDLE_STEM_WIDTH: Dp = Dp(2.0);
+const CUPERTINO_HANDLE_STEM_HEIGHT: Dp = Dp(10.0);
+const CUPERTINO_HANDLE_CLEARANCE_DP: f32 = 24.0;
+const CUPERTINO_MAGNIFIER_WIDTH: Dp = Dp(118.0);
+const CUPERTINO_MAGNIFIER_HEIGHT: Dp = Dp(48.0);
+const CUPERTINO_MAGNIFIER_VERTICAL_OFFSET: Dp = Dp(36.0);
+const CUPERTINO_CONTEXT_MENU_MIN_WIDTH: Dp = Dp(148.0);
+
+fn cupertino_field_ime_request(
+    geometry: State<FieldGeometry>,
+    controller: State<TextFieldController>,
+    outer_size: PxSize,
+    is_secure: bool,
+    single_line: bool,
+) -> ImeRequest {
+    let (ime_rect, state) = controller.with(|c| {
+        (
+            c.current_ime_rect(),
+            winit::event::ImeTextState {
+                text: c.text(),
+                selection: c.selection().start..c.selection().end,
+                composition: c.composition().map(|composition| composition.range.clone()),
+            },
+        )
+    });
+    let editor_origin = geometry
+        .with(|g| {
+            let (outer, editor) = (g.outer?, g.editor?);
+            Some(
+                outer
+                    .local_to_window
+                    .inverse_point(editor.local_to_window.map_point(PxPosition::ZERO)),
+            )
+        })
+        .unwrap_or(PxPosition::ZERO);
+    let request = if let Some(ime_rect) = ime_rect {
+        ImeRequest::new(PxSize::new(ime_rect.width, ime_rect.height))
+            .with_local_position(editor_origin + PxPosition::new(ime_rect.x, ime_rect.y))
+    } else {
+        ImeRequest::new(outer_size)
+    };
+    request
+        .with_text_state(state)
+        .with_options(winit::window::ImeOptions {
+            purpose: if is_secure {
+                winit::window::ImePurpose::Password
+            } else {
+                winit::window::ImePurpose::Normal
+            },
+            action: if single_line {
+                winit::event::ImeAction::Submit
+            } else {
+                winit::event::ImeAction::Newline
+            },
+        })
+        .with_keyboard_type(if is_secure {
+            KeyboardType::Password
+        } else {
+            KeyboardType::Text
+        })
+        .with_auto_correct(!is_secure)
+        .with_multiline(!single_line)
+}
+
+#[derive(Clone, PartialEq)]
+struct MagnifierChrome {
+    fill_color: Color,
+    border_color: Color,
+    radius: Dp,
+}
+
+impl DrawModifierNode for MagnifierChrome {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let mut metadata = ctx.render_input.metadata_mut();
+        if let Some(size) = metadata.computed_data() {
+            let radius = self.radius.to_pixels_f32().min(size.height.to_f32() * 0.5);
+            let fragment = metadata.fragment_mut();
+            fragment.push_draw_command(ShapeCommand::Shadow {
+                color: Color::BLACK.with_alpha(0.22),
+                shape: ResolvedShape::Rounded {
+                    corner_radii: [radius; 4],
+                    corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
+                },
+                smoothness: Dp(14.0).to_pixels_f32(),
+            });
+            fragment.push_draw_command(PerceptualFillCommand {
+                color: self.fill_color,
+                radii: [self.radius; 2],
+                insets: [Dp::ZERO; 4],
+                clip_radius: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+                path: None,
+                line: None,
+                outline_width: Dp::ZERO,
+                snap_to_pixels: false,
+                gradient: None,
+            });
+        }
+        content.draw(ctx.render_input);
+        let mut metadata = ctx.render_input.metadata_mut();
+        metadata
+            .fragment_mut()
+            .push_draw_command(PerceptualFillCommand {
+                color: self.border_color,
+                radii: [self.radius; 2],
+                insets: [Dp::ZERO; 4],
+                clip_radius: None,
+                edge_smoothness: 1.0,
+                stroke: None,
+                path: None,
+                line: None,
+                outline_width: Dp(1.0),
+                snap_to_pixels: false,
+                gradient: None,
+            });
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct HandlePartDraw {
+    color: Color,
+    is_circle: bool,
+}
+
+impl DrawModifierNode for HandlePartDraw {
+    fn draw(&self, ctx: &mut DrawModifierContext<'_, '_>, content: &mut dyn DrawModifierContent) {
+        let mut metadata = ctx.render_input.metadata_mut();
+        if let Some(size) = metadata.computed_data() {
+            let radius = if self.is_circle {
+                Dp::from_pixels_f32(size.width.to_f32().min(size.height.to_f32()) * 0.5)
+            } else {
+                Dp::ZERO
+            };
+            metadata
+                .fragment_mut()
+                .push_draw_command(PerceptualFillCommand {
+                    color: self.color,
+                    radii: [radius; 2],
+                    insets: [Dp::ZERO; 4],
+                    clip_radius: None,
+                    edge_smoothness: 1.0,
+                    stroke: None,
+                    path: None,
+                    line: None,
+                    outline_width: Dp::ZERO,
+                    snap_to_pixels: false,
+                    gradient: None,
+                });
+        }
+        content.draw(ctx.render_input);
+    }
+}
+
+#[tessera]
+fn handle_part(color: Color, is_circle: bool, width: Dp, height: Dp) {
+    layout(Stack).modifier(
+        Modifier::new()
+            .size(width, height)
+            .push_draw(HandlePartDraw { color, is_circle }),
+    );
+}
+
+#[tessera]
+fn cupertino_touch_magnifier_popup(
+    controller: State<TextFieldController>,
+    geometry: State<FieldGeometry>,
+    touch_ui: State<TouchSelectionUiState>,
+    read_only: bool,
+) {
+    let theme = use_context::<CupertinoTheme>()
+        .map(|theme| theme.get())
+        .unwrap_or_default();
+    let fill_color = match theme.appearance {
+        Appearance::Light => theme.system_background(),
+        Appearance::Dark => theme.secondary_system_grouped_background(),
+    };
+    let border_color = theme.separator_color();
+    let layout_version = controller.with(|c| c.layout_version());
+    popup(TouchMagnifierPopupPosition {
+        controller,
+        geometry,
+        touch_ui,
+        layout_version,
+        size: (CUPERTINO_MAGNIFIER_WIDTH, CUPERTINO_MAGNIFIER_HEIGHT),
+        vertical_offset: CUPERTINO_MAGNIFIER_VERTICAL_OFFSET,
+        edge_margin: TOUCH_MAGNIFIER_EDGE_MARGIN,
+    })
+    .modal(false)
+    .dismiss_on_outside_press(false)
+    .dismiss_on_escape(false)
+    .dismiss_on_back(false)
+    .child(move || {
+        let Some((_, focal_local, caret)) =
+            resolve_magnifier_target(controller, geometry, touch_ui)
+        else {
+            return;
+        };
+        let mag_w = CUPERTINO_MAGNIFIER_WIDTH.to_pixels_f32();
+        let mag_h = CUPERTINO_MAGNIFIER_HEIGHT.to_pixels_f32();
+        let unscaled_size = PxSize::new(
+            Px((mag_w / TOUCH_MAGNIFIER_ZOOM).ceil() as i32).max(Px(1)),
+            Px((mag_h / TOUCH_MAGNIFIER_ZOOM).ceil() as i32).max(Px(1)),
+        );
+        let show_caret = !read_only || controller.with(|c| c.has_selection());
+        let radius = Dp(CUPERTINO_MAGNIFIER_HEIGHT.0 * 0.5);
+        boxed()
+            .alignment(Alignment::Center)
+            .modifier(
+                Modifier::new()
+                    .size(CUPERTINO_MAGNIFIER_WIDTH, CUPERTINO_MAGNIFIER_HEIGHT)
+                    .push_draw(MagnifierChrome {
+                        fill_color,
+                        border_color,
+                        radius,
+                    })
+                    .clip_shape(Shape::CAPSULE)
+                    .clear_and_set_semantics(hidden_overlay_semantics()),
+            )
+            .children(move || {
+                let caret = caret.clone();
+                scaled_box(TOUCH_MAGNIFIER_ZOOM).child(move || {
+                    text_magnifier_slice(
+                        controller,
+                        focal_local,
+                        caret.clone(),
+                        unscaled_size,
+                        show_caret,
+                    );
+                });
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
+fn cupertino_touch_selection_handle_popup(
+    kind: TouchHandleKind,
+    handle_color: Color,
+    entrance_progress: f32,
+    controller: State<TextFieldController>,
+    geometry: State<FieldGeometry>,
+    fallback_menu: FallbackMenuCallbacks,
+    touch_ui: State<TouchSelectionUiState>,
+    pointer_config: FieldPointerConfig,
+) {
+    let layout_version = controller.with(|c| c.layout_version());
+    let active_drag = touch_ui.with(|ui| ui.active_handle_drag);
+    popup(TouchHandlePopupPosition {
+        kind,
+        start_anchor: TouchHandleAnchor::Top,
+        end_anchor: TouchHandleAnchor::Bottom,
+        center_horizontally: true,
+        controller,
+        geometry,
+        active_drag,
+        layout_version,
+    })
+    .modal(false)
+    .dismiss_on_outside_press(false)
+    .dismiss_on_escape(false)
+    .dismiss_on_back(false)
+    .child(move || {
+        let active_drag = touch_ui.with(|ui| ui.active_handle_drag);
+        let visual_kind =
+            resolve_handle_slot_endpoint(kind, controller, active_drag).map_or(kind, |(_, vk)| vk);
+        let anchor_mode = match visual_kind {
+            TouchHandleKind::Start => TouchHandleAnchor::Top,
+            TouchHandleKind::End | TouchHandleKind::Cursor => TouchHandleAnchor::Bottom,
+        };
+        let tip_info =
+            resolve_handle_tip_window(kind, anchor_mode, controller, geometry, active_drag);
+        let visible = tip_info.is_some_and(|(_, _, vis, _)| vis);
+        let visual_kind = tip_info.map_or(visual_kind, |(_, _, _, vk)| vk);
+        let anchor_mode = match visual_kind {
+            TouchHandleKind::Start => TouchHandleAnchor::Top,
+            TouchHandleKind::End | TouchHandleKind::Cursor => TouchHandleAnchor::Bottom,
+        };
+        let is_dragging_this = active_drag.is_some_and(|drag| drag.slot == kind);
+        let base_modifier = Modifier::new()
+            .size(TOUCH_HANDLE_BOX_SIZE, TOUCH_HANDLE_BOX_SIZE)
+            .clear_and_set_semantics(hidden_overlay_semantics());
+        let modifier = if visible || is_dragging_this {
+            base_modifier.pointer_input((kind, controller, pointer_config), move |scope| {
+                touch_handle_drag_detector(
+                    scope,
+                    kind,
+                    anchor_mode,
+                    controller,
+                    geometry,
+                    fallback_menu,
+                    touch_ui,
+                    pointer_config,
+                )
+            })
+        } else {
+            base_modifier
+        };
+        let alignment = match anchor_mode {
+            TouchHandleAnchor::Top => Alignment::BottomCenter,
+            TouchHandleAnchor::Bottom => Alignment::TopCenter,
+        };
+        let progress = entrance_progress.clamp(0.0, 1.0);
+        let visual_color = handle_color.with_alpha(handle_color.a * progress);
+        let scale_factor = f64::from((0.72 + 0.28 * progress).clamp(0.72, 1.0));
+        let dot_size = Dp(CUPERTINO_HANDLE_DOT_SIZE.0 * scale_factor);
+        let stem_height = Dp(CUPERTINO_HANDLE_STEM_HEIGHT.0 * scale_factor);
+        boxed()
+            .modifier(modifier)
+            .alignment(alignment)
+            .children(move || {
+                if !visible {
+                    return;
+                }
+                column()
+                    .cross_axis_alignment(CrossAxisAlignment::Center)
+                    .children(move || match anchor_mode {
+                        TouchHandleAnchor::Top => {
+                            handle_part(visual_color, true, dot_size, dot_size);
+                            handle_part(
+                                visual_color,
+                                false,
+                                CUPERTINO_HANDLE_STEM_WIDTH,
+                                stem_height,
+                            );
+                        }
+                        TouchHandleAnchor::Bottom => {
+                            handle_part(
+                                visual_color,
+                                false,
+                                CUPERTINO_HANDLE_STEM_WIDTH,
+                                stem_height,
+                            );
+                            handle_part(visual_color, true, dot_size, dot_size);
+                        }
+                    });
+            });
+    });
+}
+
+#[tessera]
+fn cupertino_text_field_menu_content(
+    controller: State<TextFieldController>,
+    touch_ui: State<TouchSelectionUiState>,
+    menu_policy: TextEditContextMenuPolicy,
+    on_action: CallbackWith<TextEditMenuAction>,
+) {
+    if !menu_policy.enabled {
+        return;
+    }
+    let selection_available = controller.with(|c| c.has_selection());
+    let can_paste = touch_ui.with(|s| s.clipboard_has_text);
+    if menu_policy.allow_cut {
+        menu_item(I18N.text("cupertino-cut"))
+            .enabled(selection_available)
+            .on_click(move || {
+                on_action.call(TextEditMenuAction::Cut);
+            });
+    }
+    if menu_policy.allow_copy {
+        menu_item(I18N.text("cupertino-copy"))
+            .enabled(selection_available)
+            .on_click(move || {
+                on_action.call(TextEditMenuAction::Copy);
+            });
+    }
+    if menu_policy.allow_paste {
+        menu_item(I18N.text("cupertino-paste"))
+            .enabled(can_paste)
+            .on_click(move || {
+                on_action.call(TextEditMenuAction::Paste);
+            });
+    }
+    if menu_policy.allow_select_all {
+        menu_item(I18N.text("cupertino-select-all"))
+            .enabled(true)
+            .on_click(move || {
+                on_action.call(TextEditMenuAction::SelectAll);
+            });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tessera]
+fn cupertino_editor_touch_overlays(
+    enabled: bool,
+    read_only: bool,
+    is_secure: bool,
+    handle_color: Color,
+    controller: State<TextFieldController>,
+    geometry: State<FieldGeometry>,
+    menu_state: State<(bool, PxPosition)>,
+    fallback_menu: FallbackMenuCallbacks,
+    menu_policy: TextEditContextMenuPolicy,
+    touch_ui: State<TouchSelectionUiState>,
+    pointer_config: FieldPointerConfig,
+    on_change: CallbackWith<String, String>,
+) {
+    let (menu_open, menu_anchor_offset) = menu_state.get();
+    if menu_policy.enabled {
+        let on_dismiss = Callback::new(move || {
+            menu_state.with_mut(|state| state.0 = false);
+        });
+        let on_action = CallbackWith::new(move |action: TextEditMenuAction| {
+            apply_text_edit_menu_action(
+                action,
+                controller,
+                Some(touch_ui),
+                None,
+                on_change,
+                None,
+                enabled,
+                read_only,
+                is_secure,
+            );
+            if matches!(action, TextEditMenuAction::SelectAll) {
+                touch_ui.with_mut(|ui| {
+                    ui.refresh_clipboard_state();
+                    ui.set_handles_visible(controller.with(|c| c.has_selection()));
+                });
+            } else {
+                touch_ui.with_mut(|ui| {
+                    ui.set_handles_visible(false);
+                    ui.menu_requested = false;
+                });
+            }
+        });
+        present_text_context_menu(
+            menu_open,
+            menu_anchor_offset,
+            move || {
+                cupertino_text_field_menu_content(controller, touch_ui, menu_policy, on_action);
+            },
+            on_dismiss,
+            CUPERTINO_CONTEXT_MENU_MIN_WIDTH,
+        );
+    }
+
+    let is_focused = controller.with(|c| c.focus_handler().is_focused());
+    let (
+        handles_visible,
+        entrance_epoch,
+        cursor_epoch,
+        is_dragging_handle,
+        menu_requested,
+        mag_active,
+    ) = touch_ui.with(|ui| {
+        (
+            ui.handles_visible,
+            ui.handle_entrance_epoch,
+            ui.cursor_handle_epoch,
+            ui.active_handle_drag.is_some(),
+            ui.menu_requested,
+            ui.is_magnifier_active(),
+        )
+    });
+    let was_menu_open = remember(|| false);
+    let handle_layer_epoch = remember(|| 0_u64);
+    if menu_open != was_menu_open.get() {
+        was_menu_open.set(menu_open);
+        if menu_open && !is_dragging_handle {
+            handle_layer_epoch.with_mut(|e| *e = e.wrapping_add(1));
+        }
+    }
+    let show_handles = enabled && handles_visible && is_focused;
+    let entrance = remember(|| (0_u64, 1.0_f32));
+    if show_handles && entrance_epoch != 0 {
+        launch(entrance_epoch, async move {
+            let mut start_time: Option<Instant> = None;
+            loop {
+                let done = tessera_ui::with_frame_time(|now| {
+                    let start = *start_time.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(start);
+                    if elapsed >= TOUCH_HANDLE_ENTRANCE_DURATION {
+                        entrance.set_if_changed((entrance_epoch, 1.0));
+                        true
+                    } else {
+                        let p = (elapsed.as_secs_f32()
+                            / TOUCH_HANDLE_ENTRANCE_DURATION.as_secs_f32())
+                        .clamp(0.0, 1.0);
+                        entrance.set_if_changed((entrance_epoch, crate::animation::easing(p)));
+                        false
+                    }
+                })
+                .await;
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+    let entrance_progress = entrance.with(|&(ep, val)| {
+        if ep == entrance_epoch && entrance_epoch != 0 {
+            val
+        } else {
+            1.0
+        }
+    });
+
+    if show_handles {
+        let has_selection = controller.with(|c| c.has_selection());
+        if has_selection {
+            tessera_ui::key(handle_layer_epoch.get(), || {
+                cupertino_touch_selection_handle_popup(
+                    TouchHandleKind::Start,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    fallback_menu,
+                    touch_ui,
+                    pointer_config,
+                );
+                cupertino_touch_selection_handle_popup(
+                    TouchHandleKind::End,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    fallback_menu,
+                    touch_ui,
+                    pointer_config,
+                );
+            });
+        } else if !read_only {
+            if !is_dragging_handle && !menu_requested && cursor_epoch != 0 {
+                launch(cursor_epoch, async move {
+                    tessera_ui::sleep(TOUCH_CURSOR_HANDLE_AUTO_HIDE_DURATION).await;
+                    if !touch_ui.is_alive() || !controller.is_alive() {
+                        return;
+                    }
+                    let has_sel_now = controller.with(|c| c.has_selection());
+                    if !has_sel_now {
+                        touch_ui.with_mut(|ui| {
+                            if ui.cursor_handle_epoch == cursor_epoch
+                                && ui.active_handle_drag.is_none()
+                                && !ui.menu_requested
+                            {
+                                ui.handles_visible = false;
+                            }
+                        });
+                    }
+                });
+            }
+            tessera_ui::key(handle_layer_epoch.get(), || {
+                cupertino_touch_selection_handle_popup(
+                    TouchHandleKind::Cursor,
+                    handle_color,
+                    entrance_progress,
+                    controller,
+                    geometry,
+                    fallback_menu,
+                    touch_ui,
+                    pointer_config,
+                );
+            });
+        }
+    }
+
+    if enabled && is_focused && mag_active {
+        cupertino_touch_magnifier_popup(controller, geometry, touch_ui, read_only);
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct FieldFocusRing(Option<Color>, Dp);
@@ -948,6 +1530,63 @@ fn field(
         },
     };
 
+    let geometry = remember(FieldGeometry::default);
+    let menu_state = remember(|| (false, PxPosition::ZERO));
+    let fallback_menu = FallbackMenuCallbacks {
+        open_at: CallbackWith::new(move |anchor: PxPosition| {
+            menu_state.set((true, anchor));
+        }),
+        close: Callback::new(move || {
+            menu_state.with_mut(|state| state.0 = false);
+        }),
+        is_open: CallbackWith::new(move |()| menu_state.with(|state| state.0)),
+    };
+    let touch_ui = remember(|| {
+        TouchSelectionUiState::new(
+            tessera_platform::text_context_menu::next_session_id(),
+            controller.with(|c| c.text()),
+        )
+    });
+    let session_id = touch_ui.with(|ui| ui.session_id);
+    let touch_memory = remember(|| EditorTouchMemory::new(session_id));
+    if tessera_platform::text_context_menu::is_supported() {
+        launch(
+            session_id,
+            EditorTouchMemory::listen_native_actions(
+                touch_memory,
+                controller,
+                touch_ui,
+                session_id,
+            ),
+        );
+    }
+    let horizontal_pad = metrics.horizontal_pad;
+    let vertical_pad = metrics.vertical_pad;
+    let build_ime_request = CallbackWith::new(move |(geom, ctrl, size)| {
+        cupertino_field_ime_request(geom, ctrl, size, secure, single_line)
+    });
+    let EditorTouchSession {
+        menu_policy,
+        pointer_config,
+        modifier: touch_modifier,
+    } = prepare_editor_touch_session(
+        touch_memory,
+        touch_ui,
+        fallback_menu,
+        controller,
+        geometry,
+        TextEditContextMenuPolicy::default(),
+        Dp(horizontal_pad.0.max(vertical_pad.0)),
+        CUPERTINO_HANDLE_CLEARANCE_DP,
+        build_ime_request,
+        enabled,
+        read_only,
+        secure,
+        None,
+        resolved_change,
+        None,
+    );
+
     let mut outer = modifier
         .unwrap_or_default()
         .default_min_size(Dp(160.0), metrics.min_height);
@@ -976,18 +1615,33 @@ fn field(
                     .can_request_focus(enabled),
             ),
     );
-    outer = attach_text_edit_input(outer, input, controller);
+    outer = attach_text_edit_non_pointer_input(outer, input, controller).then(touch_modifier);
 
     let placeholder_visible = controller.with(|editor| editor.text().is_empty());
     let placeholder_color = metrics.placeholder_color;
     let selected_text_color = metrics.selected_text_color;
-    let horizontal_pad = metrics.horizontal_pad;
-    let vertical_pad = metrics.vertical_pad;
+    let handle_color = metrics.cursor_color;
     let alignment = if single_line {
         Alignment::CenterStart
     } else {
         Alignment::TopStart
     };
+    let editor_geometry_modifier = Modifier::new()
+        .on_layout_coordinates(move |bounds| {
+            if geometry.with(|g| g.editor) != Some(bounds) {
+                geometry.with_mut(|g| g.editor = Some(bounds));
+            }
+        })
+        .on_visible_window_bounds(move |visible| {
+            if geometry.with(|g| (g.editor_visible_window, g.editor_visible_window_observed))
+                != (visible, true)
+            {
+                geometry.with_mut(|g| {
+                    g.editor_visible_window = visible;
+                    g.editor_visible_window_observed = true;
+                });
+            }
+        });
 
     let show_clear = kind == FieldKind::Search && !placeholder_visible && enabled;
     let clear_fade = remember(|| {
@@ -1037,37 +1691,78 @@ fn field(
                                     ..Default::default()
                                 }));
                         }
-                        text_edit_core()
-                            .controller(controller)
-                            .read_only(read_only)
-                            .window_active(window_active)
-                            .selected_text_color(selected_text_color);
+                        layout(Stack)
+                            .modifier(editor_geometry_modifier.clone())
+                            .child(move || {
+                                text_edit_core()
+                                    .controller(controller)
+                                    .read_only(read_only)
+                                    .window_active(window_active)
+                                    .selected_text_color(selected_text_color);
+                            });
                     });
                 if show_clear || clear_t > 0.0 {
                     search_clear_button(clear_badge_color, clear_cross_color, touch, clear_t)
                         .on_clear_optional(clear_action);
                 }
+                cupertino_editor_touch_overlays(
+                    enabled,
+                    read_only,
+                    secure,
+                    handle_color,
+                    controller,
+                    geometry,
+                    menu_state,
+                    fallback_menu,
+                    menu_policy,
+                    touch_ui,
+                    pointer_config,
+                    resolved_change,
+                );
             });
     } else {
         boxed()
             .alignment(alignment)
-            .modifier(outer.padding_symmetric(horizontal_pad, vertical_pad))
+            .modifier(outer)
             .children(move || {
-                if placeholder_visible && let Some(hint) = placeholder.as_deref() {
-                    text(hint)
-                        .style(text_style)
-                        .color(placeholder_color)
-                        .single_line(single_line)
-                        .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
-                            hidden: true,
-                            ..Default::default()
-                        }));
-                }
-                text_edit_core()
-                    .controller(controller)
-                    .read_only(read_only)
-                    .window_active(window_active)
-                    .selected_text_color(selected_text_color);
+                boxed()
+                    .alignment(alignment)
+                    .modifier(Modifier::new().padding_symmetric(horizontal_pad, vertical_pad))
+                    .children(move || {
+                        if placeholder_visible && let Some(hint) = placeholder.as_deref() {
+                            text(hint)
+                                .style(text_style)
+                                .color(placeholder_color)
+                                .single_line(single_line)
+                                .modifier(Modifier::new().clear_and_set_semantics(SemanticsArgs {
+                                    hidden: true,
+                                    ..Default::default()
+                                }));
+                        }
+                        layout(Stack)
+                            .modifier(editor_geometry_modifier.clone())
+                            .child(move || {
+                                text_edit_core()
+                                    .controller(controller)
+                                    .read_only(read_only)
+                                    .window_active(window_active)
+                                    .selected_text_color(selected_text_color);
+                            });
+                    });
+                cupertino_editor_touch_overlays(
+                    enabled,
+                    read_only,
+                    secure,
+                    handle_color,
+                    controller,
+                    geometry,
+                    menu_state,
+                    fallback_menu,
+                    menu_policy,
+                    touch_ui,
+                    pointer_config,
+                    resolved_change,
+                );
             });
     }
 }

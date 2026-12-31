@@ -80,6 +80,7 @@ pub enum MenuStyle {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MenuContext {
     pub dismiss: Callback,
+    pub steals_focus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -573,6 +574,7 @@ fn menu_panel(
     provide_context(
         MenuContext {
             dismiss: item_dismiss,
+            steals_focus: true,
         },
         move || {
             layout(MenuColumn { min_width, inset })
@@ -580,6 +582,97 @@ fn menu_panel(
                 .child(content);
         },
     );
+}
+
+/// Presents a non-focus-stealing floating text context menu anchored at
+/// `anchor_offset` relative to the enclosing text field.
+#[tessera]
+pub(super) fn present_text_context_menu(
+    open: bool,
+    anchor_offset: PxPosition,
+    content: RenderSlot,
+    on_dismiss: Callback,
+    min_width: Dp,
+) {
+    let mounted = remember(|| open);
+    if open && !mounted.get() {
+        mounted.set(true);
+    }
+    if !(open || mounted.get()) {
+        return;
+    }
+    let closing = !open;
+    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
+    let target = if closing { 0.0 } else { 1.0 };
+    launch(closing, async move {
+        animate_to(shown, target).await;
+        if closing && mounted.is_alive() {
+            mounted.set(false);
+        }
+    });
+    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
+    let mut modifier = Modifier::new().alpha(visibility);
+    if closing {
+        modifier = modifier.clear_and_set_semantics(SemanticsArgs {
+            hidden: true,
+            ..Default::default()
+        });
+    }
+    let dark = use_context::<CupertinoTheme>()
+        .map(|theme| theme.get().appearance == Appearance::Dark)
+        .unwrap_or(false);
+    let treatment = super::glass::resolve_glass_treatment(
+        use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
+    );
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let radius = Dp(if is_touch { 20.0 } else { 13.0 });
+    let inset = Dp(if is_touch {
+        8.0
+    } else {
+        f64::from(PANEL_INSET)
+    });
+    popup(MenuAnchor::ContextOffset(anchor_offset))
+        .modal(false)
+        .interactive(open)
+        .dismiss_on_outside_press(open)
+        .dismiss_on_escape(open)
+        .dismiss_on_back(open)
+        .on_dismiss_request(on_dismiss)
+        .modifier(modifier)
+        .child(move || {
+            visual_layer()
+                .scale(0.86 + 0.14 * visibility)
+                .pivot([0.0, 0.0])
+                .child(move || {
+                    provide_context(MenuClosing(closing), move || {
+                        let panel_modifier = Modifier::new()
+                            .push_keyboard_input(MenuKeys {
+                                dismiss: on_dismiss,
+                                arrow_left_dismiss: None,
+                            })
+                            .push_draw(PanelBackground {
+                                radius,
+                                dark,
+                                treatment,
+                            })
+                            .semantics(SemanticsArgs {
+                                role: Some(Role::Menu),
+                                ..Default::default()
+                            });
+                        provide_context(
+                            MenuContext {
+                                dismiss: on_dismiss,
+                                steals_focus: false,
+                            },
+                            move || {
+                                layout(MenuColumn { min_width, inset })
+                                    .modifier(panel_modifier.clone())
+                                    .child(content);
+                            },
+                        );
+                    });
+                });
+        });
 }
 
 #[derive(Clone, PartialEq)]
@@ -975,8 +1068,9 @@ pub fn menu_item(
     let interaction = remember(InteractionState::new);
     let hovered = interaction.with(InteractionState::is_hovered);
     let pressed = interaction.with(InteractionState::is_pressed);
+    let steals_focus = context.is_none_or(|context| context.steals_focus);
     let is_touch = idiom.is_touch();
-    if !is_touch && enabled && hovered && !requester.is_focused() {
+    if steals_focus && !is_touch && enabled && hovered && !requester.is_focused() {
         requester.request_focus();
     }
     // Keyboard selection shows once the keyboard is used; the pointer selects by hovering on
@@ -1048,7 +1142,12 @@ pub fn menu_item(
             label: Some(accessibility_label.unwrap_or_else(|| title.clone())),
             description: accessibility_description,
             interaction_state: Some(interaction),
-            focus_requester: Some(requester),
+            focus_requester: steals_focus.then_some(requester),
+            focus_properties: (!steals_focus).then(|| {
+                tessera_ui::FocusProperties::new()
+                    .can_focus(false)
+                    .can_request_focus(false)
+            }),
             ..Default::default()
         })
         .push_semantics(ItemSemantics(checked))
