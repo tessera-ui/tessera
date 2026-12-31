@@ -37,7 +37,7 @@ use super::{
     presentation::{PopupPlacement, SurfaceStyle, present_surface},
     text::text,
     text_field::{TextFieldController, search_field},
-    theme::{AccentColor, CupertinoTheme, TextStyle},
+    theme::{AccentColor, CupertinoIdiom, CupertinoTheme, TextStyle},
 };
 
 #[cfg(test)]
@@ -144,7 +144,14 @@ pub fn searchable(
     on_submit: Option<Callback>,
     modifier: Option<Modifier>,
 ) {
-    let controller = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
+    let is_touch = use_context::<CupertinoIdiom>().is_some_and(|idiom| idiom.get().is_touch());
+    let controller = remember(|| {
+        if is_touch {
+            TextFieldController::new(Dp(17.0), Some(Dp(22.0)))
+        } else {
+            TextFieldController::new(Dp(13.0), Some(Dp(16.0)))
+        }
+    });
     if controller.with(|editor| editor.text() != text) {
         controller.with_mut(|editor| editor.set_text(&text));
     }

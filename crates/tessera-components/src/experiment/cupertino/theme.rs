@@ -266,8 +266,8 @@ impl CupertinoTheme {
     /// Opaque hairline divider color when blending over underlying content is undesirable.
     pub fn opaque_separator_color(self) -> Color {
         match self.appearance {
-            Appearance::Light => srgb(0xC6, 0xC6, 0xC8),
-            Appearance::Dark => srgb(0x38, 0x38, 0x3A),
+            Appearance::Light => srgb(0xE7, 0xE7, 0xE8),
+            Appearance::Dark => srgb(0x2A, 0x2A, 0x2C),
         }
     }
 

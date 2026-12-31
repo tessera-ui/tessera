@@ -430,9 +430,9 @@ struct SizeMetrics {
 fn size_metrics(size: ControlSize, touch: bool) -> SizeMetrics {
     let (height, font, line, padding, radius, capsule) = if touch {
         match size {
-            ControlSize::Mini => (28.0, 12.0, 15.0, 10.0, 14.0, true),
-            ControlSize::Small => (28.0, 15.0, 18.0, 12.0, 14.0, true),
-            ControlSize::Regular => (34.0, 17.0, 20.0, 14.0, 17.0, true),
+            ControlSize::Mini => (28.0, 15.0, 18.0, 10.0, 14.0, true),
+            ControlSize::Small => (28.0, 15.0, 18.0, 10.0, 14.0, true),
+            ControlSize::Regular => (34.0, 17.0, 20.0, 12.0, 17.0, true),
             ControlSize::Large => (50.0, 17.0, 20.0, 20.0, 25.0, true),
             ControlSize::ExtraLarge => (56.0, 19.0, 22.0, 24.0, 28.0, true),
         }
@@ -811,14 +811,29 @@ pub(super) fn push_button(
                 fill_accent
             }
         } else if bordered {
-            base_tint.with_alpha(match (dark, enabled, pressed && active) {
-                (false, false, _) => 0.04,
-                (false, true, true) => 0.16,
-                (false, true, false) => 0.075,
-                (true, false, _) => 0.035,
-                (true, true, true) => 0.16,
-                (true, true, false) => 0.08,
-            })
+            if touch && enabled && active {
+                if tint.is_some() || destructive {
+                    fill_accent.with_alpha(match (dark, pressed) {
+                        (true, true) => 0.30,
+                        (true, false) => 0.24,
+                        (false, true) => 0.22,
+                        (false, false) => 0.15,
+                    })
+                } else if pressed {
+                    theme.secondary_system_fill()
+                } else {
+                    theme.tertiary_system_fill()
+                }
+            } else {
+                base_tint.with_alpha(match (dark, enabled, pressed && active) {
+                    (false, false, _) => 0.04,
+                    (false, true, true) => 0.16,
+                    (false, true, false) => 0.075,
+                    (true, false, _) => 0.035,
+                    (true, true, true) => 0.16,
+                    (true, true, false) => 0.08,
+                })
+            }
         } else if matches!(
             style,
             ButtonStyle::AccessoryBar | ButtonStyle::AccessoryBarAction

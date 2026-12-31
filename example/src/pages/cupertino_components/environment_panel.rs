@@ -75,7 +75,13 @@ pub(crate) fn environment_panel(env: ShowcaseEnv, theme: CupertinoTheme, in_shee
         .unwrap_or_else(|| theme.tint_color());
     let has_custom_accent = env.custom_accent.get().is_some();
 
-    let horizontal = if in_sheet { Dp(14.0) } else { Dp(16.0) };
+    let horizontal = if env.idiom.get().is_touch() {
+        Dp::ZERO
+    } else if in_sheet {
+        Dp(14.0)
+    } else {
+        Dp(16.0)
+    };
     let bottom = if in_sheet { Dp(24.0) } else { Dp(96.0) };
 
     scroll_view()

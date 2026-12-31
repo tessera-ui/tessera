@@ -310,13 +310,17 @@ fn confirmation_dialogs_add_a_cancel_button_and_present_bottom_action_sheet_on_t
         .bounds()
         .expect("touch cancel bounds");
     assert!(
-        cancel_rect.y0 >= delete_rect.y1 + 11.0,
-        "touch action sheet separates the Cancel capsule below the action group"
+        cancel_rect.y0 >= delete_rect.y1 + 7.0,
+        "iOS 27 action sheet stacks the Cancel capsule below the action capsules"
     );
     assert!(
-        cancel_rect.y1 > 800.0,
-        "touch action sheet anchors at BottomCenter: {}",
-        cancel_rect.y1
+        cancel_rect.x0 == delete_rect.x0 && cancel_rect.x1 == delete_rect.x1,
+        "action sheet capsules share the same card width"
+    );
+    assert!(
+        cancel_rect.y0 > 200.0 && cancel_rect.y1 < 680.0,
+        "iOS 27 action sheet floats centered in the window: {:?}",
+        cancel_rect
     );
     let (touch_delete, _) = touch_ui.accessibility_node("Delete");
     assert!(touch_ui.accessibility_action(touch_delete, Action::Click));

@@ -105,7 +105,7 @@ fn sidebar_rows_are_taller() {
     };
     assert_eq!(height(ListStyle::Inset), 28.0);
     assert_eq!(height(ListStyle::Sidebar), 32.0);
-    assert_eq!(height(ListStyle::InsetGrouped), 44.0);
+    assert_eq!(height(ListStyle::InsetGrouped), 52.0);
 }
 
 #[tessera]

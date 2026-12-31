@@ -174,8 +174,8 @@ fn floating_bar_and_compact_sidebar_adaptable_render_liquid_glass_bottom_capsule
             .find(|(_, node)| node.role() == Role::TabList)
             .expect("floating tab list");
         let bar_bounds = tab_list.bounds().expect("bar bounds");
-        assert_eq!(bar_bounds.x0, 16.0, "16dp horizontal margin");
-        assert_eq!(bar_bounds.x1, 386.0, "402 - 16dp horizontal margin");
+        assert_eq!(bar_bounds.x0, 21.0, "21dp horizontal margin");
+        assert_eq!(bar_bounds.x1, 381.0, "402 - 21dp horizontal margin");
         assert_eq!(bar_bounds.y1 - bar_bounds.y0, 62.0, "62dp capsule height");
         assert_eq!(bar_bounds.y1, 862.0, "874 - 12dp bottom margin");
 

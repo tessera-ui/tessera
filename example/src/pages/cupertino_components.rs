@@ -6,6 +6,7 @@ use tessera_components::{
     boxed::boxed,
     column::column,
     experiment::cupertino::{
+        button::{ButtonStyle, button},
         glass::{GlassMaterial, glass},
         list::{ListStyle, list, list_row, list_section},
         navigation_split_view::{NavigationSplitViewVisibility, navigation_split_view},
@@ -817,6 +818,18 @@ fn compact_tab_shell(
         .detent(SheetDetent::Medium)
         .show_grabber(true)
         .title(I18N.text("ui-cupertino-env-title"))
+        .header(move || {
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(Modifier::new().fill_max_width())
+                .children(move || {
+                    text(I18N.text("ui-cupertino-env-title")).style(TextStyle::headline());
+                    spacer().modifier(Modifier::new().weight(1.0));
+                    button(I18N.text("ui-cupertino-done"))
+                        .style(ButtonStyle::GlassProminent)
+                        .on_click(move || env.inspector_open.set(false));
+                });
+        })
         .on_dismiss(move || env.inspector_open.set(false))
         .content(move || {
             environment_panel(env, theme, true);
@@ -946,7 +959,7 @@ fn compact_components_index(
                     left: Dp(0.0),
                     right: Dp(0.0),
                     top: Dp(4.0),
-                    bottom: Dp(96.0),
+                    bottom: Dp(104.0),
                 })
                 .child(move || {
                     list()

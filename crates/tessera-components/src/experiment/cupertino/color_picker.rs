@@ -43,7 +43,7 @@ const SPECTRUM_SEGMENTS: usize = 36;
 const SPECTRUM_RING_WIDTH: Dp = Dp(3.0);
 const SPECTRUM_RING_GAP: Dp = Dp(2.0);
 const DESKTOP_WELL_DIAMETER: Dp = Dp(28.0);
-const TOUCH_WELL_DIAMETER: Dp = Dp(32.0);
+const TOUCH_WELL_DIAMETER: Dp = Dp(28.0);
 
 /// Named system colors and grayscale swatches offered in the color palette popover.
 fn palette() -> [(String, Color); 16] {

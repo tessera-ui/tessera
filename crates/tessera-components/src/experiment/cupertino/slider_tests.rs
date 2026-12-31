@@ -410,8 +410,8 @@ fn touch_stadium_thumb_editing_callbacks_and_accessory_labels_layout_cleanly() {
     let (_, node) = ui.accessibility_node("Brightness");
     assert!(node.supports_action(Action::SetValue));
     let track_bounds = node.bounds().expect("track bounds");
-    // Touch stepped slider stays 28dp tall without external tick dots below the track.
-    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+    // Touch stepped slider uses the iOS 27 34dp row height without external tick dots below the track.
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 34.0);
     assert!(
         track_bounds.x0 > 0.0,
         "leading minimum label precedes track"
@@ -575,7 +575,7 @@ fn touch_tick_marks_stay_continuous_within_28dp_and_honor_reduce_transparency() 
         .1
         .bounds()
         .expect("track bounds");
-    assert_eq!(track_bounds.y1 - track_bounds.y0, 28.0);
+    assert_eq!(track_bounds.y1 - track_bounds.y0, 34.0);
 
     // Drag to 25% of track travel; tick_marks must NOT snap to 0.0 / 0.5 / 1.0.
     let travel_start = track_bounds.x0 + 18.5;

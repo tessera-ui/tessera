@@ -190,6 +190,7 @@ pub fn navigation_stack(
     } else {
         None
     };
+    let is_touch = idiom.is_touch();
     let header_search = if inline_toolbar_search.is_some() {
         None
     } else {
@@ -236,10 +237,10 @@ pub fn navigation_stack(
                 large_title_header(title.clone(), heading_color, transition_offset);
             }
             if let Some(search_slot) = header_search {
-                header_slot(search_slot, Dp(6.0));
+                header_slot(search_slot, Dp(6.0), is_touch);
             }
             if let Some(accessory_slot) = bottom_accessory {
-                header_slot(accessory_slot, Dp(4.0));
+                header_slot(accessory_slot, Dp(4.0), is_touch);
             }
             if let Some(content_slot) = content {
                 stack_page(shortcut, transition_offset, content_slot);
@@ -251,7 +252,7 @@ pub fn navigation_stack(
 fn large_title_header(title: String, color: Color, transition_offset: f32) {
     let mut modifier = Modifier::new()
         .fill_max_width()
-        .padding_symmetric(Dp(18.0), Dp(4.0));
+        .padding_symmetric(Dp(20.0), Dp(5.0));
     if transition_offset != 0.0 {
         let alpha = (1.0 - transition_offset.abs() / 44.0).clamp(0.35, 1.0);
         modifier = modifier
@@ -261,13 +262,7 @@ fn large_title_header(title: String, color: Color, transition_offset: f32) {
     boxed().modifier(modifier).children(move || {
         text(title.clone())
             .single_line(true)
-            .style(TextStyle {
-                font_size: Dp(30.0),
-                line_height: Dp(36.0),
-                font_weight: 700,
-                letter_spacing: Dp(-0.4),
-                ..TextStyle::large_title_emphasized()
-            })
+            .style(TextStyle::large_title_emphasized())
             .color(color)
             .modifier(Modifier::new().semantics(SemanticsArgs {
                 role: Some(Role::Heading),
@@ -277,12 +272,13 @@ fn large_title_header(title: String, color: Color, transition_offset: f32) {
 }
 
 #[tessera]
-fn header_slot(slot: RenderSlot, vertical_padding: Dp) {
+fn header_slot(slot: RenderSlot, vertical_padding: Dp, is_touch: bool) {
+    let horizontal = Dp(if is_touch { 20.0 } else { 16.0 });
     boxed()
         .modifier(
             Modifier::new()
                 .fill_max_width()
-                .padding_symmetric(Dp(16.0), vertical_padding),
+                .padding_symmetric(horizontal, vertical_padding),
         )
         .children_shared(slot);
 }

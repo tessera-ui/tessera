@@ -42,6 +42,7 @@ const COLUMN_ROW_VERTICAL_PADDING: Dp = Dp(4.0);
 const STACKED_LABEL_GAP: Dp = Dp(4.0);
 const STACKED_ROW_GAP: Dp = Dp(10.0);
 const GROUPED_HORIZONTAL_INSET: Dp = Dp(16.0);
+const TOUCH_GROUPED_HORIZONTAL_INSET: Dp = Dp(20.0);
 
 /// The appearance and layout arrangement of a [`form`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -346,6 +347,7 @@ struct GroupedCardDraw {
     border_width: Dp,
     separator_color: Color,
     separator_inset: Dp,
+    symmetric_separator: bool,
     radius: Dp,
     separators: SharedSeparators,
 }
@@ -387,9 +389,19 @@ impl DrawModifierNode for GroupedCardDraw {
         let mut metadata = context.render_input.metadata_mut();
         let total_height_dp = Dp::from_pixels_f32(computed.height.to_f32());
         if self.separator_color.a > 0.0 {
+            let hairline = if self.symmetric_separator {
+                Dp::from_pixels_f32(1.0)
+            } else {
+                Dp(0.5)
+            };
+            let right_inset = if self.symmetric_separator {
+                self.separator_inset
+            } else {
+                Dp::ZERO
+            };
             for &sep_y in self.separators.0.borrow().iter() {
-                let top = Dp((Dp::from_pixels_f32(sep_y.to_f32()).0 - 0.25).max(0.0));
-                let bottom = Dp((total_height_dp.0 - top.0 - 0.5).max(0.0));
+                let top = Dp((Dp::from_pixels_f32(sep_y.to_f32()).0 - hairline.0 * 0.5).max(0.0));
+                let bottom = Dp((total_height_dp.0 - top.0 - hairline.0).max(0.0));
                 metadata
                     .fragment_mut()
                     .push_draw_command(PerceptualFillCommand {
@@ -398,7 +410,7 @@ impl DrawModifierNode for GroupedCardDraw {
                         path: None,
                         color: self.separator_color,
                         radii: [Dp::ZERO; 2],
-                        insets: [top, Dp::ZERO, bottom, self.separator_inset],
+                        insets: [top, right_inset, bottom, self.separator_inset],
                         clip_radius: None,
                         line: None,
                         edge_smoothness: 1.0,
@@ -577,13 +589,15 @@ pub fn labeled_content(#[prop(into)] label: String, content: Option<RenderSlot>)
                 });
         }
         Some(FormContext { grouped: true }) => {
-            let min_height = if touch { Dp(44.0) } else { Dp(32.0) };
+            let min_height = if touch { Dp(52.0) } else { Dp(32.0) };
             let horizontal = if in_section_card {
                 Dp::ZERO
+            } else if touch {
+                TOUCH_GROUPED_HORIZONTAL_INSET
             } else {
                 GROUPED_HORIZONTAL_INSET
             };
-            let vertical = if touch { Dp(10.0) } else { Dp(6.0) };
+            let vertical = if touch { Dp(12.0) } else { Dp(6.0) };
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .modifier(
@@ -694,7 +708,7 @@ pub fn form_section(
     let footer = footer.filter(|footer| !footer.is_empty());
     let secondary = theme.secondary_label_color();
     let header_style = if touch {
-        TextStyle::subheadline_emphasized()
+        TextStyle::headline()
     } else {
         TextStyle {
             font_size: Dp(13.0),
@@ -709,8 +723,13 @@ pub fn form_section(
     };
 
     if grouped {
+        let horizontal_inset = if touch {
+            TOUCH_GROUPED_HORIZONTAL_INSET
+        } else {
+            GROUPED_HORIZONTAL_INSET
+        };
         let radius = if touch { Dp(26.0) } else { Dp(12.0) };
-        let min_row_height = if touch { Dp(44.0) } else { Dp(32.0) };
+        let min_row_height = if touch { Dp(52.0) } else { Dp(32.0) };
         let border_width = if touch { Dp::ZERO } else { Dp(0.5) };
         let separators = remember(SharedSeparators::default).get();
         let card_fill = theme.secondary_system_grouped_background();
@@ -729,9 +748,9 @@ pub fn form_section(
                         .modifier(
                             Modifier::new()
                                 .padding(Padding {
-                                    left: GROUPED_HORIZONTAL_INSET,
-                                    right: GROUPED_HORIZONTAL_INSET,
-                                    bottom: Dp(6.0),
+                                    left: horizontal_inset,
+                                    right: horizontal_inset,
+                                    bottom: Dp(if touch { 7.0 } else { 6.0 }),
                                     ..Default::default()
                                 })
                                 .semantics(SemanticsArgs {
@@ -744,6 +763,8 @@ pub fn form_section(
 
                 grouped_section_card(
                     min_row_height,
+                    horizontal_inset,
+                    touch,
                     card_fill,
                     separator_color,
                     border_width,
@@ -756,8 +777,8 @@ pub fn form_section(
                     boxed()
                         .alignment(Alignment::TopStart)
                         .modifier(Modifier::new().padding(Padding {
-                            left: GROUPED_HORIZONTAL_INSET,
-                            right: GROUPED_HORIZONTAL_INSET,
+                            left: horizontal_inset,
+                            right: horizontal_inset,
                             top: Dp(6.0),
                             ..Default::default()
                         }))
@@ -773,8 +794,8 @@ pub fn form_section(
                         .style(TextStyle::footnote())
                         .color(secondary)
                         .modifier(Modifier::new().padding(Padding {
-                            left: GROUPED_HORIZONTAL_INSET,
-                            right: GROUPED_HORIZONTAL_INSET,
+                            left: horizontal_inset,
+                            right: horizontal_inset,
                             top: Dp(6.0),
                             ..Default::default()
                         }));
@@ -822,9 +843,12 @@ pub fn form_section(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tessera]
 fn grouped_section_card(
     min_row_height: Dp,
+    horizontal_inset: Dp,
+    symmetric_separator: bool,
     card_fill: Color,
     separator_color: Color,
     border_width: Dp,
@@ -834,7 +858,7 @@ fn grouped_section_card(
 ) {
     layout(StatefulLayoutPolicy(GroupedCardLayout {
         min_row_height,
-        horizontal_inset: GROUPED_HORIZONTAL_INSET,
+        horizontal_inset,
         separators: separators.clone(),
     }))
     .draw(GroupedCardDraw {
@@ -842,7 +866,8 @@ fn grouped_section_card(
         border_color: separator_color,
         border_width,
         separator_color,
-        separator_inset: GROUPED_HORIZONTAL_INSET,
+        separator_inset: horizontal_inset,
+        symmetric_separator,
         radius,
         separators,
     })

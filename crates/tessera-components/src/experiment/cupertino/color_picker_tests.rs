@@ -64,12 +64,12 @@ fn touch_fixture() {
 }
 
 #[test]
-fn touch_idiom_uses_32dp_circular_spectrum_well() {
+fn touch_idiom_uses_28dp_circular_spectrum_well() {
     let mut ui = UiTest::new().viewport(320, 120).content(touch_fixture);
     ui.frame();
     let (_, node) = ui.accessibility_node("Glass Tint");
     assert_eq!(node.role(), Role::ColorWell);
     let bounds = node.bounds().expect("touch well bounds");
-    assert!((bounds.x1 - bounds.x0 - 32.0).abs() < 1.0);
-    assert!((bounds.y1 - bounds.y0 - 32.0).abs() < 1.0);
+    assert!((bounds.x1 - bounds.x0 - 28.0).abs() < 1.0);
+    assert!((bounds.y1 - bounds.y0 - 28.0).abs() < 1.0);
 }

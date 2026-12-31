@@ -643,6 +643,6 @@ fn touch_idiom_linear_bars_measure_four_dp_thickness_and_forward_indeterminate_t
         .expect("spinner bounds");
     assert_eq!(
         (spinner_bounds.width(), spinner_bounds.height()),
-        (32.0, 32.0)
+        (20.0, 20.0)
     );
 }

@@ -197,8 +197,8 @@ fn touch_root_uses_floating_toolbar_and_large_heading_below_toolbar_and_collapse
         .expect("share toolbar button");
     let share_bounds = share.bounds().expect("share bounds");
     assert_eq!(
-        heading_bounds.x0, 18.0,
-        "large title uses 18dp horizontal inset"
+        heading_bounds.x0, 20.0,
+        "large title uses 20dp horizontal inset"
     );
     assert!(
         heading_bounds.y0 >= share_bounds.y1,

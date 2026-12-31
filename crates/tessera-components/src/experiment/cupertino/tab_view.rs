@@ -12,7 +12,7 @@ use tessera_ui::{
     DrawModifierNode, FocusRequester, GestureState, LayoutPolicy, LayoutResult, MeasurementError,
     Modifier, PointerEventPass, PointerId, PointerInput, PointerInputModifierNode,
     PressKeyEventType, Px, PxPosition, PxSize, RenderSlot, RenderSlotWith, SemanticsModifierNode,
-    State,
+    State, WindowInsets,
     accesskit::{Action as AxAction, Role, Toggled},
     launch,
     layout::{LayoutChild, MeasureScope, Stack, layout},
@@ -59,7 +59,7 @@ const DEFAULT_COMPACT_BREAKPOINT: Dp = Dp(480.0);
 const SIDEBAR_TAB_WIDTH: Dp = Dp(180.0);
 const FLOATING_BAR_HEIGHT: Dp = Dp(62.0);
 const FLOATING_BAR_BOTTOM_MARGIN: Dp = Dp(12.0);
-const FLOATING_BAR_HORIZONTAL_MARGIN: Dp = Dp(16.0);
+const FLOATING_BAR_HORIZONTAL_MARGIN: Dp = Dp(21.0);
 const FLOATING_BAR_MAX_WIDTH: Dp = Dp(480.0);
 
 /// Metadata for a tab in a [`tab_view`], including an optional symbol, custom icon, and badge.
@@ -205,7 +205,13 @@ fn measure_floating_tab_view(
     bar: LayoutChild,
 ) -> Result<LayoutResult, MeasurementError> {
     let margin_x = Px::from(FLOATING_BAR_HORIZONTAL_MARGIN);
-    let margin_bottom = Px::from(FLOATING_BAR_BOTTOM_MARGIN);
+    let safe_bottom = WindowInsets::SystemBars.get().bottom;
+    let margin_bottom_dp = if safe_bottom.0 > 0.0 {
+        Dp((safe_bottom.0 - 13.0).max(21.0))
+    } else {
+        FLOATING_BAR_BOTTOM_MARGIN
+    };
+    let margin_bottom = Px::from(margin_bottom_dp);
     let max_bar_w = Px::from(FLOATING_BAR_MAX_WIDTH);
 
     if let Some(max_h) = parent.height.resolve_max() {
@@ -708,17 +714,27 @@ impl PointerInputModifierNode for FloatingTabPointer {
         let position = input.cursor_position_rel;
         let mut press = self.press.get();
         for change in input.pointer_changes.iter_mut() {
-            if press.is_some_and(|active| active.pointer != change.pointer_id) {
+            let sample_pos = change
+                .position()
+                .map(|point| input.local_to_window.inverse_point(point))
+                .or(position);
+            let is_left_press = matches!(
+                change.content,
+                CursorEventContent::Pressed(PressKeyEventType::Left)
+            );
+            if !is_left_press && press.is_some_and(|active| active.pointer != change.pointer_id) {
                 continue;
             }
             if change.is_consumed() {
-                press = None;
+                if press.is_some_and(|active| active.pointer == change.pointer_id) {
+                    press = None;
+                }
                 continue;
             }
             match change.content {
-                CursorEventContent::Pressed(PressKeyEventType::Left) if press.is_none() => {
-                    if let Some(position) = position {
-                        let (x, y) = (position.x, position.y);
+                CursorEventContent::Pressed(PressKeyEventType::Left) => {
+                    if let Some(sample_pos) = sample_pos {
+                        let (x, y) = (sample_pos.x, sample_pos.y);
                         if x >= 0.0
                             && x <= width
                             && y >= 0.0
@@ -737,8 +753,8 @@ impl PointerInputModifierNode for FloatingTabPointer {
                 }
                 CursorEventContent::Moved(_) => {
                     if let Some(active) = press.as_mut() {
-                        if let Some(position) = position {
-                            let (index, scrub_pos) = scrub_metrics(position.x, width, self.count);
+                        if let Some(sample_pos) = sample_pos {
+                            let (index, scrub_pos) = scrub_metrics(sample_pos.x, width, self.count);
                             active.position = scrub_pos;
                             if change.gesture_state == GestureState::Dragged {
                                 change.consume();
@@ -760,7 +776,7 @@ impl PointerInputModifierNode for FloatingTabPointer {
                 CursorEventContent::Released(PressKeyEventType::Left) => {
                     if let Some(active) = press.take() {
                         change.consume();
-                        let final_index = position
+                        let final_index = sample_pos
                             .map(|p| scrub_metrics(p.x, width, self.count).0)
                             .unwrap_or(active.index);
                         if active.committed != Some(final_index)
@@ -777,8 +793,7 @@ impl PointerInputModifierNode for FloatingTabPointer {
                         press = None;
                     }
                 }
-                CursorEventContent::Cancelled(PressKeyEventType::Left)
-                | CursorEventContent::Scroll(_) => {
+                CursorEventContent::Cancelled(_) | CursorEventContent::Scroll(_) => {
                     press = None;
                 }
                 _ => {}
@@ -1250,9 +1265,11 @@ fn floating_tab_item(
         None => Callback::noop(),
     };
     let dark = theme.appearance == Appearance::Dark;
-    let inactive_ink = theme
-        .glass_ink_color()
-        .with_alpha(if dark { 0.94 } else { 0.82 });
+    let inactive_ink = if dark {
+        theme.glass_ink_color().with_alpha(0.94)
+    } else {
+        theme.glass_ink_color()
+    };
     let ink = if active_weight >= 1.0 {
         tint_color
     } else if active_weight <= 0.0 {
@@ -1322,8 +1339,8 @@ fn floating_tab_item(
                             text(title.clone())
                                 .single_line(true)
                                 .style(TextStyle {
-                                    font_size: Dp(11.0),
-                                    line_height: Dp(13.0),
+                                    font_size: Dp(10.0),
+                                    line_height: Dp(12.0),
                                     font_weight: if is_selected { 600 } else { 500 },
                                     ..Default::default()
                                 })
@@ -1347,8 +1364,9 @@ fn tab_badge_pill(badge_text: String, background: Color) {
         .alignment(Alignment::Center)
         .modifier(
             Modifier::new()
+                .default_min_size(Dp(18.0), Dp(18.0))
                 .background_with_shape(background, Shape::CAPSULE)
-                .padding_symmetric(Dp(5.0), Dp(1.0))
+                .padding_symmetric(Dp(5.0), Dp(2.0))
                 .clear_and_set_semantics(SemanticsArgs {
                     hidden: true,
                     ..Default::default()
@@ -1358,9 +1376,9 @@ fn tab_badge_pill(badge_text: String, background: Color) {
             text(badge_text.clone())
                 .single_line(true)
                 .style(TextStyle {
-                    font_size: Dp(10.0),
-                    line_height: Dp(12.0),
-                    font_weight: 700,
+                    font_size: Dp(12.0),
+                    line_height: Dp(14.0),
+                    font_weight: 500,
                     ..Default::default()
                 })
                 .color(Color::WHITE);
