@@ -132,10 +132,12 @@ fn verify(
         "a resumed frame after foregrounding",
         |records| {
             let following = &records[suspended.len().min(records.len())..];
+            // Retained-composition resume renders a single startup frame without
+            // needing a cold rebuild's runtime_invalidation follow-up frame.
             following
                 .iter()
                 .position(|item| item["type"] == "runtime" && item["kind"] == "resumed")
-                .is_some_and(|position| ready(&following[position + 1..], require_runtime_redraw))
+                .is_some_and(|position| ready(&following[position + 1..], false))
         },
     )?;
     println!(
@@ -519,5 +521,38 @@ mod tests {
         ));
         assert_eq!(records.len(), 2);
         assert!(ready(&records, true));
+    }
+
+    #[test]
+    fn verify_accepts_single_resumed_startup_frame_when_composition_is_retained() -> Result<()> {
+        let initial = [
+            json!({"type":"frame", "frame":0, "render_time_ns":1, "components":[{"fn_name":"text"}], "redraw_reasons":["startup"]}),
+            json!({"type":"frame", "frame":1, "render_time_ns":1, "components":[{"fn_name":"text"}], "redraw_reasons":["runtime_invalidation"]}),
+        ];
+        let records = std::cell::RefCell::new(initial.to_vec());
+        verify(
+            || {
+                Ok(records
+                    .borrow()
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            },
+            || {
+                records
+                    .borrow_mut()
+                    .push(json!({"type":"runtime", "kind":"suspended"}));
+                Ok(())
+            },
+            || {
+                let mut records = records.borrow_mut();
+                records.push(json!({"type":"runtime", "kind":"resumed"}));
+                records.push(json!({"type":"frame", "frame":2, "render_time_ns":1, "components":[{"fn_name":"text"}], "redraw_reasons":["startup"]}));
+                Ok(())
+            },
+            true,
+        )?;
+        Ok(())
     }
 }
