@@ -30,7 +30,6 @@ use crate::{
     pages::{
         cupertino_components::{AppDrawerOpener, CupertinoComponentsPageDestination},
         custom_shader::CustomShaderPageDestination,
-        glass_components::GlassComponentsPageDestination,
         home::HomePageDestination,
         material_components::{MaterialComponentsPageDestination, current_article},
     },
@@ -190,14 +189,6 @@ pub(crate) fn app(
                                 )
                                 .icon_asset(outlined::WIDGETS_SVG)
                                 .selected_icon_asset(filled::WIDGETS_SVG);
-                                nav_item(
-                                    "ui-glass-components",
-                                    GlassComponentsPageDestination {},
-                                    nav_controller,
-                                    side_sheet_controller,
-                                )
-                                .icon_asset(outlined::WATER_DROP_SVG)
-                                .selected_icon_asset(filled::WATER_DROP_SVG);
                                 nav_item(
                                     "ui-custom-shader",
                                     CustomShaderPageDestination {},
@@ -490,7 +481,6 @@ mod tests {
         let handles = navigation.get().unwrap();
         for label in [
             "Home",
-            "Glass components",
             "Custom shader",
             "Material components",
             "Cupertino components",
@@ -509,7 +499,6 @@ mod tests {
             click(&mut renderer, label);
             assert!(handles.router.with(|router| match label {
                 "Home" => router.current_is::<HomePageDestination>(),
-                "Glass components" => router.current_is::<GlassComponentsPageDestination>(),
                 "Custom shader" => router.current_is::<CustomShaderPageDestination>(),
                 "Material components" => router.current_is::<MaterialComponentsPageDestination>(),
                 "Cupertino components" => router.current_is::<CupertinoComponentsPageDestination>(),
@@ -649,7 +638,7 @@ mod tests {
             handles.directory.with_mut(SideSheetController::close);
             handles
                 .router
-                .with_mut(|router| router.replace(GlassComponentsPageDestination {}));
+                .with_mut(|router| router.replace(CustomShaderPageDestination {}));
         });
         session.advance(std::time::Duration::from_millis(1_000));
         session.advance(std::time::Duration::from_millis(500));
@@ -660,28 +649,16 @@ mod tests {
                 [("language", I18N.text("ui-language-chinese").into())],
             )
         });
-        let (click_action, spacing) = session.run(|| {
-            (
-                I18N.text("ui-glass-click-action"),
-                I18N.text("ui-glass-spacing"),
-            )
-        });
+        let animation_speed = session.run(|| I18N.text("ui-animation-speed"));
         let accessibility = session.inspect_accessibility().unwrap();
         let language = accessibility
             .find(&language, Role::Button)
             .expect("language action")
             .0;
-        let click_action = accessibility
-            .find(&click_action, Role::Switch)
-            .expect("glass click action after navigation")
-            .0;
-        assert!(session.accessibility_action(click_action, Action::Click));
-        session.frames(1);
-        let accessibility = session.inspect_accessibility().unwrap();
         let (slider, initial_value) = accessibility
-            .find(&spacing, Role::Slider)
+            .find(&animation_speed, Role::Slider)
             .map(|(id, node)| (id, node.numeric_value().unwrap()))
-            .expect("glass spacing slider");
+            .expect("animation speed slider");
         assert!(session.accessibility_action(slider, Action::Increment));
         session.frames(1);
         let accessibility = session.inspect_accessibility().unwrap();
@@ -708,7 +685,7 @@ mod tests {
             assert!(session.run(|| {
                 handles
                     .router
-                    .with(RouterController::current_is::<GlassComponentsPageDestination>)
+                    .with(RouterController::current_is::<CustomShaderPageDestination>)
             }));
             let current = session.inspect_accessibility().unwrap();
             assert_eq!(
