@@ -10,6 +10,18 @@ use crate::{
     render_scene::{DrawRegion, PaddingRect, SampleRegion},
 };
 
+/// Hardware blending color space preferred by a draw command.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DrawBlendSpace {
+    /// Blend in linear color space against the default scene attachment.
+    #[default]
+    Linear,
+    /// Blend in encoded sRGB color space using a non-sRGB view aliasing the
+    /// scene target when view-format aliasing is supported, avoiding a scene
+    /// snapshot copy. Falls back to [`DrawCommand::sample_region`] otherwise.
+    Srgb,
+}
+
 /// Trait for graphics rendering commands that can be processed by draw
 /// pipelines.
 ///
@@ -42,6 +54,15 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
     /// Applying opacity must preserve the declared draw and sampling regions.
     fn supports_partial_redraw(&self) -> bool {
         false
+    }
+
+    /// Preferred hardware blending space for this command when supported by
+    /// the render target. Commands returning [`DrawBlendSpace::Srgb`] run in a
+    /// non-sRGB view aliasing the scene target without sampling the scene when
+    /// view-format aliasing is available, falling back to [`Self::sample_region`]
+    /// otherwise.
+    fn blend_space(&self) -> DrawBlendSpace {
+        DrawBlendSpace::Linear
     }
 
     /// Specifies sample requirements for this draw operation.

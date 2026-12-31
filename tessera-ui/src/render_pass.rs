@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 use crate::{
     Px, PxRect,
-    render::{Command, ComputeCommand, DrawCommand, DrawRegion, SampleRegion},
+    render::{Command, ComputeCommand, DrawBlendSpace, DrawCommand, DrawRegion, SampleRegion},
     render_graph::{DrawGeometry, RenderGraphOp},
 };
 
@@ -35,6 +35,7 @@ impl ClipItem {
 struct ScheduledDraw<'a> {
     draw: DrawCommandWithMetadata<'a>,
     clip_path_id: usize,
+    visible_draw_rect: PxRect,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ struct DrawLayer<'a> {
     draw_bounds: Option<PxRect>,
     sampling_bounds: Option<PxRect>,
     reads_scene: bool,
+    blend_space: DrawBlendSpace,
     after_compute: bool,
     has_internal_overlap: bool,
 }
@@ -54,6 +56,7 @@ impl<'a> RenderPassGraph<'a> {
         ops: impl IntoIterator<Item = &'a RenderGraphOp>,
         texture_size: wgpu::Extent3d,
         partial_damage: Option<PxRect>,
+        srgb_blend_enabled: bool,
     ) -> Self {
         let ops = ops.into_iter();
         let target_rect = PxRect::new(
@@ -102,9 +105,19 @@ impl<'a> RenderPassGraph<'a> {
                         segment_after_compute = true;
                     }
 
-                    let sampling_rect = cmd
-                        .sample_region()
-                        .map(|region| extract_sampling_rect(Some(region), geometry, texture_size));
+                    let blend_space =
+                        if srgb_blend_enabled && cmd.blend_space() == DrawBlendSpace::Srgb {
+                            DrawBlendSpace::Srgb
+                        } else {
+                            DrawBlendSpace::Linear
+                        };
+                    let sampling_rect = if blend_space == DrawBlendSpace::Srgb {
+                        None
+                    } else {
+                        cmd.sample_region().map(|region| {
+                            extract_sampling_rect(Some(region), geometry, texture_size)
+                        })
+                    };
                     let reads_scene = sampling_rect.is_some();
                     if segment_layers
                         .first()
@@ -169,7 +182,11 @@ impl<'a> RenderPassGraph<'a> {
                                 .iter()
                                 .any(|s| !s.is_orthogonal(&visible_draw_rect));
                         if waw || war {
-                            min_layer = min_layer.max(k);
+                            if layer.blend_space != blend_space {
+                                min_layer = min_layer.max(k + 1);
+                            } else {
+                                min_layer = min_layer.max(k);
+                            }
                         }
                     }
 
@@ -178,11 +195,12 @@ impl<'a> RenderPassGraph<'a> {
                         .enumerate()
                         .skip(min_layer)
                         .find_map(|(idx, layer)| {
-                            let compatible = if layer.after_compute {
-                                reads_scene
-                            } else {
-                                layer.reads_scene || !reads_scene
-                            };
+                            let compatible = layer.blend_space == blend_space
+                                && if layer.after_compute {
+                                    reads_scene
+                                } else {
+                                    layer.reads_scene || !reads_scene
+                                };
                             compatible.then_some(idx)
                         })
                         .unwrap_or_else(|| {
@@ -191,6 +209,7 @@ impl<'a> RenderPassGraph<'a> {
                             segment_after_compute = false;
                             segment_layers.push(DrawLayer {
                                 reads_scene,
+                                blend_space,
                                 after_compute,
                                 ..DrawLayer::default()
                             });
@@ -235,6 +254,7 @@ impl<'a> RenderPassGraph<'a> {
                             draw_rect,
                         },
                         clip_path_id,
+                        visible_draw_rect,
                     });
                 }
                 Command::Compute(cmd) => {
@@ -349,9 +369,14 @@ impl<'a> RenderPassGraph<'a> {
 
     pub(crate) fn iter_passes(&self) -> impl Iterator<Item = RenderPassRef<'_, 'a>> {
         self.passes.iter().map(|pass| match pass {
-            RenderPassPlan::Draw { draws, reads_scene } => RenderPassRef::Draw {
+            RenderPassPlan::Draw {
+                draws,
+                reads_scene,
+                blend_space,
+            } => RenderPassRef::Draw {
                 draws: &self.draws[draws.clone()],
                 reads_scene: *reads_scene,
+                blend_space: *blend_space,
             },
             RenderPassPlan::Compute(range) => RenderPassRef::Compute(&self.computes[range.clone()]),
         })
@@ -368,6 +393,7 @@ pub(crate) enum RenderPassRef<'p, 'a> {
     Draw {
         draws: &'p [DrawOrClip<'a>],
         reads_scene: bool,
+        blend_space: DrawBlendSpace,
     },
     Compute(&'p [ComputePlanItem<'a>]),
 }
@@ -377,6 +403,7 @@ pub(crate) enum RenderPassPlan {
     Draw {
         draws: Range<usize>,
         reads_scene: bool,
+        blend_space: DrawBlendSpace,
     },
     /// Filters the scene for the draws that sample it next.
     Compute(Range<usize>),
@@ -508,6 +535,7 @@ fn flush_draw_layers<'a>(
             passes.push(RenderPassPlan::Draw {
                 draws: start..draws.len(),
                 reads_scene: false,
+                blend_space: DrawBlendSpace::Linear,
             });
         }
         clip_paths.clear();
@@ -516,13 +544,16 @@ fn flush_draw_layers<'a>(
         return;
     }
 
-    // Sort pairwise-disjoint layers before emitting so lookahead to the next
-    // layer's first clip path is accurate.
+    // Sort pairwise-disjoint layers and dependency-reorder overlapping layers
+    // before emitting so lookahead to the next layer's first clip path is
+    // accurate.
     for layer in segment_layers.iter_mut() {
         if !layer.has_internal_overlap && layer.draws.len() > 1 {
             layer
                 .draws
                 .sort_by_key(|item| (item.clip_path_id, item.draw.type_id));
+        } else if layer.draws.len() > 1 && layer.draws.len() <= 256 {
+            reorder_overlapping_layer_draws(&mut layer.draws);
         }
     }
 
@@ -560,12 +591,93 @@ fn flush_draw_layers<'a>(
         passes.push(RenderPassPlan::Draw {
             draws: start..draws.len(),
             reads_scene: layer.reads_scene,
+            blend_space: layer.blend_space,
         });
     }
 
     clip_paths.clear();
     *current_clip_path_id = None;
     *segment_after_compute = false;
+}
+
+/// Reorders draws inside a layer with internal overlaps so compatible draws
+/// batch together while strictly preserving relative order between any two
+/// draws whose `visible_draw_rect`s overlap.
+fn reorder_overlapping_layer_draws(draws: &mut [ScheduledDraw<'_>]) {
+    let n = draws.len();
+    let mut in_degree: SmallVec<[u16; 64]> = SmallVec::with_capacity(n);
+    in_degree.resize(n, 0);
+    for i in 0..n {
+        let rect_i = draws[i].visible_draw_rect;
+        let mut count = 0u16;
+        for j in 0..i {
+            if !draws[j].visible_draw_rect.is_orthogonal(&rect_i) {
+                count += 1;
+            }
+        }
+        in_degree[i] = count;
+    }
+
+    let mut emitted: SmallVec<[bool; 64]> = SmallVec::with_capacity(n);
+    emitted.resize(n, false);
+    let mut order: SmallVec<[usize; 64]> = SmallVec::with_capacity(n);
+    let mut last_key: Option<(usize, std::any::TypeId)> = None;
+
+    for _ in 0..n {
+        let mut same_batch: Option<usize> = None;
+        let mut same_clip: Option<usize> = None;
+        let mut first_ready: Option<usize> = None;
+        for i in 0..n {
+            if emitted[i] || in_degree[i] != 0 {
+                continue;
+            }
+            if first_ready.is_none() {
+                first_ready = Some(i);
+            }
+            if let Some((last_clip, last_type)) = last_key {
+                let item = &draws[i];
+                if item.clip_path_id == last_clip {
+                    if item.draw.type_id == last_type {
+                        same_batch = Some(i);
+                        break;
+                    }
+                    if same_clip.is_none() {
+                        same_clip = Some(i);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let chosen = same_batch
+            .or(same_clip)
+            .or(first_ready)
+            .expect("DAG always has a ready draw");
+        emitted[chosen] = true;
+        let chosen_rect = draws[chosen].visible_draw_rect;
+        for k in (chosen + 1)..n {
+            if !emitted[k] && !chosen_rect.is_orthogonal(&draws[k].visible_draw_rect) {
+                in_degree[k] -= 1;
+            }
+        }
+        last_key = Some((draws[chosen].clip_path_id, draws[chosen].draw.type_id));
+        order.push(chosen);
+    }
+
+    // Apply permutation in place using a position map.
+    let mut cur_at: SmallVec<[usize; 64]> = (0..n).collect();
+    let mut pos_of: SmallVec<[usize; 64]> = (0..n).collect();
+    for slot in 0..n {
+        let want = order[slot];
+        let cur_pos = pos_of[want];
+        if cur_pos != slot {
+            draws.swap(slot, cur_pos);
+            let displaced = cur_at[slot];
+            cur_at.swap(slot, cur_pos);
+            pos_of[want] = slot;
+            pos_of[displaced] = cur_pos;
+        }
+    }
 }
 
 fn flush_compute_pass(
@@ -631,7 +743,7 @@ mod tests {
             op(Command::ClipPop, 5, 0),
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 6, 50),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(
             plan.passes().len(),
             1,
@@ -667,7 +779,7 @@ mod tests {
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 2, 50),
             op(Command::ClipPop, 3, 0),
         ];
-        let plan = RenderPassGraph::build(&ops, target, Some(damage));
+        let plan = RenderPassGraph::build(&ops, target, Some(damage), false);
         let [RenderPassPlan::Draw { draws, .. }] = plan.passes() else {
             panic!("expected one draw pass");
         };
@@ -740,6 +852,7 @@ mod tests {
                 depth_or_array_layers: 1,
             },
             None,
+            false,
         );
         let draws = || {
             plan.passes().iter().flat_map(|pass| match pass {
@@ -835,7 +948,7 @@ mod tests {
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 1, 20),
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 50),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 1);
         assert!(matches!(
             &plan.passes()[0],
@@ -860,7 +973,7 @@ mod tests {
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 1, 20),
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 2, 20),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 2);
         assert!(matches!(
             &plan.passes()[0],
@@ -892,7 +1005,7 @@ mod tests {
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 1, 0),
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 2, 20),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 3);
         assert!(matches!(plan.passes()[0], RenderPassPlan::Compute(_)));
         assert!(matches!(
@@ -936,7 +1049,7 @@ mod tests {
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(false))), 5, 80),
             op(Command::ClipPop, 6, 0),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 1);
         assert_eq!(plan.draws().len(), 3);
         assert!(matches!(
@@ -1021,7 +1134,7 @@ mod tests {
             ops.push(op(Command::ClipPop, seq, 0));
             seq += 1;
         }
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 3);
         assert!(matches!(
             plan.passes()[0],
@@ -1083,7 +1196,7 @@ mod tests {
             make(3, false, 2, 0),
             make(4, true, 3, 0),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         let order: Vec<u8> = plan
             .draws()
             .iter()
@@ -1122,7 +1235,7 @@ mod tests {
             op(Command::ClipPop, 2, 0),
             op(Command::Draw(std::sync::Arc::new(ProbeDraw(true))), 3, 10),
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 2);
         let RenderPassPlan::Draw { draws: first, .. } = &plan.passes()[0] else {
             panic!("first draw pass");
@@ -1168,7 +1281,7 @@ mod tests {
         // rects [4..56] and [42..94], while the two sample rects overlap on
         // [42..56] (pure read-after-read).
         let ops = [make(0, 20), make(1, 58)];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         assert_eq!(plan.passes().len(), 1);
         assert!(matches!(
             plan.passes()[0],
@@ -1235,7 +1348,7 @@ mod tests {
                 sequence_index: 2,
             },
         ];
-        let plan = RenderPassGraph::build(&ops, target, None);
+        let plan = RenderPassGraph::build(&ops, target, None, false);
         let order: Vec<u8> = plan
             .draws()
             .iter()
@@ -1249,5 +1362,279 @@ mod tests {
             })
             .collect();
         assert_eq!(order, [1, 2, 3]);
+    }
+
+    #[test]
+    fn overlapping_layer_coalesces_disjoint_draws_above_background_preserving_order() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 200,
+            height: 200,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct Bg;
+        impl DrawCommand for Bg {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct CardB;
+        impl DrawCommand for CardB {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct CardC;
+        impl DrawCommand for CardC {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(Bg)),
+                type_id: std::any::TypeId::of::<Bg>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(0), Px(0)),
+                    PxSize::new(Px(200), Px(200)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(CardB)),
+                type_id: std::any::TypeId::of::<CardB>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(10), Px(10)),
+                    PxSize::new(Px(30), Px(30)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(CardC)),
+                type_id: std::any::TypeId::of::<CardC>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(60), Px(10)),
+                    PxSize::new(Px(30), Px(30)),
+                ),
+                opacity: 1.0,
+                sequence_index: 2,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(CardB)),
+                type_id: std::any::TypeId::of::<CardB>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(10), Px(60)),
+                    PxSize::new(Px(30), Px(30)),
+                ),
+                opacity: 1.0,
+                sequence_index: 3,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(CardC)),
+                type_id: std::any::TypeId::of::<CardC>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(60), Px(60)),
+                    PxSize::new(Px(30), Px(30)),
+                ),
+                opacity: 1.0,
+                sequence_index: 4,
+            },
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, false);
+        assert_eq!(plan.passes().len(), 1);
+        let order: Vec<&'static str> = plan
+            .draws()
+            .iter()
+            .filter_map(|item| match item {
+                DrawOrClip::Draw(draw) => {
+                    if draw.command.downcast_ref::<Bg>().is_some() {
+                        Some("Bg")
+                    } else if draw.command.downcast_ref::<CardB>().is_some() {
+                        Some("B")
+                    } else if draw.command.downcast_ref::<CardC>().is_some() {
+                        Some("C")
+                    } else {
+                        None
+                    }
+                }
+                DrawOrClip::Clip(_) => None,
+            })
+            .collect();
+        assert_eq!(order, ["Bg", "B", "B", "C", "C"]);
+    }
+
+    #[test]
+    fn overlapping_layer_preserves_order_of_overlapping_draws() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 100,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct TypeA(u8);
+        impl DrawCommand for TypeA {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct TypeB(u8);
+        impl DrawCommand for TypeB {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(TypeA(1))),
+                type_id: std::any::TypeId::of::<TypeA>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(10), Px(10)),
+                    PxSize::new(Px(40), Px(40)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(TypeB(2))),
+                type_id: std::any::TypeId::of::<TypeB>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(20), Px(20)),
+                    PxSize::new(Px(40), Px(40)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(TypeA(3))),
+                type_id: std::any::TypeId::of::<TypeA>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(30), Px(30)),
+                    PxSize::new(Px(40), Px(40)),
+                ),
+                opacity: 1.0,
+                sequence_index: 2,
+            },
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None, false);
+        let order: Vec<u8> = plan
+            .draws()
+            .iter()
+            .filter_map(|item| match item {
+                DrawOrClip::Draw(draw) => draw
+                    .command
+                    .downcast_ref::<TypeA>()
+                    .map(|a| a.0)
+                    .or_else(|| draw.command.downcast_ref::<TypeB>().map(|b| b.0)),
+                DrawOrClip::Clip(_) => None,
+            })
+            .collect();
+        assert_eq!(order, [1, 2, 3]);
+    }
+
+    #[test]
+    fn srgb_blend_commands_merge_overlapping_layers_without_scene_reads() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 200,
+            height: 200,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct Bg;
+        impl DrawCommand for Bg {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbFill;
+        impl DrawCommand for SrgbFill {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbText;
+        impl DrawCommand for SrgbText {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(Bg)),
+                type_id: std::any::TypeId::of::<Bg>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(0), Px(0)),
+                    PxSize::new(Px(200), Px(200)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(SrgbFill)),
+                type_id: std::any::TypeId::of::<SrgbFill>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(10), Px(10)),
+                    PxSize::new(Px(100), Px(40)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(SrgbText)),
+                type_id: std::any::TypeId::of::<SrgbText>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(20), Px(20)),
+                    PxSize::new(Px(60), Px(20)),
+                ),
+                opacity: 1.0,
+                sequence_index: 2,
+            },
+        ];
+
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        assert_eq!(plan.passes().len(), 2);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                blend_space: DrawBlendSpace::Linear,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: false,
+                blend_space: DrawBlendSpace::Srgb,
+                ..
+            }
+        ));
+
+        let fallback = RenderPassGraph::build(&ops, target, None, false);
+        assert_eq!(fallback.passes().len(), 3);
+        assert!(matches!(
+            fallback.passes()[1],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                blend_space: DrawBlendSpace::Linear,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fallback.passes()[2],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                blend_space: DrawBlendSpace::Linear,
+                ..
+            }
+        ));
     }
 }

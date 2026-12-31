@@ -5,7 +5,7 @@ mod pipeline;
 
 use crate::render_graph::DrawGeometry;
 
-pub use command::DrawCommand;
+pub use command::{DrawBlendSpace, DrawCommand};
 pub use pipeline::{
     DrawContext, DrawPreparationContext, DrawPreparationPassContext, DrawablePipeline,
     FrameContext, PipelineRegistry,

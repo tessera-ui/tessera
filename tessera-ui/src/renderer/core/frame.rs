@@ -6,7 +6,8 @@ use tracing::{debug, error, warn};
 use crate::{
     LocalToWindow, Px, PxPosition, PxRect, PxSize,
     render::{
-        DrawCommand, SampleRegion, ScratchFit, ScratchTexture, ScratchTextureDescriptor,
+        DrawBlendSpace, DrawCommand, SampleRegion, ScratchFit, ScratchTexture,
+        ScratchTextureDescriptor,
         compute::{ErasedComputeBatchItem, ErasedDispatchContext},
         drawer::{ErasedDrawContext, ErasedDrawPreparationContext},
     },
@@ -33,6 +34,7 @@ struct RenderPassParams<'a, 'commands> {
     write_target: &'a wgpu::TextureView,
     commands_in_pass: &'a [DrawOrClip<'commands>],
     scene: Option<(&'a wgpu::TextureView, PxRect)>,
+    blend_space: DrawBlendSpace,
     drawer: &'a mut Drawer,
     graphics: &'a crate::render::GraphicsDevice,
     device: &'a wgpu::Device,
@@ -52,6 +54,17 @@ struct BlitParams<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     /// Source position of the target's first texel.
     source_origin: PxPosition,
+}
+
+enum SurfaceOutput<'a> {
+    Acquired {
+        view: &'a wgpu::TextureView,
+        direct_texture: Option<&'a wgpu::Texture>,
+        acquire: std::time::Duration,
+    },
+    Deferred {
+        transactional: bool,
+    },
 }
 
 struct RenderCoreFrameState<'a> {
@@ -99,6 +112,70 @@ impl RenderCore {
     #[cfg(all(feature = "headless", not(target_family = "wasm")))]
     pub(crate) fn invalidate_previous_graph(&mut self) {
         self.previous_graph = None;
+    }
+
+    fn acquire_surface_frame(
+        &mut self,
+        transactional: bool,
+    ) -> Result<(wgpu::SurfaceTexture, bool, std::time::Duration), RenderSurfaceOutcome> {
+        let acquire_start = Instant::now();
+        let surface = self
+            .surface
+            .as_ref()
+            .expect("surface presence checked above");
+        #[cfg(target_os = "ios")]
+        if self.ios_platform_views.is_some() {
+            // WGPU reads this flag when acquiring a drawable, not when presenting it.
+            // SAFETY: The live surface owns the layer; changing its presentation flag
+            // on the UIKit thread does not change WGPU's configuration or ownership.
+            let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+                .expect("UIKit platform views require a Metal surface");
+            let layer = metal.render_layer().lock();
+            if layer.presentsWithTransaction() != transactional {
+                layer.setPresentsWithTransaction(transactional);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.macos_platform_views.is_some() {
+            let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+                .expect("AppKit platform views require a Metal surface");
+            let layer = metal.render_layer().lock();
+            if layer.presentsWithTransaction() != transactional {
+                layer.setPresentsWithTransaction(transactional);
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let _ = transactional;
+        let (frame, reconfigure_after_present) = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                debug!("Surface suboptimal, rendering frame before reconfiguring...");
+                (frame, true)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                warn!("Surface timeout. Frame will be dropped.");
+                return Err(RenderSurfaceOutcome::Retry);
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                warn!("Surface occluded. Frame will be dropped.");
+                return Err(RenderSurfaceOutcome::Occluded);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                debug!("Surface outdated, reconfiguring...");
+                self.resize_surface();
+                return Err(RenderSurfaceOutcome::Retry);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                warn!("Surface lost, recreating surface...");
+                self.recreate_surface();
+                return Err(RenderSurfaceOutcome::Retry);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                error!("Surface validation error. Frame will be dropped.");
+                return Err(RenderSurfaceOutcome::Dropped);
+            }
+        };
+        Ok((frame, reconfigure_after_present, acquire_start.elapsed()))
     }
 
     pub(crate) fn render(
@@ -169,7 +246,6 @@ impl RenderCore {
             );
             return RenderSurfaceOutcome::Presented;
         }
-        let acquire_start = Instant::now();
         #[cfg(target_os = "ios")]
         let ios_host = self
             .ios_platform_views
@@ -192,65 +268,69 @@ impl RenderCore {
             .filter(|_| graph.has_platform_views() || self.linux_composition_active);
         #[cfg(target_family = "wasm")]
         let web_host = self.web_platform_views.clone();
-        let (output_frame, reconfigure_after_present) = {
-            let surface = self
-                .surface
-                .as_ref()
-                .expect("surface presence checked above");
+        #[cfg(target_os = "ios")]
+        let has_platform_host = ios_host.is_some();
+        #[cfg(target_os = "macos")]
+        let has_platform_host = macos_host.is_some();
+        #[cfg(target_os = "windows")]
+        let has_platform_host = windows_host.is_some();
+        #[cfg(target_os = "linux")]
+        let has_platform_host = linux_host.is_some();
+        #[cfg(target_family = "wasm")]
+        let has_platform_host = web_host.is_some();
+        #[cfg(not(any(
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_family = "wasm"
+        )))]
+        let has_platform_host = false;
+
+        if !has_platform_host {
+            // Defer swapchain acquisition for offscreen frames so drawable waits
+            // do not stall pass planning, compute work, or offscreen encoding.
+            let (output_frame, reconfigure_after_present) = match self.render_into_view_inner(
+                graph,
+                SurfaceOutput::Deferred {
+                    transactional: false,
+                },
+                #[cfg(feature = "debug-dirty-overlay")]
+                dirty_overlay_rects,
+            ) {
+                Ok(Some(acquired)) => acquired,
+                Ok(None) => return RenderSurfaceOutcome::Presented,
+                Err(outcome) => return outcome,
+            };
+            let present_start = Instant::now();
+            self.queue.present(output_frame);
+            if reconfigure_after_present {
+                self.resize_surface();
+            }
+            if let Some(breakdown) = self.last_render_breakdown.as_mut() {
+                breakdown.present = present_start.elapsed();
+            }
+            return RenderSurfaceOutcome::Presented;
+        }
+
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        let transactional = {
             #[cfg(target_os = "ios")]
-            if self.ios_platform_views.is_some() {
-                // WGPU reads this flag when acquiring a drawable, not when presenting it.
-                // SAFETY: The live surface owns the layer; changing its presentation flag
-                // on the UIKit thread does not change WGPU's configuration or ownership.
-                let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
-                    .expect("UIKit platform views require a Metal surface");
-                let layer = metal.render_layer().lock();
-                let transactional = ios_host.is_some();
-                if layer.presentsWithTransaction() != transactional {
-                    layer.setPresentsWithTransaction(transactional);
-                }
+            {
+                ios_host.is_some()
             }
             #[cfg(target_os = "macos")]
-            if self.macos_platform_views.is_some() {
-                let metal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
-                    .expect("AppKit platform views require a Metal surface");
-                let layer = metal.render_layer().lock();
-                let transactional = macos_host.is_some();
-                if layer.presentsWithTransaction() != transactional {
-                    layer.setPresentsWithTransaction(transactional);
-                }
-            }
-            match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                    debug!("Surface suboptimal, rendering frame before reconfiguring...");
-                    (frame, true)
-                }
-                wgpu::CurrentSurfaceTexture::Timeout => {
-                    warn!("Surface timeout. Frame will be dropped.");
-                    return RenderSurfaceOutcome::Retry;
-                }
-                wgpu::CurrentSurfaceTexture::Occluded => {
-                    warn!("Surface occluded. Frame will be dropped.");
-                    return RenderSurfaceOutcome::Occluded;
-                }
-                wgpu::CurrentSurfaceTexture::Outdated => {
-                    debug!("Surface outdated, reconfiguring...");
-                    self.resize_surface();
-                    return RenderSurfaceOutcome::Retry;
-                }
-                wgpu::CurrentSurfaceTexture::Lost => {
-                    warn!("Surface lost, recreating surface...");
-                    self.recreate_surface();
-                    return RenderSurfaceOutcome::Retry;
-                }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    error!("Surface validation error. Frame will be dropped.");
-                    return RenderSurfaceOutcome::Dropped;
-                }
+            {
+                macos_host.is_some()
             }
         };
-        let acquire = acquire_start.elapsed();
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let transactional = false;
+        let (output_frame, reconfigure_after_present, acquire) =
+            match self.acquire_surface_frame(transactional) {
+                Ok(acquired) => acquired,
+                Err(outcome) => return outcome,
+            };
         #[cfg(target_os = "ios")]
         let (graph, ios_transaction) = if let Some(host) = ios_host {
             use crate::ios::platform_views::IosCompositionTransaction;
@@ -740,8 +820,30 @@ impl RenderCore {
         #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
         acquire: std::time::Duration,
     ) {
+        let _ = self.render_into_view_inner(
+            graph,
+            SurfaceOutput::Acquired {
+                view: output_view,
+                direct_texture,
+                acquire,
+            },
+            #[cfg(feature = "debug-dirty-overlay")]
+            dirty_overlay_rects,
+        );
+    }
+
+    fn render_into_view_inner(
+        &mut self,
+        graph: RenderGraph,
+        output: SurfaceOutput<'_>,
+        #[cfg(feature = "debug-dirty-overlay")] dirty_overlay_rects: &[PxRect],
+    ) -> Result<Option<(wgpu::SurfaceTexture, bool)>, RenderSurfaceOutcome> {
         let current_frame = self.frame_index;
         self.last_render_breakdown = None;
+        let mut acquire = match output {
+            SurfaceOutput::Acquired { acquire, .. } => acquire,
+            SurfaceOutput::Deferred { .. } => std::time::Duration::ZERO,
+        };
 
         let texture_size = wgpu::Extent3d {
             width: self.draw_config.width,
@@ -800,8 +902,9 @@ impl RenderCore {
                 submit: std::time::Duration::ZERO,
                 present: std::time::Duration::ZERO,
             });
-            return;
+            return Ok(None);
         }
+        let srgb_blend_enabled = self.targets.srgb_blend_format.is_some();
         let mut pass_graph = if damage.width > Px::ZERO && damage.height > Px::ZERO {
             RenderPassGraph::build(
                 local_graph.unwrap_or(&graph).ordered_ops(
@@ -811,6 +914,7 @@ impl RenderCore {
                 ),
                 texture_size,
                 (!full_redraw).then_some(damage),
+                srgb_blend_enabled,
             )
         } else {
             RenderPassGraph::default()
@@ -826,6 +930,94 @@ impl RenderCore {
             ],
         );
         let build_passes = build_start.elapsed();
+
+        let has_reads_scene = pass_graph.iter_passes().any(|pass| {
+            matches!(
+                pass,
+                RenderPassRef::Draw {
+                    reads_scene: true,
+                    ..
+                }
+            )
+        });
+        let has_srgb_blend = pass_graph.iter_passes().any(|pass| {
+            matches!(
+                pass,
+                RenderPassRef::Draw {
+                    blend_space: DrawBlendSpace::Srgb,
+                    ..
+                }
+            )
+        });
+        let has_scene_read_or_compute = has_reads_scene
+            || pass_graph
+                .iter_passes()
+                .any(|pass| matches!(pass, RenderPassRef::Compute(_)));
+        if has_reads_scene && self.targets.scene_copy.is_none() {
+            self.targets.scene_copy = Some(Self::create_scene_copy(
+                &self.device,
+                self.targets.offscreen.texture().size(),
+                self.draw_config.format,
+            ));
+        }
+        let can_target_swapchain = match output {
+            SurfaceOutput::Acquired { direct_texture, .. } => direct_texture.is_some(),
+            SurfaceOutput::Deferred { .. } => self.surface.is_some() && !graph.has_platform_views(),
+        };
+        let use_direct = !cfg!(feature = "debug-dirty-overlay")
+            && self.surface_supports_draw_format_view
+            && self.targets.msaa_view.is_none()
+            && self.config.width == self.draw_config.width
+            && self.config.height == self.draw_config.height
+            && raw_is_full
+            && (full_redraw || damage == target_rect)
+            && !has_scene_read_or_compute
+            && !has_srgb_blend
+            && can_target_swapchain;
+
+        let mut acquired_frame: Option<(wgpu::SurfaceTexture, bool)> = None;
+        let mut deferred_output_view: Option<wgpu::TextureView> = None;
+        if use_direct && let SurfaceOutput::Deferred { transactional } = output {
+            let (frame, reconfigure, elapsed) = self.acquire_surface_frame(transactional)?;
+            acquire = elapsed;
+            deferred_output_view = Some(
+                frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+            acquired_frame = Some((frame, reconfigure));
+        }
+
+        let direct_view = if use_direct && self.draw_config.format != self.config.format {
+            let tex = match output {
+                SurfaceOutput::Acquired { direct_texture, .. } => direct_texture,
+                SurfaceOutput::Deferred { .. } => {
+                    acquired_frame.as_ref().map(|(frame, _)| &frame.texture)
+                }
+            };
+            tex.map(|tex| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(self.draw_config.format),
+                    ..Default::default()
+                })
+            })
+        } else {
+            None
+        };
+        if use_direct
+            && self.targets.stencil.texture().size() != texture_size
+            && self
+                .targets
+                .direct_stencil
+                .as_ref()
+                .is_none_or(|view| view.texture().size() != texture_size)
+        {
+            if let Some(old) = self.targets.direct_stencil.take() {
+                old.texture().destroy();
+            }
+            self.targets.direct_stencil =
+                Some(Self::create_stencil(&self.device, &self.draw_config, 1));
+        }
 
         let mut encoder = self
             .device
@@ -844,208 +1036,215 @@ impl RenderCore {
             );
         }
 
-        let has_scene_read_or_compute = pass_graph.iter_passes().any(|pass| match pass {
-            RenderPassRef::Compute(_) => true,
-            RenderPassRef::Draw { reads_scene, .. } => reads_scene,
-        });
-        let use_direct = !cfg!(feature = "debug-dirty-overlay")
-            && self.surface_supports_draw_format_view
-            && self.targets.msaa_view.is_none()
-            && self.config.width == self.draw_config.width
-            && self.config.height == self.draw_config.height
-            && raw_is_full
-            && (full_redraw || damage == target_rect)
-            && !has_scene_read_or_compute
-            && direct_texture.is_some();
-        let direct_view = if use_direct
-            && self.draw_config.format != self.config.format
-            && let Some(tex) = direct_texture
-        {
-            Some(tex.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.draw_config.format),
-                ..Default::default()
-            }))
-        } else {
-            None
-        };
-        if use_direct
-            && self.targets.stencil.texture().size() != texture_size
-            && self
-                .targets
-                .direct_stencil
-                .as_ref()
-                .is_none_or(|view| view.texture().size() != texture_size)
-        {
-            if let Some(old) = self.targets.direct_stencil.take() {
-                old.texture().destroy();
-            }
-            self.targets.direct_stencil =
-                Some(Self::create_stencil(&self.device, &self.draw_config, 1));
-        }
-        let mut state = RenderCoreFrameState {
-            graphics: &self.graphics,
-            device: &self.device,
-            queue: &self.queue,
-            config: &self.draw_config,
-            targets: &self.targets,
-            pipelines: &mut self.pipelines,
-            blit: &self.blit,
-        };
-        let direct_target = use_direct.then(|| {
-            let color = direct_view.as_ref().unwrap_or(output_view);
-            let stencil = if state.targets.stencil.texture().size() == texture_size {
-                &state.targets.stencil
-            } else {
-                state
-                    .targets
-                    .direct_stencil
-                    .as_ref()
-                    .expect("direct stencil allocated when sizes differ")
+        let encode_before_acquire = {
+            let mut state = RenderCoreFrameState {
+                graphics: &self.graphics,
+                device: &self.device,
+                queue: &self.queue,
+                config: &self.draw_config,
+                targets: &self.targets,
+                pipelines: &mut self.pipelines,
+                blit: &self.blit,
             };
-            (color, stencil)
-        });
-        // Sampling must see this frame's empty scene, not the retained predecessor.
-        let clear_before_sampling = !use_direct
-            && full_redraw
-            && pass_graph
-                .iter_passes()
-                .next()
-                .is_none_or(|pass| match pass {
-                    RenderPassRef::Compute(_) => true,
-                    RenderPassRef::Draw { reads_scene, .. } => reads_scene,
+            let direct_target = use_direct.then(|| {
+                let color = direct_view.as_ref().unwrap_or_else(|| match output {
+                    SurfaceOutput::Acquired { view, .. } => view,
+                    SurfaceOutput::Deferred { .. } => deferred_output_view
+                        .as_ref()
+                        .expect("direct surface view acquired before encoding"),
                 });
-        if (!use_direct && !full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
-            || clear_before_sampling
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Damage Clear Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: state
+                let stencil = if state.targets.stencil.texture().size() == texture_size {
+                    &state.targets.stencil
+                } else {
+                    state
                         .targets
-                        .msaa_view
+                        .direct_stencil
                         .as_ref()
-                        .unwrap_or(&state.targets.offscreen),
-                    resolve_target: state
-                        .targets
-                        .msaa_view
-                        .as_ref()
-                        .map(|_| &state.targets.offscreen),
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: if full_redraw {
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                        } else {
-                            wgpu::LoadOp::Load
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
+                        .expect("direct stencil allocated when sizes differ")
+                };
+                (color, stencil)
             });
-            if !full_redraw {
-                pass.set_pipeline(&state.blit.clear_pipeline);
-                set_scissor_rect_from_pxrect(&mut pass, damage);
-                pass.draw(0..3, 0..1);
-                if state.targets.msaa_view.is_some() {
-                    set_scissor_rect_from_pxrect(&mut pass, target_rect);
+            // Sampling must see this frame's empty scene, not the retained predecessor.
+            let clear_before_sampling = !use_direct
+                && full_redraw
+                && pass_graph
+                    .iter_passes()
+                    .next()
+                    .is_none_or(|pass| match pass {
+                        RenderPassRef::Compute(_) => true,
+                        RenderPassRef::Draw { reads_scene, .. } => reads_scene,
+                    });
+            if (!use_direct && !full_redraw && damage.width > Px::ZERO && damage.height > Px::ZERO)
+                || clear_before_sampling
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Damage Clear Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: state
+                            .targets
+                            .msaa_view
+                            .as_ref()
+                            .unwrap_or(&state.targets.offscreen),
+                        resolve_target: state
+                            .targets
+                            .msaa_view
+                            .as_ref()
+                            .map(|_| &state.targets.offscreen),
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: if full_redraw {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                if !full_redraw {
+                    pass.set_pipeline(&state.blit.clear_pipeline);
+                    set_scissor_rect_from_pxrect(&mut pass, damage);
+                    pass.draw(0..3, 0..1);
+                    if state.targets.msaa_view.is_some() {
+                        set_scissor_rect_from_pxrect(&mut pass, target_rect);
+                    }
+                }
+            }
+            state.pipelines.drawer.pipeline_registry.begin_all_frames(
+                state.device,
+                state.queue,
+                state.config,
+                state.graphics,
+            );
+
+            let mut filtered_scene = None;
+            let mut scene_written = (!use_direct && !full_redraw) || clear_before_sampling;
+            let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
+            let mut passes = pass_graph.iter_passes().peekable();
+            while let Some(pass) = passes.next() {
+                let resolve_msaa = match passes.peek() {
+                    None => true,
+                    Some(RenderPassRef::Compute(_)) => true,
+                    Some(RenderPassRef::Draw { reads_scene, .. }) => *reads_scene,
+                };
+                let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+                Self::execute_render_pass(
+                    &mut state,
+                    &mut encoder,
+                    &mut filtered_scene,
+                    &mut scene_written,
+                    pass,
+                    resolve_msaa,
+                    &mut clip_stack,
+                    damage,
+                    direct_target,
+                );
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                if let Some(timing) = &mut self.gpu_timing {
+                    timing.mark(&mut encoder, || match pass {
+                        RenderPassRef::Draw { reads_scene, .. } => {
+                            format!("Draw reads_scene={reads_scene}")
+                        }
+                        RenderPassRef::Compute(_) => "Compute".to_owned(),
+                    });
+                }
+                if let Some(timing) = timing {
+                    debug!(
+                        elapsed_us = timing.elapsed().as_micros(),
+                        frame_nanos = crate::runtime::frame_nanos_since_origin(),
+                        "render_pass_cpu"
+                    );
+                }
+            }
+            drop(passes);
+            drop(filtered_scene);
+
+            if use_direct && !scene_written {
+                // An empty direct frame still needs to clear the acquired swapchain image.
+                let (color, _) = direct_target.expect("direct target present");
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Direct Clear Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            encode_start.elapsed()
+        };
+
+        if !use_direct && let SurfaceOutput::Deferred { transactional } = output {
+            match self.acquire_surface_frame(transactional) {
+                Ok((frame, reconfigure, elapsed)) => {
+                    acquire = elapsed;
+                    deferred_output_view = Some(
+                        frame
+                            .texture
+                            .create_view(&wgpu::TextureViewDescriptor::default()),
+                    );
+                    acquired_frame = Some((frame, reconfigure));
+                }
+                Err(outcome) => {
+                    self.pipelines.drawer.pipeline_registry.end_all_frames(
+                        &self.device,
+                        &self.queue,
+                        &self.draw_config,
+                        &self.graphics,
+                    );
+                    let _ = self.graphics.finish_prelude();
+                    return Err(outcome);
                 }
             }
         }
-        state.pipelines.drawer.pipeline_registry.begin_all_frames(
-            state.device,
-            state.queue,
-            state.config,
-            state.graphics,
-        );
 
-        let mut filtered_scene = None;
-        let mut scene_written = (!use_direct && !full_redraw) || clear_before_sampling;
-        let mut clip_stack: SmallVec<[PxRect; 16]> = SmallVec::new();
-        let mut passes = pass_graph.iter_passes().peekable();
-        while let Some(pass) = passes.next() {
-            let resolve_msaa = match passes.peek() {
-                None => true,
-                Some(RenderPassRef::Compute(_)) => true,
-                Some(RenderPassRef::Draw { reads_scene, .. }) => *reads_scene,
+        let finalize_encode_start = Instant::now();
+        {
+            let target_view = match output {
+                SurfaceOutput::Acquired { view, .. } => view,
+                SurfaceOutput::Deferred { .. } => deferred_output_view
+                    .as_ref()
+                    .expect("surface view acquired before present blit"),
             };
-            let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
-            Self::execute_render_pass(
-                &mut state,
-                &mut encoder,
-                &mut filtered_scene,
-                &mut scene_written,
-                pass,
-                resolve_msaa,
-                &mut clip_stack,
-                damage,
-                direct_target,
-            );
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            if let Some(timing) = &mut self.gpu_timing {
-                timing.mark(&mut encoder, || match pass {
-                    RenderPassRef::Draw { reads_scene, .. } => {
-                        format!("Draw reads_scene={reads_scene}")
-                    }
-                    RenderPassRef::Compute(_) => "Compute".to_owned(),
+            if !use_direct {
+                RenderCore::blit_to_view(BlitParams {
+                    encoder: &mut encoder,
+                    graphics: &self.graphics,
+                    source: &self.targets.offscreen,
+                    target: target_view,
+                    bind_group_layout: &self.blit.bind_group_layout,
+                    sampler: &self.blit.sampler,
+                    pipeline: &self.blit.present_pipeline,
+                    source_origin: PxPosition::ZERO,
                 });
             }
-            if let Some(timing) = timing {
-                debug!(
-                    elapsed_us = timing.elapsed().as_micros(),
-                    frame_nanos = crate::runtime::frame_nanos_since_origin(),
-                    "render_pass_cpu"
-                );
-            }
-        }
-        drop(passes);
-        drop(filtered_scene);
+            self.offscreen_valid = !use_direct;
+            #[cfg(feature = "debug-dirty-overlay")]
+            Self::render_dirty_overlay(
+                &mut encoder,
+                target_view,
+                &self.blit.dirty_overlay_pipeline,
+                PxSize::new(
+                    Px(self.draw_config.width as i32),
+                    Px(self.draw_config.height as i32),
+                ),
+                dirty_overlay_rects,
+            );
 
-        if use_direct && !scene_written {
-            // An empty direct frame still needs to clear the acquired swapchain image.
-            let (color, _) = direct_target.expect("direct target present");
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Direct Clear Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+            self.pipelines.drawer.pipeline_registry.end_all_frames(
+                &self.device,
+                &self.queue,
+                &self.draw_config,
+                &self.graphics,
+            );
         }
-        if !use_direct {
-            RenderCore::blit_to_view(BlitParams {
-                encoder: &mut encoder,
-                graphics: state.graphics,
-                source: &state.targets.offscreen,
-                target: output_view,
-                bind_group_layout: &state.blit.bind_group_layout,
-                sampler: &state.blit.sampler,
-                pipeline: &state.blit.present_pipeline,
-                source_origin: PxPosition::ZERO,
-            });
-        }
-        self.offscreen_valid = !use_direct;
-        #[cfg(feature = "debug-dirty-overlay")]
-        Self::render_dirty_overlay(
-            &mut encoder,
-            output_view,
-            &state.blit.dirty_overlay_pipeline,
-            state.target_size(),
-            dirty_overlay_rects,
-        );
-
-        state.pipelines.drawer.pipeline_registry.end_all_frames(
-            state.device,
-            state.queue,
-            state.config,
-            state.graphics,
-        );
-        let encode = encode_start.elapsed();
+        let encode = encode_before_acquire + finalize_encode_start.elapsed();
 
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         if let Some(timing) = &mut self.gpu_timing {
@@ -1084,6 +1283,7 @@ impl RenderCore {
             submit,
             present: std::time::Duration::ZERO,
         });
+        Ok(acquired_frame)
     }
 
     /// Reads the last offscreen-rendered frame back as tightly packed RGBA8
@@ -1200,31 +1400,55 @@ impl RenderCore {
                     *filtered_scene = Some(filtered);
                 }
             }
-            RenderPassRef::Draw { draws, reads_scene } => {
+            RenderPassRef::Draw {
+                draws,
+                reads_scene,
+                blend_space,
+            } => {
                 if draws.is_empty() {
                     return;
                 }
                 let target_size = state.target_size();
-                let sample_copy;
                 let sampled = if reads_scene {
                     Some(match filtered_scene.as_ref() {
                         Some(FilteredScene { texture, rect }) => (&**texture, *rect),
                         None => {
                             let (rect, copy_rects) = collect_scene_copy_rects(draws, target_size);
-                            sample_copy =
-                                Self::copy_scene_region(state, encoder, rect, &copy_rects);
-                            (&*sample_copy, rect)
+                            let scene_copy = state
+                                .targets
+                                .scene_copy
+                                .as_ref()
+                                .expect("scene copy initialized for reads_scene passes");
+                            Self::copy_scene_region(
+                                &state.targets.offscreen,
+                                scene_copy,
+                                encoder,
+                                rect,
+                                &copy_rects,
+                            );
+                            (scene_copy, rect)
                         }
                     })
                 } else {
                     None
                 };
-                let (write_target, stencil_view, msaa_view) = match direct_target {
-                    Some((color, stencil)) => (color, stencil, None),
-                    None => (
-                        &state.targets.offscreen,
+                let (write_target, stencil_view, msaa_view) = match blend_space {
+                    DrawBlendSpace::Linear => match direct_target {
+                        Some((color, stencil)) => (color, stencil, None),
+                        None => (
+                            &state.targets.offscreen,
+                            &state.targets.stencil,
+                            state.targets.msaa_view.as_ref(),
+                        ),
+                    },
+                    DrawBlendSpace::Srgb => (
+                        state
+                            .targets
+                            .offscreen_srgb_blend
+                            .as_ref()
+                            .expect("sRGB blend target initialized"),
                         &state.targets.stencil,
-                        state.targets.msaa_view.as_ref(),
+                        state.targets.msaa_srgb_blend.as_ref(),
                     ),
                 };
                 render_current_pass(RenderPassParams {
@@ -1238,6 +1462,7 @@ impl RenderCore {
                     write_target,
                     commands_in_pass: draws,
                     scene: sampled,
+                    blend_space,
                     drawer: &mut state.pipelines.drawer,
                     graphics: state.graphics,
                     device: state.device,
@@ -1275,29 +1500,21 @@ impl RenderCore {
         }
     }
 
-    /// Copies the scene pixels that a sampling pass reads into a scratch
-    /// texture anchored at `rect`. Disjoint `copy_rects` skip unused regions
-    /// inside the bounding box.
+    /// Copies the scene pixels that a sampling pass reads into the persistent
+    /// `scene_copy` texture anchored at `rect`. Disjoint `copy_rects` skip
+    /// unused regions inside the bounding box.
     fn copy_scene_region(
-        state: &RenderCoreFrameState<'_>,
+        offscreen: &wgpu::TextureView,
+        scene_copy: &wgpu::TextureView,
         encoder: &mut wgpu::CommandEncoder,
         rect: PxRect,
         copy_rects: &[PxRect],
-    ) -> ScratchTexture {
+    ) {
         let size = wgpu::Extent3d {
             width: rect.width.positive(),
             height: rect.height.positive(),
             depth_or_array_layers: 1,
         };
-        let texture = state.graphics.scratch_texture(ScratchTextureDescriptor {
-            width: size.width,
-            height: size.height,
-            format: state.config.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            sample_count: 1,
-            mip_level_count: 1,
-            fit: ScratchFit::Approx,
-        });
         if size.width > 0 && size.height > 0 {
             for &copy in copy_rects {
                 if copy.width <= Px::ZERO || copy.height <= Px::ZERO {
@@ -1305,7 +1522,7 @@ impl RenderCore {
                 }
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: state.targets.offscreen.texture(),
+                        texture: offscreen.texture(),
                         mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: copy.x.positive(),
@@ -1315,7 +1532,7 @@ impl RenderCore {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: texture.texture(),
+                        texture: scene_copy.texture(),
                         mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: (copy.x - rect.x).positive(),
@@ -1332,7 +1549,6 @@ impl RenderCore {
                 );
             }
         }
-        texture
     }
 
     /// Runs compute items over the scene region they read and write. Each batch
@@ -1606,6 +1822,7 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
         write_target,
         commands_in_pass,
         scene,
+        blend_space,
         drawer,
         graphics,
         device,
@@ -1700,7 +1917,7 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
         0.0,
         1.0,
     );
-    clipper.restore(&mut rpass, target_size);
+    clipper.restore(&mut rpass, target_size, blend_space);
 
     let mut buffer: SmallVec<[(&dyn DrawCommand, DrawGeometry); 16]> = SmallVec::new();
     let mut last_command_type_id = None;
@@ -1737,15 +1954,15 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                 match *clip_ops {
                     ClipOps::Push(rect) => {
                         clip_stack.push(rect);
-                        clipper.push(&mut rpass, target_size, None);
+                        clipper.push(&mut rpass, target_size, None, blend_space);
                     }
                     ClipOps::ShapePush { region, index } => {
                         clip_stack.push(region.bounds());
-                        clipper.push(&mut rpass, target_size, Some(index));
+                        clipper.push(&mut rpass, target_size, Some(index), blend_space);
                     }
                     ClipOps::Pop => {
                         clip_stack.pop();
-                        clipper.pop(&mut rpass, target_size);
+                        clipper.pop(&mut rpass, target_size, blend_space);
                     }
                 }
                 continue;
@@ -1916,13 +2133,13 @@ fn rect_area(rect: PxRect) -> i64 {
 fn collect_scene_copy_rects(
     commands: &[DrawOrClip<'_>],
     target_size: PxSize,
-) -> (PxRect, SmallVec<[PxRect; 8]>) {
-    const MAX_COPY_RECTS: usize = 8;
-    const MAX_MERGE_WASTE_PX: i64 = 32_768;
+) -> (PxRect, SmallVec<[PxRect; 32]>) {
+    const MAX_COPY_RECTS: usize = 32;
+    const MAX_MERGE_WASTE_PX: i64 = 8_192;
 
     let target = PxRect::new(Px::ZERO, Px::ZERO, target_size.width, target_size.height);
     let mut bbox: Option<PxRect> = None;
-    let mut clusters: SmallVec<[PxRect; 8]> = SmallVec::new();
+    let mut clusters: SmallVec<[PxRect; 32]> = SmallVec::new();
     for command in commands {
         let DrawOrClip::Draw(command) = command else {
             continue;
@@ -2571,5 +2788,39 @@ mod tests {
         assert!(!should_submit);
         assert_eq!(clip_rect, None);
         assert_eq!(batch_rect, None);
+    }
+
+    #[test]
+    fn collect_scene_copy_rects_keeps_many_scattered_regions_disjoint() {
+        let target_size = PxSize::new(Px(1284), Px(2778));
+        let commands: Vec<SampleCommand> = (0..16)
+            .map(|i| {
+                let x = (i % 2) * 700 + 24;
+                let y = (i / 2) * 320 + 24;
+                SampleCommand(Some(SampleRegion::Absolute(PxRect::new(
+                    Px(x),
+                    Px(y),
+                    Px(180),
+                    Px(48),
+                ))))
+            })
+            .collect();
+        let ops: Vec<DrawOrClip<'_>> = commands
+            .iter()
+            .map(|cmd| sampled_draw(cmd, PxPosition::ZERO))
+            .collect();
+
+        let (bbox, rects) = collect_scene_copy_rects(&ops, target_size);
+        let copied_area: i64 = rects.iter().map(|&r| rect_area(r)).sum();
+        assert!(
+            rects.len() == 16,
+            "expected scattered sample regions to remain disjoint, got {}",
+            rects.len()
+        );
+        assert!(
+            copied_area * 4 < rect_area(bbox),
+            "copied area {copied_area} should stay far below bbox area {}",
+            rect_area(bbox)
+        );
     }
 }

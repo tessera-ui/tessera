@@ -1593,8 +1593,29 @@ where
 
     fn request_redraw_now(&self) {
         let _session = self.session.enter();
+        #[cfg(target_os = "ios")]
+        if self.ios_display_link.is_some() {
+            self.redraw_request_pending.store(true, Ordering::Release);
+            return;
+        }
         if let Some(app) = self.app.as_ref() {
             Self::try_request_redraw(app.window(), self.redraw_request_pending.as_ref());
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn ensure_ios_display_link(&mut self) {
+        if self.ios_display_link.is_none()
+            && let Some(mtm) = objc2::MainThreadMarker::new()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            self.ios_display_link = Some(crate::ios::display_link::IosDisplayLink::new(
+                mtm,
+                self.app.as_ref().map(RenderCore::window),
+                move || {
+                    let _ = proxy.send_event(RendererUserEvent::DisplayLinkTick);
+                },
+            ));
         }
     }
 
@@ -2478,21 +2499,10 @@ where
                     let _ = proxy.send_event(RendererUserEvent::SystemDisplayPreferencesChanged);
                 });
         }
-        #[cfg(target_os = "ios")]
-        if self.ios_display_link.is_none()
-            && let Some(mtm) = objc2::MainThreadMarker::new()
-            && let Some(proxy) = self.event_loop_proxy.clone()
-        {
-            self.ios_display_link = Some(crate::ios::display_link::IosDisplayLink::new(
-                mtm,
-                self.app.as_ref().map(RenderCore::window),
-                move || {
-                    let _ = proxy.send_event(RendererUserEvent::DisplayLinkTick);
-                },
-            ));
-        }
         // Just return if the app is already created
         if self.app.is_some() {
+            #[cfg(target_os = "ios")]
+            self.ensure_ios_display_link();
             if let Some(app) = self.app.as_ref() {
                 sync_system_theme(app.window());
             }
@@ -2656,6 +2666,8 @@ where
             }
 
             self.app = Some(render_core);
+            #[cfg(target_os = "ios")]
+            self.ensure_ios_display_link();
             #[cfg(target_os = "android")]
             TesseraRuntime::with_mut(|runtime| {
                 runtime
@@ -2766,13 +2778,8 @@ where
         {
             let pending = self.redraw_request_pending.load(Ordering::Acquire);
             if let Some(link) = self.ios_display_link.as_mut() {
-                let was_paused = !link.is_active();
                 link.set_active(pending);
-                if pending && was_paused {
-                    // Render immediately on wake from idle, then pace subsequent
-                    // frames through `DisplayLinkTick` instead of busy-polling.
-                    self.handle_redraw_requested(event_loop);
-                } else if !pending && let Some(app) = self.app.as_ref() {
+                if !pending && let Some(app) = self.app.as_ref() {
                     crate::window_insets::platform::refresh(app.window(), event_loop);
                 }
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -3092,6 +3099,13 @@ where
                 redraw_reasons.push(RedrawReason::ThemeChanged);
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "ios")]
+                if self.ios_display_link.is_some() {
+                    // Pace redraws exclusively through `CADisplayLink` so touch
+                    // wakeups do not submit back-to-back frames within one VSync.
+                    self.redraw_request_pending.store(true, Ordering::Release);
+                    return;
+                }
                 self.handle_redraw_requested(event_loop);
             }
             _ => (),

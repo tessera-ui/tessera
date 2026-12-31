@@ -27,6 +27,8 @@ struct MaskInstance {
 pub(super) struct ShapeClipper {
     push_pipeline: wgpu::RenderPipeline,
     pop_pipeline: wgpu::RenderPipeline,
+    push_pipeline_srgb: Option<wgpu::RenderPipeline>,
+    pop_pipeline_srgb: Option<wgpu::RenderPipeline>,
     buffer: wgpu::Buffer,
     capacity: usize,
     layout: wgpu::BindGroupLayout,
@@ -39,6 +41,7 @@ impl ShapeClipper {
     pub(super) fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
         samples: u32,
         sample_shading: bool,
     ) -> Self {
@@ -71,7 +74,7 @@ impl ShapeClipper {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |operation| {
+        let pipeline = |target_format, operation| {
             let mut state = crate::render::ui_stencil_state().expect("UI stencil state");
             state.stencil.front.pass_op = operation;
             state.stencil.back.pass_op = operation;
@@ -90,7 +93,7 @@ impl ShapeClipper {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: target_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::empty(),
                     })],
@@ -108,8 +111,12 @@ impl ShapeClipper {
         let buffer = Self::buffer(device, 1);
         let group = Self::group(device, &layout, &buffer);
         Self {
-            push_pipeline: pipeline(wgpu::StencilOperation::IncrementClamp),
-            pop_pipeline: pipeline(wgpu::StencilOperation::DecrementClamp),
+            push_pipeline: pipeline(format, wgpu::StencilOperation::IncrementClamp),
+            pop_pipeline: pipeline(format, wgpu::StencilOperation::DecrementClamp),
+            push_pipeline_srgb: srgb_blend_format
+                .map(|target| pipeline(target, wgpu::StencilOperation::IncrementClamp)),
+            pop_pipeline_srgb: srgb_blend_format
+                .map(|target| pipeline(target, wgpu::StencilOperation::DecrementClamp)),
             buffer,
             capacity: 1,
             layout,
@@ -195,10 +202,15 @@ impl ShapeClipper {
         }
     }
 
-    pub(super) fn restore(&self, pass: &mut wgpu::RenderPass<'_>, size: PxSize) {
+    pub(super) fn restore(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        size: PxSize,
+        blend_space: crate::render::DrawBlendSpace,
+    ) {
         let mut depth = 0;
         for index in self.stack.iter().flatten() {
-            self.draw_mask(pass, size, *index, depth, true);
+            self.draw_mask(pass, size, *index, depth, true, blend_space);
             depth += 1;
         }
         pass.set_stencil_reference(depth);
@@ -209,6 +221,7 @@ impl ShapeClipper {
         pass: &mut wgpu::RenderPass<'_>,
         size: PxSize,
         index: Option<u32>,
+        blend_space: crate::render::DrawBlendSpace,
     ) {
         let depth = self.depth();
         if let Some(index) = index {
@@ -216,16 +229,21 @@ impl ShapeClipper {
                 depth < 255,
                 "UI shape clips cannot be nested more than 255 levels"
             );
-            self.draw_mask(pass, size, index, depth, true);
+            self.draw_mask(pass, size, index, depth, true, blend_space);
         }
         self.stack.push(index);
         pass.set_stencil_reference(self.depth());
     }
 
-    pub(super) fn pop(&mut self, pass: &mut wgpu::RenderPass<'_>, size: PxSize) {
+    pub(super) fn pop(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        size: PxSize,
+        blend_space: crate::render::DrawBlendSpace,
+    ) {
         let depth = self.depth();
         if let Some(Some(index)) = self.stack.pop() {
-            self.draw_mask(pass, size, index, depth, false);
+            self.draw_mask(pass, size, index, depth, false, blend_space);
         }
         pass.set_stencil_reference(self.depth());
     }
@@ -241,14 +259,23 @@ impl ShapeClipper {
         index: u32,
         depth: u32,
         push: bool,
+        blend_space: crate::render::DrawBlendSpace,
     ) {
         pass.set_scissor_rect(0, 0, size.width.positive(), size.height.positive());
         pass.set_stencil_reference(depth);
-        pass.set_pipeline(if push {
-            &self.push_pipeline
-        } else {
-            &self.pop_pipeline
-        });
+        let pipeline = match (blend_space, push) {
+            (crate::render::DrawBlendSpace::Srgb, true) => self
+                .push_pipeline_srgb
+                .as_ref()
+                .expect("sRGB clip push pipeline"),
+            (crate::render::DrawBlendSpace::Srgb, false) => self
+                .pop_pipeline_srgb
+                .as_ref()
+                .expect("sRGB clip pop pipeline"),
+            (crate::render::DrawBlendSpace::Linear, true) => &self.push_pipeline,
+            (crate::render::DrawBlendSpace::Linear, false) => &self.pop_pipeline,
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.draw(0..6, index..index + 1);
     }

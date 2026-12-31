@@ -128,11 +128,6 @@ impl IosDisplayLink {
         }
     }
 
-    /// Returns whether the display link is currently unpaused.
-    pub(crate) fn is_active(&self) -> bool {
-        self.active
-    }
-
     /// Clears the queued tick flag after the event loop receives a tick event.
     pub(crate) fn acknowledge_tick(&self) {
         self.tick_pending.store(false, Ordering::Release);
