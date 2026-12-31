@@ -4491,13 +4491,23 @@ impl TextEditorController {
         input_transform: Option<CallbackWith<String, String>>,
     ) -> bool {
         let text = clipboard::get_text();
-        self.paste_payload_with_pipeline(
+        if self.paste_payload_with_pipeline(
             text,
             clipboard::get_image,
             on_paste,
             on_change,
             input_transform,
-        )
+        ) {
+            return true;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            return clipboard::request_paste();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            false
+        }
     }
 
     fn paste_payload_with_pipeline(

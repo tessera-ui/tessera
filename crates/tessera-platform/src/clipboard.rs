@@ -333,6 +333,24 @@ pub fn get_text() -> Option<String> {
     with_clipboard_mut(|clipboard| clipboard.get_text()).flatten()
 }
 
+/// Requests an asynchronous paste from the system clipboard on platforms where
+/// synchronous reads are unavailable (such as browsers).
+///
+/// Returns `true` when an asynchronous clipboard read was initiated and will
+/// deliver a `ClipboardAction::Paste` event to the focused input control.
+/// Returns `false` on platforms that support synchronous [`get_text`] reads or
+/// when clipboard access is unavailable.
+pub fn request_paste() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        return web::request_paste();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        false
+    }
+}
+
 /// Clears clipboard contents when clipboard access is available.
 pub fn clear() {
     let _ = with_clipboard_mut(|clipboard| clipboard.clear());
@@ -360,5 +378,11 @@ mod tests {
         assert!(ClipboardImage::new(2, 2, vec![0u8; 15]).is_none());
         let image = ClipboardImage::new(2, 2, vec![255u8; 16]).expect("valid 2x2 RGBA8");
         assert_eq!((image.width, image.height, image.rgba.len()), (2, 2, 16));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn request_paste_returns_false_outside_wasm() {
+        assert!(!super::request_paste());
     }
 }

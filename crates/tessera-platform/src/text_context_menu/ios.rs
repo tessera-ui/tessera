@@ -14,8 +14,8 @@ use objc2::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSBundle, NSString};
 use objc2_ui_kit::{
-    UIAction, UIEditMenuConfiguration, UIEditMenuInteraction, UIEditMenuInteractionDelegate,
-    UIImpactFeedbackGenerator, UIMenu, UIMenuElement, UIView,
+    UIAction, UIEditMenuConfiguration, UIEditMenuInteraction, UIEditMenuInteractionAnimating,
+    UIEditMenuInteractionDelegate, UIImpactFeedbackGenerator, UIMenu, UIMenuElement, UIView,
 };
 use tessera_ui::{PluginContext, winit::window::Window};
 
@@ -33,6 +33,7 @@ struct MenuDelegateState {
     can_select_all: bool,
     inbox: SharedMenuActionInbox,
     is_visible: Rc<Cell<bool>>,
+    programmatic_dismiss: Rc<Cell<bool>>,
     window: Weak<Window>,
 }
 
@@ -66,6 +67,29 @@ define_class!(
                 .borrow()
                 .as_ref()
                 .map_or(CGRect::ZERO, |state| state.target_rect)
+        }
+
+        #[unsafe(method(editMenuInteraction:willDismissMenuForConfiguration:animator:))]
+        fn will_dismiss_menu_for_configuration(
+            &self,
+            _interaction: &UIEditMenuInteraction,
+            _configuration: &UIEditMenuConfiguration,
+            _animator: &ProtocolObject<dyn UIEditMenuInteractionAnimating>,
+        ) {
+            let Some(state) = self.ivars().borrow().clone() else {
+                return;
+            };
+            if state.programmatic_dismiss.get() || !state.is_visible.get() {
+                return;
+            }
+            state.is_visible.set(false);
+            state
+                .inbox
+                .lock()
+                .push(state.session_id, TextContextMenuAction::Dismissed);
+            if let Some(win) = state.window.upgrade() {
+                win.request_redraw();
+            }
         }
     }
 );
@@ -165,6 +189,7 @@ pub(super) struct IosTextContextMenu {
     window: Arc<Window>,
     inbox: SharedMenuActionInbox,
     is_visible: Rc<Cell<bool>>,
+    programmatic_dismiss: Rc<Cell<bool>>,
     last_flags: Option<(bool, bool, bool, bool)>,
 }
 
@@ -189,6 +214,7 @@ impl IosTextContextMenu {
             window: context.window_handle(),
             inbox,
             is_visible: Rc::new(Cell::new(false)),
+            programmatic_dismiss: Rc::new(Cell::new(false)),
             last_flags: None,
         })
     }
@@ -231,6 +257,7 @@ impl IosTextContextMenu {
             can_select_all: request.can_select_all,
             inbox: self.inbox.clone(),
             is_visible: self.is_visible.clone(),
+            programmatic_dismiss: self.programmatic_dismiss.clone(),
             window: Arc::downgrade(&self.window),
         });
 
@@ -256,9 +283,11 @@ impl IosTextContextMenu {
             return;
         }
         if self.is_visible.get() {
+            self.programmatic_dismiss.set(true);
             self.interaction.dismissMenu();
             self.is_visible.set(false);
             self.last_flags = None;
+            self.programmatic_dismiss.set(false);
         }
         *self.delegate.ivars().borrow_mut() = None;
     }
