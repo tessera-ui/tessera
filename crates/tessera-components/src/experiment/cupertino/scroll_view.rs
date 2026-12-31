@@ -12,17 +12,15 @@ use std::{
 
 use tessera_foundation::{
     modifier::{ModifierExt as _, Padding},
-    pointer_gestures::{
-        DragAxis, DragGestureConfig, ScrollGestureConfig, detect_drag_gestures,
-        detect_scroll_gestures,
-    },
+    pointer_gestures::{DragAxis, ScrollGestureConfig, detect_scroll_gestures},
     scroll_physics::{ExponentialInertia, ScrollVelocity, ScrollVelocityTracker},
 };
 use tessera_ui::{
-    AxisConstraint, CallbackWith, Color, ComputedData, Constraint, Dp, DrawModifierContent,
-    DrawModifierContext, DrawModifierNode, KeyboardInput, KeyboardInputModifierNode, LayoutPolicy,
-    LayoutResult, MeasurementError, Modifier, Px, PxPosition, RenderSlot, ScrollDeltaUnit, State,
-    Task,
+    AxisConstraint, CallbackWith, Color, ComputedData, Constraint, CursorEventContent,
+    DownRequirement, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode, KeyboardInput,
+    KeyboardInputModifierNode, LayoutPolicy, LayoutResult, MeasurementError, Modifier,
+    PointerChange, PointerDown, PointerEvent, PointerEventPass, PointerInputScope,
+    PressKeyEventType, Px, PxPosition, RenderSlot, ScrollDeltaUnit, ScrollEventSource, State, Task,
     focus::FocusRevealRequest,
     layout::{MeasureScope, PlacementResult, PlacementScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
@@ -724,12 +722,11 @@ pub fn scroll_view(
                     ScrollAxes::Both => None,
                 };
                 let tracker = RefCell::new(None::<ScrollVelocityTracker>);
-                detect_drag_gestures(
+                detect_scrollable_drag(
                     &mut scope,
-                    DragGestureConfig {
-                        axis: drag_axis,
-                        ..Default::default()
-                    },
+                    axes,
+                    drag_axis,
+                    &drag_extents,
                     |down| {
                         *tracker.borrow_mut() = Some(ScrollVelocityTracker::new(
                             down.change.timestamp,
@@ -882,6 +879,126 @@ fn scroll_content(axes: ScrollAxes, content_padding: Option<Padding>, child: Ren
         row().modifier(modifier).children_shared(child);
     } else {
         column().modifier(modifier).children_shared(child);
+    }
+}
+
+fn can_scroll_for_drag(axes: ScrollAxes, extents: Extents, travel: PxPosition) -> bool {
+    let (max_x, max_y) = extents.max_offset();
+    match axes {
+        ScrollAxes::Vertical => max_y > 0.0,
+        ScrollAxes::Horizontal => max_x > 0.0,
+        ScrollAxes::Both => {
+            (max_x > 0.0 && travel.x.abs() > 0.0) || (max_y > 0.0 && travel.y.abs() > 0.0)
+        }
+    }
+}
+
+struct DragCancellation<'a, F: FnMut()> {
+    callback: &'a mut F,
+    active: bool,
+}
+
+impl<F: FnMut()> Drop for DragCancellation<'_, F> {
+    fn drop(&mut self) {
+        if self.active {
+            (self.callback)();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn detect_scrollable_drag(
+    scope: &mut PointerInputScope,
+    axes: ScrollAxes,
+    axis: Option<DragAxis>,
+    extents: &Rc<Cell<Extents>>,
+    mut on_start: impl FnMut(&PointerDown),
+    mut on_delta: impl FnMut(&PointerEvent, &PointerChange, PxPosition),
+    mut on_stop: impl FnMut(&PointerEvent, &PointerChange),
+    mut on_cancel: impl FnMut(),
+) {
+    let slop_px = Dp(8.0).to_pixels_f32();
+    loop {
+        let Some(down) = scope
+            .await_first_down(
+                PointerEventPass::Initial,
+                Some(PressKeyEventType::Left),
+                DownRequirement::Any,
+            )
+            .await
+        else {
+            return;
+        };
+        let mut start = down.position;
+        let mut previous = start;
+        let mut cancellation = DragCancellation {
+            callback: &mut on_cancel,
+            active: false,
+        };
+        'gesture: loop {
+            let event = scope.await_pointer_event(PointerEventPass::Main).await;
+            if event.is_cancelled() {
+                return;
+            }
+            for mut change in event.changes.iter().cloned() {
+                if change.pointer_id != down.change.pointer_id {
+                    continue;
+                }
+                match change.content {
+                    CursorEventContent::Moved(position) => {
+                        if change.is_consumed() {
+                            break 'gesture;
+                        }
+                        let travel = position - *start.get_or_insert(position);
+                        let mut delta = position - previous.replace(position).unwrap_or(position);
+                        if !cancellation.active {
+                            let (main_dist, cross_dist) = match axis {
+                                Some(DragAxis::Horizontal) => (travel.x.abs(), travel.y.abs()),
+                                Some(DragAxis::Vertical) => (travel.y.abs(), travel.x.abs()),
+                                None => (travel.x.hypot(travel.y), 0.0),
+                            };
+                            if axis.is_some() && cross_dist >= slop_px && cross_dist > main_dist {
+                                break 'gesture;
+                            }
+                            if main_dist < slop_px || (axis.is_some() && main_dist < cross_dist) {
+                                continue;
+                            }
+                            if !can_scroll_for_drag(axes, extents.get(), travel) {
+                                break 'gesture;
+                            }
+                            on_start(&down);
+                            cancellation.active = true;
+                        }
+                        match axis {
+                            Some(DragAxis::Horizontal) => delta.y = 0.0,
+                            Some(DragAxis::Vertical) => delta.x = 0.0,
+                            None => {}
+                        }
+                        on_delta(&event, &change, event.local_to_window.inverse_vector(delta));
+                        change.consume();
+                    }
+                    CursorEventContent::Scroll(ref scroll)
+                        if cancellation.active && scroll.source == ScrollEventSource::Touch =>
+                    {
+                        let mut cleared = scroll.clone();
+                        cleared.delta_x = 0.0;
+                        cleared.delta_y = 0.0;
+                        event.set_scroll_remainder(change.pointer_id, cleared);
+                        change.consume();
+                    }
+                    CursorEventContent::Released(PressKeyEventType::Left) => {
+                        if cancellation.active && !change.is_consumed() {
+                            cancellation.active = false;
+                            on_stop(&event, &change);
+                            change.consume();
+                        }
+                        break 'gesture;
+                    }
+                    CursorEventContent::Cancelled(PressKeyEventType::Left) => break 'gesture,
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

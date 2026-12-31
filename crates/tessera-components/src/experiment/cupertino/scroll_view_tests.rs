@@ -347,3 +347,123 @@ fn scrolled_content_fades_under_the_top_edge() {
         check_soft_edge,
     );
 }
+
+#[tessera]
+fn nested_scroll_fixture() {
+    column().children(|| {
+        scroll_view()
+            .edge_effect(ScrollEdgeEffectStyle::None)
+            .modifier(Modifier::new().size(Dp(120.0), Dp(100.0)))
+            .child(|| {
+                scroll_view()
+                    .edge_effect(ScrollEdgeEffectStyle::None)
+                    .modifier(Modifier::new().width(Dp(120.0)))
+                    .child(|| {
+                        for index in 0..10 {
+                            row_item(index);
+                        }
+                    });
+            });
+    });
+}
+
+#[test]
+fn non_scrollable_inner_scroll_view_passes_drag_to_outer_scroll_view() {
+    let mut ui = UiTest::new()
+        .viewport(200, 200)
+        .scale_factor(1.0)
+        .content(nested_scroll_fixture);
+    ui.frame();
+    assert_eq!(top(&mut ui, 0), 0);
+
+    ui.pointer_press(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(50.0, 80.0),
+        PressKeyEventType::Left,
+    );
+    ui.frame();
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(50.0, 60.0));
+    ui.frame();
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(50.0, 20.0));
+    let scrolled = top(&mut ui, 0);
+    assert!(
+        scrolled < 0,
+        "single-pointer drag must pass through a non-scrollable inner scroll_view: {scrolled}"
+    );
+    ui.pointer_release(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(50.0, 20.0),
+        PressKeyEventType::Left,
+    );
+    ui.frame();
+}
+
+#[tessera]
+fn nested_list_fixture(selected: TestProbe<Option<usize>>) {
+    use crate::experiment::cupertino::list::{ListStyle, list, list_row};
+    column().children(move || {
+        scroll_view()
+            .edge_effect(ScrollEdgeEffectStyle::None)
+            .modifier(Modifier::new().size(Dp(160.0), Dp(120.0)))
+            .child(move || {
+                list()
+                    .style(ListStyle::Plain)
+                    .on_select(move |tag| selected.set(Some(tag)))
+                    .modifier(Modifier::new().width(Dp(160.0)))
+                    .content(|| {
+                        for index in 0..10 {
+                            list_row(index).content(move || {
+                                row_item(index);
+                            });
+                        }
+                    });
+            });
+    });
+}
+
+#[test]
+fn nested_list_inside_scroll_view_scrolls_with_single_pointer_drag_without_clicking_row() {
+    let selected = TestProbe::default();
+    let probe = selected.clone();
+    let mut ui = UiTest::new()
+        .viewport(240, 240)
+        .scale_factor(1.0)
+        .content(move || nested_list_fixture(probe.clone()));
+    ui.frame();
+    let initial_top = top(&mut ui, 0);
+
+    // Drag across a clickable row: the outer scroll_view scrolls and no row is selected.
+    ui.pointer_press(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(60.0, 90.0),
+        PressKeyEventType::Left,
+    );
+    ui.frame();
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(60.0, 70.0));
+    ui.frame();
+    ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(60.0, 30.0));
+    let dragged_top = top(&mut ui, 0);
+    assert!(
+        dragged_top < initial_top,
+        "dragging across nested list rows must scroll the outer scroll_view: {dragged_top} < {initial_top}"
+    );
+    ui.pointer_release(
+        MOUSE_POINTER_ID,
+        PxPosition::from_f32_xy(60.0, 30.0),
+        PressKeyEventType::Left,
+    );
+    ui.frame();
+    assert_eq!(selected.get(), None, "drag must not select a list row");
+
+    // In-place tap still selects the row underneath the pointer.
+    let tap_bounds = ui.frame().node("row-2").bounds();
+    let tap_point = PxPosition::from_f32_xy(
+        (tap_bounds.x.0 + tap_bounds.width.0 / 2) as f32,
+        (tap_bounds.y.0 + tap_bounds.height.0 / 2) as f32,
+    );
+    ui.pointer_press(MOUSE_POINTER_ID, tap_point, PressKeyEventType::Left);
+    ui.frame();
+    ui.pointer_release(MOUSE_POINTER_ID, tap_point, PressKeyEventType::Left);
+    ui.frame();
+    assert_eq!(selected.get(), Some(2), "tap must still select the row");
+}
