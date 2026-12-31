@@ -88,16 +88,26 @@ impl Shared {
         let glass_layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("liquid glass layout"),
             entries: &[
-                buffer(
-                    0,
-                    wgpu::ShaderStages::VERTEX | fragment,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                buffer(
-                    1,
-                    fragment,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | fragment,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(GlassParams::SHADER_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 texture(2, fragment, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
@@ -382,21 +392,31 @@ impl Shared {
         params: &GlassParams,
         elements: &Elements,
         textures: GlassTextures<'_>,
-    ) -> wgpu::BindGroup {
+    ) -> (wgpu::BindGroup, [u32; 2]) {
         let uniforms = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(params));
         let elements = graphics.frame_buffer(wgpu::BufferUsages::STORAGE, &storage_bytes(elements));
+        let (u_buf, u_offset, u_size) = uniforms.dynamic_binding();
+        let (e_buf, e_offset, e_size) = elements.dynamic_binding();
         let view = wgpu::BindingResource::TextureView;
-        graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
+        let group = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("liquid glass bindings"),
             layout: &self.glass_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniforms.binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: u_buf,
+                        offset: 0,
+                        size: Some(u_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: elements.binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: e_buf,
+                        offset: 0,
+                        size: Some(e_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -415,6 +435,7 @@ impl Shared {
                     resource: view(textures.original),
                 },
             ],
-        })
+        });
+        (group, [u_offset, e_offset])
     }
 }

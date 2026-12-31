@@ -72,7 +72,8 @@ impl ChainLayout {
         let sx0 = (rx0 - reach).div_euclid(align) * align;
         let sy0 = (ry0 - reach).div_euclid(align) * align;
         let offset = [(rx0 - sx0) / 2, (ry0 - sy0) / 2];
-        let round = |value: i32| (value + 63) / 64 * 64;
+        let step = 1 << levels.saturating_sub(1);
+        let round = |value: i32| (value + step - 1) / step * step;
         Self {
             region: [rx0, ry0, rx1, ry1],
             texels,
@@ -108,6 +109,7 @@ impl ChainLayout {
 pub(crate) struct LiquidGlassPipeline {
     shared: Shared,
     glass: wgpu::RenderPipeline,
+    glass_srgb: Option<wgpu::RenderPipeline>,
     base: wgpu::ComputePipeline,
     downsample: wgpu::ComputePipeline,
     prepared: HashMap<PreparedKey, Prepared>,
@@ -119,9 +121,18 @@ impl LiquidGlassPipeline {
         gpu: &wgpu::Device,
         pipeline_cache: Option<&wgpu::PipelineCache>,
         config: &wgpu::SurfaceConfiguration,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
         sample_count: u32,
     ) -> Self {
         let shared = Shared::new(gpu);
+        let glass_srgb = srgb_blend_format.map(|format| {
+            shared.render(
+                gpu,
+                pipeline_cache,
+                ["vs_main", "fs_main_srgb"],
+                Some((format, sample_count)),
+            )
+        });
         Self {
             glass: shared.render(
                 gpu,
@@ -129,6 +140,7 @@ impl LiquidGlassPipeline {
                 ["vs_main", "fs_main"],
                 Some((config.format, sample_count)),
             ),
+            glass_srgb,
             base: shared.compute_backdrop(gpu, pipeline_cache, "cs_base"),
             downsample: shared.compute_backdrop(gpu, pipeline_cache, "cs_downsample"),
             shared,
@@ -371,7 +383,7 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
             let Some(prepared) = self.prepared.get(&PreparedKey::new(command, geometry)) else {
                 continue;
             };
-            let bindings = self.shared.bindings(
+            let (bindings, offsets) = self.shared.bindings(
                 context.graphics,
                 &prepared.params,
                 &params::element_data(command),
@@ -384,8 +396,10 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
                     original: context.scene_texture_view,
                 },
             );
-            context.render_pass.set_pipeline(&self.glass);
-            context.render_pass.set_bind_group(0, &bindings, &[]);
+            context
+                .render_pass
+                .set_pipeline(self.glass_srgb.as_ref().unwrap_or(&self.glass));
+            context.render_pass.set_bind_group(0, &bindings, &offsets);
             context.render_pass.draw(0..6, 0..1);
         }
     }
@@ -403,12 +417,12 @@ mod tests {
         assert_eq!(regular.region, [0, 874, 1596, 1026]);
         assert_eq!(regular.texels, [798, 76]);
         assert_eq!(regular.surface_origin, [-64, 800]);
-        assert_eq!(regular.surface_size, [896, 192]);
+        assert_eq!(regular.surface_size, [864, 160]);
 
         let clear = ChainLayout::new([32.0, 430.0, 1560.0, 510.0], 6.0, [1600, 1040], 2);
         assert_eq!(clear.region, [26, 424, 1566, 516]);
         assert_eq!(clear.surface_origin, [20, 416]);
-        assert_eq!(clear.surface_size, [832, 64]);
-        assert_eq!(clear.level_rects(), vec![[0, 0, 832, 64], [0, 0, 416, 32]]);
+        assert_eq!(clear.surface_size, [776, 54]);
+        assert_eq!(clear.level_rects(), vec![[0, 0, 776, 54], [0, 0, 388, 27]]);
     }
 }

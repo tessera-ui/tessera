@@ -121,6 +121,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.device,
             resources.pipeline_cache,
             resources.surface_config,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -130,6 +131,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.device,
             resources.pipeline_cache,
             resources.surface_config,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });

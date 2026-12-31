@@ -6,7 +6,7 @@ mod shared;
 use glam::Vec4;
 use tessera_ui::{
     Px,
-    render::{DrawCommand, DrawRegion, PaddingRect, SampleRegion},
+    render::{DrawBlendSpace, DrawCommand, DrawRegion, PaddingRect, SampleRegion},
 };
 
 /// A colour matrix described by contrast endpoints, saturation and a fill blend.
@@ -145,6 +145,14 @@ impl LiquidGlassCommand {
 
 impl DrawCommand for LiquidGlassCommand {
     fn supports_partial_redraw(&self) -> bool {
+        true
+    }
+
+    fn blend_space(&self) -> DrawBlendSpace {
+        DrawBlendSpace::Srgb
+    }
+
+    fn samples_scene_in_srgb_blend(&self) -> bool {
         true
     }
 
