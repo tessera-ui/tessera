@@ -4,8 +4,6 @@ ui-home = Home
 
 ui-material-components = Material components
 
-ui-glass-components = Glass components
-
 ui-custom-shader = Custom shader
 
 ui-back-to-components = Back to components
