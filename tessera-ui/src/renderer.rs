@@ -112,6 +112,8 @@ use winit::platform::android::{
 enum RendererUserEvent {
     AccessKit(AccessKitEvent),
     RuntimeRedrawWake,
+    #[cfg(target_os = "ios")]
+    DisplayLinkTick,
     #[cfg(target_os = "android")]
     AndroidInsetsChanged,
     #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
@@ -367,6 +369,8 @@ pub struct Renderer<F> {
     android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
     #[cfg(target_os = "ios")]
     ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
+    #[cfg(target_os = "ios")]
+    ios_display_link: Option<crate::ios::display_link::IosDisplayLink>,
     #[cfg(target_os = "macos")]
     macos_platform_views: Rc<RefCell<crate::macos_platform_views::MacosPlatformViews>>,
     #[cfg(target_os = "windows")]
@@ -457,6 +461,8 @@ where
             macos_titlebar: macos_titlebar::TitleBarInput::default(),
             #[cfg(target_os = "ios")]
             ios_platform_views: Rc::default(),
+            #[cfg(target_os = "ios")]
+            ios_display_link: None,
             #[cfg(target_os = "macos")]
             macos_platform_views: Rc::default(),
             #[cfg(target_os = "windows")]
@@ -2472,6 +2478,19 @@ where
                     let _ = proxy.send_event(RendererUserEvent::SystemDisplayPreferencesChanged);
                 });
         }
+        #[cfg(target_os = "ios")]
+        if self.ios_display_link.is_none()
+            && let Some(mtm) = objc2::MainThreadMarker::new()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            self.ios_display_link = Some(crate::ios::display_link::IosDisplayLink::new(
+                mtm,
+                self.app.as_ref().map(RenderCore::window),
+                move || {
+                    let _ = proxy.send_event(RendererUserEvent::DisplayLinkTick);
+                },
+            ));
+        }
         // Just return if the app is already created
         if self.app.is_some() {
             if let Some(app) = self.app.as_ref() {
@@ -2698,6 +2717,10 @@ where
         {
             self.system_theme_observer = None;
         }
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_display_link = None;
+        }
 
         self.app = None;
 
@@ -2739,20 +2762,38 @@ where
         {
             self.request_redraw_now();
         }
-        if cfg!(target_os = "ios") && self.redraw_request_pending.load(Ordering::Acquire) {
-            // UIKit can coalesce view redraws while the Metal sublayer presents.
-            self.handle_redraw_requested(event_loop);
-        } else if let Some(app) = self.app.as_ref() {
-            crate::window_insets::platform::refresh(app.window(), event_loop);
-        }
         #[cfg(target_os = "ios")]
         {
-            let flow = if self.redraw_request_pending.load(Ordering::Acquire) {
-                ControlFlow::Poll
+            let pending = self.redraw_request_pending.load(Ordering::Acquire);
+            if let Some(link) = self.ios_display_link.as_mut() {
+                let was_paused = !link.is_active();
+                link.set_active(pending);
+                if pending && was_paused {
+                    // Render immediately on wake from idle, then pace subsequent
+                    // frames through `DisplayLinkTick` instead of busy-polling.
+                    self.handle_redraw_requested(event_loop);
+                } else if !pending && let Some(app) = self.app.as_ref() {
+                    crate::window_insets::platform::refresh(app.window(), event_loop);
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
             } else {
-                ControlFlow::Wait
-            };
-            event_loop.set_control_flow(flow);
+                if pending {
+                    // UIKit can coalesce view redraws while the Metal sublayer presents.
+                    self.handle_redraw_requested(event_loop);
+                } else if let Some(app) = self.app.as_ref() {
+                    crate::window_insets::platform::refresh(app.window(), event_loop);
+                }
+                let flow = if self.redraw_request_pending.load(Ordering::Acquire) {
+                    ControlFlow::Poll
+                } else {
+                    ControlFlow::Wait
+                };
+                event_loop.set_control_flow(flow);
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        if let Some(app) = self.app.as_ref() {
+            crate::window_insets::platform::refresh(app.window(), event_loop);
         }
     }
 
@@ -3091,6 +3132,19 @@ where
                 self.request_redraw_with_reasons(WakeSource::Runtime, pending.redraw_reasons());
                 #[cfg(not(feature = "profiling"))]
                 self.request_redraw_now();
+            }
+            #[cfg(target_os = "ios")]
+            RendererUserEvent::DisplayLinkTick => {
+                if let Some(link) = self.ios_display_link.as_ref() {
+                    link.acknowledge_tick();
+                }
+                if self.redraw_request_pending.load(Ordering::Acquire) {
+                    self.handle_redraw_requested(event_loop);
+                }
+                let still_pending = self.redraw_request_pending.load(Ordering::Acquire);
+                if let Some(link) = self.ios_display_link.as_mut() {
+                    link.set_active(still_pending);
+                }
             }
             #[cfg(target_os = "android")]
             RendererUserEvent::AndroidInsetsChanged => {

@@ -146,14 +146,10 @@ impl<'a> RenderPassGraph<'a> {
                             let conflicts_draw =
                                 layer.draw_bounds.is_some_and(|b| !b.is_orthogonal(&sample))
                                     && layer.draw_rects.iter().any(|r| !r.is_orthogonal(&sample));
-                            let conflicts_sample = layer
-                                .sampling_bounds
-                                .is_some_and(|b| !b.is_orthogonal(&sample))
-                                && layer
-                                    .sampling_rects
-                                    .iter()
-                                    .any(|s| !s.is_orthogonal(&sample));
-                            if conflicts_draw || conflicts_sample {
+                            // Read-after-read overlaps are safe: all draws in a
+                            // `reads_scene` pass sample the snapshot captured
+                            // before the pass begins.
+                            if conflicts_draw {
                                 min_layer = min_layer.max(k + 1);
                                 continue;
                             }
@@ -203,6 +199,9 @@ impl<'a> RenderPassGraph<'a> {
 
                     let target_layer = &mut segment_layers[target];
                     if !target_layer.has_internal_overlap {
+                        // Only write-after-write draw overlaps depend on order
+                        // within a single pass; sample reads share the
+                        // pre-pass snapshot.
                         let overlaps_draw = target_layer
                             .draw_bounds
                             .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
@@ -210,14 +209,7 @@ impl<'a> RenderPassGraph<'a> {
                                 .draw_rects
                                 .iter()
                                 .any(|r| !r.is_orthogonal(&visible_draw_rect));
-                        let overlaps_sample = target_layer
-                            .sampling_bounds
-                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
-                            && target_layer
-                                .sampling_rects
-                                .iter()
-                                .any(|s| !s.is_orthogonal(&visible_draw_rect));
-                        if overlaps_draw || overlaps_sample {
+                        if overlaps_draw {
                             target_layer.has_internal_overlap = true;
                         }
                     }
@@ -1143,5 +1135,119 @@ mod tests {
                 DrawOrClip::Clip(ClipOps::Pop),
             ]
         ));
+    }
+
+    #[test]
+    fn overlapping_sample_regions_without_draw_conflict_merge_into_one_pass() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 200,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct PaddedSampleDraw;
+        impl DrawCommand for PaddedSampleDraw {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::uniform_padding_local(Px(16)))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let make = |seq: usize, x: i32| RenderGraphOp {
+            command: Command::Draw(std::sync::Arc::new(PaddedSampleDraw)),
+            type_id: std::any::TypeId::of::<PaddedSampleDraw>(),
+            geometry: DrawGeometry::from_position_size(
+                PxPosition::new(Px(x), Px(20)),
+                PxSize::new(Px(20), Px(20)),
+            ),
+            opacity: 1.0,
+            sequence_index: seq,
+        };
+        // Draw rects [20..40] and [58..78] do not overlap each other's sample
+        // rects [4..56] and [42..94], while the two sample rects overlap on
+        // [42..56] (pure read-after-read).
+        let ops = [make(0, 20), make(1, 58)];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        assert_eq!(plan.passes().len(), 1);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn draw_overlapping_earlier_sample_region_preserves_war_layer() {
+        let _runtime_session = crate::RuntimeSession::new();
+        let _runtime_scope = _runtime_session.enter();
+        let target = wgpu::Extent3d {
+            width: 200,
+            height: 100,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct SampledBand(u8);
+        impl DrawCommand for SampledBand {
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::uniform_padding_local(Px(16)))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct PlainDraw(u8);
+        impl DrawCommand for PlainDraw {
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(PlainDraw(1))),
+                type_id: std::any::TypeId::of::<PlainDraw>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(20), Px(20)),
+                    PxSize::new(Px(20), Px(20)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(SampledBand(2))),
+                type_id: std::any::TypeId::of::<SampledBand>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(20), Px(20)),
+                    PxSize::new(Px(20), Px(20)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+            // Drawn inside SampledBand's padded sample rect [4..56] without
+            // overlapping [20..40]; must not move ahead of SampledBand.
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(PlainDraw(3))),
+                type_id: std::any::TypeId::of::<PlainDraw>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(44), Px(20)),
+                    PxSize::new(Px(10), Px(20)),
+                ),
+                opacity: 1.0,
+                sequence_index: 2,
+            },
+        ];
+        let plan = RenderPassGraph::build(&ops, target, None);
+        let order: Vec<u8> = plan
+            .draws()
+            .iter()
+            .filter_map(|item| match item {
+                DrawOrClip::Draw(draw) => draw
+                    .command
+                    .downcast_ref::<PlainDraw>()
+                    .map(|p| p.0)
+                    .or_else(|| draw.command.downcast_ref::<SampledBand>().map(|s| s.0)),
+                DrawOrClip::Clip(_) => None,
+            })
+            .collect();
+        assert_eq!(order, [1, 2, 3]);
     }
 }

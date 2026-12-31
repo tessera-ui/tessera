@@ -119,16 +119,28 @@ impl RenderCore {
             return RenderSurfaceOutcome::Presented;
         }
 
-        #[cfg(all(target_family = "wasm", not(feature = "debug-dirty-overlay")))]
-        if !self.size_changed
-            && !graph.has_platform_views()
-            && let Some(damage) = graph.damage_since(self.previous_graph.as_ref())
-            && (damage.width <= Px::ZERO || damage.height <= Px::ZERO)
+        #[cfg(all(
+            any(target_family = "wasm", target_os = "ios", target_os = "macos"),
+            not(feature = "debug-dirty-overlay")
+        ))]
         {
-            self.frame_index = self.frame_index.wrapping_add(1);
-            self.previous_graph = Some(graph);
-            self.last_render_breakdown = Some(RenderTimingBreakdown::default());
-            return RenderSurfaceOutcome::Presented;
+            #[cfg(target_os = "ios")]
+            let composition_active = self.ios_composition_active;
+            #[cfg(target_os = "macos")]
+            let composition_active = self.macos_composition_active;
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            let composition_active = false;
+            if !self.size_changed
+                && !graph.has_platform_views()
+                && !composition_active
+                && let Some(damage) = graph.damage_since(self.previous_graph.as_ref())
+                && (damage.width <= Px::ZERO || damage.height <= Px::ZERO)
+            {
+                self.frame_index = self.frame_index.wrapping_add(1);
+                self.previous_graph = Some(graph);
+                self.last_render_breakdown = Some(RenderTimingBreakdown::default());
+                return RenderSurfaceOutcome::Presented;
+            }
         }
 
         self.last_render_breakdown = None;
