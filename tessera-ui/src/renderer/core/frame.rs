@@ -33,7 +33,7 @@ struct RenderPassParams<'a, 'commands> {
     encoder: &'a mut wgpu::CommandEncoder,
     write_target: &'a wgpu::TextureView,
     commands_in_pass: &'a [DrawOrClip<'commands>],
-    scene: Option<(&'a wgpu::TextureView, PxRect)>,
+    scene: Option<(&'a wgpu::TextureView, Option<&'a wgpu::TextureView>, PxRect)>,
     blend_space: DrawBlendSpace,
     drawer: &'a mut Drawer,
     graphics: &'a crate::render::GraphicsDevice,
@@ -954,11 +954,14 @@ impl RenderCore {
                 .iter_passes()
                 .any(|pass| matches!(pass, RenderPassRef::Compute(_)));
         if has_reads_scene && self.targets.scene_copy.is_none() {
-            self.targets.scene_copy = Some(Self::create_scene_copy(
+            let (linear, srgb_blend) = Self::create_scene_copy(
                 &self.device,
                 self.targets.offscreen.texture().size(),
                 self.draw_config.format,
-            ));
+                self.targets.srgb_blend_format,
+            );
+            self.targets.scene_copy = Some(linear);
+            self.targets.scene_copy_srgb_blend = srgb_blend;
         }
         let can_target_swapchain = match output {
             SurfaceOutput::Acquired { direct_texture, .. } => direct_texture.is_some(),
@@ -1180,7 +1183,42 @@ impl RenderCore {
             encode_start.elapsed()
         };
 
-        if !use_direct && let SurfaceOutput::Deferred { transactional } = output {
+        let mut encode = encode_before_acquire;
+        let submit = if !use_direct && let SurfaceOutput::Deferred { transactional } = output {
+            self.pipelines.drawer.pipeline_registry.end_all_frames(
+                &self.device,
+                &self.queue,
+                &self.draw_config,
+                &self.graphics,
+            );
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            if let Some(timing) = &mut self.gpu_timing {
+                timing.finish(&mut encoder);
+            }
+
+            let submit_offscreen_start = Instant::now();
+            self.graphics.upload_frame_buffers();
+            let offscreen_cb = encoder.finish();
+            let finish_time =
+                tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
+                    .then(|| submit_offscreen_start.elapsed());
+            self.queue.submit(
+                self.graphics
+                    .finish_prelude()
+                    .into_iter()
+                    .chain([offscreen_cb]),
+            );
+            let submit_offscreen = submit_offscreen_start.elapsed();
+            if let Some(finish_time) = finish_time {
+                debug!(
+                    target: "tessera_ui::frame_cost",
+                    frame_index = current_frame,
+                    encoder_finish_ns = finish_time.as_nanos(),
+                    queue_submit_ns = submit_offscreen.saturating_sub(finish_time).as_nanos(),
+                    "render_submit_cpu"
+                );
+            }
+
             match self.acquire_surface_frame(transactional) {
                 Ok((frame, reconfigure, elapsed)) => {
                     acquire = elapsed;
@@ -1192,42 +1230,34 @@ impl RenderCore {
                     acquired_frame = Some((frame, reconfigure));
                 }
                 Err(outcome) => {
-                    self.pipelines.drawer.pipeline_registry.end_all_frames(
-                        &self.device,
-                        &self.queue,
-                        &self.draw_config,
-                        &self.graphics,
-                    );
-                    let _ = self.graphics.finish_prelude();
+                    self.offscreen_valid = false;
                     return Err(outcome);
                 }
             }
-        }
 
-        let finalize_encode_start = Instant::now();
-        {
-            let target_view = match output {
-                SurfaceOutput::Acquired { view, .. } => view,
-                SurfaceOutput::Deferred { .. } => deferred_output_view
-                    .as_ref()
-                    .expect("surface view acquired before present blit"),
-            };
-            if !use_direct {
-                RenderCore::blit_to_view(BlitParams {
-                    encoder: &mut encoder,
-                    graphics: &self.graphics,
-                    source: &self.targets.offscreen,
-                    target: target_view,
-                    bind_group_layout: &self.blit.bind_group_layout,
-                    sampler: &self.blit.sampler,
-                    pipeline: &self.blit.present_pipeline,
-                    source_origin: PxPosition::ZERO,
-                });
-            }
-            self.offscreen_valid = !use_direct;
+            let finalize_encode_start = Instant::now();
+            let mut present_encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Present Blit Encoder"),
+                    });
+            let target_view = deferred_output_view
+                .as_ref()
+                .expect("surface view acquired before present blit");
+            RenderCore::blit_to_view(BlitParams {
+                encoder: &mut present_encoder,
+                graphics: &self.graphics,
+                source: &self.targets.offscreen,
+                target: target_view,
+                bind_group_layout: &self.blit.bind_group_layout,
+                sampler: &self.blit.sampler,
+                pipeline: &self.blit.present_pipeline,
+                source_origin: PxPosition::ZERO,
+            });
+            self.offscreen_valid = true;
             #[cfg(feature = "debug-dirty-overlay")]
             Self::render_dirty_overlay(
-                &mut encoder,
+                &mut present_encoder,
                 target_view,
                 &self.blit.dirty_overlay_pipeline,
                 PxSize::new(
@@ -1236,43 +1266,84 @@ impl RenderCore {
                 ),
                 dirty_overlay_rects,
             );
+            encode += finalize_encode_start.elapsed();
 
-            self.pipelines.drawer.pipeline_registry.end_all_frames(
-                &self.device,
-                &self.queue,
-                &self.draw_config,
-                &self.graphics,
+            let submit_present_start = Instant::now();
+            let present_cb = present_encoder.finish();
+            self.queue.submit([present_cb]);
+            submit_offscreen + submit_present_start.elapsed()
+        } else {
+            let finalize_encode_start = Instant::now();
+            {
+                let target_view = match output {
+                    SurfaceOutput::Acquired { view, .. } => view,
+                    SurfaceOutput::Deferred { .. } => deferred_output_view
+                        .as_ref()
+                        .expect("surface view acquired before present blit"),
+                };
+                if !use_direct {
+                    RenderCore::blit_to_view(BlitParams {
+                        encoder: &mut encoder,
+                        graphics: &self.graphics,
+                        source: &self.targets.offscreen,
+                        target: target_view,
+                        bind_group_layout: &self.blit.bind_group_layout,
+                        sampler: &self.blit.sampler,
+                        pipeline: &self.blit.present_pipeline,
+                        source_origin: PxPosition::ZERO,
+                    });
+                }
+                self.offscreen_valid = !use_direct;
+                #[cfg(feature = "debug-dirty-overlay")]
+                Self::render_dirty_overlay(
+                    &mut encoder,
+                    target_view,
+                    &self.blit.dirty_overlay_pipeline,
+                    PxSize::new(
+                        Px(self.draw_config.width as i32),
+                        Px(self.draw_config.height as i32),
+                    ),
+                    dirty_overlay_rects,
+                );
+
+                self.pipelines.drawer.pipeline_registry.end_all_frames(
+                    &self.device,
+                    &self.queue,
+                    &self.draw_config,
+                    &self.graphics,
+                );
+            }
+            encode = encode_before_acquire + finalize_encode_start.elapsed();
+
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            if let Some(timing) = &mut self.gpu_timing {
+                timing.finish(&mut encoder);
+            }
+
+            let submit_start = Instant::now();
+            self.graphics.upload_frame_buffers();
+            let command_buffer = encoder.finish();
+            let finish_time =
+                tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
+                    .then(|| submit_start.elapsed());
+            self.queue.submit(
+                self.graphics
+                    .finish_prelude()
+                    .into_iter()
+                    .chain([command_buffer]),
             );
-        }
-        let encode = encode_before_acquire + finalize_encode_start.elapsed();
-
-        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-        if let Some(timing) = &mut self.gpu_timing {
-            timing.finish(&mut encoder);
-        }
-
-        let submit_start = Instant::now();
-        self.graphics.upload_frame_buffers();
-        let command_buffer = encoder.finish();
-        let finish_time =
-            tracing::enabled!(target: "tessera_ui::frame_cost", tracing::Level::DEBUG)
-                .then(|| submit_start.elapsed());
-        self.queue.submit(
-            self.graphics
-                .finish_prelude()
-                .into_iter()
-                .chain([command_buffer]),
-        );
-        let submit = submit_start.elapsed();
-        if let Some(finish_time) = finish_time {
-            debug!(
-                target: "tessera_ui::frame_cost",
-                frame_index = current_frame,
-                encoder_finish_ns = finish_time.as_nanos(),
-                queue_submit_ns = submit.saturating_sub(finish_time).as_nanos(),
-                "render_submit_cpu"
-            );
-        }
+            let submit = submit_start.elapsed();
+            if let Some(finish_time) = finish_time {
+                debug!(
+                    target: "tessera_ui::frame_cost",
+                    frame_index = current_frame,
+                    encoder_finish_ns = finish_time.as_nanos(),
+                    queue_submit_ns = submit.saturating_sub(finish_time).as_nanos(),
+                    "render_submit_cpu"
+                );
+            }
+            submit
+        };
 
         self.frame_index = self.frame_index.wrapping_add(1);
         self.previous_graph = Some(graph);
@@ -1411,7 +1482,7 @@ impl RenderCore {
                 let target_size = state.target_size();
                 let sampled = if reads_scene {
                     Some(match filtered_scene.as_ref() {
-                        Some(FilteredScene { texture, rect }) => (&**texture, *rect),
+                        Some(FilteredScene { texture, rect }) => (&**texture, None, *rect),
                         None => {
                             let (rect, copy_rects) = collect_scene_copy_rects(draws, target_size);
                             let scene_copy = state
@@ -1426,7 +1497,11 @@ impl RenderCore {
                                 rect,
                                 &copy_rects,
                             );
-                            (scene_copy, rect)
+                            (
+                                scene_copy,
+                                state.targets.scene_copy_srgb_blend.as_ref(),
+                                rect,
+                            )
                         }
                     })
                 } else {
@@ -1843,10 +1918,23 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
     };
 
     let timing = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
-    let scene = scene.unwrap_or((
-        write_target,
-        PxRect::from_position_size(PxPosition::ZERO, target_size),
-    ));
+    let (prepare_scene, draw_scene) = match scene {
+        Some((linear, srgb_blend, rect)) => {
+            let draw_view = if blend_space == DrawBlendSpace::Srgb {
+                srgb_blend.unwrap_or(linear)
+            } else {
+                linear
+            };
+            ((linear, rect), (draw_view, rect))
+        }
+        None => {
+            let full = (
+                write_target,
+                PxRect::from_position_size(PxPosition::ZERO, target_size),
+            );
+            (full, full)
+        }
+    };
     let mut prepared_pipelines: SmallVec<[std::any::TypeId; 4]> = SmallVec::new();
     for op in commands_in_pass.iter() {
         if let DrawOrClip::Draw(draw) = op
@@ -1864,8 +1952,8 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                     config,
                     target_size,
                     encoder,
-                    scene_texture_view: scene.0,
-                    scene_rect: scene.1,
+                    scene_texture_view: prepare_scene.0,
+                    scene_rect: prepare_scene.1,
                 },
                 draw.command,
                 draw.geometry,
@@ -1882,8 +1970,8 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                 config,
                 target_size,
                 encoder,
-                scene_texture_view: scene.0,
-                scene_rect: scene.1,
+                scene_texture_view: prepare_scene.0,
+                scene_rect: prepare_scene.1,
             },
         );
     }
@@ -1934,7 +2022,7 @@ fn render_current_pass(params: RenderPassParams<'_, '_>) {
                         queue,
                         config,
                     },
-                    scene,
+                    scene: draw_scene,
                     target_size,
                     clip_stack: clip_stack.as_slice(),
                     current_batch_draw_rect: &mut current_batch_draw_rect,

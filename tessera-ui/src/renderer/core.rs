@@ -56,6 +56,8 @@ struct FrameTargets {
     offscreen_copy: Option<wgpu::TextureView>,
     // Lazily allocated reusable scene snapshot for `reads_scene` passes.
     scene_copy: Option<wgpu::TextureView>,
+    // Non-sRGB view aliasing `scene_copy` for `DrawBlendSpace::Srgb` sampling.
+    scene_copy_srgb_blend: Option<wgpu::TextureView>,
     msaa_texture: Option<wgpu::Texture>,
     msaa_view: Option<wgpu::TextureView>,
     // Non-sRGB view aliasing `msaa_texture` for hardware sRGB-space blending.

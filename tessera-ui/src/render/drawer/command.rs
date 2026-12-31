@@ -65,6 +65,12 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
         DrawBlendSpace::Linear
     }
 
+    /// Returns whether this command still samples the scene texture when
+    /// scheduled in [`DrawBlendSpace::Srgb`].
+    fn samples_scene_in_srgb_blend(&self) -> bool {
+        false
+    }
+
     /// Specifies sample requirements for this draw operation.
     ///
     /// Defaults to `None` (no scene sampling).

@@ -111,7 +111,9 @@ impl<'a> RenderPassGraph<'a> {
                         } else {
                             DrawBlendSpace::Linear
                         };
-                    let sampling_rect = if blend_space == DrawBlendSpace::Srgb {
+                    let sampling_rect = if blend_space == DrawBlendSpace::Srgb
+                        && !cmd.samples_scene_in_srgb_blend()
+                    {
                         None
                     } else {
                         cmd.sample_region().map(|region| {
@@ -1633,6 +1635,74 @@ mod tests {
             RenderPassPlan::Draw {
                 reads_scene: true,
                 blend_space: DrawBlendSpace::Linear,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn srgb_sampling_command_merges_with_following_srgb_overlay_draws() {
+        let target = wgpu::Extent3d {
+            width: 400,
+            height: 400,
+            depth_or_array_layers: 1,
+        };
+        #[derive(Clone)]
+        struct SrgbGlass;
+        impl DrawCommand for SrgbGlass {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn samples_scene_in_srgb_blend(&self) -> bool {
+                true
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+        #[derive(Clone)]
+        struct SrgbText;
+        impl DrawCommand for SrgbText {
+            fn blend_space(&self) -> DrawBlendSpace {
+                DrawBlendSpace::Srgb
+            }
+            fn sample_region(&self) -> Option<SampleRegion> {
+                Some(SampleRegion::PaddedLocal(crate::render::PaddingRect::ZERO))
+            }
+            fn apply_opacity(&mut self, _: f32) {}
+        }
+
+        let ops = [
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(SrgbGlass)),
+                type_id: std::any::TypeId::of::<SrgbGlass>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(10), Px(10)),
+                    PxSize::new(Px(120), Px(48)),
+                ),
+                opacity: 1.0,
+                sequence_index: 0,
+            },
+            RenderGraphOp {
+                command: Command::Draw(std::sync::Arc::new(SrgbText)),
+                type_id: std::any::TypeId::of::<SrgbText>(),
+                geometry: DrawGeometry::from_position_size(
+                    PxPosition::new(Px(24), Px(20)),
+                    PxSize::new(Px(80), Px(24)),
+                ),
+                opacity: 1.0,
+                sequence_index: 1,
+            },
+        ];
+
+        let plan = RenderPassGraph::build(&ops, target, None, true);
+        assert_eq!(plan.passes().len(), 1);
+        assert!(matches!(
+            plan.passes()[0],
+            RenderPassPlan::Draw {
+                reads_scene: true,
+                blend_space: DrawBlendSpace::Srgb,
                 ..
             }
         ));

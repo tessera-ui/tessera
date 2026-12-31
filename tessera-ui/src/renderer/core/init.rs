@@ -727,6 +727,7 @@ impl RenderCore {
             offscreen_srgb_blend,
             offscreen_copy: offscreen_copy_texture,
             scene_copy: None,
+            scene_copy_srgb_blend: None,
             msaa_texture,
             msaa_view,
             msaa_srgb_blend,
@@ -888,19 +889,30 @@ impl RenderCore {
         device: &wgpu::Device,
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
-    ) -> wgpu::TextureView {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Scene Copy Texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+        let view_formats = srgb_blend_format
+            .filter(|alias| *alias != format)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Scene Copy Texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &view_formats,
+        });
+        let linear = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let srgb_blend = srgb_blend_format.map(|alias| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(alias),
+                ..Default::default()
             })
-            .create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        (linear, srgb_blend)
     }
 
     pub(super) fn create_stencil(
@@ -1021,6 +1033,7 @@ impl RenderCore {
             return;
         }
         self.targets.offscreen.texture().destroy();
+        self.targets.scene_copy_srgb_blend = None;
         if let Some(view) = self.targets.scene_copy.take() {
             view.texture().destroy();
         }
