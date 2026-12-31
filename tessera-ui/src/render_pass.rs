@@ -36,6 +36,7 @@ struct ScheduledDraw<'a> {
     draw: DrawCommandWithMetadata<'a>,
     clip_path_id: usize,
     visible_draw_rect: PxRect,
+    sampling_rect: Option<PxRect>,
 }
 
 #[derive(Default)]
@@ -241,9 +242,9 @@ impl<'a> RenderPassGraph<'a> {
                     }
                     target_layer.all_srgb_capable &= can_srgb;
                     if !target_layer.has_internal_overlap {
-                        // Only write-after-write draw overlaps depend on order
-                        // within a single pass; sample reads share the
-                        // pre-pass snapshot.
+                        // Preserve relative order for both write-after-write
+                        // draw overlaps and write-after-read overlaps against
+                        // an earlier draw's sampling region.
                         let overlaps_draw = target_layer
                             .draw_bounds
                             .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
@@ -251,7 +252,14 @@ impl<'a> RenderPassGraph<'a> {
                                 .draw_rects
                                 .iter()
                                 .any(|r| !r.is_orthogonal(&visible_draw_rect));
-                        if overlaps_draw {
+                        let overlaps_sample = target_layer
+                            .sampling_bounds
+                            .is_some_and(|b| !b.is_orthogonal(&visible_draw_rect))
+                            && target_layer
+                                .sampling_rects
+                                .iter()
+                                .any(|s| !s.is_orthogonal(&visible_draw_rect));
+                        if overlaps_draw || overlaps_sample {
                             target_layer.has_internal_overlap = true;
                         }
                     }
@@ -278,6 +286,7 @@ impl<'a> RenderPassGraph<'a> {
                         },
                         clip_path_id,
                         visible_draw_rect,
+                        sampling_rect,
                     });
                 }
                 Command::Compute(cmd) => {
@@ -624,8 +633,8 @@ fn flush_draw_layers<'a>(
 }
 
 /// Reorders draws inside a layer with internal overlaps so compatible draws
-/// batch together while strictly preserving relative order between any two
-/// draws whose `visible_draw_rect`s overlap.
+/// batch together while strictly preserving relative order for WAW draw
+/// overlaps and WAR overlaps against an earlier draw's sampling region.
 fn reorder_overlapping_layer_draws(draws: &mut [ScheduledDraw<'_>]) {
     let n = draws.len();
     let mut in_degree: SmallVec<[u16; 64]> = SmallVec::with_capacity(n);
@@ -634,7 +643,11 @@ fn reorder_overlapping_layer_draws(draws: &mut [ScheduledDraw<'_>]) {
         let rect_i = draws[i].visible_draw_rect;
         let mut count = 0u16;
         for j in 0..i {
-            if !draws[j].visible_draw_rect.is_orthogonal(&rect_i) {
+            if !draws[j].visible_draw_rect.is_orthogonal(&rect_i)
+                || draws[j]
+                    .sampling_rect
+                    .is_some_and(|s| !s.is_orthogonal(&rect_i))
+            {
                 count += 1;
             }
         }
@@ -678,8 +691,12 @@ fn reorder_overlapping_layer_draws(draws: &mut [ScheduledDraw<'_>]) {
             .expect("DAG always has a ready draw");
         emitted[chosen] = true;
         let chosen_rect = draws[chosen].visible_draw_rect;
+        let chosen_sample = draws[chosen].sampling_rect;
         for k in (chosen + 1)..n {
-            if !emitted[k] && !chosen_rect.is_orthogonal(&draws[k].visible_draw_rect) {
+            if !emitted[k]
+                && (!chosen_rect.is_orthogonal(&draws[k].visible_draw_rect)
+                    || chosen_sample.is_some_and(|s| !s.is_orthogonal(&draws[k].visible_draw_rect)))
+            {
                 in_degree[k] -= 1;
             }
         }
