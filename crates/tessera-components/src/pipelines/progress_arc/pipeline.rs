@@ -4,13 +4,13 @@ use encase::ShaderType;
 use glam::{Vec2, Vec4};
 use tessera_ui::{
     PxSize,
-    render::{DrawContext, DrawablePipeline},
+    render::{DrawBlendSpace, DrawContext, DrawablePipeline},
     wgpu::{self, include_wgsl},
 };
 
 use crate::pipelines::{
     SharedQuad,
-    instanced::{QUAD_VERTICES, QuadPipeline, storage_layout, write_storage_instances},
+    instanced::{QUAD_VERTICES, storage_layout, write_storage_instances},
 };
 
 use super::command::{ProgressArcCap, ProgressArcCommand};
@@ -30,6 +30,7 @@ struct ArcUniform {
 /// Render pipeline for drawing circular arc strokes.
 pub struct ProgressArcPipeline {
     pipeline: wgpu::RenderPipeline,
+    pipeline_srgb: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
     quad_vertex_buffer: Arc<wgpu::Buffer>,
     quad_index_buffer: Arc<wgpu::Buffer>,
@@ -45,31 +46,107 @@ impl ProgressArcPipeline {
         sample_count: u32,
     ) -> Self {
         let bind_group_layout = storage_layout(gpu, "progress_arc_bind_group_layout");
-
-        let pipeline = QuadPipeline {
-            label: "Progress Arc Pipeline",
-            layout_label: "Progress Arc Pipeline Layout",
-            format: config.format,
-            sample_count,
+        let shader = gpu.create_shader_module(include_wgsl!("progress_arc.wgsl"));
+        let layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Progress Arc Pipeline Layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = gpu.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Progress Arc Pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: QUAD_VERTICES,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: tessera_ui::render::ui_stencil_state(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
+            multiview_mask: None,
             cache: pipeline_cache,
-        }
-        .create(
-            gpu,
-            &[Some(&bind_group_layout)],
-            include_wgsl!("progress_arc.wgsl"),
-            Some(wgpu::Face::Back),
-            QUAD_VERTICES,
-        );
+        });
 
         let shared_quad = SharedQuad::get(gpu);
 
         Self {
             pipeline,
+            pipeline_srgb: None,
             bind_group_layout,
             quad_vertex_buffer: Arc::clone(shared_quad.vertex()),
             quad_index_buffer: Arc::clone(shared_quad.index()),
             staging: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_srgb_blend(
+        mut self,
+        gpu: &wgpu::Device,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        sample_count: u32,
+    ) -> Self {
+        self.pipeline_srgb = srgb_blend_format.map(|format| {
+            let shader = gpu.create_shader_module(include_wgsl!("progress_arc.wgsl"));
+            let layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Progress Arc Pipeline Layout (sRGB)"),
+                bind_group_layouts: &[Some(&self.bind_group_layout)],
+                immediate_size: 0,
+            });
+            gpu.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Progress Arc Pipeline (sRGB)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: QUAD_VERTICES,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main_srgb"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: tessera_ui::render::ui_stencil_state(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: pipeline_cache,
+            })
+        });
+        self
     }
 }
 
@@ -125,7 +202,12 @@ impl DrawablePipeline<ProgressArcCommand> for ProgressArcPipeline {
                 label: Some("progress_arc_bind_group"),
             });
 
-        context.render_pass.set_pipeline(&self.pipeline);
+        let pipeline = if context.blend_space == DrawBlendSpace::Srgb {
+            self.pipeline_srgb.as_ref().unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
+        context.render_pass.set_pipeline(pipeline);
         context.render_pass.set_bind_group(0, &bind_group, &[]);
         context
             .render_pass

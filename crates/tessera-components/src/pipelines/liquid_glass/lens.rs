@@ -123,6 +123,7 @@ struct Prepared {
 pub(crate) struct LiquidLensPipeline {
     shared: Shared,
     copy: wgpu::ComputePipeline,
+    copy_srgb: Option<wgpu::ComputePipeline>,
     displace: wgpu::RenderPipeline,
     background: wgpu::RenderPipeline,
     lens: wgpu::RenderPipeline,
@@ -156,8 +157,11 @@ impl LiquidLensPipeline {
                 Some((format, sample_count)),
             )
         });
+        let copy_srgb =
+            srgb_blend_format.map(|_| shared.compute_copy(gpu, pipeline_cache, "cs_copy_srgb"));
         Self {
             copy: shared.compute_copy(gpu, pipeline_cache, "cs_copy"),
+            copy_srgb,
             displace: shared.render(gpu, pipeline_cache, ["vs_region", "fs_lens_displace"], None),
             background: shared.render(
                 gpu,
@@ -256,7 +260,7 @@ impl LiquidLensPipeline {
         self.shared.dispatch_copy(
             context.graphics,
             context.encoder,
-            &self.copy,
+            self.copy_srgb.as_ref().unwrap_or(&self.copy),
             &BackdropParams {
                 region: IVec4::new(x0, y0, 0, 0),
                 capture: IVec4::ZERO,

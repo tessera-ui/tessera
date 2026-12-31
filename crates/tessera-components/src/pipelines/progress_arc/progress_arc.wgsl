@@ -66,8 +66,15 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    return select(
+        1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055,
+        c * 12.92,
+        c <= vec3<f32>(0.0031308),
+    );
+}
+
+fn fs_main_impl(in: VertexOutput, srgb_blend: bool) -> vec4<f32> {
     let uniform = uniforms.instances[in.instance_index];
 
     let size = uniform.position.zw;
@@ -126,5 +133,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    return vec4<f32>(uniform.color.rgb, uniform.color.a * mask);
+    let alpha = uniform.color.a * mask;
+    if (!srgb_blend) {
+        return vec4<f32>(uniform.color.rgb, alpha);
+    }
+    if (max(uniform.color.r, max(uniform.color.g, uniform.color.b)) <= 1e-4 && alpha < 1.0) {
+        let a_srgb = 1.0 - pow(max(1.0 - alpha, 0.0), 1.0 / 2.2);
+        return vec4<f32>(srgb_encode(uniform.color.rgb) * a_srgb, a_srgb);
+    }
+    return vec4<f32>(srgb_encode(uniform.color.rgb) * alpha, alpha);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false);
+}
+
+@fragment
+fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true);
 }

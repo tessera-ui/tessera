@@ -118,7 +118,7 @@ fn element_field(p: vec2<f32>, element: Element) -> vec3<f32> {
     let r = max(abs(element.corner.x), 1e-4);
     let weights = element.corner.yz;
     let len = r * C0;
-    if weights.x == 0.0 && weights.y == 0.0 && ap.x <= half_size.x - len && ap.y <= half_size.y - len {
+    if weights.x == 0.0 && weights.y == 0.0 && (ap.x <= half_size.x - len || ap.y <= half_size.y - len) {
         let q = ap - half_size;
         let distance = max(q.x, q.y);
         let g = select(vec2(0.0, 1.0), vec2(1.0, 0.0), q.x > q.y)
@@ -344,16 +344,23 @@ struct GlassEval {
 
 // Glass colour (premultiplied) over the destination, before the diffuse highlight.
 fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
-    return glass_colour_impl(px, p, uv0, false);
+    let ft = group_field_with_tint(p, params.field.y);
+    let aa = field_width(ft.field.x);
+    return glass_colour_with_field(px, p, uv0, ft, aa, false);
 }
 
-fn glass_colour_impl(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>, raw_srgb: bool) -> GlassEval {
-    let ft = group_field_with_tint(p, params.field.y);
+fn glass_colour_with_field(
+    px: vec2<f32>,
+    p: vec2<f32>,
+    uv0: vec2<f32>,
+    ft: FieldTint,
+    aa: f32,
+    raw_srgb: bool,
+) -> GlassEval {
     let field = ft.field;
     let d = field.x;
     let grad = field.yz;
     let alpha = field.w;
-    let aa = field_width(d);
     let coverage = clamp(0.5 - d / aa, 0.0, 1.0) * alpha;
 
     var highlight = 0.0;
@@ -430,8 +437,7 @@ fn glass_colour_impl(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>, raw_srgb: bool
         let a_rgb = unpremultiply(base);
         var colour = vec4(a_rgb, 1.0);
         if params.blur.z > 0.0 {
-            let lod2 = lod_for(params.blur.y);
-            let fill = unpremultiply(backdrop(uv0, lod2));
+            let fill = unpremultiply(backdrop(uv0, params.sampling.z));
             let darken = params.blur_fill.x;
             let lighten = params.blur_fill.y;
             let mixed = darken * min(a_rgb, fill) + lighten * max(a_rgb, fill) + (1.0 - darken - lighten) * a_rgb;
@@ -581,7 +587,70 @@ fn fs_main_impl(in: VertexOutput, raw_srgb: bool) -> vec4<f32> {
     let from_bottom = vec2(px.x, params.target_scene.y - px.y);
     let uv0 = (from_bottom - params.surface.xy) * 0.5;
 
-    let eval = glass_colour_impl(px, p, uv0, raw_srgb);
+    let ft = group_field_with_tint(p, params.field.y);
+    let aa = field_width(ft.field.x);
+    if params.origin_scale.w >= 1.0
+        && ft.field.w > 0.0
+        && ft.field.x <= params.sampling.w
+        && params.surface.z > 0.0
+    {
+        let a_rgb = unpremultiply(backdrop(uv0, params.surface.w));
+        var colour = a_rgb;
+        if params.blur.z > 0.0 {
+            let fill = unpremultiply(backdrop(uv0, params.sampling.z));
+            let darken = params.blur_fill.x;
+            let lighten = params.blur_fill.y;
+            let mixed = darken * min(a_rgb, fill)
+                + lighten * max(a_rgb, fill)
+                + (1.0 - darken - lighten) * a_rgb;
+            colour = mixed + (fill - mixed) * params.blur_fill.z;
+        }
+        let face = params.mix_opacity.w;
+        if face > 0.0 {
+            let untinted = face_transform(colour);
+            var faced = untinted;
+            if ft.tint.a > 0.0 {
+                let tinted = select(
+                    ft.tint.rgb * (0.84 + 0.14 * dot(colour, LUMA)),
+                    clamp(ft.tint.rgb * 0.96 + colour * 0.14, vec3(0.0), vec3(1.0)),
+                    params.sampling.y > 0.5,
+                );
+                faced = mix(untinted, tinted, ft.tint.a);
+            }
+            colour = colour + (faced - colour) * face;
+        }
+        var out_pm = vec4(colour, 1.0);
+        let ring_opacity = params.ring_clamp.x;
+        if ring_opacity > 0.0 {
+            let ring_shift = length(params.ring.xy);
+            let ring_reach = 3.2 * params.ring.w;
+            if ft.field.x + ring_shift + params.ring.z >= -ring_reach {
+                let ring_field = group_field(p - params.ring.xy, params.field.y);
+                let inv_r = 1.0 / max(params.ring.w, 1e-5);
+                let a = inv_r * ring_field.x;
+                let b = a + params.ring.z * inv_r;
+                let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
+                let ring = ring_opacity * ring_field.w * band;
+                out_pm = out_pm * (1.0 - ring) + vec4(0.0, 0.0, 0.0, ring);
+            }
+        }
+        let limit = params.ring_clamp.z;
+        var out_rgb = out_pm.rgb;
+        if limit > 0.0 {
+            if params.ring_clamp.w > 0.0 {
+                let m = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+                out_rgb = select(out_rgb, out_rgb * (limit / m), m > limit);
+            } else {
+                out_rgb = clamp(out_rgb, vec3(-0.75), vec3(limit));
+            }
+        }
+        if raw_srgb {
+            return vec4(out_rgb, 1.0);
+        }
+        return vec4(srgb_decode(out_rgb), 1.0);
+    }
+
+    let eval = glass_colour_with_field(px, p, uv0, ft, aa, raw_srgb);
     let needs_diffuse = eval.field.w > 0.0
         && eval.field.x < 1.0
         && -eval.field.x < params.diffuse_height.z + 2.0

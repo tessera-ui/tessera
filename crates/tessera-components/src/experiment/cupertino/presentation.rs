@@ -566,11 +566,13 @@ impl DrawModifierNode for SurfaceBackground {
             corner_radii: [self.radius.to_pixels_f32(); 4],
             corner_g2: [CONTINUOUS_G2_K_VALUE; 4],
         };
-        fragment.push_draw_command(ShapeCommand::Shadow {
-            color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
-            shape,
-            smoothness: Dp(30.0).to_pixels_f32(),
-        });
+        if !self.opaque_sheet {
+            fragment.push_draw_command(ShapeCommand::Shadow {
+                color: Color::BLACK.with_alpha(if self.dark { 0.36 } else { 0.20 }),
+                shape,
+                smoothness: Dp(30.0).to_pixels_f32(),
+            });
+        }
         if self.opaque_sheet {
             let fill = if self.dark {
                 super::theme::srgb(0x1C, 0x1C, 0x1E)

@@ -21,8 +21,7 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 
 // Full-resolution copy of a region given by its top-left target pixel (`region.xy`) and size
 // (`sizes.zw`), stored with rows from the bottom up.
-@compute @workgroup_size(8, 8)
-fn cs_copy(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_copy_impl(id: vec3<u32>, raw_srgb: bool) {
     let texel = vec2<i32>(id.xy);
     if any(texel >= backdrop.sizes.zw) {
         return;
@@ -31,5 +30,19 @@ fn cs_copy(@builtin(global_invocation_id) id: vec3<u32>) {
         - backdrop.scene.xy;
     let size = vec2<i32>(textureDimensions(source));
     let stored = textureLoad(source, clamp(pixel, vec2(0), size - 1), 0);
-    textureStore(destination, texel, vec4(srgb_encode(stored.rgb), stored.a));
+    if raw_srgb {
+        textureStore(destination, texel, stored);
+    } else {
+        textureStore(destination, texel, vec4(srgb_encode(stored.rgb), stored.a));
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_copy(@builtin(global_invocation_id) id: vec3<u32>) {
+    cs_copy_impl(id, false);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_copy_srgb(@builtin(global_invocation_id) id: vec3<u32>) {
+    cs_copy_impl(id, true);
 }

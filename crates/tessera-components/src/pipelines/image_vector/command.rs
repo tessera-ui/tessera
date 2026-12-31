@@ -95,6 +95,10 @@ impl DrawCommand for ImageVectorCommand {
         true
     }
 
+    fn supports_srgb_blend(&self) -> bool {
+        true
+    }
+
     fn apply_opacity(&mut self, opacity: f32) {
         self.tint = self.tint.with_alpha(self.tint.a * opacity.clamp(0.0, 1.0));
     }

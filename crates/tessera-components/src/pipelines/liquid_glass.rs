@@ -128,17 +128,43 @@ impl LiquidGlassCommand {
         self.material.field_extent + self.smoothness
     }
 
+    fn outer_field_padding(&self) -> f32 {
+        // Smooth union expands outward by at most k / 4 (at h = 0.5, k = smoothness).
+        let fusion_outer = if self.elements.len() > 1 {
+            0.25 * self.smoothness
+        } else {
+            0.0
+        };
+        self.material.field_extent + fusion_outer
+    }
+
     /// Asymmetric draw padding `[top, right, bottom, left]` in points.
     pub(crate) fn draw_padding(&self) -> [f32; 4] {
-        let base = self.field_padding();
-        let y_up = (-self.material.shadow_offset)
-            .max(0.0)
-            .max((-self.material.ring[0]).max(0.0));
-        let y_down = self
-            .material
-            .shadow_offset
-            .max(0.0)
-            .max(self.material.ring[0].max(0.0));
+        let base = self.outer_field_padding();
+        let has_shadow = self.material.shadow_opacity > 0.0;
+        let has_outer_ring = self.material.ring[3] > 0.0 && self.material.ring[4] < 1.0;
+        let shadow_y_up = if has_shadow {
+            (-self.material.shadow_offset).max(0.0)
+        } else {
+            0.0
+        };
+        let shadow_y_down = if has_shadow {
+            self.material.shadow_offset.max(0.0)
+        } else {
+            0.0
+        };
+        let ring_y_up = if has_outer_ring {
+            (-self.material.ring[0]).max(0.0)
+        } else {
+            0.0
+        };
+        let ring_y_down = if has_outer_ring {
+            self.material.ring[0].max(0.0)
+        } else {
+            0.0
+        };
+        let y_up = shadow_y_up.max(ring_y_up);
+        let y_down = shadow_y_down.max(ring_y_down);
         [base + y_up, base, base + y_down, base]
     }
 }
@@ -300,5 +326,75 @@ mod tests {
                 left: Px(12),
             })
         );
+
+        let mut no_outer_padding = command;
+        no_outer_padding.material.shadow_opacity = 0.0;
+        no_outer_padding.material.ring[4] = 1.0;
+        assert_eq!(
+            no_outer_padding.draw_region(),
+            DrawRegion::PaddedLocal(PaddingRect::uniform(Px(12)))
+        );
+    }
+
+    #[test]
+    fn draw_region_uses_tight_smooth_union_outer_padding() {
+        let material = LiquidGlassMaterial {
+            margin: 16.0,
+            field_extent: 4.0,
+            inner_refraction: [0.0, 0.0],
+            outer_refraction: [0.0, 0.0],
+            refraction_distance: [0.0, 0.0],
+            refraction_opacity: 0.0,
+            blur_radius: 0.0,
+            blur_opacity: [0.0; 4],
+            blur_distance: [0.0; 4],
+            blur_fill_radius: 0.0,
+            blur_fill: [0.0; 3],
+            face: ToneMatrix {
+                white: 1.0,
+                black: 0.0,
+                saturation: 1.0,
+                fill: [1.0, 1.0, 1.0, 0.2],
+            },
+            face_rows: None,
+            face_max_luma: 1.0,
+            face_opacity: 1.0,
+            shadow: ToneMatrix {
+                white: 0.0,
+                black: 0.0,
+                saturation: 0.0,
+                fill: [0.0; 4],
+            },
+            shadow_opacity: 0.0,
+            shadow_radius: 0.0,
+            shadow_offset: 0.0,
+            ring: [0.0; 5],
+            highlight: [0.0; 6],
+            clamp: 0.0,
+            vibrant: [[0.0; 5]; 4],
+        };
+        let element = LiquidGlassElement {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 40.0,
+            radius: 10.0,
+            tint: [0.0; 4],
+        };
+        let single = LiquidGlassCommand {
+            material,
+            elements: vec![element],
+            smoothness: 20.0,
+            pixels_per_point: 3.0,
+            opacity: 1.0,
+            dark: false,
+        };
+        assert_eq!(single.draw_padding(), [4.0, 4.0, 4.0, 4.0]);
+
+        let multi = LiquidGlassCommand {
+            elements: vec![element, element],
+            ..single
+        };
+        assert_eq!(multi.draw_padding(), [9.0, 9.0, 9.0, 9.0]);
     }
 }

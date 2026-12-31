@@ -62,6 +62,28 @@ fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance:
     );
 }
 
+@vertex
+fn vs_main_srgb(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let u = instances[instance];
+    let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+    let window = u.raster_rect.xy + corners[index] * u.raster_rect.zw;
+    let ndc = window / u.viewport_scene.xy * 2.0 - 1.0;
+    var color = u.color;
+    if u.outline.y <= 0.5 {
+        color = vec4(encode(color.rgb), color.a);
+    }
+    return VertexOut(
+        vec4(ndc.x, -ndc.y, 0.0, 1.0),
+        instance,
+        u.clip_rect,
+        u.rect,
+        vec4(u.viewport_scene.z, u.viewport_scene.w, u.outline.x, u.stroke_color.a),
+        color,
+        u.corner,
+        u.outline.yz,
+    );
+}
+
 fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let c0 = 1.52866495;
     let c1 = -0.528664947;
@@ -207,7 +229,7 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 fn fs_main_srgb(input: VertexOut) -> @location(0) vec4<f32> {
     let eval = eval_main(input);
     if eval.alpha == 0.0 && eval.stroke_alpha == 0.0 { discard; }
-    let fg = encode(eval.fill_rgb);
+    let fg = select(eval.fill_rgb, encode(eval.fill_rgb), input.grad_meta.x > 0.5);
     if eval.stroke_alpha == 0.0 {
         return vec4(fg * eval.alpha, eval.alpha);
     }

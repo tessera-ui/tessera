@@ -1,8 +1,8 @@
 use tessera_ui::{
-    Color, Dp, Px,
+    Color, Dp, Px, PxRect,
     render::{
-        DrawBlendSpace, DrawCommand, DrawContext, DrawRegion, DrawablePipeline, PaddingRect,
-        SampleRegion,
+        DrawBlendSpace, DrawCommand, DrawContext, DrawGeometry, DrawRegion, DrawablePipeline,
+        PaddingRect, SampleRegion,
     },
     wgpu,
 };
@@ -197,6 +197,53 @@ impl DrawCommand for PerceptualFillCommand {
         DrawRegion::PaddedLocal(self.padding())
     }
 
+    fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+        if self.color.a < 1.0
+            || self.outline_width > Dp::ZERO
+            || self.path.is_some()
+            || self.line.is_some()
+            || self.stroke.is_some()
+            || self.gradient.is_some()
+            || self.clip_radius.is_some()
+        {
+            return None;
+        }
+        let origin = geometry.window_origin();
+        let [width, height] = geometry.window_size();
+        let scale = geometry.local_to_window.scale();
+        if width <= 0.0 || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let top = self.insets[0].to_pixels_f32() * scale;
+        let right = self.insets[1].to_pixels_f32() * scale;
+        let bottom = self.insets[2].to_pixels_f32() * scale;
+        let left = self.insets[3].to_pixels_f32() * scale;
+        let max_r = self.radii[0]
+            .to_pixels_f32()
+            .max(self.radii[1].to_pixels_f32())
+            .max(0.0);
+        let corner_inset = if max_r <= 0.0 {
+            1.0
+        } else {
+            (0.30 * max_r * scale).ceil() + 2.0
+        };
+        let x0 = (origin.x + left + corner_inset).ceil();
+        let y0 = (origin.y + top + corner_inset).ceil();
+        let x1 = (origin.x + width - right - corner_inset).floor();
+        let y1 = (origin.y + height - bottom - corner_inset).floor();
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(PxRect::new(
+            Px(x0 as i32),
+            Px(y0 as i32),
+            Px(w as i32),
+            Px(h as i32),
+        ))
+    }
+
     fn apply_opacity(&mut self, opacity: f32) {
         self.color.a *= opacity;
         if let Some(stroke) = &mut self.stroke {
@@ -314,12 +361,17 @@ impl PerceptualFillPipeline {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let vertex_entry = if srgb_blend && linear_entry == "fs_main" {
+            "vs_main_srgb"
+        } else {
+            "vs_main"
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Perceptual fill"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(vertex_entry),
                 buffers: &[],
                 compilation_options: Default::default(),
             },

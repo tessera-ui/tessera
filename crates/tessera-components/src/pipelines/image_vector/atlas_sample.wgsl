@@ -50,6 +50,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return out;
 }
 
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    return select(
+        1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055,
+        c * 12.92,
+        c <= vec3<f32>(0.0031308),
+    );
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(atlas_texture, atlas_sampler, in.uv);
@@ -61,5 +69,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         // Atlas RGB already includes intrinsic coverage; only layer opacity remains.
         return vec4<f32>(sampled.rgb * uniforms.tint.rgb * uniforms.tint.a, sampled.a * uniforms.tint.a);
+    }
+}
+
+@fragment
+fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let sampled = textureSample(atlas_texture, atlas_sampler, in.uv);
+    if (uniforms.tint_mode == 1u) {
+        let alpha = sampled.a * uniforms.tint.a;
+        return vec4<f32>(srgb_encode(uniforms.tint.rgb) * alpha, alpha);
+    } else {
+        let alpha = sampled.a * uniforms.tint.a;
+        let straight = sampled.rgb / max(sampled.a, 1e-6);
+        return vec4<f32>(srgb_encode(straight * uniforms.tint.rgb) * alpha, alpha);
     }
 }

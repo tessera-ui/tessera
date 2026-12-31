@@ -146,6 +146,22 @@ pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> Glass
     let spread_cos = DIFFUSE_SPREAD.cos();
     let diffuse_cos = (DIFFUSE_SPREAD * DIFFUSE_SPREAD_SCALE).cos();
     let has_vibrant = m.vibrant.iter().flatten().any(|&v| v != 0.0);
+    let mut blur_band = 0.0_f32;
+    if (o[0] - o[1]).abs() > 1e-5 {
+        blur_band = blur_band.max(-m.blur_distance[0]);
+    }
+    if (o[1] - o[2]).abs() > 1e-5 {
+        blur_band = blur_band.max(-m.blur_distance[1]);
+    }
+    if (o[2] - o[3]).abs() > 1e-5 {
+        blur_band = blur_band.max(-m.blur_distance[2]);
+    }
+    let interior_band = m.inner_refraction[1]
+        .max(-m.refraction_distance[0])
+        .max(blur_band)
+        .max(DIFFUSE_HEIGHT_SCALE + 2.0);
+    let interior_lod = blur_lod(m.blur_radius_px(scale) * m.blur_opacity[0]);
+    let blur_fill_lod = blur_lod(m.blur_fill_radius_px(scale));
     let vibrant = |row: usize| {
         Vec4::new(
             m.vibrant[row][0],
@@ -155,6 +171,7 @@ pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> Glass
         )
     };
     GlassParams {
+        surface: Vec4::new(0.0, 0.0, 0.0, interior_lod),
         field: Vec4::new(
             command.smoothness,
             command.field_padding(),
@@ -230,8 +247,14 @@ pub(super) fn material_params(command: &LiquidGlassCommand, scale: f32) -> Glass
             m.vibrant[2][4],
             m.vibrant[3][4],
         ),
-        // The blur chain samples a half-resolution capture; y carries dark-mode tint blending.
-        sampling: Vec4::new(scale * 0.5, f32::from(u8::from(command.dark)), 0.0, 0.0),
+        // The blur chain samples a half-resolution capture; y carries dark-mode tint blending,
+        // z carries the precomputed blur-fill LOD, and w carries the flat-interior depth threshold.
+        sampling: Vec4::new(
+            scale * 0.5,
+            f32::from(u8::from(command.dark)),
+            blur_fill_lod,
+            -interior_band,
+        ),
         ..Default::default()
     }
 }

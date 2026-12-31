@@ -36,17 +36,18 @@ fn mirror(i: i32, size: i32) -> i32 {
     return clamp(j, 0, size - 1);
 }
 
-fn scene_pixel(from_bottom: vec2<i32>) -> vec4<f32> {
+fn scene_pixel_impl(from_bottom: vec2<i32>, raw_srgb: bool) -> vec4<f32> {
     let height = backdrop.capture.z;
     let pixel = vec2(from_bottom.x, height - 1 - from_bottom.y) - backdrop.scene.xy;
     let size = vec2<i32>(textureDimensions(source));
     let stored = textureLoad(source, clamp(pixel, vec2(0), size - 1), 0);
+    if raw_srgb {
+        return stored;
+    }
     return vec4(srgb_encode(stored.rgb), stored.a);
 }
 
-// Level 0: the capture with mirror addressing over the region.
-@compute @workgroup_size(8, 8)
-fn cs_base(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_base_impl(id: vec3<u32>, raw_srgb: bool) {
     let texel = vec2<i32>(id.xy);
     if any(texel >= backdrop.sizes.zw) {
         return;
@@ -62,12 +63,31 @@ fn cs_base(@builtin(global_invocation_id) id: vec3<u32>) {
     if all(block_px >= vec2(0)) && all(block_px + vec2(1) < src_size) {
         let uv = (vec2<f32>(block_px) + vec2(1.0)) / vec2<f32>(src_size);
         let sampled = textureSampleLevel(source, source_sampler, uv, 0.0);
-        textureStore(destination, texel, vec4(srgb_encode(sampled.rgb), sampled.a));
+        if raw_srgb {
+            textureStore(destination, texel, sampled);
+        } else {
+            textureStore(destination, texel, vec4(srgb_encode(sampled.rgb), sampled.a));
+        }
         return;
     }
-    let colour = (scene_pixel(block) + scene_pixel(block + vec2(1, 0)) + scene_pixel(block + vec2(0, 1))
-        + scene_pixel(block + vec2(1, 1))) * 0.25;
+    let colour = (scene_pixel_impl(block, raw_srgb)
+        + scene_pixel_impl(block + vec2(1, 0), raw_srgb)
+        + scene_pixel_impl(block + vec2(0, 1), raw_srgb)
+        + scene_pixel_impl(block + vec2(1, 1), raw_srgb))
+        * 0.25;
     textureStore(destination, texel, colour);
+}
+
+// Level 0: the capture with mirror addressing over the region.
+@compute @workgroup_size(8, 8)
+fn cs_base(@builtin(global_invocation_id) id: vec3<u32>) {
+    cs_base_impl(id, false);
+}
+
+// Level 0 for raw sRGB (non-sRGB alias view) scene snapshots: skips srgb_encode.
+@compute @workgroup_size(8, 8)
+fn cs_base_srgb(@builtin(global_invocation_id) id: vec3<u32>) {
+    cs_base_impl(id, true);
 }
 
 // Level n > 0: branchless 5-tap hardware-bilinear Kawase downsample from level n - 1.
