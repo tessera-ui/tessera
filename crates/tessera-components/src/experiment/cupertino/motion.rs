@@ -100,15 +100,10 @@ impl Motion for Eased {
 pub(super) const LENS_LIFT_SPRING: (f32, f32) = (26.0, 0.62);
 /// Angular frequency and damping ratio for a lifted Liquid Glass lens settling back to rest.
 pub(super) const LENS_RELEASE_SPRING: (f32, f32) = (18.5, 0.66);
-
-fn lens_spring(value: f32, held: bool) -> Animatable {
-    let (omega, zeta) = if held {
-        LENS_LIFT_SPRING
-    } else {
-        LENS_RELEASE_SPRING
-    };
-    Animatable::spring(value, omega, zeta)
-}
+/// Angular frequency and damping ratio for pressed Liquid Glass buttons and toolbar items.
+pub(super) const GLASS_PRESS_SPRING: (f32, f32) = (26.0, 0.58);
+/// Angular frequency and damping ratio for Liquid Glass menus, pickers, and popovers opening.
+pub(super) const GLASS_POPUP_OPEN_SPRING: (f32, f32) = (38.0, 0.68);
 
 /// Shared lift state (`0.0` recessed pill, `1.0` protruding refractive lens) for interactive
 /// Liquid Glass selection indicators.
@@ -116,16 +111,38 @@ fn lens_spring(value: f32, held: bool) -> Animatable {
 pub(super) struct LensLiftMotion {
     lift: Animatable,
     held: bool,
+    lift_spring: (f32, f32),
+    release_spring: (f32, f32),
     delta: FrameDelta,
 }
 
 impl LensLiftMotion {
     pub(super) fn new(held: bool) -> Self {
+        Self::with_springs(held, LENS_LIFT_SPRING, LENS_RELEASE_SPRING)
+    }
+
+    pub(super) fn with_springs(
+        held: bool,
+        lift_spring: (f32, f32),
+        release_spring: (f32, f32),
+    ) -> Self {
+        let (omega, zeta) = if held { lift_spring } else { release_spring };
         Self {
-            lift: lens_spring(if held { 1.0 } else { 0.0 }, held),
+            lift: Animatable::spring(if held { 1.0 } else { 0.0 }, omega, zeta),
             held,
+            lift_spring,
+            release_spring,
             delta: FrameDelta::default(),
         }
+    }
+
+    fn spring_for(&self, value: f32, held: bool) -> Animatable {
+        let (omega, zeta) = if held {
+            self.lift_spring
+        } else {
+            self.release_spring
+        };
+        Animatable::spring(value, omega, zeta)
     }
 
     /// Clamped lift factor in `[0.0, 1.0]` suitable for opacity and color blending.
@@ -146,7 +163,9 @@ impl LensLiftMotion {
 
     pub(super) fn set_held(&mut self, held: bool, _now: Instant) {
         if self.held != held {
-            self.lift = lens_spring(self.lift.value(), held).with_velocity(self.lift.velocity());
+            self.lift = self
+                .spring_for(self.lift.value(), held)
+                .with_velocity(self.lift.velocity());
             self.held = held;
         }
         self.lift.set_target(if held { 1.0 } else { 0.0 });

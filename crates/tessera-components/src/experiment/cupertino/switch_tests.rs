@@ -673,7 +673,7 @@ fn ms(value: u64) -> tessera_ui::time::Instant {
 }
 
 #[test]
-fn the_thumb_lifts_with_ease_in_out_and_releases_with_an_overshooting_spring() {
+fn the_thumb_lifts_and_travels_with_overshooting_springs_and_stretch() {
     let mut motion = ThumbMotion::new(2.0);
     motion.retarget(
         ThumbTarget {
@@ -682,33 +682,45 @@ fn the_thumb_lifts_with_ease_in_out_and_releases_with_an_overshooting_spring() {
         },
         ms(0),
     );
-    motion.advance(ms(100));
+    let mut peak_lift_scale = 0.0f32;
+    for step in 1..=30 {
+        motion.advance(ms(step * 16));
+        peak_lift_scale = peak_lift_scale.max(motion.lift_scale());
+    }
     assert!(
-        (motion.lift() - 0.5).abs() < 1.0e-3,
-        "half way through a symmetric ease"
+        peak_lift_scale > 1.03,
+        "underdamped switch lift should overshoot 1.0: {peak_lift_scale}"
     );
-    motion.advance(ms(200));
-    assert_eq!(motion.lift(), 1.0);
+    assert!((motion.lift() - 1.0).abs() < 1e-3);
 
     motion.retarget(
         ThumbTarget {
             lifted: false,
             x: 20.0,
         },
-        ms(300),
+        ms(500),
     );
     let mut furthest: f32 = 0.0;
-    let mut time = 300;
+    let mut peak_stretch: f32 = 0.0;
+    let mut time = 500;
     while motion.advance(ms(time)) {
         furthest = furthest.max(motion.x.value());
+        peak_stretch = peak_stretch.max(motion.stretch());
         time += 8;
         assert!(time < 3_000, "the release settles");
     }
     assert!(
         furthest > 20.05,
-        "an underdamped release passes its rest position"
+        "an underdamped release passes its rest position: {furthest}"
     );
-    assert_eq!((motion.x.value(), motion.lift()), (20.0, 0.0));
+    assert!(
+        peak_stretch > 0.05,
+        "fast switch travel should drive positive stretch: {peak_stretch}"
+    );
+    assert_eq!(
+        (motion.x.value(), motion.lift(), motion.stretch()),
+        (20.0, 0.0, 0.0)
+    );
 }
 
 #[test]
@@ -721,17 +733,21 @@ fn releasing_during_the_lift_continues_from_the_current_height() {
         },
         ms(0),
     );
-    motion.advance(ms(60));
+    motion.advance(ms(32));
     let before = motion.lift();
+    assert!(before > 0.0 && before < 1.0);
     motion.retarget(
         ThumbTarget {
             lifted: false,
             x: 20.0,
         },
-        ms(60),
+        ms(32),
     );
-    assert_eq!(motion.lift(), before, "release does not jump");
-    motion.advance(ms(68));
+    assert!(
+        (motion.lift() - before).abs() < 1.0e-4,
+        "release does not jump"
+    );
+    motion.advance(ms(40));
     assert!(
         motion.lift() > before,
         "the rising lift keeps its speed briefly"
@@ -832,7 +848,11 @@ fn horizontal_thumb_scrubbing_commits_across_the_track_midpoint() {
     ui.frames(2);
     ui.pointer_move(MOUSE_POINTER_ID, PxPosition::from_f32_xy(16.0, 12.0));
     ui.frames(6);
-    assert!(ui.frame().node("switch_thumb").bounds().x.0 > 0);
+    let scrubbed_thumb = ui.frame().node("switch_thumb").bounds();
+    assert!(
+        scrubbed_thumb.x.0 + scrubbed_thumb.width.0 / 2 > 18,
+        "scrubbing right must move the thumb center past rest_off (18): {scrubbed_thumb:?}"
+    );
     ui.pointer_release(
         MOUSE_POINTER_ID,
         PxPosition::from_f32_xy(16.0, 12.0),

@@ -112,6 +112,46 @@ impl LiquidLensOptics {
             shadow_offset: 1.5,
         }
     }
+
+    /// Calibrated optics matching native iOS slider and switch thumb Liquid Glass lenses.
+    ///
+    /// `lift` scales displacement, magnification, dispersion, and drop shadow smoothly to zero
+    /// during release so the resting thumb and lifted lens never double-expose.
+    pub(crate) fn control_thumb(dark: bool, lift: f32) -> Self {
+        let strength = lift.clamp(0.0, 1.0);
+        Self {
+            displacement_height: 32.0,
+            displacement_strength: 15.0 * strength,
+            magnification: 0.08 * strength,
+            aberration_strength: 3.4 * strength,
+            aberration_offset: 18.0,
+            edge_start: -8.5,
+            shadow_opacity: (if dark { 0.20 } else { 0.12 }) * strength,
+            shadow_radius: 8.5,
+            shadow_offset: 3.0,
+        }
+    }
+
+    /// Calibrated optics matching native iOS segmented control and floating capsule lenses.
+    ///
+    /// `displacement_height` stays shallower than half the capsule lens height so centered text
+    /// remains optically flat and sharp while the outer rim refracts and disperses. `lift` scales
+    /// displacement, magnification, dispersion, and drop shadow smoothly to zero during settle so
+    /// the capsule text never ghosts across the lens edge.
+    pub(crate) fn capsule_control(dark: bool, lift: f32) -> Self {
+        let strength = lift.clamp(0.0, 1.0);
+        Self {
+            displacement_height: 10.5,
+            displacement_strength: 10.5 * strength,
+            magnification: 0.045 * strength,
+            aberration_strength: 4.0 * strength,
+            aberration_offset: 11.0,
+            edge_start: -7.5,
+            shadow_opacity: (if dark { 0.22 } else { 0.11 }) * strength,
+            shadow_radius: 9.0,
+            shadow_offset: 2.0,
+        }
+    }
 }
 
 /// Draw command for a pressed control rendered as a refracting lens.

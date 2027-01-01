@@ -24,6 +24,7 @@ use tessera_ui::{
 use crate::{
     animation::{Animatable, FrameDelta, Motion, animate_to},
     pipelines::{
+        liquid_glass::lens::LiquidLensOptics,
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
         shape::command::ShapeCommand,
     },
@@ -701,20 +702,39 @@ impl MomentaryPress {
     }
 }
 
-const CAPSULE_PILL_SPRING: (f32, f32) = (18.0, 0.82);
+const CAPSULE_PILL_SPRING: (f32, f32) = (18.5, 0.66);
+const CAPSULE_SCRUB_SPRING: (f32, f32) = (28.0, 0.72);
+const CAPSULE_FLIGHT_LIFT_SPRING: (f32, f32) = (24.0, 0.62);
+const CAPSULE_STRETCH_SPRING: (f32, f32) = (24.0, 0.48);
 const CAPSULE_PILL_FADE: Duration = Duration::from_millis(120);
-const CAPSULE_LENS_GROW_W: f32 = 8.0;
-const CAPSULE_LENS_GROW_H: f32 = 6.0;
-const CAPSULE_LENS_EDGE_OVERHANG: f32 = 2.0;
+const CAPSULE_LENS_GROW_W: f32 = 24.0;
+const CAPSULE_LENS_GROW_H: f32 = 15.0;
+const CAPSULE_LENS_STRETCH_W: f32 = 22.0;
+const CAPSULE_LENS_STRETCH_H: f32 = -8.0;
+const CAPSULE_LENS_EDGE_OVERHANG: f32 = 9.0;
 
-fn capsule_pill_spring(value: f32) -> Animatable {
-    Animatable::spring(value, CAPSULE_PILL_SPRING.0, CAPSULE_PILL_SPRING.1)
+fn capsule_pill_spring(value: f32, scrubbing: bool) -> Animatable {
+    let (omega, zeta) = if scrubbing {
+        CAPSULE_SCRUB_SPRING
+    } else {
+        CAPSULE_PILL_SPRING
+    };
+    Animatable::spring(value, omega, zeta)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CapsulePillTarget {
+    position: Option<f32>,
+    scrubbing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct CapsulePillMotion {
     position: Animatable,
+    flight_lift: Animatable,
+    stretch: Animatable,
     has_selection: bool,
+    scrubbing: bool,
     presence: Eased,
     delta: FrameDelta,
 }
@@ -722,8 +742,15 @@ struct CapsulePillMotion {
 impl CapsulePillMotion {
     fn new(initial: Option<f32>) -> Self {
         Self {
-            position: capsule_pill_spring(initial.unwrap_or(0.0)),
+            position: capsule_pill_spring(initial.unwrap_or(0.0), false),
+            flight_lift: Animatable::spring(
+                0.0,
+                CAPSULE_FLIGHT_LIFT_SPRING.0,
+                CAPSULE_FLIGHT_LIFT_SPRING.1,
+            ),
+            stretch: Animatable::spring(0.0, CAPSULE_STRETCH_SPRING.0, CAPSULE_STRETCH_SPRING.1),
             has_selection: initial.is_some(),
+            scrubbing: false,
             presence: Eased::new(if initial.is_some() { 1.0 } else { 0.0 }, CAPSULE_PILL_FADE),
             delta: FrameDelta::default(),
         }
@@ -737,47 +764,92 @@ impl CapsulePillMotion {
         self.presence.value()
     }
 
-    fn is_position_idle(&self) -> bool {
-        self.position.is_idle()
+    fn flight_lift(&self) -> f32 {
+        self.flight_lift.value().max(0.0)
+    }
+
+    fn stretch(&self) -> f32 {
+        self.stretch.value()
+    }
+
+    fn flight_drive(&self) -> f32 {
+        if !self.has_selection || self.position.is_idle() {
+            return 0.0;
+        }
+        let travel = (self.position.value() - self.position.target()).abs();
+        let speed = self.position.velocity().abs();
+        (travel.min(1.0) * 1.05 + (speed / 7.0).min(1.0) * 0.55).clamp(0.0, 1.0)
+    }
+
+    fn stretch_drive(&self, prev_speed: f32, dt: f32) -> f32 {
+        if !self.has_selection || self.position.is_idle() {
+            return 0.0;
+        }
+        let speed = self.position.velocity().abs();
+        let speed_term = (speed / 12.0).tanh();
+        let speed_rate = if dt > 1.0e-5 {
+            (speed - prev_speed) / dt
+        } else {
+            0.0
+        };
+        let brake_term = ((-speed_rate).max(0.0) / 90.0).min(0.60);
+        (speed_term - brake_term).clamp(-0.55, 1.0)
     }
 }
 
 impl Motion for CapsulePillMotion {
-    type Target = Option<f32>;
+    type Target = CapsulePillTarget;
 
-    fn is_settled_at(&self, target: &Option<f32>) -> bool {
-        match (self.has_selection, target) {
+    fn is_settled_at(&self, target: &CapsulePillTarget) -> bool {
+        let base_settled = match (self.has_selection, target.position) {
             (true, Some(idx)) => {
-                self.position.target() == *idx
+                self.position.target() == idx
                     && self.position.is_idle()
                     && self.presence.is_settled_at(&1.0)
             }
             (false, None) => self.position.is_idle() && self.presence.is_settled_at(&0.0),
             _ => false,
-        }
+        };
+        base_settled
+            && self.scrubbing == target.scrubbing
+            && self.flight_lift.target() == 0.0
+            && self.flight_lift.is_idle()
+            && self.stretch.target() == 0.0
+            && self.stretch.is_idle()
     }
 
-    fn retarget(&mut self, target: Option<f32>, now: Instant) {
+    fn retarget(&mut self, target: CapsulePillTarget, now: Instant) {
         self.advance(now);
-        if let Some(idx) = target {
+        if let Some(idx) = target.position {
             if !self.has_selection {
-                self.position = capsule_pill_spring(idx);
+                self.position = capsule_pill_spring(idx, target.scrubbing);
             } else {
+                if self.scrubbing != target.scrubbing {
+                    self.position = capsule_pill_spring(self.position.value(), target.scrubbing)
+                        .with_velocity(self.position.velocity());
+                }
                 self.position.set_target(idx);
             }
             self.has_selection = true;
+            self.scrubbing = target.scrubbing;
             self.presence.retarget(1.0, now);
         } else {
             self.has_selection = false;
+            self.scrubbing = false;
             self.presence.retarget(0.0, now);
         }
     }
 
     fn advance(&mut self, now: Instant) -> bool {
         let dt = self.delta.step(now);
+        let prev_speed = self.position.velocity().abs();
         self.position.tick(dt);
+        self.flight_lift.set_target(self.flight_drive());
+        self.flight_lift.tick(dt);
+        self.stretch.set_target(self.stretch_drive(prev_speed, dt));
+        self.stretch.tick(dt);
         let fading = self.presence.advance(now);
-        !self.position.is_idle() || fading
+        !self.position.is_idle() || !self.flight_lift.is_idle() || !self.stretch.is_idle() || fading
     }
 }
 
@@ -788,7 +860,6 @@ struct SlidingCapsulePillDraw {
     pill_inset: Dp,
     spec: FloatingLensSpec,
     presence: f32,
-    dark: bool,
     reduce_transparency: bool,
 }
 
@@ -798,7 +869,6 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
         context: &mut DrawModifierContext<'_, '_>,
         content: &mut dyn DrawModifierContent,
     ) {
-        let scale = Dp(1.0).to_pixels_f32();
         let lift = self.spec.lift.clamp(0.0, 1.0);
         let size = context.render_input.metadata_mut().computed_data();
         if self.spec.count > 0
@@ -848,36 +918,6 @@ impl DrawModifierNode for SlidingCapsulePillDraw {
                 let fill_op = &mut fragment.ops_mut()[fill_index as usize];
                 fill_op.position_override = Some(PxPosition::new(left, inset_px));
                 fill_op.size_override = Some(PxSize::new(pill_w, pill_h));
-            }
-            if !self.reduce_transparency
-                && let Some([lens_x, lens_y, lens_w, lens_h]) = self
-                    .spec
-                    .rect_dp(size.width.to_f32() / scale, size.height.to_f32() / scale)
-            {
-                let lens_size = PxSize::new(
-                    Px((lens_w * scale).round() as i32).max(Px::ZERO),
-                    Px((lens_h * scale).round() as i32).max(Px::ZERO),
-                );
-                if lens_size.width > Px::ZERO && lens_size.height > Px::ZERO {
-                    let lens_opacity = (lift * self.presence).clamp(0.0, 1.0);
-                    let mut metadata = context.render_input.metadata_mut();
-                    let fragment = metadata.fragment_mut();
-                    let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
-                        color: Color::BLACK
-                            .with_alpha((if self.dark { 0.24 } else { 0.14 }) * lens_opacity),
-                        shape: ResolvedShape::Rounded {
-                            corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
-                            corner_g2: [2.0; 4],
-                        },
-                        smoothness: Dp(10.0).to_pixels_f32(),
-                    });
-                    let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
-                    shadow_op.position_override = Some(PxPosition::from_f32_xy(
-                        (lens_x * scale).round(),
-                        ((lens_y + 2.5) * scale).round(),
-                    ));
-                    shadow_op.size_override = Some(lens_size);
-                }
             }
         }
         content.draw(context.render_input);
@@ -980,7 +1020,7 @@ fn segment_item(
                 } else {
                     pill_base
                 }
-            } else if pressed {
+            } else if pressed && !sliding_pill {
                 tint.with_alpha(if dark { 0.12 } else { 0.08 })
             } else {
                 Color::TRANSPARENT
@@ -1324,40 +1364,39 @@ pub(super) fn segmented_control(
             .filter(|&index| index < segment_count)
             .map(|index| index as f32)
     });
+    let pill_held = sliding_pill && enabled && active && pointed.is_some();
     let pill_motion = remember(|| CapsulePillMotion::new(pill_target));
     launch(
-        (sliding_pill, pill_target.map(f32::to_bits)),
-        animate_to(pill_motion, pill_target),
+        (sliding_pill, pill_held, pill_target.map(f32::to_bits)),
+        animate_to(
+            pill_motion,
+            CapsulePillTarget {
+                position: pill_target,
+                scrubbing: pill_held,
+            },
+        ),
     );
-    let pill_held = sliding_pill && enabled && active && pointed.is_some();
     let lens_lift = remember(|| LensLiftMotion::new(pill_held));
     launch(pill_held, animate_to(lens_lift, pill_held));
     let mut sliding_overlay = None;
     let mut sliding_pill_draw = None;
     if sliding_pill {
-        let (position, presence, position_idle) =
-            pill_motion.with(|m| (m.position(), m.presence(), m.is_position_idle()));
+        let (position, presence, flight_lift, stretch) =
+            pill_motion.with(|m| (m.position(), m.presence(), m.flight_lift(), m.stretch()));
         let press_lift = lens_lift.with(LensLiftMotion::value);
         let press_lift_scale = lens_lift.with(LensLiftMotion::scale_value);
-        let flight_lift = if position_idle {
-            0.0
-        } else {
-            pill_target
-                .map(|target| (position - target).abs().min(1.0) * 0.45)
-                .unwrap_or(0.0)
-        };
-        let lift = press_lift.max(flight_lift);
+        let lift = press_lift.max(flight_lift.clamp(0.0, 1.0));
         let lift_scale = press_lift_scale.max(flight_lift);
         let spec = FloatingLensSpec {
             position,
             lift,
             lift_scale,
-            stretch: 0.0,
+            stretch,
             count: segment_count,
             grow_w: CAPSULE_LENS_GROW_W,
             grow_h: CAPSULE_LENS_GROW_H,
-            stretch_w: 0.0,
-            stretch_h: 0.0,
+            stretch_w: CAPSULE_LENS_STRETCH_W,
+            stretch_h: CAPSULE_LENS_STRETCH_H,
             edge_overhang: CAPSULE_LENS_EDGE_OVERHANG,
             inset: metrics.pill_inset as f32,
         };
@@ -1385,7 +1424,6 @@ pub(super) fn segmented_control(
                 pill_inset: Dp(metrics.pill_inset),
                 spec,
                 presence,
-                dark,
                 reduce_transparency,
             });
         }
@@ -1464,7 +1502,8 @@ pub(super) fn segmented_control(
             .child(move || {
                 segments_container(Dp(metrics.height), inner_modifier.clone(), segments_slot);
                 if let Some(opacity) = lens_opacity {
-                    floating_lens_overlay(opacity);
+                    floating_lens_overlay(opacity)
+                        .optics(LiquidLensOptics::capsule_control(dark, opacity));
                 }
             });
     } else {

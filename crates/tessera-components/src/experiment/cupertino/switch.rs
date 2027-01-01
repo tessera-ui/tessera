@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::{
     AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, Color,
@@ -18,7 +16,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::Alignment,
-    animation::{Animatable, FrameDelta, Motion, animate_to, cubic_bezier_easing},
+    animation::{Animatable, FrameDelta, Motion, animate_to},
     boxed::boxed,
     modifier::ModifierExt as _,
     pipelines::{
@@ -34,7 +32,9 @@ use crate::{
 
 use super::{
     choice::ChoiceKeyboard,
-    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, mix, ring_shape},
+    motion::{
+        Eased, FOCUS_RING, LensLiftMotion, focus_ring, focus_ring_color_for, mix, ring_shape,
+    },
     theme::{AccentColor, Appearance, ControlSize, CupertinoIdiom, CupertinoTheme},
 };
 
@@ -216,7 +216,8 @@ impl PointerInputModifierNode for SwitchPointer {
                             });
                             if let Some(scrub_x) = held.scrub_x_dp {
                                 self.motion.with_mut(|motion| {
-                                    motion.x = release_spring(scrub_x);
+                                    motion.x = travel_spring(scrub_x);
+                                    motion.tracked_x.set_target(scrub_x);
                                 });
                             }
                             change.consume();
@@ -337,30 +338,27 @@ impl DrawModifierNode for Fill {
     }
 }
 
-/// Time for a pressed thumb to lift into a lens.
-const LIFT: Duration = Duration::from_millis(200);
-/// Angular frequency and damping ratio of the thumb's release and travel.
-const RELEASE: (f32, f32) = (13.49, 0.71);
+/// Angular frequency and damping ratio of a pressed switch thumb springing upward.
+const SWITCH_LIFT_SPRING: (f32, f32) = (48.0, 0.65);
+/// Angular frequency and damping ratio of a lifted switch thumb settling back to rest.
+const SWITCH_RELEASE_SPRING: (f32, f32) = (20.0, 0.64);
+/// Angular frequency and damping ratio of the thumb traveling between off and on.
+const SWITCH_TRAVEL_SPRING: (f32, f32) = (21.0, 0.64);
+/// Angular frequency and damping ratio tracking live thumb speed for jelly deformation.
+const SWITCH_TRACK_SPRING: (f32, f32) = (42.0, 0.85);
+/// Angular frequency and damping ratio of thumb squash-and-stretch deformation.
+const SWITCH_STRETCH_SPRING: (f32, f32) = (24.0, 0.50);
 
-fn release_spring(value: f32) -> Animatable {
-    Animatable::spring(value, RELEASE.0, RELEASE.1)
+fn travel_spring(value: f32) -> Animatable {
+    Animatable::spring(value, SWITCH_TRAVEL_SPRING.0, SWITCH_TRAVEL_SPRING.1)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Lifting {
-    start: Instant,
-    from: f32,
+fn track_spring(value: f32) -> Animatable {
+    Animatable::spring(value, SWITCH_TRACK_SPRING.0, SWITCH_TRACK_SPRING.1)
 }
 
-impl Lifting {
-    fn at(self, now: Instant) -> f32 {
-        let progress = now.saturating_duration_since(self.start).as_secs_f32() / LIFT.as_secs_f32();
-        self.from + (1.0 - self.from) * cubic_bezier_easing(progress, 0.42, 0.0, 0.58, 1.0)
-    }
-
-    fn done(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= LIFT
-    }
+fn stretch_spring(value: f32) -> Animatable {
+    Animatable::spring(value, SWITCH_STRETCH_SPRING.0, SWITCH_STRETCH_SPRING.1)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -369,27 +367,52 @@ struct ThumbTarget {
     x: f32,
 }
 
-/// The thumb's lift (0 at rest, 1 as a lens) and leading edge in points.
+/// The thumb's lift (0 at rest, 1 as a lens), jelly deformation, and leading edge in points.
 #[derive(Clone, Copy, PartialEq)]
 struct ThumbMotion {
-    lift: Animatable,
-    lifting: Option<Lifting>,
+    lift: LensLiftMotion,
     x: Animatable,
+    tracked_x: Animatable,
+    stretch: Animatable,
     delta: FrameDelta,
 }
 
 impl ThumbMotion {
     fn new(x: f32) -> Self {
         Self {
-            lift: release_spring(0.0),
-            lifting: None,
-            x: release_spring(x),
+            lift: LensLiftMotion::with_springs(false, SWITCH_LIFT_SPRING, SWITCH_RELEASE_SPRING),
+            x: travel_spring(x),
+            tracked_x: track_spring(x),
+            stretch: stretch_spring(0.0),
             delta: FrameDelta::default(),
         }
     }
 
     fn lift(&self) -> f32 {
-        self.lift.value().clamp(0.0, 1.0)
+        self.lift.value()
+    }
+
+    fn lift_scale(&self) -> f32 {
+        self.lift.scale_value()
+    }
+
+    fn stretch(&self) -> f32 {
+        self.stretch.value()
+    }
+
+    fn stretch_drive(&self, prev_speed: f32, dt: f32) -> f32 {
+        if self.tracked_x.is_idle() {
+            return 0.0;
+        }
+        let speed = self.tracked_x.velocity().abs();
+        let speed_term = (speed / 65.0).tanh();
+        let speed_rate = if dt > 1.0e-5 {
+            (speed - prev_speed) / dt
+        } else {
+            0.0
+        };
+        let brake_term = ((-speed_rate).max(0.0) / 850.0).min(0.55);
+        (speed_term - brake_term).clamp(-0.45, 1.0)
     }
 }
 
@@ -397,49 +420,31 @@ impl Motion for ThumbMotion {
     type Target = ThumbTarget;
 
     fn is_settled_at(&self, target: &ThumbTarget) -> bool {
-        self.lifting.is_none()
-            && self.lift.target() == if target.lifted { 1.0 } else { 0.0 }
-            && self.lift.is_idle()
+        self.lift.is_idle_at(target.lifted)
             && self.x.target() == target.x
             && self.x.is_idle()
+            && self.tracked_x.target() == target.x
+            && self.tracked_x.is_idle()
+            && self.stretch.target() == 0.0
+            && self.stretch.is_idle()
     }
 
     fn retarget(&mut self, target: ThumbTarget, now: Instant) {
         self.advance(now);
-        if target.lifted {
-            if self.lifting.is_none() && self.lift.target() != 1.0 {
-                self.lifting = Some(Lifting {
-                    start: now,
-                    from: self.lift(),
-                });
-            }
-        } else if let Some(lifting) = self.lifting.take() {
-            // An interrupted lift releases from its current height and speed.
-            let value = lifting.at(now);
-            let velocity = (lifting.at(now + Duration::from_millis(1)) - value) * 1000.0;
-            self.lift = release_spring(value).with_velocity(velocity);
-            self.lift.set_target(0.0);
-        } else {
-            self.lift.set_target(0.0);
-        }
+        self.lift.set_held(target.lifted, now);
         self.x.set_target(target.x);
+        self.tracked_x.set_target(target.x);
     }
 
     fn advance(&mut self, now: Instant) -> bool {
         let dt = self.delta.step(now);
-        if let Some(lifting) = self.lifting {
-            if lifting.done(now) {
-                self.lifting = None;
-                self.lift = release_spring(1.0);
-            } else {
-                self.lift = release_spring(lifting.at(now));
-                self.lift.set_target(1.0);
-            }
-        } else {
-            self.lift.tick(dt);
-        }
+        let prev_speed = self.tracked_x.velocity().abs();
         self.x.tick(dt);
-        self.lifting.is_some() || !self.lift.is_idle() || !self.x.is_idle()
+        self.tracked_x.tick(dt);
+        self.stretch.set_target(self.stretch_drive(prev_speed, dt));
+        self.stretch.tick(dt);
+        let lifting = self.lift.tick(dt, now);
+        lifting || !self.x.is_idle() || !self.tracked_x.is_idle() || !self.stretch.is_idle()
     }
 }
 
@@ -471,11 +476,25 @@ impl DrawModifierNode for ThumbShadow {
     }
 }
 
-/// Width, height, and top-left corner of the thumb at leading edge `x` and lift `lift`; it
-/// grows about its centre from its resting capsule into a dispersive lens.
-fn thumb_frame(metrics: SwitchMetrics, x: f32, lift: f32) -> (Dp, Dp, Dp, Dp) {
-    let width = metrics.thumb_w + metrics.lift_w * lift;
-    let height = metrics.thumb_h + metrics.lift_h * lift;
+/// Width, height, and top-left corner of the thumb at leading edge `x`, lift `lift`, overshoot
+/// scale `lift_scale`, and velocity stretch `stretch`; it grows about its centre from its resting
+/// capsule into a dispersive lens.
+fn thumb_frame(
+    metrics: SwitchMetrics,
+    x: f32,
+    lift: f32,
+    lift_scale: f32,
+    stretch: f32,
+) -> (Dp, Dp, Dp, Dp) {
+    let lift_alpha = lift.clamp(0.0, 1.0);
+    let lift_geom = lift_scale.max(0.0);
+    let width = (metrics.thumb_w
+        + metrics.lift_w * lift_geom
+        + metrics.thumb_w * 0.22 * stretch * lift_alpha)
+        .max(metrics.thumb_w * 0.85);
+    let height = (metrics.thumb_h + metrics.lift_h * lift_geom
+        - metrics.thumb_h * 0.14 * stretch * lift_alpha)
+        .max(metrics.thumb_h * 0.85);
     (
         Dp(f64::from(width)),
         Dp(f64::from(height)),
@@ -485,8 +504,8 @@ fn thumb_frame(metrics: SwitchMetrics, x: f32, lift: f32) -> (Dp, Dp, Dp, Dp) {
 }
 
 #[tessera]
-fn switch_shadow(metrics: SwitchMetrics, x: f32, lift: f32) {
-    let (width, height, left, top) = thumb_frame(metrics, x, lift);
+fn switch_shadow(metrics: SwitchMetrics, x: f32, lift: f32, lift_scale: f32, stretch: f32) {
+    let (width, height, left, top) = thumb_frame(metrics, x, lift, lift_scale, stretch);
     layout(Stack).modifier(
         Modifier::new()
             .offset(left, Dp(top.0 + 2.0))
@@ -499,9 +518,19 @@ fn switch_shadow(metrics: SwitchMetrics, x: f32, lift: f32) {
 }
 
 #[tessera]
-fn switch_thumb(metrics: SwitchMetrics, x: f32, lift: f32, reduce_transparency: bool) {
+fn switch_thumb(
+    metrics: SwitchMetrics,
+    x: f32,
+    lift: f32,
+    lift_scale: f32,
+    stretch: f32,
+    optics: LiquidLensOptics,
+    reduce_transparency: bool,
+) {
     let lift = if reduce_transparency { 0.0 } else { lift };
-    let (width, height, left, top) = thumb_frame(metrics, x, lift);
+    let lift_scale = if reduce_transparency { 0.0 } else { lift_scale };
+    let stretch = if reduce_transparency { 0.0 } else { stretch };
+    let (width, height, left, top) = thumb_frame(metrics, x, lift, lift_scale, stretch);
     let modifier = Modifier::new()
         .offset(left, top)
         .required_size(width, height);
@@ -510,6 +539,7 @@ fn switch_thumb(metrics: SwitchMetrics, x: f32, lift: f32, reduce_transparency: 
             width: width.0 as f32,
             height: height.0 as f32,
             opacity: lift,
+            optics,
         })
     } else {
         modifier
@@ -529,6 +559,7 @@ struct ThumbLens {
     width: f32,
     height: f32,
     opacity: f32,
+    optics: LiquidLensOptics,
 }
 
 impl DrawModifierNode for ThumbLens {
@@ -552,7 +583,7 @@ impl DrawModifierNode for ThumbLens {
                 },
                 pixels_per_point: Dp(1.0).to_pixels_f32(),
                 opacity: self.opacity,
-                optics: LiquidLensOptics::default(),
+                optics: self.optics,
             });
         content.draw(context.render_input);
     }
@@ -581,10 +612,13 @@ fn switch_dash(metrics: SwitchMetrics) {
 fn switch_graphic(
     metrics: SwitchMetrics,
     appearance: Appearance,
+    is_touch: bool,
     mixed: bool,
     track: Color,
     x: f32,
     lift: f32,
+    lift_scale: f32,
+    stretch: f32,
     ring: f32,
     reduce_transparency: bool,
 ) {
@@ -605,6 +639,11 @@ fn switch_graphic(
             ring_shape(radius),
         );
     }
+    let optics = if is_touch {
+        LiquidLensOptics::control_thumb(appearance == Appearance::Dark, lift)
+    } else {
+        LiquidLensOptics::default()
+    };
     boxed()
         .alignment(Alignment::TopStart)
         .modifier(modifier)
@@ -613,9 +652,23 @@ fn switch_graphic(
                 switch_dash(metrics);
             }
             if reduce_transparency || lift < 1.0 {
-                switch_shadow(metrics, x, if reduce_transparency { 0.0 } else { lift });
+                switch_shadow(
+                    metrics,
+                    x,
+                    if reduce_transparency { 0.0 } else { lift },
+                    if reduce_transparency { 0.0 } else { lift_scale },
+                    if reduce_transparency { 0.0 } else { stretch },
+                );
             }
-            switch_thumb(metrics, x, lift, reduce_transparency);
+            switch_thumb(
+                metrics,
+                x,
+                lift,
+                lift_scale,
+                stretch,
+                optics,
+                reduce_transparency,
+            );
         });
 }
 
@@ -713,7 +766,14 @@ pub(super) fn switch(
             },
         ),
     );
-    let (x, lift) = motion.with(|motion| (motion.x.value(), motion.lift()));
+    let (x, lift, lift_scale, stretch) = motion.with(|motion| {
+        (
+            motion.x.value(),
+            motion.lift(),
+            motion.lift_scale(),
+            motion.stretch(),
+        )
+    });
     // The track follows the thumb between its off and on colors, and the lift between the
     // resting and pressed colors.
     let colors = |on: bool| {
@@ -768,10 +828,13 @@ pub(super) fn switch(
         switch_graphic(
             metrics,
             theme.appearance,
+            idiom.is_touch(),
             mixed,
             track,
             x,
             lift,
+            lift_scale,
+            stretch,
             ring,
             reduce_transparency,
         )

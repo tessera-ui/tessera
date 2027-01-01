@@ -21,10 +21,13 @@ use tessera_ui::{
 
 use crate::{
     alignment::{Alignment, CrossAxisAlignment},
-    animation::animate_to,
+    animation::{Animatable, SpringMotion, animate_to},
     boxed::boxed,
     column::column,
-    pipelines::{perceptual_fill::PerceptualFillCommand, shape::command::ShapeCommand},
+    pipelines::{
+        liquid_glass::lens::LiquidLensOptics, perceptual_fill::PerceptualFillCommand,
+        shape::command::ShapeCommand,
+    },
     row::row,
     shape_def::{CONTINUOUS_G2_K_VALUE, ResolvedShape},
     spacer::spacer,
@@ -35,7 +38,7 @@ use super::{
     choice::ChoiceKeyboard,
     glass::{GlassAppearance, GlassMaterial, glass},
     menu::menu_item,
-    motion::{Eased, mix},
+    motion::{Eased, GLASS_POPUP_OPEN_SPRING, mix},
     radio_button::{radio_button, radio_group, radio_row_spacing},
     segmented_control::{Segment, segmented_control},
     tab_view::{
@@ -55,9 +58,9 @@ const POP_UP_PANEL_INSET: f64 = 5.0;
 const POP_UP_PANEL_RADIUS: f64 = 10.0;
 const POP_UP_MOTION: Duration = Duration::from_millis(160);
 const FLOATING_CAPSULE_HEIGHT: Dp = Dp(36.0);
-const FLOATING_CAPSULE_LENS_GROW_W: f32 = 12.0;
-const FLOATING_CAPSULE_LENS_GROW_H: f32 = 10.0;
-const FLOATING_CAPSULE_LENS_EDGE_OVERHANG: f32 = 5.0;
+const FLOATING_CAPSULE_LENS_GROW_W: f32 = 18.0;
+const FLOATING_CAPSULE_LENS_GROW_H: f32 = 14.0;
+const FLOATING_CAPSULE_LENS_EDGE_OVERHANG: f32 = 8.0;
 
 /// Rounds its child's size up to whole points and centres the child, snapped to device pixels.
 #[derive(Clone, Copy, PartialEq)]
@@ -596,15 +599,34 @@ fn pop_up_overlay(
     on_select: Option<CallbackWith<usize>>,
 ) {
     let closing = !open;
-    let shown = remember(|| Eased::new(0.0, POP_UP_MOTION));
-    let target = if closing { 0.0 } else { 1.0 };
+    let open_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            0.0,
+            GLASS_POPUP_OPEN_SPRING.0,
+            GLASS_POPUP_OPEN_SPRING.1,
+        ))
+    });
+    let close_motion = remember(|| Eased::new(1.0, POP_UP_MOTION));
     launch(closing, async move {
-        animate_to(shown, target).await;
-        if closing && mounted.is_alive() {
-            mounted.set(false);
+        if closing {
+            let current = open_motion.with(SpringMotion::value).clamp(0.0, 1.0);
+            close_motion.set(Eased::new(current, POP_UP_MOTION));
+            animate_to(close_motion, 0.0).await;
+            if mounted.is_alive() {
+                mounted.set(false);
+            }
+        } else {
+            close_motion.set(Eased::new(1.0, POP_UP_MOTION));
+            animate_to(open_motion, 1.0).await;
         }
     });
-    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
+    let visibility = if closing {
+        close_motion.with(Eased::value).clamp(0.0, 1.0)
+    } else {
+        open_motion.with(SpringMotion::value)
+    };
+    let alpha = visibility.clamp(0.0, 1.0);
+    let scale = (0.88 + 0.12 * visibility).max(0.5);
     let count = options.len();
     let total_h = (POP_UP_PANEL_INSET * 2.0) as f32 + count as f32 * 22.0;
     let selected_idx = selection.min(count.saturating_sub(1)) as f32;
@@ -613,7 +635,7 @@ fn pop_up_overlay(
     } else {
         0.5
     };
-    let mut modifier = Modifier::new().alpha(visibility);
+    let mut modifier = Modifier::new().alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,
@@ -628,7 +650,7 @@ fn pop_up_overlay(
         .child(move || {
             let options = options.clone();
             visual_layer()
-                .scale(0.88 + 0.12 * visibility)
+                .scale(scale)
                 .pivot([0.5, pivot_y])
                 .child(move || {
                     pop_up_menu_panel(selection, options.clone(), dismiss, scope)
@@ -737,8 +759,17 @@ fn floating_capsule_picker(
         ),
         animate_to(lens_motion, lens_target),
     );
-    let (animated_pos, lift, lift_scale, stretch) =
-        lens_motion.with(|m| (m.position(), m.lift(), m.lift_scale(), m.stretch()));
+    let (animated_pos, lift, lift_scale, stretch, bar_scale, bar_shift_dp) =
+        lens_motion.with(|m| {
+            (
+                m.position(),
+                m.lift(),
+                m.lift_scale(),
+                m.stretch(),
+                m.bar_scale(),
+                m.bar_shift_dp(),
+            )
+        });
 
     let mut container_modifier = modifier
         .unwrap_or_default()
@@ -755,14 +786,6 @@ fn floating_capsule_picker(
             ..Default::default()
         });
     }
-    let glass_builder = glass()
-        .material(GlassMaterial::Regular)
-        .appearance(GlassAppearance::from(theme.appearance))
-        .padding(Dp(4.0))
-        .block_input(true)
-        .accessibility_role(Role::RadioGroup)
-        .accessibility_label_optional(accessibility_label)
-        .modifier(container_modifier);
     let spec = FloatingLensSpec {
         position: animated_pos,
         lift,
@@ -771,60 +794,79 @@ fn floating_capsule_picker(
         count,
         grow_w: FLOATING_CAPSULE_LENS_GROW_W,
         grow_h: FLOATING_CAPSULE_LENS_GROW_H,
-        stretch_w: 18.0,
-        stretch_h: -6.0,
+        stretch_w: 22.0,
+        stretch_h: -8.0,
         edge_overhang: FLOATING_CAPSULE_LENS_EDGE_OVERHANG,
         inset: 0.0,
     };
-    glass_builder.child(move || {
-        let options = options.clone();
-        layout(FloatingLensOverlayLayout { spec })
-            .modifier(Modifier::new().fill_max_size())
-            .child(move || {
-                let options = options.clone();
-                let mut inner_modifier =
-                    Modifier::new()
-                        .fill_max_size()
-                        .push_draw(FloatingTabPillDraw {
-                            dark,
-                            spec,
-                            treatment,
-                        });
-                if enabled {
-                    inner_modifier = inner_modifier.push_pointer_input(FloatingTabPointer {
-                        press,
-                        count,
-                        allow_vertical_scroll_yield: true,
-                        commit_on_release: false,
-                        on_select,
-                    });
-                }
-                row()
-                    .cross_axis_alignment(CrossAxisAlignment::Center)
-                    .modifier(inner_modifier)
-                    .children(move || {
-                        for (index, label) in options.iter().cloned().enumerate() {
-                            let active_weight =
-                                (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
-                            let item = floating_capsule_item(
-                                index,
-                                label,
-                                index == selection,
-                                active_weight,
-                                enabled,
-                                tint_color,
-                                theme,
-                            );
-                            if let Some(on_select) = on_select {
-                                item.on_select_shared(on_select);
+    let bar_shift_px = Dp(f64::from(bar_shift_dp)).to_pixels_f32();
+    visual_layer()
+        .scale(bar_scale)
+        .translation(PxPosition::from_f32_xy(bar_shift_px, 0.0))
+        .pivot([0.5, 0.5])
+        .child(move || {
+            let options = options.clone();
+            glass()
+                .material(GlassMaterial::Regular)
+                .appearance(GlassAppearance::from(theme.appearance))
+                .padding(Dp(4.0))
+                .block_input(true)
+                .accessibility_role(Role::RadioGroup)
+                .accessibility_label_optional(accessibility_label.clone())
+                .modifier(container_modifier.clone())
+                .child(move || {
+                    let options = options.clone();
+                    layout(FloatingLensOverlayLayout { spec })
+                        .modifier(Modifier::new().fill_max_size())
+                        .child(move || {
+                            let options = options.clone();
+                            let mut inner_modifier =
+                                Modifier::new()
+                                    .fill_max_size()
+                                    .push_draw(FloatingTabPillDraw {
+                                        dark,
+                                        spec,
+                                        treatment,
+                                    });
+                            if enabled {
+                                inner_modifier =
+                                    inner_modifier.push_pointer_input(FloatingTabPointer {
+                                        press,
+                                        count,
+                                        allow_vertical_scroll_yield: true,
+                                        commit_on_release: false,
+                                        on_select,
+                                    });
                             }
-                        }
-                    });
-                if lift > 0.001 && !treatment.reduce_transparency {
-                    floating_lens_overlay(lift);
-                }
-            });
-    });
+                            row()
+                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                .modifier(inner_modifier)
+                                .children(move || {
+                                    for (index, label) in options.iter().cloned().enumerate() {
+                                        let active_weight = (1.0
+                                            - (index as f32 - animated_pos).abs())
+                                        .clamp(0.0, 1.0);
+                                        let item = floating_capsule_item(
+                                            index,
+                                            label,
+                                            index == selection,
+                                            active_weight,
+                                            enabled,
+                                            tint_color,
+                                            theme,
+                                        );
+                                        if let Some(on_select) = on_select {
+                                            item.on_select_shared(on_select);
+                                        }
+                                    }
+                                });
+                            if lift > 0.001 && !treatment.reduce_transparency {
+                                floating_lens_overlay(lift)
+                                    .optics(LiquidLensOptics::capsule_control(dark, lift));
+                            }
+                        });
+                });
+        });
 }
 
 #[tessera]
