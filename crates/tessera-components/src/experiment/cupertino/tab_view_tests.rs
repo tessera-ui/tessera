@@ -6,11 +6,11 @@ use tessera_ui::{
     testing::{TestProbe, UiTest},
 };
 
-use crate::column::column;
+use crate::{column::column, modifier::ModifierExt as _};
 
 use super::{
     super::{text::text, toolbar::ToolbarSymbol},
-    FloatingLensSpec, TabItem, TabViewStyle, tab_view,
+    FloatingLensSpec, TabItem, TabLensMotion, TabLensTarget, TabViewStyle, tab_view,
 };
 
 #[tessera]
@@ -327,14 +327,35 @@ fn floating_bar_drag_scrub_switches_tabs_live_and_settles_idle() {
     assert!(ui.frame_clock_diagnostics().waiting_tasks > 0);
     ui.touch_move(3, controls);
     ui.frames(2);
-    assert_eq!(page.get(), 1, "dragging over Controls commits live");
+    assert_eq!(
+        page.get(),
+        0,
+        "dragging over Controls previews the lens without switching the page early"
+    );
     ui.touch_move(3, catalog);
     ui.frames(2);
-    assert_eq!(page.get(), 2, "dragging over Catalog commits live");
+    assert_eq!(
+        page.get(),
+        0,
+        "dragging over Catalog previews the lens without switching the page early"
+    );
     ui.touch_end(3);
-    ui.frames(75);
-    assert_eq!(page.get(), 2);
+    ui.frames(90);
+    assert_eq!(page.get(), 2, "releasing commits Catalog");
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
+}
+
+#[tessera]
+fn floating_bar_gpu_fixture(probe: TestProbe<Option<State<usize>>>) {
+    crate::boxed::boxed()
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .background(tessera_ui::Color::from_rgb(0.94, 0.94, 0.97)),
+        )
+        .children(move || {
+            floating_bar_fixture(TabViewStyle::FloatingBar, probe.clone());
+        });
 }
 
 fn check_floating_bar_liquid_lens() {
@@ -343,7 +364,7 @@ fn check_floating_bar_liquid_lens() {
         .viewport(402, 874)
         .scale_factor(1.0)
         .rendered(crate::TesseraComponents)
-        .content(|| floating_bar_fixture(TabViewStyle::FloatingBar, probe.clone()));
+        .content(|| floating_bar_gpu_fixture(probe.clone()));
     ui.frames(3);
     let rest = ui.read_pixels();
     let snapshot = ui.inspect_accessibility().expect("published semantics");
@@ -390,17 +411,25 @@ fn floating_lens_spec_clamps_edge_overhang_and_omits_at_rest() {
     let base = FloatingLensSpec {
         position: 0.0,
         lift: 0.0,
+        lift_scale: 0.0,
+        stretch: 0.0,
         count: 5,
         grow_w: 18.0,
         grow_h: 16.0,
+        stretch_w: 24.0,
+        stretch_h: -10.0,
         edge_overhang: 8.0,
         inset: 0.0,
     };
     assert_eq!(base.rect_dp(362.0, 54.0), None);
 
-    let left = FloatingLensSpec { lift: 1.0, ..base }
-        .rect_dp(362.0, 54.0)
-        .expect("left edge lens rect");
+    let left = FloatingLensSpec {
+        lift: 1.0,
+        lift_scale: 1.0,
+        ..base
+    }
+    .rect_dp(362.0, 54.0)
+    .expect("left edge lens rect");
     assert!((left[0] - (-8.0)).abs() < 1e-4, "left={left:?}");
     assert!((left[1] - (-8.0)).abs() < 1e-4, "left={left:?}");
     assert!((left[2] - (362.0 / 5.0 + 18.0)).abs() < 1e-4);
@@ -409,6 +438,7 @@ fn floating_lens_spec_clamps_edge_overhang_and_omits_at_rest() {
     let mid = FloatingLensSpec {
         position: 2.0,
         lift: 1.0,
+        lift_scale: 1.0,
         ..base
     }
     .rect_dp(362.0, 54.0)
@@ -419,6 +449,7 @@ fn floating_lens_spec_clamps_edge_overhang_and_omits_at_rest() {
     let right = FloatingLensSpec {
         position: 4.0,
         lift: 1.0,
+        lift_scale: 1.0,
         ..base
     }
     .rect_dp(362.0, 54.0)
@@ -427,6 +458,72 @@ fn floating_lens_spec_clamps_edge_overhang_and_omits_at_rest() {
         (right[0] + right[2] - (362.0 + 8.0)).abs() < 1e-4,
         "right={right:?}"
     );
+
+    // Velocity-driven jelly stretch widens horizontally and squashes vertically.
+    let stretched = FloatingLensSpec {
+        position: 2.0,
+        lift: 1.0,
+        lift_scale: 1.0,
+        stretch: 0.5,
+        ..base
+    }
+    .rect_dp(362.0, 54.0)
+    .expect("stretched lens rect");
+    assert!(stretched[2] > mid[2], "stretch widens lens horizontally");
+    assert!(stretched[3] < mid[3], "stretch squashes lens vertically");
+    let [inv_w, inv_h] = FloatingLensSpec {
+        position: 2.0,
+        lift: 1.0,
+        lift_scale: 1.0,
+        stretch: 0.5,
+        ..base
+    }
+    .invert_bar_size_dp(stretched[2], stretched[3]);
+    assert!((inv_w - 362.0).abs() < 1e-3, "inv_w={inv_w}");
+    assert!((inv_h - 54.0).abs() < 1e-3, "inv_h={inv_h}");
+}
+
+#[test]
+fn tab_lens_motion_overshoots_stretches_and_rebounds_before_settling() {
+    use crate::animation::{Motion as _, test_instant};
+    let ms = |v: u64| test_instant(v * 1_000_000);
+    let mut motion = TabLensMotion::new(0.0);
+    motion.retarget(
+        TabLensTarget {
+            position: 3.0,
+            held: false,
+            edge_overshoot: 0.0,
+        },
+        ms(0),
+    );
+    let mut max_pos = 0.0f32;
+    let mut max_stretch = 0.0f32;
+    let mut min_stretch = 0.0f32;
+    let mut running = true;
+    let mut t = 0u64;
+    while running && t < 3000 {
+        t += 16;
+        running = motion.advance(ms(t));
+        max_pos = max_pos.max(motion.position());
+        max_stretch = max_stretch.max(motion.stretch());
+        min_stretch = min_stretch.min(motion.stretch());
+    }
+    assert!(
+        max_pos > 3.05,
+        "underdamped travel spring should overshoot past tab 3: max_pos={max_pos}"
+    );
+    assert!(
+        max_stretch > 0.25,
+        "fast travel should stretch the lens horizontally: max_stretch={max_stretch}"
+    );
+    assert!(
+        min_stretch < -0.02,
+        "deceleration should rebound into a vertical bounce: min_stretch={min_stretch}"
+    );
+    assert!(!running, "tab lens motion must settle cleanly");
+    assert_eq!(motion.position(), 3.0);
+    assert_eq!(motion.lift(), 0.0);
+    assert_eq!(motion.stretch(), 0.0);
 }
 
 #[test]

@@ -766,8 +766,16 @@ fn fs_lens_displace(in: VertexOutput) -> @location(0) vec4<f32> {
     let v = (1.0 - s) * n * inner;
     let size = vec2<f32>(textureDimensions(surface_texture));
     let logical_size = params.levels[0].zw;
+    let zoom = params.lens_displacement.w;
+    var zoom_uv = vec2(0.0);
+    if zoom > 0.0 {
+        let el = elements[0];
+        let center = el.rect.xy + el.rect.zw * 0.5;
+        let to_center = (center - p) * zoom;
+        zoom_uv = vec2(to_center.x, -to_center.y) * params.origin_scale.z;
+    }
     let uv = clamp(
-        vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y),
+        vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y) + zoom_uv,
         vec2(0.5),
         logical_size - 0.5,
     );

@@ -4,7 +4,7 @@
 //!
 //! Adjust volume, brightness, or another bounded numeric setting.
 
-use std::{ops::RangeInclusive, time::Duration};
+use std::ops::RangeInclusive;
 
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
@@ -29,10 +29,13 @@ use tessera_ui::{
 };
 
 use crate::{
-    animation::{Animatable, FrameDelta, Motion, animate_to, cubic_bezier_easing},
+    animation::{Animatable, FrameDelta, Motion, animate_to},
     modifier::ModifierExt as _,
     pipelines::{
-        liquid_glass::{LiquidGlassElement, lens::LiquidLensCommand},
+        liquid_glass::{
+            LiquidGlassElement,
+            lens::{LiquidLensCommand, LiquidLensOptics},
+        },
         perceptual_fill::PerceptualFillCommand,
         shape::command::ShapeCommand,
     },
@@ -40,7 +43,7 @@ use crate::{
 };
 
 use super::{
-    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, ring_shape},
+    motion::{Eased, FOCUS_RING, LensLiftMotion, focus_ring, focus_ring_color_for, ring_shape},
     theme::{AccentColor, Appearance, ContentColor, ControlSize, CupertinoIdiom, CupertinoTheme},
 };
 
@@ -392,36 +395,42 @@ impl DrawModifierNode for Fill {
     }
 }
 
-/// Time for a pressed thumb to lift into a refractive lens.
-const LIFT: Duration = Duration::from_millis(200);
-/// Angular frequency and damping ratio of the thumb's lift release.
-const RELEASE: (f32, f32) = (13.49, 0.71);
 /// Angular frequency and damping ratio of non-drag slider value transitions.
-const VALUE_SPRING: (f32, f32) = (28.0, 0.88);
-
-fn release_spring(value: f32) -> Animatable {
-    Animatable::spring(value, RELEASE.0, RELEASE.1)
-}
+const VALUE_SPRING: (f32, f32) = (22.0, 0.72);
+/// Angular frequency and damping ratio tracking live thumb speed for jelly deformation.
+const TRACK_SPEED_SPRING: (f32, f32) = (42.0, 0.85);
+/// Angular frequency and damping ratio of thumb squash-and-stretch deformation.
+const STRETCH_SPRING: (f32, f32) = (24.0, 0.50);
 
 fn value_spring(value: f32) -> Animatable {
     Animatable::spring(value, VALUE_SPRING.0, VALUE_SPRING.1)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Lifting {
-    start: Instant,
-    from: f32,
+fn track_speed_spring(value: f32) -> Animatable {
+    Animatable::spring(value, TRACK_SPEED_SPRING.0, TRACK_SPEED_SPRING.1)
 }
 
-impl Lifting {
-    fn at(self, now: Instant) -> f32 {
-        let progress = now.saturating_duration_since(self.start).as_secs_f32() / LIFT.as_secs_f32();
-        self.from + (1.0 - self.from) * cubic_bezier_easing(progress, 0.42, 0.0, 0.58, 1.0)
-    }
+fn stretch_spring(value: f32) -> Animatable {
+    Animatable::spring(value, STRETCH_SPRING.0, STRETCH_SPRING.1)
+}
 
-    fn done(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= LIFT
-    }
+fn slider_thumb_size_dp(
+    metrics: SliderMetrics,
+    lift: f32,
+    lift_scale: f32,
+    stretch: f32,
+) -> (f64, f64) {
+    let lift_alpha = f64::from(lift.clamp(0.0, 1.0));
+    let lift_geom = f64::from(lift_scale.max(0.0));
+    let stretch = f64::from(stretch);
+    let width = (metrics.thumb_w
+        + metrics.lift_w * lift_geom
+        + metrics.thumb_w * 0.28 * stretch * lift_alpha)
+        .max(metrics.thumb_w * 0.85);
+    let height = (metrics.thumb_h + metrics.lift_h * lift_geom
+        - metrics.thumb_h * 0.18 * stretch * lift_alpha)
+        .max(metrics.thumb_h * 0.85);
+    (width, height)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -431,31 +440,57 @@ struct SliderTarget {
     snap: bool,
 }
 
-/// Thumb lift (`0.0` resting capsule, `1.0` refractive lens) and animated track fraction.
+/// Thumb lift (`0.0` resting capsule, `1.0` refractive lens), velocity-driven jelly deformation,
+/// and animated track fraction.
 #[derive(Clone, Copy, PartialEq)]
 struct SliderMotion {
-    lift: Animatable,
-    lifting: Option<Lifting>,
+    lift: LensLiftMotion,
     fraction: Animatable,
+    tracked_fraction: Animatable,
+    stretch: Animatable,
     delta: FrameDelta,
 }
 
 impl SliderMotion {
     fn new(fraction: f32) -> Self {
         Self {
-            lift: release_spring(0.0),
-            lifting: None,
+            lift: LensLiftMotion::new(false),
             fraction: value_spring(fraction),
+            tracked_fraction: track_speed_spring(fraction),
+            stretch: stretch_spring(0.0),
             delta: FrameDelta::default(),
         }
     }
 
     fn lift(&self) -> f32 {
-        self.lift.value().clamp(0.0, 1.0)
+        self.lift.value()
+    }
+
+    fn lift_scale(&self) -> f32 {
+        self.lift.scale_value()
+    }
+
+    fn stretch(&self) -> f32 {
+        self.stretch.value()
     }
 
     fn fraction(&self) -> f32 {
         self.fraction.value().clamp(0.0, 1.0)
+    }
+
+    fn stretch_drive(&self, prev_speed: f32, dt: f32) -> f32 {
+        if self.tracked_fraction.is_idle() {
+            return 0.0;
+        }
+        let speed = self.tracked_fraction.velocity().abs();
+        let speed_term = (speed / 2.2).tanh();
+        let speed_rate = if dt > 1.0e-5 {
+            (speed - prev_speed) / dt
+        } else {
+            0.0
+        };
+        let brake_term = ((-speed_rate).max(0.0) / 28.0).min(0.55);
+        (speed_term - brake_term).clamp(-0.45, 1.0)
     }
 }
 
@@ -463,53 +498,38 @@ impl Motion for SliderMotion {
     type Target = SliderTarget;
 
     fn is_settled_at(&self, target: &SliderTarget) -> bool {
-        self.lifting.is_none()
-            && self.lift.target() == if target.lifted { 1.0 } else { 0.0 }
-            && self.lift.is_idle()
+        self.lift.is_idle_at(target.lifted)
             && self.fraction.target() == target.fraction
             && self.fraction.is_idle()
+            && self.tracked_fraction.target() == target.fraction
+            && self.tracked_fraction.is_idle()
+            && self.stretch.target() == 0.0
+            && self.stretch.is_idle()
     }
 
     fn retarget(&mut self, target: SliderTarget, now: Instant) {
         self.advance(now);
-        if target.lifted {
-            if self.lifting.is_none() && self.lift.target() != 1.0 {
-                self.lifting = Some(Lifting {
-                    start: now,
-                    from: self.lift(),
-                });
-            }
-        } else if let Some(lifting) = self.lifting.take() {
-            // An interrupted lift releases from its current height and speed.
-            let value = lifting.at(now);
-            let velocity = (lifting.at(now + Duration::from_millis(1)) - value) * 1000.0;
-            self.lift = release_spring(value).with_velocity(velocity);
-            self.lift.set_target(0.0);
-        } else {
-            self.lift.set_target(0.0);
-        }
+        self.lift.set_held(target.lifted, now);
         if target.snap {
             self.fraction = value_spring(target.fraction);
         } else {
             self.fraction.set_target(target.fraction);
         }
+        self.tracked_fraction.set_target(target.fraction);
     }
 
     fn advance(&mut self, now: Instant) -> bool {
         let dt = self.delta.step(now);
-        if let Some(lifting) = self.lifting {
-            if lifting.done(now) {
-                self.lifting = None;
-                self.lift = release_spring(1.0);
-            } else {
-                self.lift = release_spring(lifting.at(now));
-                self.lift.set_target(1.0);
-            }
-        } else {
-            self.lift.tick(dt);
-        }
+        let prev_speed = self.tracked_fraction.velocity().abs();
         self.fraction.tick(dt);
-        self.lifting.is_some() || !self.lift.is_idle() || !self.fraction.is_idle()
+        self.tracked_fraction.tick(dt);
+        self.stretch.set_target(self.stretch_drive(prev_speed, dt));
+        self.stretch.tick(dt);
+        let lifting = self.lift.tick(dt, now);
+        lifting
+            || !self.fraction.is_idle()
+            || !self.tracked_fraction.is_idle()
+            || !self.stretch.is_idle()
     }
 }
 
@@ -518,6 +538,7 @@ struct ThumbLens {
     width: f32,
     height: f32,
     opacity: f32,
+    dark: bool,
 }
 
 impl DrawModifierNode for ThumbLens {
@@ -541,6 +562,7 @@ impl DrawModifierNode for ThumbLens {
                 },
                 pixels_per_point: Dp(1.0).to_pixels_f32(),
                 opacity: self.opacity,
+                optics: LiquidLensOptics::control_thumb(self.dark, self.opacity),
             });
         content.draw(context.render_input);
     }
@@ -578,6 +600,8 @@ impl DrawModifierNode for Shadow {
 struct SliderLayout {
     fraction: f64,
     lift: f32,
+    lift_scale: f32,
+    stretch: f32,
     metrics: SliderMetrics,
     has_ticks: bool,
 }
@@ -607,12 +631,10 @@ impl LayoutPolicy for SliderLayout {
             full_height
         };
         let thumb = Px::from(Dp(self.metrics.thumb_w)).min(width);
-        let lifted_w = Px::from(Dp(
-            self.metrics.thumb_w + self.metrics.lift_w * f64::from(self.lift)
-        ));
-        let lifted_h = Px::from(Dp(
-            self.metrics.thumb_h + self.metrics.lift_h * f64::from(self.lift)
-        ));
+        let (lifted_w_dp, lifted_h_dp) =
+            slider_thumb_size_dp(self.metrics, self.lift, self.lift_scale, self.stretch);
+        let lifted_w = Px::from(Dp(lifted_w_dp));
+        let lifted_h = Px::from(Dp(lifted_h_dp));
         let track = Px::from(Dp(self.metrics.track_h)).min(row_height);
         let x = (width - thumb).to_f32() * self.fraction as f32;
         let center_x = x + thumb.to_f32() * 0.5;
@@ -832,6 +854,7 @@ fn slider_thumb(
             width,
             height,
             opacity: lift,
+            dark: appearance == Appearance::Dark,
         });
     }
     if lift < 1.0 {
@@ -936,15 +959,26 @@ fn slider_track_core(
             },
         ),
     );
-    let (animated_fraction, lift) = motion.with(|motion| (motion.fraction(), motion.lift()));
+    let (animated_fraction, lift, lift_scale, stretch) = motion.with(|motion| {
+        (
+            motion.fraction(),
+            motion.lift(),
+            motion.lift_scale(),
+            motion.stretch(),
+        )
+    });
     let track_radius = Dp(metrics.track_h * 0.5);
     let thumb_radius = Dp(metrics.thumb_h * 0.5);
     let thumb_lift = if reduce_transparency { 0.0 } else { lift };
-    let lifted_w = (metrics.thumb_w + metrics.lift_w * f64::from(thumb_lift)) as f32;
-    let lifted_h = (metrics.thumb_h + metrics.lift_h * f64::from(thumb_lift)) as f32;
+    let thumb_lift_scale = if reduce_transparency { 0.0 } else { lift_scale };
+    let thumb_stretch = if reduce_transparency { 0.0 } else { stretch };
+    let (lifted_w, lifted_h) =
+        slider_thumb_size_dp(metrics, thumb_lift, thumb_lift_scale, thumb_stretch);
     layout(SliderLayout {
         fraction: f64::from(animated_fraction),
         lift: thumb_lift,
+        lift_scale: thumb_lift_scale,
+        stretch: thumb_stretch,
         metrics,
         has_ticks: tick_dots.is_some(),
     })
@@ -954,8 +988,8 @@ fn slider_track_core(
         slider_fill(active_track, track_radius);
         slider_shadow(thumb_radius, thumb_lift);
         slider_thumb(
-            lifted_w,
-            lifted_h,
+            lifted_w as f32,
+            lifted_h as f32,
             lift,
             appearance,
             ring,

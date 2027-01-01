@@ -44,7 +44,7 @@ use crate::{
 use super::{
     button::{ButtonRole, ButtonScope, ButtonStyle, button, button_scope},
     divider::divider,
-    motion::Eased,
+    motion::{Eased, GLASS_POPUP_OPEN_SPRING},
     presentation::{
         PopupPlacement, SurfacePositionPolicy, SurfaceStyle, modal_scrim, present_surface,
     },
@@ -58,7 +58,7 @@ use super::{
 mod tests;
 
 const TOOLTIP_DELAY: Duration = Duration::from_millis(1000);
-const POPOVER_OPEN_SPRING: (f32, f32) = (26.0, 0.80);
+const POPOVER_OPEN_SPRING: (f32, f32) = GLASS_POPUP_OPEN_SPRING;
 const POPOVER_CLOSE_FADE: Duration = Duration::from_millis(160);
 const TOUCH_ACTION_SHEET_SLIDE: f64 = 320.0;
 const TOUCH_ACTION_SHEET_SPRING: (f32, f32) = (24.0, 0.96);

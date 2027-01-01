@@ -43,6 +43,7 @@ use crate::{
 use super::{
     divider::divider,
     glass::{GlassAppearance, GlassMaterial, glass},
+    motion::GLASS_PRESS_SPRING,
     text::text,
     theme::{
         AccentColor, Appearance, ContentColor, CupertinoIdiom, CupertinoTheme, TextStyle, srgb,
@@ -710,8 +711,8 @@ pub fn toolbar_button(
             let press_motion = remember(|| {
                 SpringMotion::new(Animatable::spring(
                     if pressed { 1.0 } else { 0.0 },
-                    28.0,
-                    0.80,
+                    GLASS_PRESS_SPRING.0,
+                    GLASS_PRESS_SPRING.1,
                 ))
             });
             launch(

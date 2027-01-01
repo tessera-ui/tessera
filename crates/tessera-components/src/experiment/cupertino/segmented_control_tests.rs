@@ -719,37 +719,77 @@ fn tab_semantics_and_touch_capsule_scrub_across_segments() {
 }
 
 #[test]
-fn touch_capsule_pill_slides_through_intermediate_positions_and_settles() {
+fn touch_capsule_pill_slides_with_overshoot_flight_lift_and_stretch() {
     use crate::animation::{Motion as _, test_instant};
 
-    use super::CapsulePillMotion;
+    use super::{CapsulePillMotion, CapsulePillTarget};
 
     let ms = |value: u64| test_instant(value * 1_000_000);
     let mut motion = CapsulePillMotion::new(Some(0.0));
-    assert!(motion.is_settled_at(&Some(0.0)));
+    assert!(motion.is_settled_at(&CapsulePillTarget {
+        position: Some(0.0),
+        scrubbing: false,
+    }));
     assert_eq!(motion.position(), 0.0);
     assert_eq!(motion.presence(), 1.0);
 
-    motion.retarget(Some(2.0), ms(0));
-    assert!(motion.advance(ms(80)));
-    let mid = motion.position();
+    motion.retarget(
+        CapsulePillTarget {
+            position: Some(2.0),
+            scrubbing: false,
+        },
+        ms(0),
+    );
+    let mut peak_pos = 0.0f32;
+    let mut peak_flight_lift = 0.0f32;
+    let mut peak_stretch = 0.0f32;
+    let mut mid = 0.0f32;
+    let mut t = 0u64;
+    let mut running = true;
+    while running && t < 2000 {
+        t += 16;
+        running = motion.advance(ms(t));
+        if t == 80 {
+            mid = motion.position();
+        }
+        peak_pos = peak_pos.max(motion.position());
+        peak_flight_lift = peak_flight_lift.max(motion.flight_lift());
+        peak_stretch = peak_stretch.max(motion.stretch());
+    }
     assert!(
         mid > 0.2 && mid < 1.9,
         "capsule pill should slide through intermediate positions: {mid}"
     );
-    let mut t = 96u64;
-    let mut running = true;
-    while running && t < 1500 {
-        running = motion.advance(ms(t));
-        t += 16;
-    }
+    assert!(
+        peak_pos > 2.02,
+        "underdamped capsule pill should overshoot target: {peak_pos}"
+    );
+    assert!(
+        peak_flight_lift > 0.2,
+        "fast capsule slide should lift lens during flight: {peak_flight_lift}"
+    );
+    assert!(
+        peak_stretch > 0.05,
+        "fast capsule slide should drive jelly stretch: {peak_stretch}"
+    );
     assert!(!running, "capsule pill must settle");
     assert!((motion.position() - 2.0).abs() < 1e-3);
+    assert_eq!(motion.flight_lift(), 0.0);
+    assert_eq!(motion.stretch(), 0.0);
 
     // Selecting from None snaps position and fades presence in.
     let mut empty = CapsulePillMotion::new(None);
-    assert!(empty.is_settled_at(&None));
-    empty.retarget(Some(1.0), ms(0));
+    assert!(empty.is_settled_at(&CapsulePillTarget {
+        position: None,
+        scrubbing: false,
+    }));
+    empty.retarget(
+        CapsulePillTarget {
+            position: Some(1.0),
+            scrubbing: false,
+        },
+        ms(0),
+    );
     assert_eq!(empty.position(), 1.0);
     empty.advance(ms(60));
     assert!(empty.presence() > 0.1 && empty.presence() < 1.0);
@@ -894,7 +934,7 @@ fn narrow_five_segment_touch_control_shrinks_padding_and_handles_cancel() {
     ui.touch_start(11, mini);
     ui.frames(2);
     ui.touch_cancel(11);
-    ui.frames(60);
+    ui.frames(90);
     assert_eq!(selected.get(), 4, "cancelled press must not change segment");
     assert_eq!(ui.frame_clock_diagnostics().waiting_tasks, 0);
 }

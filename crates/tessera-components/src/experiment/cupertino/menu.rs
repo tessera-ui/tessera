@@ -30,7 +30,7 @@ use tessera_ui::{
 
 use crate::{
     alignment::CrossAxisAlignment,
-    animation::animate_to,
+    animation::{Animatable, SpringMotion, animate_to},
     pipelines::{
         perceptual_fill::{PerceptualFillCommand, PerceptualStroke},
         shape::command::ShapeCommand,
@@ -42,7 +42,7 @@ use crate::{
 
 use super::{
     button::{ButtonIndicator, ButtonRole, ButtonStyle, push_button},
-    motion::Eased,
+    motion::{Eased, GLASS_POPUP_OPEN_SPRING},
     presentation::{PopupPlacement, SurfacePositionPolicy},
     text::text,
     theme::{
@@ -349,12 +349,25 @@ fn presented_menu(
     min_width: Dp,
 ) {
     let closing = !open;
-    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
-    let target = if closing { 0.0 } else { 1.0 };
+    let open_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            0.0,
+            GLASS_POPUP_OPEN_SPRING.0,
+            GLASS_POPUP_OPEN_SPRING.1,
+        ))
+    });
+    let close_motion = remember(|| Eased::new(1.0, POPUP_FADE));
     launch(closing, async move {
-        animate_to(shown, target).await;
-        if closing && mounted.is_alive() {
-            mounted.set(false);
+        if closing {
+            let current = open_motion.with(SpringMotion::value).clamp(0.0, 1.0);
+            close_motion.set(Eased::new(current, POPUP_FADE));
+            animate_to(close_motion, 0.0).await;
+            if mounted.is_alive() {
+                mounted.set(false);
+            }
+        } else {
+            close_motion.set(Eased::new(1.0, POPUP_FADE));
+            animate_to(open_motion, 1.0).await;
         }
     });
     let entered = remember(|| false);
@@ -369,8 +382,14 @@ fn presented_menu(
             scope.request_focus();
         }
     }
-    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
-    let mut modifier = Modifier::new().alpha(visibility);
+    let visibility = if closing {
+        close_motion.with(Eased::value).clamp(0.0, 1.0)
+    } else {
+        open_motion.with(SpringMotion::value)
+    };
+    let alpha = visibility.clamp(0.0, 1.0);
+    let scale = (0.82 + 0.18 * visibility).max(0.5);
+    let mut modifier = Modifier::new().alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,
@@ -387,7 +406,7 @@ fn presented_menu(
         .modifier(modifier)
         .child(move || {
             visual_layer()
-                .scale(0.82 + 0.18 * visibility)
+                .scale(scale)
                 .pivot([0.0, 0.0])
                 .child(move || {
                     provide_context(MenuClosing(closing), move || {
@@ -602,16 +621,35 @@ pub(super) fn present_text_context_menu(
         return;
     }
     let closing = !open;
-    let shown = remember(|| Eased::new(0.0, POPUP_FADE));
-    let target = if closing { 0.0 } else { 1.0 };
+    let open_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            0.0,
+            GLASS_POPUP_OPEN_SPRING.0,
+            GLASS_POPUP_OPEN_SPRING.1,
+        ))
+    });
+    let close_motion = remember(|| Eased::new(1.0, POPUP_FADE));
     launch(closing, async move {
-        animate_to(shown, target).await;
-        if closing && mounted.is_alive() {
-            mounted.set(false);
+        if closing {
+            let current = open_motion.with(SpringMotion::value).clamp(0.0, 1.0);
+            close_motion.set(Eased::new(current, POPUP_FADE));
+            animate_to(close_motion, 0.0).await;
+            if mounted.is_alive() {
+                mounted.set(false);
+            }
+        } else {
+            close_motion.set(Eased::new(1.0, POPUP_FADE));
+            animate_to(open_motion, 1.0).await;
         }
     });
-    let visibility = shown.with(Eased::value).clamp(0.0, 1.0);
-    let mut modifier = Modifier::new().alpha(visibility);
+    let visibility = if closing {
+        close_motion.with(Eased::value).clamp(0.0, 1.0)
+    } else {
+        open_motion.with(SpringMotion::value)
+    };
+    let alpha = visibility.clamp(0.0, 1.0);
+    let scale = (0.86 + 0.14 * visibility).max(0.5);
+    let mut modifier = Modifier::new().alpha(alpha);
     if closing {
         modifier = modifier.clear_and_set_semantics(SemanticsArgs {
             hidden: true,
@@ -641,7 +679,7 @@ pub(super) fn present_text_context_menu(
         .modifier(modifier)
         .child(move || {
             visual_layer()
-                .scale(0.86 + 0.14 * visibility)
+                .scale(scale)
                 .pivot([0.0, 0.0])
                 .child(move || {
                     provide_context(MenuClosing(closing), move || {

@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     glass_group::{GlassGroupChildConfig, GlassGroupChildData, GlassGroupContext},
-    motion::mix,
+    motion::{GLASS_PRESS_SPRING, mix},
     theme::{Appearance, CupertinoTheme, LiquidGlassPreference},
 };
 
@@ -582,8 +582,8 @@ pub fn glass(
         let press_motion = remember(|| {
             SpringMotion::new(Animatable::spring(
                 if pressed { 1.0 } else { 0.0 },
-                28.0,
-                0.78,
+                GLASS_PRESS_SPRING.0,
+                GLASS_PRESS_SPRING.1,
             ))
         });
         launch(

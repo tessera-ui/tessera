@@ -231,8 +231,8 @@ fn disabling_removal_and_narrow_layouts_cancel_dragging_without_losing_the_value
     ui.click_at(point(4.0));
     assert_eq!(controls.value.get(), 0.5);
     controls.width.set(Dp(240.0));
-    ui.frames(1);
-    assert_eq!(ui.frames(1).node("slider_thumb").bounds().x.0, 110);
+    ui.frames(60);
+    assert_eq!(ui.frame().node("slider_thumb").bounds().x.0, 110);
     ui.pointer_press(MOUSE_POINTER_ID, point(120.0), PressKeyEventType::Left);
     ui.frames(1);
     controls.visible.set(false);
@@ -436,7 +436,7 @@ fn touch_stadium_thumb_editing_callbacks_and_accessory_labels_layout_cleanly() {
 }
 
 #[test]
-fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
+fn touch_slider_press_lifts_into_lens_with_spring_overshoot_and_stretch() {
     use crate::animation::{Motion as _, test_instant};
 
     use super::{SliderMotion, SliderTarget};
@@ -449,7 +449,7 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
         snap: false,
     }));
 
-    // Press-hold lifts from 0.0 -> 1.0 over 200 ms.
+    // Press-hold springs upward with underdamped overshoot before settling at 1.0.
     motion.retarget(
         SliderTarget {
             lifted: true,
@@ -458,14 +458,17 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
         },
         ms(0),
     );
-    assert!(motion.advance(ms(100)));
-    let mid_lift = motion.lift();
+    let mut peak_lift_scale = 0.0f32;
+    for step in 1..=35 {
+        motion.advance(ms(step * 16));
+        peak_lift_scale = peak_lift_scale.max(motion.lift_scale());
+    }
     assert!(
-        mid_lift > 0.3 && mid_lift < 0.7,
-        "midpoint lift should be mid-flight: {mid_lift}"
+        peak_lift_scale > 1.03,
+        "underdamped lift spring should overshoot 1.0: {peak_lift_scale}"
     );
-    motion.advance(ms(200));
     assert!((motion.lift() - 1.0).abs() < 1e-3);
+    assert_eq!(motion.stretch(), 0.0);
 
     // Release springs back to resting capsule and settles cleanly.
     motion.retarget(
@@ -474,18 +477,19 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
             fraction: 0.25,
             snap: false,
         },
-        ms(200),
+        ms(560),
     );
-    let mut t = 216u64;
+    let mut t = 576u64;
     let mut running = true;
-    while running && t < 1500 {
+    while running && t < 2000 {
         running = motion.advance(ms(t));
         t += 16;
     }
     assert!(!running, "slider lift release must settle");
     assert_eq!(motion.lift(), 0.0);
+    assert_eq!(motion.stretch(), 0.0);
 
-    // Non-drag jump animates fraction through intermediate positions and settles.
+    // Non-drag jump animates fraction through intermediate positions with velocity stretch.
     motion.retarget(
         SliderTarget {
             lifted: false,
@@ -494,11 +498,22 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
         },
         ms(t),
     );
-    motion.advance(ms(t + 64));
-    let mid_frac = motion.fraction();
+    let mut mid_frac = 0.25f32;
+    let mut peak_stretch = 0.0f32;
+    for step in 1..=40 {
+        motion.advance(ms(t + step * 16));
+        if step == 4 {
+            mid_frac = motion.fraction();
+        }
+        peak_stretch = peak_stretch.max(motion.stretch());
+    }
     assert!(
-        mid_frac > 0.30 && mid_frac < 0.70,
+        mid_frac > 0.30 && mid_frac < 0.72,
         "non-drag fraction should spring smoothly: {mid_frac}"
+    );
+    assert!(
+        peak_stretch > 0.05,
+        "fast slider travel should drive positive stretch: {peak_stretch}"
     );
 
     // UI-level check on touch slider thumb bounds during press, hold, and release.
@@ -521,16 +536,16 @@ fn touch_slider_press_lifts_into_lens_over_200ms_and_springs_back_to_rest() {
     let center_pos =
         PxPosition::from_f32_xy(((track_bounds.x0 + track_bounds.x1) * 0.5) as f32, 14.0);
     ui.pointer_press(MOUSE_POINTER_ID, center_pos, PressKeyEventType::Left);
-    let thumb_mid = ui.frames(8).node("slider_thumb").bounds();
+    let thumb_mid = ui.frames(3).node("slider_thumb").bounds();
     assert!(
-        thumb_mid.width.0 > 37 && thumb_mid.width.0 < 58 && thumb_mid.height.0 > 24,
+        thumb_mid.width.0 > 37 && thumb_mid.height.0 > 24,
         "slider thumb should expand mid-lift: {thumb_mid:?}"
     );
-    let thumb_lifted = ui.frames(12).node("slider_thumb").bounds();
+    let thumb_lifted = ui.frames(60).node("slider_thumb").bounds();
     assert_eq!(
         (thumb_lifted.width.0, thumb_lifted.height.0),
         (58, 37),
-        "fully lifted touch slider matches switch lens dimensions"
+        "settled lifted touch slider matches switch lens dimensions"
     );
 
     ui.pointer_release(MOUSE_POINTER_ID, center_pos, PressKeyEventType::Left);

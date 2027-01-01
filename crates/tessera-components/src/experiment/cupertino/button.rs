@@ -44,7 +44,7 @@ use super::{
     glass::{GlassAppearance, GlassMaterial, glass},
     link::link_color,
     menu::{MenuContext, menu_item},
-    motion::{Eased, FOCUS_RING, focus_ring, focus_ring_color_for, mix},
+    motion::{Eased, FOCUS_RING, GLASS_PRESS_SPRING, focus_ring, focus_ring_color_for, mix},
     text::text,
     theme::{
         AccentColor, Appearance, ContentColor, ControlSize, CupertinoIdiom, CupertinoTheme,
@@ -725,7 +725,13 @@ pub(super) fn push_button(
     let grouped = group.is_some();
     let is_glass = matches!(style, ButtonStyle::Glass | ButtonStyle::GlassProminent) && !grouped;
     let press_target = if pressed { 1.0 } else { 0.0 };
-    let press_motion = remember(|| SpringMotion::new(Animatable::spring(press_target, 28.0, 0.78)));
+    let press_motion = remember(|| {
+        SpringMotion::new(Animatable::spring(
+            press_target,
+            GLASS_PRESS_SPRING.0,
+            GLASS_PRESS_SPRING.1,
+        ))
+    });
     let press_t = if touch || is_glass {
         launch(pressed, animate_to(press_motion, press_target));
         press_motion.with(SpringMotion::value)
@@ -733,8 +739,8 @@ pub(super) fn push_button(
         if press_motion.with(SpringMotion::value) != press_target {
             press_motion.set(SpringMotion::new(Animatable::spring(
                 press_target,
-                28.0,
-                0.78,
+                GLASS_PRESS_SPRING.0,
+                GLASS_PRESS_SPRING.1,
             )));
         }
         press_target
