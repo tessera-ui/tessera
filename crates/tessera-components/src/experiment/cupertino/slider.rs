@@ -562,7 +562,7 @@ impl DrawModifierNode for ThumbLens {
                 },
                 pixels_per_point: Dp(1.0).to_pixels_f32(),
                 opacity: self.opacity,
-                optics: LiquidLensOptics::control_thumb(self.dark, self.opacity),
+                optics: LiquidLensOptics::slider_thumb(self.dark, self.opacity),
             });
         content.draw(context.render_input);
     }

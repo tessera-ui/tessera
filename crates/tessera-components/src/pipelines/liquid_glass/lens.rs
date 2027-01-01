@@ -113,7 +113,26 @@ impl LiquidLensOptics {
         }
     }
 
-    /// Calibrated optics matching native iOS slider and switch thumb Liquid Glass lenses.
+    /// Calibrated optics matching native iOS slider thumb Liquid Glass lenses.
+    ///
+    /// Keeps the centered track flat and full-height while adding an achromatic inward meniscus
+    /// flare along the outer rim and a clean bottom drop shadow without leaking above the top edge.
+    pub(crate) fn slider_thumb(dark: bool, lift: f32) -> Self {
+        let strength = lift.clamp(0.0, 1.0);
+        Self {
+            displacement_height: 8.0,
+            displacement_strength: -9.0 * strength,
+            magnification: 0.0,
+            aberration_strength: 0.0,
+            aberration_offset: 18.0,
+            edge_start: -6.2,
+            shadow_opacity: (if dark { 0.20 } else { 0.08 }) * strength,
+            shadow_radius: 6.5,
+            shadow_offset: 7.0,
+        }
+    }
+
+    /// Calibrated optics matching native iOS switch thumb Liquid Glass lenses.
     ///
     /// `lift` scales displacement, magnification, dispersion, and drop shadow smoothly to zero
     /// during release so the resting thumb and lifted lens never double-expose.
