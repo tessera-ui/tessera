@@ -371,6 +371,8 @@ pub struct Renderer<F> {
     ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
     #[cfg(target_os = "ios")]
     ios_display_link: Option<crate::ios::display_link::IosDisplayLink>,
+    #[cfg(target_os = "ios")]
+    ios_suspended: bool,
     #[cfg(target_os = "macos")]
     macos_platform_views: Rc<RefCell<crate::macos_platform_views::MacosPlatformViews>>,
     #[cfg(target_os = "windows")]
@@ -463,6 +465,8 @@ where
             ios_platform_views: Rc::default(),
             #[cfg(target_os = "ios")]
             ios_display_link: None,
+            #[cfg(target_os = "ios")]
+            ios_suspended: false,
             #[cfg(target_os = "macos")]
             macos_platform_views: Rc::default(),
             #[cfg(target_os = "windows")]
@@ -1595,6 +1599,10 @@ where
     }
 
     fn request_redraw_now(&self) {
+        #[cfg(target_os = "ios")]
+        if self.ios_suspended {
+            return;
+        }
         let _session = self.session.enter();
         #[cfg(target_os = "ios")]
         if self.ios_display_link.is_some() {
@@ -1696,6 +1704,10 @@ where
 
     #[cfg(feature = "profiling")]
     fn request_redraw_with_reasons(&mut self, source: WakeSource, mut reasons: Vec<RedrawReason>) {
+        #[cfg(target_os = "ios")]
+        if self.ios_suspended {
+            return;
+        }
         let _session = self.session.enter();
         reasons.sort_unstable();
         reasons.dedup();
@@ -2261,6 +2273,10 @@ where
     }
 
     fn handle_redraw_requested(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        if self.ios_suspended {
+            return;
+        }
         let _session = self.session.enter();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.receive_platform_view_focus();
@@ -2505,7 +2521,22 @@ where
         // Just return if the app is already created
         if self.app.is_some() {
             #[cfg(target_os = "ios")]
-            self.ensure_ios_display_link();
+            {
+                self.ios_suspended = false;
+                self.ensure_ios_display_link();
+                TesseraRuntime::with_mut(|runtime| {
+                    runtime
+                        .component_tree
+                        .focus_owner_mut()
+                        .set_owner_focused(true);
+                });
+                flush_pending_focus_callbacks();
+                if let Some(context) = self.plugin_context(event_loop) {
+                    let _session = self.session.enter();
+                    crate::plugin::plugins_resumed(context);
+                }
+                crate::system_bars::reapply_current();
+            }
             if let Some(app) = self.app.as_ref() {
                 sync_system_theme(app.window());
             }
@@ -2734,41 +2765,64 @@ where
         }
         #[cfg(target_os = "ios")]
         {
+            // iOS maps `applicationWillResignActive:` to `Suspended` without
+            // tearing down the UIWindow or CAMetalLayer. Keep composition,
+            // navigation, remembered state, and GPU resources alive while
+            // pausing redraws until `applicationDidBecomeActive:`.
+            self.ios_suspended = true;
             self.ios_display_link = None;
+            self.cursor_state = CursorState::default();
+            self.keyboard_state = KeyboardState::default();
+            self.ime_state = ImeState::default();
+            self.ime_bridge_state.reset();
+            self.resize_in_progress = false;
+            self.redraw_request_pending.store(false, Ordering::Release);
+            suspend_ui(true, false);
+            #[cfg(feature = "profiling")]
+            self.pending_redraw_reasons.clear();
+            return;
         }
 
-        self.app = None;
-
-        // Clean up AccessKit adapter
-        self.accessibility_adapter = None;
-        self.accessibility_active = false;
-
-        self.cursor_state = CursorState::default();
-        self.keyboard_state = KeyboardState::default();
-        self.ime_state = ImeState::default();
-        self.ime_bridge_state.reset();
-        self.resize_in_progress = false;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(target_os = "ios"))]
         {
-            self.pending_initial_reveal = false;
-        }
-        self.redraw_request_pending.store(false, Ordering::Release);
-        #[cfg(target_family = "wasm")]
-        {
-            self.web_init_epoch = self.web_init_epoch.wrapping_add(1);
-            self.web_init_in_progress = false;
-            self.pending_web_inits.borrow_mut().clear();
-        }
+            self.app = None;
 
-        // Android can replace its native window surface without ending the UI
-        // session. The next RenderCore starts with no previous render graph.
-        suspend_ui(cfg!(target_os = "android"));
-        #[cfg(feature = "profiling")]
-        self.pending_redraw_reasons.clear();
+            // Clean up AccessKit adapter
+            self.accessibility_adapter = None;
+            self.accessibility_active = false;
+
+            self.cursor_state = CursorState::default();
+            self.keyboard_state = KeyboardState::default();
+            self.ime_state = ImeState::default();
+            self.ime_bridge_state.reset();
+            self.resize_in_progress = false;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.pending_initial_reveal = false;
+            }
+            self.redraw_request_pending.store(false, Ordering::Release);
+            #[cfg(target_family = "wasm")]
+            {
+                self.web_init_epoch = self.web_init_epoch.wrapping_add(1);
+                self.web_init_in_progress = false;
+                self.pending_web_inits.borrow_mut().clear();
+            }
+
+            // Android can replace its native window surface without ending the UI
+            // session. The next RenderCore starts with no previous render graph.
+            suspend_ui(cfg!(target_os = "android"), true);
+            #[cfg(feature = "profiling")]
+            self.pending_redraw_reasons.clear();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let _session = self.session.enter();
+        #[cfg(target_os = "ios")]
+        if self.ios_suspended {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         #[cfg(target_os = "linux")]
         if self
             .linux_platform_views
@@ -3104,9 +3158,11 @@ where
             WindowEvent::RedrawRequested => {
                 #[cfg(target_os = "ios")]
                 if self.ios_display_link.is_some() {
-                    // Pace redraws exclusively through `CADisplayLink` so touch
-                    // wakeups do not submit back-to-back frames within one VSync.
-                    self.redraw_request_pending.store(true, Ordering::Release);
+                    if !self.ios_suspended {
+                        // Pace redraws exclusively through `CADisplayLink` so touch
+                        // wakeups do not submit back-to-back frames within one VSync.
+                        self.redraw_request_pending.store(true, Ordering::Release);
+                    }
                     return;
                 }
                 self.handle_redraw_requested(event_loop);
@@ -3154,6 +3210,9 @@ where
             RendererUserEvent::DisplayLinkTick => {
                 if let Some(link) = self.ios_display_link.as_ref() {
                     link.acknowledge_tick();
+                }
+                if self.ios_suspended {
+                    return;
                 }
                 if self.redraw_request_pending.load(Ordering::Acquire) {
                     self.handle_redraw_requested(event_loop);
@@ -3219,7 +3278,7 @@ where
     }
 }
 
-fn suspend_ui(retain_composition: bool) {
+fn suspend_ui(retain_composition: bool, reset_window_size: bool) {
     TesseraRuntime::with_mut(|runtime| {
         if retain_composition {
             runtime.component_tree.suspend_window_input();
@@ -3228,7 +3287,9 @@ fn suspend_ui(retain_composition: bool) {
         }
         runtime.cursor_icon_request = None;
         runtime.window_minimized = false;
-        runtime.window_size = [0, 0];
+        if reset_window_size {
+            runtime.window_size = [0, 0];
+        }
     });
     clear_redraw_waker();
     if retain_composition {
@@ -3290,13 +3351,41 @@ mod tests {
         assert_eq!(rendered, 1);
         state.set(2);
 
-        suspend_ui(true);
+        suspend_ui(true, true);
         assert!(state.is_alive());
         crate::runtime::begin_frame_build_invalidations();
         build_component_tree(&entry);
         let (resumed_state, rendered) = probe.get().unwrap();
         assert!(resumed_state == state);
         assert_eq!(rendered, 2);
+    }
+
+    #[test]
+    fn surface_suspend_without_window_reset_preserves_state_and_window_size() {
+        let session = crate::RuntimeSession::new();
+        let _scope = session.enter();
+        let probe = TestProbe::default();
+        let entry = || surface_suspend_fixture(probe.clone());
+
+        build_component_tree(&entry);
+        let (state, rendered) = probe.get().unwrap();
+        assert_eq!(rendered, 1);
+        state.set(42);
+        TesseraRuntime::with_mut(|runtime| {
+            runtime.window_size = [1284, 2778];
+        });
+
+        suspend_ui(true, false);
+        assert!(state.is_alive());
+        assert_eq!(
+            TesseraRuntime::with(|runtime| runtime.window_size),
+            [1284, 2778]
+        );
+        crate::runtime::begin_frame_build_invalidations();
+        build_component_tree(&entry);
+        let (resumed_state, rendered) = probe.get().unwrap();
+        assert!(resumed_state == state);
+        assert_eq!(rendered, 42);
     }
 
     #[derive(Clone, Default, PartialEq)]
