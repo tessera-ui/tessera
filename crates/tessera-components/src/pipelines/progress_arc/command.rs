@@ -29,6 +29,10 @@ impl DrawCommand for ProgressArcCommand {
         true
     }
 
+    fn supports_srgb_blend(&self) -> bool {
+        true
+    }
+
     fn apply_opacity(&mut self, opacity: f32) {
         self.color = self
             .color

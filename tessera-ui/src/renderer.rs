@@ -112,6 +112,8 @@ use winit::platform::android::{
 enum RendererUserEvent {
     AccessKit(AccessKitEvent),
     RuntimeRedrawWake,
+    #[cfg(target_os = "ios")]
+    DisplayLinkTick,
     #[cfg(target_os = "android")]
     AndroidInsetsChanged,
     #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
@@ -367,6 +369,8 @@ pub struct Renderer<F> {
     android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
     #[cfg(target_os = "ios")]
     ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
+    #[cfg(target_os = "ios")]
+    ios_display_link: Option<crate::ios::display_link::IosDisplayLink>,
     #[cfg(target_os = "macos")]
     macos_platform_views: Rc<RefCell<crate::macos_platform_views::MacosPlatformViews>>,
     #[cfg(target_os = "windows")]
@@ -457,6 +461,8 @@ where
             macos_titlebar: macos_titlebar::TitleBarInput::default(),
             #[cfg(target_os = "ios")]
             ios_platform_views: Rc::default(),
+            #[cfg(target_os = "ios")]
+            ios_display_link: None,
             #[cfg(target_os = "macos")]
             macos_platform_views: Rc::default(),
             #[cfg(target_os = "windows")]
@@ -1391,6 +1397,9 @@ where
                 render_submit_ns,
                 render_present_ns,
                 render_gpu_ns,
+                render_passes: render_breakdown.map(|breakdown| breakdown.render_passes),
+                srgb_passes: render_breakdown.map(|breakdown| breakdown.srgb_passes),
+                reads_scene_passes: render_breakdown.map(|breakdown| breakdown.reads_scene_passes),
                 build_tree_time_ns: Some(build_tree_result.duration().as_nanos()),
                 draw_time_ns: Some(draw_cost.as_nanos()),
                 record_time_ns: Some(timings.record.as_nanos()),
@@ -1587,8 +1596,29 @@ where
 
     fn request_redraw_now(&self) {
         let _session = self.session.enter();
+        #[cfg(target_os = "ios")]
+        if self.ios_display_link.is_some() {
+            self.redraw_request_pending.store(true, Ordering::Release);
+            return;
+        }
         if let Some(app) = self.app.as_ref() {
             Self::try_request_redraw(app.window(), self.redraw_request_pending.as_ref());
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn ensure_ios_display_link(&mut self) {
+        if self.ios_display_link.is_none()
+            && let Some(mtm) = objc2::MainThreadMarker::new()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            self.ios_display_link = Some(crate::ios::display_link::IosDisplayLink::new(
+                mtm,
+                self.app.as_ref().map(RenderCore::window),
+                move || {
+                    let _ = proxy.send_event(RendererUserEvent::DisplayLinkTick);
+                },
+            ));
         }
     }
 
@@ -2474,6 +2504,8 @@ where
         }
         // Just return if the app is already created
         if self.app.is_some() {
+            #[cfg(target_os = "ios")]
+            self.ensure_ios_display_link();
             if let Some(app) = self.app.as_ref() {
                 sync_system_theme(app.window());
             }
@@ -2637,6 +2669,8 @@ where
             }
 
             self.app = Some(render_core);
+            #[cfg(target_os = "ios")]
+            self.ensure_ios_display_link();
             #[cfg(target_os = "android")]
             TesseraRuntime::with_mut(|runtime| {
                 runtime
@@ -2698,6 +2732,10 @@ where
         {
             self.system_theme_observer = None;
         }
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_display_link = None;
+        }
 
         self.app = None;
 
@@ -2739,20 +2777,33 @@ where
         {
             self.request_redraw_now();
         }
-        if cfg!(target_os = "ios") && self.redraw_request_pending.load(Ordering::Acquire) {
-            // UIKit can coalesce view redraws while the Metal sublayer presents.
-            self.handle_redraw_requested(event_loop);
-        } else if let Some(app) = self.app.as_ref() {
-            crate::window_insets::platform::refresh(app.window(), event_loop);
-        }
         #[cfg(target_os = "ios")]
         {
-            let flow = if self.redraw_request_pending.load(Ordering::Acquire) {
-                ControlFlow::Poll
+            let pending = self.redraw_request_pending.load(Ordering::Acquire);
+            if let Some(link) = self.ios_display_link.as_mut() {
+                link.set_active(pending);
+                if !pending && let Some(app) = self.app.as_ref() {
+                    crate::window_insets::platform::refresh(app.window(), event_loop);
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
             } else {
-                ControlFlow::Wait
-            };
-            event_loop.set_control_flow(flow);
+                if pending {
+                    // UIKit can coalesce view redraws while the Metal sublayer presents.
+                    self.handle_redraw_requested(event_loop);
+                } else if let Some(app) = self.app.as_ref() {
+                    crate::window_insets::platform::refresh(app.window(), event_loop);
+                }
+                let flow = if self.redraw_request_pending.load(Ordering::Acquire) {
+                    ControlFlow::Poll
+                } else {
+                    ControlFlow::Wait
+                };
+                event_loop.set_control_flow(flow);
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        if let Some(app) = self.app.as_ref() {
+            crate::window_insets::platform::refresh(app.window(), event_loop);
         }
     }
 
@@ -3051,6 +3102,13 @@ where
                 redraw_reasons.push(RedrawReason::ThemeChanged);
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "ios")]
+                if self.ios_display_link.is_some() {
+                    // Pace redraws exclusively through `CADisplayLink` so touch
+                    // wakeups do not submit back-to-back frames within one VSync.
+                    self.redraw_request_pending.store(true, Ordering::Release);
+                    return;
+                }
                 self.handle_redraw_requested(event_loop);
             }
             _ => (),
@@ -3091,6 +3149,19 @@ where
                 self.request_redraw_with_reasons(WakeSource::Runtime, pending.redraw_reasons());
                 #[cfg(not(feature = "profiling"))]
                 self.request_redraw_now();
+            }
+            #[cfg(target_os = "ios")]
+            RendererUserEvent::DisplayLinkTick => {
+                if let Some(link) = self.ios_display_link.as_ref() {
+                    link.acknowledge_tick();
+                }
+                if self.redraw_request_pending.load(Ordering::Acquire) {
+                    self.handle_redraw_requested(event_loop);
+                }
+                let still_pending = self.redraw_request_pending.load(Ordering::Acquire);
+                if let Some(link) = self.ios_display_link.as_mut() {
+                    link.set_active(still_pending);
+                }
             }
             #[cfg(target_os = "android")]
             RendererUserEvent::AndroidInsetsChanged => {

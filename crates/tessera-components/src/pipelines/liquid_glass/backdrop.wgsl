@@ -36,79 +36,77 @@ fn mirror(i: i32, size: i32) -> i32 {
     return clamp(j, 0, size - 1);
 }
 
-fn scene_pixel(from_bottom: vec2<i32>) -> vec4<f32> {
+fn scene_pixel_impl(from_bottom: vec2<i32>, raw_srgb: bool) -> vec4<f32> {
     let height = backdrop.capture.z;
     let pixel = vec2(from_bottom.x, height - 1 - from_bottom.y) - backdrop.scene.xy;
     let size = vec2<i32>(textureDimensions(source));
     let stored = textureLoad(source, clamp(pixel, vec2(0), size - 1), 0);
+    if raw_srgb {
+        return stored;
+    }
     return vec4(srgb_encode(stored.rgb), stored.a);
+}
+
+fn cs_base_impl(id: vec3<u32>, raw_srgb: bool) {
+    let texel = vec2<i32>(id.xy);
+    if any(texel >= backdrop.sizes.zw) {
+        return;
+    }
+    let rel = texel - backdrop.capture.xy;
+    let capture = vec2(
+        mirror(rel.x, backdrop.region.z),
+        mirror(rel.y, backdrop.region.w),
+    );
+    let block = backdrop.region.xy + 2 * capture;
+    let block_px = vec2(block.x, backdrop.capture.z - 2 - block.y) - backdrop.scene.xy;
+    let src_size = vec2<i32>(textureDimensions(source));
+    if all(block_px >= vec2(0)) && all(block_px + vec2(1) < src_size) {
+        let uv = (vec2<f32>(block_px) + vec2(1.0)) / vec2<f32>(src_size);
+        let sampled = textureSampleLevel(source, source_sampler, uv, 0.0);
+        if raw_srgb {
+            textureStore(destination, texel, sampled);
+        } else {
+            textureStore(destination, texel, vec4(srgb_encode(sampled.rgb), sampled.a));
+        }
+        return;
+    }
+    let colour = (scene_pixel_impl(block, raw_srgb)
+        + scene_pixel_impl(block + vec2(1, 0), raw_srgb)
+        + scene_pixel_impl(block + vec2(0, 1), raw_srgb)
+        + scene_pixel_impl(block + vec2(1, 1), raw_srgb))
+        * 0.25;
+    textureStore(destination, texel, colour);
 }
 
 // Level 0: the capture with mirror addressing over the region.
 @compute @workgroup_size(8, 8)
 fn cs_base(@builtin(global_invocation_id) id: vec3<u32>) {
-    let texel = vec2<i32>(id.xy);
-    if any(texel >= backdrop.sizes.zw) {
-        return;
-    }
-    let capture = vec2(
-        mirror(texel.x - backdrop.capture.x, backdrop.region.z),
-        mirror(texel.y - backdrop.capture.y, backdrop.region.w),
-    );
-    let block = backdrop.region.xy + 2 * capture;
-    let colour = (scene_pixel(block) + scene_pixel(block + vec2(1, 0)) + scene_pixel(block + vec2(0, 1))
-        + scene_pixel(block + vec2(1, 1))) * 0.25;
-    textureStore(destination, texel, colour);
+    cs_base_impl(id, false);
 }
 
-const TAPS: array<vec3<f32>, 13> = array<vec3<f32>, 13>(
-    vec3(0.0, 0.0, 0.10547),
-    vec3(1.0, 0.0, 0.09021), vec3(-1.0, 0.0, 0.09021), vec3(0.0, 1.0, 0.09021), vec3(0.0, -1.0, 0.09021),
-    vec3(1.0, 1.0, 0.07709), vec3(1.0, -1.0, 0.07709), vec3(-1.0, 1.0, 0.07709), vec3(-1.0, -1.0, 0.07709),
-    vec3(2.0, 0.0, 0.05634), vec3(-2.0, 0.0, 0.05634), vec3(0.0, 2.0, 0.05634), vec3(0.0, -2.0, 0.05634),
-);
-
-fn level_texel(texel: vec2<i32>, mirrored: bool) -> vec4<f32> {
-    var t = texel;
-    if mirrored {
-        t = backdrop.capture.xy + vec2(
-            mirror(texel.x - backdrop.capture.x, backdrop.region.z),
-            mirror(texel.y - backdrop.capture.y, backdrop.region.w),
-        );
-    }
-    t = clamp(t, vec2(0), backdrop.sizes.xy - 1);
-    return textureLoad(source, backdrop.levels.xy + t, 0);
+// Level 0 for raw sRGB (non-sRGB alias view) scene snapshots: skips srgb_encode.
+@compute @workgroup_size(8, 8)
+fn cs_base_srgb(@builtin(global_invocation_id) id: vec3<u32>) {
+    cs_base_impl(id, true);
 }
 
-// Level n > 0: the 13-tap kernel over 2x2 boxes of level n - 1. Level 1 reads level 0 with
-// mirror addressing over the capture region; interior boxes use a single bilinear fetch.
+// Level n > 0: branchless 5-tap hardware-bilinear Kawase downsample from level n - 1.
 @compute @workgroup_size(8, 8)
 fn cs_downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = vec2<i32>(id.xy);
     if any(texel >= backdrop.sizes.zw) {
         return;
     }
-    let mirrored = backdrop.capture.w != 0;
     let inv_src_tex = vec2(1.0) / vec2<f32>(textureDimensions(source));
-    let src_origin = backdrop.levels.xy;
-    let src_size = backdrop.sizes.xy;
-    let cap_min = backdrop.capture.xy;
-    let cap_max = cap_min + backdrop.region.zw;
-    var colour = vec4(0.0);
-    for (var i = 0; i < 13; i++) {
-        let tap = TAPS[i];
-        let corner = 2 * (texel + vec2<i32>(tap.xy));
-        let in_src = all(corner >= vec2(0)) && all(corner + vec2(1) < src_size);
-        let in_cap = !mirrored || (all(corner >= cap_min) && all(corner + vec2(1) < cap_max));
-        var box: vec4<f32>;
-        if in_src && in_cap {
-            let uv = (vec2<f32>(src_origin + corner) + vec2(1.0)) * inv_src_tex;
-            box = textureSampleLevel(source, source_sampler, uv, 0.0);
-        } else {
-            box = (level_texel(corner, mirrored) + level_texel(corner + vec2(1, 0), mirrored)
-                + level_texel(corner + vec2(0, 1), mirrored) + level_texel(corner + vec2(1, 1), mirrored)) * 0.25;
-        }
-        colour += tap.z * box;
-    }
-    textureStore(destination, texel, colour);
+    let src_origin = vec2<f32>(backdrop.levels.xy);
+    let min_uv = src_origin + vec2(0.5);
+    let max_uv = src_origin + vec2<f32>(backdrop.sizes.xy) - vec2(0.5);
+    let center = src_origin + vec2<f32>(2 * texel) + vec2(1.0);
+    let d = vec2(1.75, 1.75);
+    let c0 = textureSampleLevel(source, source_sampler, clamp(center, min_uv, max_uv) * inv_src_tex, 0.0);
+    let c1 = textureSampleLevel(source, source_sampler, clamp(center + vec2(-d.x, -d.y), min_uv, max_uv) * inv_src_tex, 0.0);
+    let c2 = textureSampleLevel(source, source_sampler, clamp(center + vec2( d.x, -d.y), min_uv, max_uv) * inv_src_tex, 0.0);
+    let c3 = textureSampleLevel(source, source_sampler, clamp(center + vec2(-d.x,  d.y), min_uv, max_uv) * inv_src_tex, 0.0);
+    let c4 = textureSampleLevel(source, source_sampler, clamp(center + vec2( d.x,  d.y), min_uv, max_uv) * inv_src_tex, 0.0);
+    textureStore(destination, texel, (c0 + c1 + c2 + c3 + c4) * 0.2);
 }

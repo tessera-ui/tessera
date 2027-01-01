@@ -118,6 +118,13 @@ fn element_field(p: vec2<f32>, element: Element) -> vec3<f32> {
     let r = max(abs(element.corner.x), 1e-4);
     let weights = element.corner.yz;
     let len = r * C0;
+    if weights.x == 0.0 && weights.y == 0.0 && (ap.x <= half_size.x - len || ap.y <= half_size.y - len) {
+        let q = ap - half_size;
+        let distance = max(q.x, q.y);
+        let g = select(vec2(0.0, 1.0), vec2(1.0, 0.0), q.x > q.y)
+            * select(vec2(-1.0), vec2(1.0), local >= vec2(0.0));
+        return vec3(distance, g);
+    }
     let extent = len + (r - len) * max(weights.x, weights.y);
     let qe = ap - half_size + extent;
     let u = max(vec2(0.0), (ap - half_size + len) / len);
@@ -147,8 +154,17 @@ fn element_field(p: vec2<f32>, element: Element) -> vec3<f32> {
 // Field of the group at p: distance, gradient, coverage flag (0 outside every element quad).
 fn group_field(p: vec2<f32>, padding: f32) -> vec4<f32> {
     let smoothness = params.field.x;
-    var field = vec4(10000.0, 0.0, 0.0, 0.0);
     let count = u32(params.field.w);
+    if count == 1u {
+        let element = elements[0];
+        let half_size = element.rect.zw * 0.5;
+        let local = p - (element.rect.xy + half_size);
+        if any(abs(local) > half_size + padding) {
+            return vec4(10000.0, 0.0, 0.0, 0.0);
+        }
+        return vec4(element_field(p, element), 1.0);
+    }
+    var field = vec4(10000.0, 0.0, 0.0, 0.0);
     for (var i = 0u; i < count; i++) {
         let element = elements[i];
         let half_size = element.rect.zw * 0.5;
@@ -178,12 +194,21 @@ struct FieldTint {
 // that only transitions across a 4pt band where differently tinted shapes physically meet.
 fn group_field_with_tint(p: vec2<f32>, padding: f32) -> FieldTint {
     let smoothness = params.field.x;
+    let count = u32(params.field.w);
+    if count == 1u {
+        let element = elements[0];
+        let half_size = element.rect.zw * 0.5;
+        let local = p - (element.rect.xy + half_size);
+        if any(abs(local) > half_size + padding) {
+            return FieldTint(vec4(10000.0, 0.0, 0.0, 0.0), vec4(0.0));
+        }
+        return FieldTint(vec4(element_field(p, element), 1.0), element.tint);
+    }
     var field = vec4(10000.0, 0.0, 0.0, 0.0);
     var best_d = 10000.0;
     var best_tint = vec4(0.0);
     var second_d = 10000.0;
     var second_tint = vec4(0.0);
-    let count = u32(params.field.w);
     for (var i = 0u; i < count; i++) {
         let element = elements[i];
         let half_size = element.rect.zw * 0.5;
@@ -261,23 +286,14 @@ fn lod_for(blur: f32) -> f32 {
     return max(0.0, log2(max(arg, 1e-30)));
 }
 
-fn level_sample(level: i32, uv: vec2<f32>) -> vec4<f32> {
-    let entry = params.levels[level];
-    let t = clamp(uv / exp2(f32(level)), vec2(0.5), entry.zw - 0.5);
-    let mip_size = vec2<f32>(textureDimensions(surface_texture, level));
-    return textureSampleLevel(surface_texture, surface_sampler, t / mip_size, f32(level));
-}
-
-// Trilinear sample of the chain at level-0 texel coordinates with an explicit level of detail.
+// Hardware trilinear sample of the chain at level-0 texel coordinates with an explicit LOD.
 fn backdrop(uv: vec2<f32>, lod: f32) -> vec4<f32> {
-    let top = i32(params.surface.z) - 1;
-    let level = clamp(lod, 0.0, f32(top));
-    let l0 = i32(floor(level));
-    let l1 = min(l0 + 1, top);
-    if l0 == l1 || level == f32(l0) {
-        return level_sample(l0, uv);
-    }
-    return mix(level_sample(l0, uv), level_sample(l1, uv), level - f32(l0));
+    let top = params.surface.z - 1.0;
+    let level = clamp(lod, 0.0, top);
+    let half_tex = exp2(ceil(level)) * 0.5;
+    let clamped = clamp(uv, vec2(half_tex), params.levels[0].zw - half_tex);
+    let base_size = vec2<f32>(textureDimensions(surface_texture, 0));
+    return textureSampleLevel(surface_texture, surface_sampler, clamped / base_size, level);
 }
 
 fn unpremultiply(c: vec4<f32>) -> vec3<f32> {
@@ -309,10 +325,13 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
 }
 
-fn scene_srgb(px: vec2<f32>) -> vec4<f32> {
+fn scene_srgb_sample(px: vec2<f32>, raw_srgb: bool) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(scene_texture));
     let pixel = clamp(vec2<i32>(floor(px - params.target_scene.zw)), vec2(0), size - 1);
     let stored = textureLoad(scene_texture, pixel, 0);
+    if raw_srgb {
+        return stored;
+    }
     return vec4(srgb_encode(stored.rgb), stored.a);
 }
 
@@ -326,11 +345,22 @@ struct GlassEval {
 // Glass colour (premultiplied) over the destination, before the diffuse highlight.
 fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
     let ft = group_field_with_tint(p, params.field.y);
+    let aa = field_width(ft.field.x);
+    return glass_colour_with_field(px, p, uv0, ft, aa, false);
+}
+
+fn glass_colour_with_field(
+    px: vec2<f32>,
+    p: vec2<f32>,
+    uv0: vec2<f32>,
+    ft: FieldTint,
+    aa: f32,
+    raw_srgb: bool,
+) -> GlassEval {
     let field = ft.field;
     let d = field.x;
     let grad = field.yz;
     let alpha = field.w;
-    let aa = field_width(d);
     let coverage = clamp(0.5 - d / aa, 0.0, 1.0) * alpha;
 
     var highlight = 0.0;
@@ -361,23 +391,32 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
     let ring_opacity = params.ring_clamp.x;
     let ring_mask = params.ring_clamp.y;
     if ring_opacity > 0.0 && (coverage > 0.0 || ring_mask < 1.0) {
-        ring_field = group_field(p - params.ring.xy, params.field.y);
-        ring_computed = true;
-        let inv_r = 1.0 / max(params.ring.w, 1e-5);
-        let a = inv_r * ring_field.x;
-        let b = a + params.ring.z * inv_r;
-        let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
-        ring = ring_opacity * ring_field.w * band * (1.0 + (coverage - 1.0) * ring_mask);
+        let ring_shift = length(params.ring.xy);
+        let ring_reach = 3.2 * params.ring.w;
+        if d + ring_shift + params.ring.z >= -ring_reach && d - ring_shift <= ring_reach {
+            ring_field = group_field(p - params.ring.xy, params.field.y);
+            ring_computed = true;
+            let inv_r = 1.0 / max(params.ring.w, 1e-5);
+            let a = inv_r * ring_field.x;
+            let b = a + params.ring.z * inv_r;
+            let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
+            ring = ring_opacity * ring_field.w * band * (1.0 + (coverage - 1.0) * ring_mask);
+        }
     }
 
     var shadow_amount = 0.0;
     if coverage < 1.0 && params.blur.w > 0.0 {
-        let shadow_field = select(
-            group_field(p - params.shadow.xy, params.field.y),
-            ring_field,
-            ring_computed && all(params.shadow.xy == params.ring.xy),
-        );
-        shadow_amount = params.blur.w * shadow_field.w * gauss_tail(shadow_field.x * params.shadow.z);
+        let shadow_reach = 3.2 / max(params.shadow.z, 1e-5);
+        if d - length(params.shadow.xy) <= shadow_reach {
+            // Explicit branch avoids WGSL's eager evaluation of both `select` arms.
+            var shadow_field: vec4<f32>;
+            if ring_computed && all(params.shadow.xy == params.ring.xy) {
+                shadow_field = ring_field;
+            } else {
+                shadow_field = group_field(p - params.shadow.xy, params.field.y);
+            }
+            shadow_amount = params.blur.w * shadow_field.w * gauss_tail(shadow_field.x * params.shadow.z);
+        }
     }
     let shadow = shadow_amount * params.shadow_colour;
     let light_tint_rim = rim_mask > 1e-6 && ft.tint.a > 0.0 && params.sampling.y <= 0.5;
@@ -391,16 +430,14 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
         let shift = vec2(grad.x, -grad.y) * params.sampling.x;
         var base: vec4<f32>;
         if params.surface.z <= 0.0 {
-            base = scene_srgb(px);
+            base = scene_srgb_sample(px, raw_srgb);
         } else {
             base = backdrop(uv0 + disp * shift, lod_for(blur_amount(disp + d)));
         }
         let a_rgb = unpremultiply(base);
         var colour = vec4(a_rgb, 1.0);
         if params.blur.z > 0.0 {
-            let lod2 = lod_for(params.blur.y);
-            let o = vec2(lod2 * 0.25);
-            let fill = unpremultiply((backdrop(uv0 + o, lod2) + backdrop(uv0 - o, lod2)) * 0.5);
+            let fill = unpremultiply(backdrop(uv0, params.sampling.z));
             let darken = params.blur_fill.x;
             let lighten = params.blur_fill.y;
             let mixed = darken * min(a_rgb, fill) + lighten * max(a_rgb, fill) + (1.0 - darken - lighten) * a_rgb;
@@ -455,7 +492,7 @@ fn glass_colour(px: vec2<f32>, p: vec2<f32>, uv0: vec2<f32>) -> GlassEval {
         let a = out.a;
         var base_hl: vec4<f32>;
         if params.surface.z <= 0.0 {
-            base_hl = scene_srgb(px);
+            base_hl = scene_srgb_sample(px, raw_srgb);
         } else {
             base_hl = backdrop(uv0, 0.0);
         }
@@ -543,15 +580,77 @@ fn diffuse_highlight(p: vec2<f32>, dst: vec4<f32>) -> vec4<f32> {
     return diffuse_highlight_with_width(p, dst, field, fw / inv_len);
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main_impl(in: VertexOutput, raw_srgb: bool) -> vec4<f32> {
     let px = in.position.xy;
     let scale = params.origin_scale.z;
     let p = (px - params.origin_scale.xy) / scale;
     let from_bottom = vec2(px.x, params.target_scene.y - px.y);
     let uv0 = (from_bottom - params.surface.xy) * 0.5;
 
-    let eval = glass_colour(px, p, uv0);
+    let ft = group_field_with_tint(p, params.field.y);
+    let aa = field_width(ft.field.x);
+    if params.origin_scale.w >= 1.0
+        && ft.field.w > 0.0
+        && ft.field.x <= params.sampling.w
+        && params.surface.z > 0.0
+    {
+        let a_rgb = unpremultiply(backdrop(uv0, params.surface.w));
+        var colour = a_rgb;
+        if params.blur.z > 0.0 {
+            let fill = unpremultiply(backdrop(uv0, params.sampling.z));
+            let darken = params.blur_fill.x;
+            let lighten = params.blur_fill.y;
+            let mixed = darken * min(a_rgb, fill)
+                + lighten * max(a_rgb, fill)
+                + (1.0 - darken - lighten) * a_rgb;
+            colour = mixed + (fill - mixed) * params.blur_fill.z;
+        }
+        let face = params.mix_opacity.w;
+        if face > 0.0 {
+            let untinted = face_transform(colour);
+            var faced = untinted;
+            if ft.tint.a > 0.0 {
+                let tinted = select(
+                    ft.tint.rgb * (0.84 + 0.14 * dot(colour, LUMA)),
+                    clamp(ft.tint.rgb * 0.96 + colour * 0.14, vec3(0.0), vec3(1.0)),
+                    params.sampling.y > 0.5,
+                );
+                faced = mix(untinted, tinted, ft.tint.a);
+            }
+            colour = colour + (faced - colour) * face;
+        }
+        var out_pm = vec4(colour, 1.0);
+        let ring_opacity = params.ring_clamp.x;
+        if ring_opacity > 0.0 {
+            let ring_shift = length(params.ring.xy);
+            let ring_reach = 3.2 * params.ring.w;
+            if ft.field.x + ring_shift + params.ring.z >= -ring_reach {
+                let ring_field = group_field(p - params.ring.xy, params.field.y);
+                let inv_r = 1.0 / max(params.ring.w, 1e-5);
+                let a = inv_r * ring_field.x;
+                let b = a + params.ring.z * inv_r;
+                let band = clamp(gauss_tail(a) - gauss_tail(b), 0.0, 1.0);
+                let ring = ring_opacity * ring_field.w * band;
+                out_pm = out_pm * (1.0 - ring) + vec4(0.0, 0.0, 0.0, ring);
+            }
+        }
+        let limit = params.ring_clamp.z;
+        var out_rgb = out_pm.rgb;
+        if limit > 0.0 {
+            if params.ring_clamp.w > 0.0 {
+                let m = max(out_rgb.r, max(out_rgb.g, out_rgb.b));
+                out_rgb = select(out_rgb, out_rgb * (limit / m), m > limit);
+            } else {
+                out_rgb = clamp(out_rgb, vec3(-0.75), vec3(limit));
+            }
+        }
+        if raw_srgb {
+            return vec4(out_rgb, 1.0);
+        }
+        return vec4(srgb_decode(out_rgb), 1.0);
+    }
+
+    let eval = glass_colour_with_field(px, p, uv0, ft, aa, raw_srgb);
     let needs_diffuse = eval.field.w > 0.0
         && eval.field.x < 1.0
         && -eval.field.x < params.diffuse_height.z + 2.0
@@ -560,9 +659,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let scene_pixel = vec2<i32>(floor(px - params.target_scene.zw));
-    let stored = textureLoad(scene_texture, scene_pixel, 0);
-    let dst0 = vec4(srgb_encode(stored.rgb), stored.a);
+    var dst0 = vec4(0.0);
+    if eval.colour.a < 1.0 || params.origin_scale.w < 1.0 {
+        let scene_pixel = vec2<i32>(floor(px - params.target_scene.zw));
+        let stored = textureLoad(scene_texture, scene_pixel, 0);
+        if raw_srgb {
+            dst0 = stored;
+        } else {
+            dst0 = vec4(srgb_encode(stored.rgb), stored.a);
+        }
+    }
 
     let glass = eval.colour;
     let dst1 = glass + dst0 * (1.0 - glass.a);
@@ -575,7 +681,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         dst2 = diffuse_highlight_with_width(p, dst1, diffuse_field, eval.aa);
     }
     let result = mix(dst0, dst2, params.origin_scale.w);
+    if raw_srgb {
+        return result;
+    }
     return vec4(srgb_decode(result.rgb), result.a);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, false);
+}
+
+@fragment
+fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    return fs_main_impl(in, true);
 }
 
 // --- Pressed lens -----------------------------------------------------------------------------
@@ -605,7 +724,7 @@ struct RegionPixel {
 // Maps a fragment of a region texture to its target pixel; texture row r holds the r-th pixel
 // row counted from the bottom of the region.
 fn region_pixel(position: vec2<f32>) -> RegionPixel {
-    let size = vec2<f32>(textureDimensions(scene_texture));
+    let size = params.levels[0].zw;
     var out: RegionPixel;
     out.px = vec2(params.target_scene.z + position.x, params.target_scene.w + size.y - position.y);
     out.texel = vec2<i32>(floor(position));
@@ -614,7 +733,7 @@ fn region_pixel(position: vec2<f32>) -> RegionPixel {
 
 // Bottom-up texel coordinates of a target pixel inside the lens region.
 fn lens_uv(px: vec2<f32>) -> vec2<f32> {
-    let size = vec2<f32>(textureDimensions(scene_texture));
+    let size = params.levels[0].zw;
     return vec2(px.x - params.target_scene.z, params.target_scene.w + size.y - px.y);
 }
 
@@ -646,7 +765,12 @@ fn fs_lens_displace(in: VertexOutput) -> @location(0) vec4<f32> {
     let inner = clamp((height - depth) / fw + 0.5, 0.0, 1.0);
     let v = (1.0 - s) * n * inner;
     let size = vec2<f32>(textureDimensions(surface_texture));
-    let uv = vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y);
+    let logical_size = params.levels[0].zw;
+    let uv = clamp(
+        vec2<f32>(pixel.texel) + 0.5 + params.lens_displacement.z * vec2(v.x, -v.y),
+        vec2(0.5),
+        logical_size - 0.5,
+    );
     let displaced = textureSampleLevel(surface_texture, surface_sampler, uv / size, 0.0);
     return displaced * mask + base * (1.0 - mask);
 }
@@ -663,10 +787,12 @@ fn fs_lens_background(in: VertexOutput) -> @location(0) vec4<f32> {
 // Seven-tap colour separation along `offset`, unpremultiplied per tap.
 fn aberrate(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(surface_texture));
+    let max_uv = params.levels[0].zw - 0.5;
     var acc = vec4(0.0);
     for (var i = 0; i < 3; i++) {
         let w = 1.0 - f32(i) / 3.0;
-        let s = textureSampleLevel(surface_texture, surface_sampler, (uv + w * offset) / size, 0.0);
+        let sample_uv = clamp(uv + w * offset, vec2(0.5), max_uv);
+        let s = textureSampleLevel(surface_texture, surface_sampler, sample_uv / size, 0.0);
         let a = max(s.a, 1e-4);
         acc.r += w * s.r / a;
         acc.g += (1.0 - w) * s.g / a;
@@ -674,7 +800,8 @@ fn aberrate(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
     }
     for (var i = 0; i < 4; i++) {
         let w = f32(i) / 3.0;
-        let s = textureSampleLevel(surface_texture, surface_sampler, (uv - w * offset) / size, 0.0);
+        let sample_uv = clamp(uv - w * offset, vec2(0.5), max_uv);
+        let s = textureSampleLevel(surface_texture, surface_sampler, sample_uv / size, 0.0);
         let a = max(s.a, 1e-4);
         acc.g += (1.0 - w) * s.g / a;
         acc.b += w * s.b / a;
@@ -707,15 +834,28 @@ fn lens_foreground(px: vec2<f32>, p: vec2<f32>) -> vec4<f32> {
     return vec4(sample.rgb * alpha, alpha) * fade;
 }
 
-@fragment
-fn fs_lens(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_lens_impl(in: VertexOutput) -> vec4<f32> {
     let px = in.position.xy;
     let p = (px - params.origin_scale.xy) / params.origin_scale.z;
-    let texel = vec2<i32>(floor(lens_uv(px)));
+    let texel = clamp(
+        vec2<i32>(floor(lens_uv(px))),
+        vec2(0),
+        vec2<i32>(params.levels[0].zw) - 1,
+    );
     let dst = textureLoad(scene_texture, texel, 0);
     let foreground = lens_foreground(px, p);
     let composed = diffuse_highlight(p, foreground + dst * (1.0 - foreground.a));
     let stored = textureLoad(original_texture, texel, 0);
-    let result = mix(stored, composed, params.origin_scale.w);
+    return mix(stored, composed, params.origin_scale.w);
+}
+
+@fragment
+fn fs_lens(in: VertexOutput) -> @location(0) vec4<f32> {
+    let result = fs_lens_impl(in);
     return vec4(srgb_decode(result.rgb), result.a);
+}
+
+@fragment
+fn fs_lens_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    return fs_lens_impl(in);
 }

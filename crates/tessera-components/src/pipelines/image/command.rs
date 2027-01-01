@@ -95,6 +95,10 @@ pub struct ImageCommand {
 }
 
 impl DrawCommand for ImageCommand {
+    fn supports_srgb_blend(&self) -> bool {
+        true
+    }
+
     fn apply_opacity(&mut self, opacity: f32) {
         self.opacity = (self.opacity * opacity).clamp(0.0, 1.0);
     }

@@ -19,6 +19,13 @@ const MODE_RIPPLE_OUTLINE: f32 = 4.0;
 const MODE_RIPPLE_FILLED_OUTLINE: f32 = 5.0;
 const MODE_SHADOW: f32 = 6.0;
 const SHADOW_ROWS: i32 = 6;
+const CONTINUOUS_INSET_LUT = array<f32, 33>(
+    1.000000, 0.997959, 0.991694, 0.980742, 0.964178, 0.940275, 0.905746, 0.854498,
+    0.782287, 0.707814, 0.646250, 0.594007, 0.547083, 0.503362, 0.461744, 0.421634,
+    0.382694, 0.344706, 0.307484, 0.270794, 0.234316, 0.197826, 0.161918, 0.127115,
+    0.094852, 0.066750, 0.043845, 0.026564, 0.014797, 0.007822, 0.004157, 0.001743,
+    0.000000
+);
 
 const EPS_DISCARD: f32 = 0.001;
 
@@ -46,10 +53,10 @@ struct VertexOutput {
     @location(3) @interpolate(flat) primary_color: vec4f,
     @location(4) @interpolate(flat) mode_params: vec2f, // render_mode, border_width
     @location(5) @interpolate(flat) instance_index: u32,
+    @location(6) @interpolate(flat) srgb_alpha: f32,
 };
 
-@vertex
-fn vs_main(in: VertexInput) -> VertexOutput {
+fn build_vertex_output(in: VertexInput, preencode_srgb: bool) -> VertexOutput {
     let instance = uniforms.instances[in.instance_index];
     let screen_dimensions = instance.screen_size;
 
@@ -77,7 +84,30 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.primary_color = instance.primary_color;
     out.mode_params = vec2f(instance.render_mode, instance.border_width);
     out.instance_index = in.instance_index;
+    out.srgb_alpha = instance.primary_color.a;
+    let non_ripple = instance.render_mode == MODE_FILL
+        || instance.render_mode == MODE_OUTLINE
+        || instance.render_mode == MODE_SCALED_FILL
+        || instance.render_mode == MODE_SHADOW;
+    if preencode_srgb && non_ripple {
+        let rgb = instance.primary_color.rgb;
+        let a = instance.primary_color.a;
+        if max(rgb.r, max(rgb.g, rgb.b)) <= 1e-4 && a < 1.0 {
+            out.srgb_alpha = 1.0 - pow(max(1.0 - a, 0.0), 1.0 / 2.2);
+        }
+        out.primary_color = vec4f(srgb_encode(rgb), a);
+    }
     return out;
+}
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    return build_vertex_output(in, false);
+}
+
+@vertex
+fn vs_main_srgb(in: VertexInput) -> VertexOutput {
+    return build_vertex_output(in, true);
 }
 
 fn continuous_corner_sdf(ap: vec2f, b: vec2f, radius: f32) -> f32 {
@@ -126,10 +156,16 @@ fn sample_continuous_corner(p: vec2f, b: vec2f, radius: f32) -> vec3f {
         }
         return vec3f(len_out + min(max(q.x, q.y), 0.0), grad * sign(p));
     }
-    let dist = continuous_corner_sdf(ap, b, r);
     let len = r * 1.52866495;
     let in_x_flat = ap.x <= b.x - len;
     let in_y_flat = ap.y <= b.y - len;
+    if b.x >= len && b.y >= len && (in_x_flat || in_y_flat) {
+        let q = ap - b;
+        let dist = max(q.x, q.y);
+        let grad = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), q.x > q.y);
+        return vec3f(dist, grad * sign(p));
+    }
+    let dist = continuous_corner_sdf(ap, b, r);
     var grad: vec2f;
     if in_x_flat && in_y_flat {
         grad = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), (ap.x - b.x) > (ap.y - b.y));
@@ -259,14 +295,25 @@ fn corner_inset(dy: f32, r: f32, k: f32) -> f32 {
 // Horizontal inset of a continuous G2 corner at distance `edge_dy` from the top/bottom edge.
 fn continuous_corner_inset_from_edge(edge_dy: f32, radius: f32, half_size: vec2f) -> f32 {
     let r = clamp(radius, 0.0, max(min(half_size.x, half_size.y), 0.0));
-    let span_y = min(r * 1.52866495, half_size.y);
+    let len = r * 1.52866495;
+    let span_y = min(len, half_size.y);
     if r <= 0.0 || edge_dy >= span_y {
         return 0.0;
     }
+    if half_size.x >= len && half_size.y >= len {
+        let s = clamp(edge_dy / len, 0.0, 1.0);
+        let t = sqrt(sqrt(s)) * 32.0;
+        let idx = min(u32(t), 31u);
+        let frac = t - f32(idx);
+        return len * mix(CONTINUOUS_INSET_LUT[idx], CONTINUOUS_INSET_LUT[idx + 1u], frac);
+    }
+    if half_size.x <= r && half_size.y <= r {
+        return corner_inset(r - edge_dy, r, 2.0);
+    }
     let y = half_size.y - max(edge_dy, 0.0);
     var lo = 0.0;
-    var hi = min(r * 1.52866495, half_size.x);
-    for (var i = 0; i < 12; i++) {
+    var hi = min(len, half_size.x);
+    for (var i = 0; i < 6; i++) {
         let mid = 0.5 * (lo + hi);
         if continuous_corner_sdf(vec2f(half_size.x - mid, y), half_size, r) > 0.0 {
             lo = mid;
@@ -299,7 +346,9 @@ fn shape_row(y: f32, half_size: vec2f, corner_radii: vec4f, corner_g2: vec4f) ->
         left_inset = corner_inset(ay - half_size.y + left_radius, left_radius, left_k);
     }
     var right_inset: f32;
-    if right_k < 0.0 {
+    if left_radius == right_radius && left_k == right_k {
+        right_inset = left_inset;
+    } else if right_k < 0.0 {
         right_inset = continuous_corner_inset_from_edge(edge_dy, right_radius, half_size);
     } else {
         right_inset = corner_inset(ay - half_size.y + right_radius, right_radius, right_k);
@@ -315,8 +364,40 @@ fn shadow_coverage(p: vec2f, half_size: vec2f, corner_radii: vec4f, corner_g2: v
     if high <= low {
         return 0.0;
     }
-    let step = (high - low) / f32(SHADOW_ROWS);
     let scale = 0.70710678 / sigma;
+    if !is_ellipse(corner_radii) {
+        let max_r = min(half_size.x, half_size.y);
+        let s_tl = min(corner_radii.x, max_r) * select(1.0, 1.52866495, corner_g2.x < 0.0);
+        let s_tr = min(corner_radii.y, max_r) * select(1.0, 1.52866495, corner_g2.y < 0.0);
+        let s_br = min(corner_radii.z, max_r) * select(1.0, 1.52866495, corner_g2.z < 0.0);
+        let s_bl = min(corner_radii.w, max_r) * select(1.0, 1.52866495, corner_g2.w < 0.0);
+        let top_span_y = min(max(s_tl, s_tr), half_size.y);
+        let bot_span_y = min(max(s_bl, s_br), half_size.y);
+        let left_span_x = min(max(s_tl, s_bl), half_size.x);
+        let right_span_x = min(max(s_tr, s_br), half_size.x);
+        let margin = 3.0 * sigma;
+        let inside_x = p.x >= -half_size.x + left_span_x + margin
+            && p.x <= half_size.x - right_span_x - margin;
+        if inside_x
+            && p.y >= -half_size.y + top_span_y + margin
+            && p.y <= half_size.y - bot_span_y - margin
+        {
+            return 1.0;
+        }
+        if low >= -half_size.y + top_span_y && high <= half_size.y - bot_span_y {
+            let fx = 0.5 * (erf((p.x + half_size.x) * scale) - erf((p.x - half_size.x) * scale));
+            let fy = 0.5 * (erf((p.y + half_size.y) * scale) - erf((p.y - half_size.y) * scale));
+            return clamp(fx * fy, 0.0, 1.0);
+        }
+        if inside_x {
+            return clamp(
+                0.5 * (erf((p.y + half_size.y) * scale) - erf((p.y - half_size.y) * scale)),
+                0.0,
+                1.0,
+            );
+        }
+    }
+    let step = (high - low) / f32(SHADOW_ROWS);
     var sum = 0.0;
     for (var i = 0; i < SHADOW_ROWS; i++) {
         let y = low + (f32(i) + 0.5) * step;
@@ -348,8 +429,40 @@ fn calculate_ripple_mask(dist_to_center: f32, ripple_radius: f32, aa: f32) -> f3
     return 1.0 - smoothstep(ripple_radius - aa, ripple_radius + aa, dist_to_center);
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+fn srgb_encode(c: vec3f) -> vec3f {
+    return select(
+        1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055,
+        c * 12.92,
+        c <= vec3f(0.0031308),
+    );
+}
+
+fn encode_shape_color(rgb: vec3f, a: f32, srgb_blend: bool) -> vec4f {
+    if !srgb_blend {
+        return vec4f(rgb * a, a);
+    }
+    if max(rgb.r, max(rgb.g, rgb.b)) <= 1e-4 && a < 1.0 {
+        let a_srgb = 1.0 - pow(max(1.0 - a, 0.0), 1.0 / 2.2);
+        return vec4f(srgb_encode(rgb) * a_srgb, a_srgb);
+    }
+    return vec4f(srgb_encode(rgb) * a, a);
+}
+
+fn encode_preencoded_shape_color(rgb_srgb: vec3f, a: f32, precomputed_a_srgb: f32, full_mask: bool, srgb_blend: bool) -> vec4f {
+    if !srgb_blend {
+        return vec4f(rgb_srgb * a, a);
+    }
+    if full_mask {
+        return vec4f(rgb_srgb * precomputed_a_srgb, precomputed_a_srgb);
+    }
+    if max(rgb_srgb.r, max(rgb_srgb.g, rgb_srgb.b)) <= 1e-4 && a < 1.0 {
+        let a_srgb = 1.0 - pow(max(1.0 - a, 0.0), 1.0 / 2.2);
+        return vec4f(rgb_srgb * a_srgb, a_srgb);
+    }
+    return vec4f(rgb_srgb * a, a);
+}
+
+fn fs_main_impl(in: VertexOutput, srgb_blend: bool) -> vec4f {
     let rect = in.rect;
     let size = rect.zw;
     let half_size = size * 0.5;
@@ -368,6 +481,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         if alpha <= EPS_DISCARD {
             discard;
         }
+        if srgb_blend {
+            let a_srgb = 1.0 - pow(max(1.0 - alpha, 0.0), 1.0 / 2.2);
+            return vec4f(primary_color.rgb * a_srgb, a_srgb);
+        }
         return vec4f(primary_color.rgb * alpha, alpha);
     }
 
@@ -381,8 +498,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         if shape_mask <= EPS_DISCARD {
             discard;
         }
-        let final_color = vec4f(primary_color.rgb, primary_color.a * shape_mask);
-        return vec4f(final_color.rgb * final_color.a, final_color.a);
+        return encode_preencoded_shape_color(
+            primary_color.rgb,
+            primary_color.a * shape_mask,
+            in.srgb_alpha,
+            shape_mask >= 0.999,
+            srgb_blend,
+        );
     }
 
     var shape_sample: vec3f;
@@ -405,8 +527,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         if shape_mask <= EPS_DISCARD {
             discard;
         }
-        let final_color = vec4f(primary_color.rgb, primary_color.a * shape_mask);
-        return vec4f(final_color.rgb * final_color.a, final_color.a);
+        return encode_preencoded_shape_color(
+            primary_color.rgb,
+            primary_color.a * shape_mask,
+            in.srgb_alpha,
+            shape_mask >= 0.999,
+            srgb_blend,
+        );
     }
     if mode == MODE_OUTLINE {
         if border_width <= 0.0 {
@@ -416,8 +543,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
         if mask <= EPS_DISCARD {
             discard;
         }
-        let final_color = vec4f(primary_color.rgb, primary_color.a * mask);
-        return vec4f(final_color.rgb * final_color.a, final_color.a);
+        return encode_preencoded_shape_color(
+            primary_color.rgb,
+            primary_color.a * mask,
+            in.srgb_alpha,
+            false,
+            srgb_blend,
+        );
     }
     if mode != MODE_RIPPLE_FILL
         && mode != MODE_RIPPLE_OUTLINE
@@ -485,6 +617,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4f {
     }
 
     let out_pm_rgb = ripple_color.rgb * overlay_a + base_rgb * base_a * (1.0 - overlay_a);
-    let final_color = vec4f(out_pm_rgb / out_a, out_a);
-    return vec4f(final_color.rgb * final_color.a, final_color.a);
+    return encode_shape_color(out_pm_rgb / out_a, out_a, srgb_blend);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+    return fs_main_impl(in, false);
+}
+
+@fragment
+fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4f {
+    return fs_main_impl(in, true);
 }

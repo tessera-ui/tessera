@@ -185,6 +185,12 @@ pub struct FrameMeta {
     pub render_present_ns: Option<u128>,
     /// GPU execution duration measured with timestamp queries, when available.
     pub render_gpu_ns: Option<u128>,
+    /// Number of draw render passes executed in the frame.
+    pub render_passes: Option<u32>,
+    /// Number of `DrawBlendSpace::Srgb` draw passes executed in the frame.
+    pub srgb_passes: Option<u32>,
+    /// Number of draw passes that read a scene snapshot.
+    pub reads_scene_passes: Option<u32>,
     /// Component tree build duration for the frame (wall time).
     pub build_tree_time_ns: Option<u128>,
     /// Draw/compute duration for the frame (wall time).
@@ -642,6 +648,15 @@ pub struct FrameEventRecord {
     /// GPU execution duration measured with timestamp queries, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_gpu_ns: Option<u128>,
+    /// Number of draw render passes executed in the frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_passes: Option<u32>,
+    /// Number of `DrawBlendSpace::Srgb` draw passes executed in the frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    srgb_passes: Option<u32>,
+    /// Number of draw passes that read a scene snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads_scene_passes: Option<u32>,
     /// Component tree build duration for the frame (wall time).
     build_tree_time_ns: Option<u128>,
     /// Draw/compute duration for the frame (wall time).
@@ -1001,6 +1016,9 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
             render_submit_ns: frame_meta.render_submit_ns,
             render_present_ns: frame_meta.render_present_ns,
             render_gpu_ns: frame_meta.render_gpu_ns,
+            render_passes: frame_meta.render_passes,
+            srgb_passes: frame_meta.srgb_passes,
+            reads_scene_passes: frame_meta.reads_scene_passes,
             build_tree_time_ns: frame_meta.build_tree_time_ns,
             draw_time_ns: frame_meta.draw_time_ns,
             record_time_ns: frame_meta.record_time_ns,
@@ -1080,6 +1098,9 @@ fn build_frame_record(frame_meta: FrameMeta, samples: Vec<Sample>) -> Option<Fra
         render_submit_ns: frame_meta.render_submit_ns,
         render_present_ns: frame_meta.render_present_ns,
         render_gpu_ns: frame_meta.render_gpu_ns,
+        render_passes: frame_meta.render_passes,
+        srgb_passes: frame_meta.srgb_passes,
+        reads_scene_passes: frame_meta.reads_scene_passes,
         build_tree_time_ns: frame_meta.build_tree_time_ns,
         draw_time_ns: frame_meta.draw_time_ns,
         record_time_ns: frame_meta.record_time_ns,
@@ -1382,6 +1403,9 @@ mod tests {
             render_submit_ns: None,
             render_present_ns: None,
             render_gpu_ns: None,
+            render_passes: None,
+            srgb_passes: None,
+            reads_scene_passes: None,
             build_tree_time_ns: None,
             draw_time_ns: None,
             record_time_ns: None,

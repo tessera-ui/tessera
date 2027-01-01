@@ -10,6 +10,18 @@ use crate::{
     render_scene::{DrawRegion, PaddingRect, SampleRegion},
 };
 
+/// Hardware blending color space preferred by a draw command.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DrawBlendSpace {
+    /// Blend in linear color space against the default scene attachment.
+    #[default]
+    Linear,
+    /// Blend in encoded sRGB color space using a non-sRGB view aliasing the
+    /// scene target when view-format aliasing is supported, avoiding a scene
+    /// snapshot copy. Falls back to [`DrawCommand::sample_region`] otherwise.
+    Srgb,
+}
+
 /// Trait for graphics rendering commands that can be processed by draw
 /// pipelines.
 ///
@@ -44,6 +56,29 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
         false
     }
 
+    /// Preferred hardware blending space for this command when supported by
+    /// the render target. Commands returning [`DrawBlendSpace::Srgb`] run in a
+    /// non-sRGB view aliasing the scene target without sampling the scene when
+    /// view-format aliasing is available, falling back to [`Self::sample_region`]
+    /// otherwise.
+    fn blend_space(&self) -> DrawBlendSpace {
+        DrawBlendSpace::Linear
+    }
+
+    /// Returns whether this command can also execute inside a
+    /// [`DrawBlendSpace::Srgb`] render pass to avoid splitting passes around
+    /// sRGB-blending neighbors. Purely linear scenes keep it in
+    /// [`DrawBlendSpace::Linear`].
+    fn supports_srgb_blend(&self) -> bool {
+        false
+    }
+
+    /// Returns whether this command still samples the scene texture when
+    /// scheduled in [`DrawBlendSpace::Srgb`].
+    fn samples_scene_in_srgb_blend(&self) -> bool {
+        false
+    }
+
     /// Specifies sample requirements for this draw operation.
     ///
     /// Defaults to `None` (no scene sampling).
@@ -69,6 +104,12 @@ pub trait DrawCommand: DynClone + Any + Send + Sync {
     /// The default implementation returns `None`, which falls back to the draw
     /// region derived from the command size and position.
     fn ordering_rect(&self, _geometry: DrawGeometry) -> Option<PxRect> {
+        None
+    }
+
+    /// Returns an inscribed window-space rectangle that this command fills with
+    /// fully opaque pixels (`alpha == 1.0`), when known conservatively.
+    fn opaque_rect(&self, _geometry: DrawGeometry) -> Option<PxRect> {
         None
     }
 }

@@ -315,6 +315,10 @@ impl RetainedScene {
         if !intersects_damage(self_bounds) {
             return;
         }
+        debug_assert!(
+            !(parent_offset != PxPosition::ZERO && branch.has_rigid_state()),
+            "nested rigid subtrees would double-apply subtree_offset"
+        );
         let total_offset = if !branch.has_rigid_state() {
             parent_offset
         } else {
@@ -527,6 +531,16 @@ impl DenseBranchChanges {
         let prev = *slot;
         *slot = prev | flag;
         prev
+    }
+
+    #[inline]
+    fn clear_flag(&mut self, id: NodeId, flag: u8) {
+        let idx = usize::from(id) - 1;
+        if self.owners.get(idx).is_some_and(|owner| *owner == Some(id))
+            && let Some(slot) = self.slots.get_mut(idx)
+        {
+            *slot &= !flag;
+        }
     }
 
     fn trim(&mut self, max_capacity: usize) {
@@ -768,6 +782,22 @@ impl FrameScene {
         // translated and update only 1 `subtree_offset`.
         let mut translated_roots = SmallVec::<[(NodeId, PxPosition); 2]>::new();
         let mut skipped_geom_changed: usize = 0;
+        let has_translated_or_rigid_ancestor =
+            |scene: &RetainedScene, changes: &DenseBranchChanges, mut id: NodeId| -> bool {
+                while let Some(parent) = scene.branches.get(id).and_then(|b| b.parent) {
+                    if (changes.get(parent) & CHANGE_TRANSLATED) != 0 {
+                        return true;
+                    }
+                    let Some(pb) = scene.branches.get(parent) else {
+                        break;
+                    };
+                    if pb.has_rigid_state() {
+                        return true;
+                    }
+                    id = parent;
+                }
+                false
+            };
         if pure_geometry_frame && !metadata.geometry_changed.is_empty() {
             // Ultra-fast pruned path when populate_layers already proved the entire
             // frame's geometry change is a single rigidly translated subtree.
@@ -779,6 +809,7 @@ impl FrameScene {
                 && cand_branch.clip.is_none()
                 && cand_branch.has_output()
                 && cand_branch.subtree_rigid_translatable()
+                && !has_translated_or_rigid_ancestor(scene, &changes, cand_id)
                 && let Some(cand_prep) = metadata.get(&cand_id).and_then(|m| m.prepared_layout)
                 && !cand_prep.clips_children
                 && cand_prep.local_to_window.scale() == 1.0
@@ -1023,24 +1054,28 @@ impl FrameScene {
                     // Walk up from this geometry-changed node to the highest rigidly
                     // translated ancestor branch (including non-drawing containers
                     // such as LazyColumn/LazyListLayout that are not in geometry_changed).
+                    // Keep climbing past clipped containers that also moved rigidly so
+                    // we pick the enclosing scroll content instead of nesting a child
+                    // rigid subtree inside it.
                     let mut cur = nid;
                     let mut cand: Option<(NodeId, PxPosition)> = None;
                     while let Some(b) = scene.branches.get(cur) {
                         let moved = if !b.culled()
-                            && b.clip.is_none()
                             && b.has_output()
                             && let Some(prev_origin) = b.last_origin()
                             && let Some(prep) = metadata.get(&cur).and_then(|m| m.prepared_layout)
-                            && !prep.clips_children
                             && prep.local_to_window.scale() == 1.0
                         {
                             let delta = prep.local_to_window.translation() - prev_origin;
-                            (delta != PxPosition::ZERO).then_some(delta)
+                            (delta != PxPosition::ZERO)
+                                .then_some((delta, b.clip.is_some() || prep.clips_children))
                         } else {
                             None
                         };
-                        if let Some(delta) = moved {
-                            cand = Some((cur, delta));
+                        if let Some((delta, has_clip)) = moved {
+                            if !has_clip {
+                                cand = Some((cur, delta));
+                            }
                             let Some(parent) = b.parent else {
                                 break;
                             };
@@ -1056,6 +1091,9 @@ impl FrameScene {
                         continue;
                     };
                     if cand_branch.children.is_empty() || tested.contains(&cand_id) {
+                        continue;
+                    }
+                    if has_translated_or_rigid_ancestor(scene, &changes, cand_id) {
                         continue;
                     }
                     tested.push(cand_id);
@@ -1129,6 +1167,10 @@ impl FrameScene {
                             skipped_geom_changed += 1;
                         }
                         for &cid in &descendants {
+                            if (changes.get(cid) & CHANGE_TRANSLATED) != 0 {
+                                translated_roots.retain(|entry| entry.0 != cid);
+                                changes.clear_flag(cid, CHANGE_TRANSLATED);
+                            }
                             let prev = changes.set(cid, CHANGE_SKIP_GEOM);
                             if (prev & (CHANGE_SKIP_GEOM | CHANGE_TRANSLATED)) == 0
                                 && metadata.geometry_changed.contains(&cid)
@@ -1146,7 +1188,8 @@ impl FrameScene {
                 if !self.geometry_consumers.contains(&node_id) {
                     continue;
                 }
-                if (changes.get(node_id) & (CHANGE_OWN | CHANGE_SKIP_GEOM)) != 0 {
+                if (changes.get(node_id) & (CHANGE_OWN | CHANGE_SKIP_GEOM | CHANGE_TRANSLATED)) != 0
+                {
                     continue;
                 }
                 let Some(branch) = scene.branches.get(node_id) else {
@@ -1217,24 +1260,66 @@ impl FrameScene {
             }
         }
 
-        // If any branch currently holds a deferred `subtree_offset` and this
-        // frame has non-translation changes, resync all offset subtrees so
-        // their leaves have exact world coordinates again.
-        if scene.has_any_subtree_offset()
-            && translated_roots.is_empty()
-            && !changes.touched.is_empty()
-        {
+        // If any branch currently holds a deferred `subtree_offset` and will
+        // not stay on the `is_translated_only` path this frame (or its subtree
+        // received non-translation changes), resync it so its bounds and leaves
+        // have exact world coordinates again.
+        if scene.has_any_subtree_offset() && !changes.touched.is_empty() {
             let mut stack = SmallVec::<[NodeId; 32]>::new();
-            for offset_root in scene.rigid_subtrees.drain().map(|(id, _)| id) {
+            let to_resync: SmallVec<[NodeId; 4]> = scene
+                .rigid_subtrees
+                .keys()
+                .copied()
+                .filter(|&id| {
+                    if !pure_geometry_frame {
+                        return true;
+                    }
+                    let flags = changes.get(id);
+                    let stays_translated = (flags & CHANGE_TRANSLATED) != 0
+                        && (flags & (CHANGE_OWN | CHANGE_STRUCTURE)) == 0
+                        && translated_roots.iter().any(|&(tid, _)| tid == id);
+                    if !stays_translated {
+                        return true;
+                    }
+                    stack.clear();
+                    if let Some(b) = scene.branches.get(id) {
+                        stack.extend(b.children.iter().copied());
+                    }
+                    while let Some(cid) = stack.pop() {
+                        if (changes.get(cid) & (CHANGE_OWN | CHANGE_STRUCTURE)) != 0 {
+                            return true;
+                        }
+                        if let Some(cb) = scene.branches.get(cid) {
+                            stack.extend(cb.children.iter().copied());
+                        }
+                    }
+                    false
+                })
+                .collect();
+            for offset_root in to_resync {
+                scene.rigid_subtrees.remove(&offset_root);
+                stack.clear();
                 if let Some(b) = scene.branches.get_mut(offset_root) {
                     b.set_has_rigid_state(false);
+                    if let Some(old_bounds) = b.bounds() {
+                        damage =
+                            Some(damage.map_or(old_bounds, |rect: PxRect| rect.union(&old_bounds)));
+                    }
                     stack.extend(b.children.iter().copied());
                 }
-                changes.set(offset_root, CHANGE_DIRTY);
+                translated_roots.retain(|entry| entry.0 != offset_root);
+                changes.clear_flag(offset_root, CHANGE_TRANSLATED | CHANGE_SKIP_GEOM);
+                changes.set(offset_root, CHANGE_OWN | CHANGE_AGG_DIRTY);
                 while let Some(cid) = stack.pop() {
+                    if (changes.get(cid) & CHANGE_TRANSLATED) != 0 {
+                        translated_roots.retain(|entry| entry.0 != cid);
+                    }
+                    changes.clear_flag(cid, CHANGE_TRANSLATED | CHANGE_SKIP_GEOM);
                     if let Some(cb) = scene.branches.get(cid) {
                         if cb.has_draw() || cb.clip.is_some() || cb.culled() {
                             changes.set(cid, CHANGE_OWN);
+                        } else {
+                            changes.set(cid, CHANGE_DIRTY);
                         }
                         stack.extend(cb.children.iter().copied());
                     }
@@ -1298,6 +1383,7 @@ impl FrameScene {
                     && let Some(old_bounds) = branch.bounds()
                 {
                     let existing_rigid = scene.rigid_subtrees.get(&node_id).copied();
+                    let had_rigid_state = branch.has_rigid_state();
                     let base_origin =
                         existing_rigid.map_or_else(|| branch.last_origin(), |r| r.base_origin);
                     let base_bounds = existing_rigid.map_or(Some(old_bounds), |r| r.base_bounds);
@@ -1328,6 +1414,11 @@ impl FrameScene {
                             },
                         );
                         branch.set_has_rigid_state(true);
+                    }
+                    if (shifted_bounds != old_bounds || had_rigid_state != branch.has_rigid_state())
+                        && let Some(p) = parent
+                    {
+                        changes.set(p, CHANGE_AGG_DIRTY);
                     }
                     any_changed = true;
                     continue;
@@ -2612,5 +2703,330 @@ mod tests {
                 .collect()
         };
         assert_eq!(clip_rects(&moved), clip_rects(&fresh));
+    }
+
+    #[test]
+    fn rigid_translation_with_clipped_card_does_not_double_offset() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let scroll_view = tree.add_node(ComponentNode::new("scroll_view", NodeRole::Layout));
+        let scroll_content = tree.add_node(ComponentNode::new("scroll_content", NodeRole::Layout));
+        let card = tree.add_node(ComponentNode::new("card", NodeRole::Layout));
+        let card_body = tree.add_node(ComponentNode::new("card_body", NodeRole::Layout));
+        let card_text = tree.add_node(ComponentNode::new("card_text", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        let label = tree.add_node(ComponentNode::new("label", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let viewport = PxSize::new(Px(200), Px(400));
+        for (id, pos, size) in [
+            (root, PxPosition::ZERO, viewport),
+            (scroll_view, PxPosition::ZERO, viewport),
+            (
+                scroll_content,
+                PxPosition::new(Px(0), Px(10)),
+                PxSize::new(Px(200), Px(200)),
+            ),
+            (
+                card,
+                PxPosition::new(Px(10), Px(10)),
+                PxSize::new(Px(100), Px(80)),
+            ),
+            (
+                card_body,
+                PxPosition::new(Px(0), Px(0)),
+                PxSize::new(Px(100), Px(80)),
+            ),
+            (
+                card_text,
+                PxPosition::new(Px(8), Px(8)),
+                PxSize::new(Px(40), Px(20)),
+            ),
+            (
+                label,
+                PxPosition::new(Px(10), Px(110)),
+                PxSize::new(Px(40), Px(20)),
+            ),
+        ] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: size.width,
+                height: size.height,
+            });
+            metadata.rel_position = Some(pos);
+        }
+        tree.metadatas.entry_or_default(scroll_view).clips_children = true;
+        tree.metadatas.entry_or_default(card).clips_children = true;
+        tree.metadatas
+            .entry_or_default(card_text)
+            .fragment
+            .push_draw_command(Marker(1));
+        tree.metadatas
+            .entry_or_default(label)
+            .fragment
+            .push_draw_command(Marker(2));
+
+        let set_clips = |metadatas: &mut ComponentNodeMetaDatas, dy: i32| {
+            metadatas
+                .entry_or_default(scroll_view)
+                .set_child_clip_bounds(Some(crate::FloatRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 200.0,
+                    height: 400.0,
+                }));
+            metadatas
+                .entry_or_default(card)
+                .set_child_clip_bounds(Some(crate::FloatRect {
+                    x: 10.0,
+                    y: (20 + dy) as f32,
+                    width: 100.0,
+                    height: 80.0,
+                }));
+        };
+
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        set_clips(&mut tree.metadatas, 0);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let _ = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+
+        let dy = 30;
+        tree.metadatas.entry_or_default(scroll_content).rel_position =
+            Some(PxPosition::new(Px(0), Px(10 + dy)));
+        tree.metadatas.geometry_dirty.insert(scroll_content);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        set_clips(&mut tree.metadatas, dy);
+        // Put the clipped card's leaf before the sibling label to exercise the
+        // ordering that previously created nested rigid subtrees.
+        tree.metadatas.geometry_changed.clear();
+        for id in [card_text, card_body, card, label, scroll_content] {
+            tree.metadatas.geometry_changed.insert(id);
+        }
+        let (moved, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &HashSet::default(),
+            &HashSet::default(),
+            viewport,
+        );
+        assert!(
+            !scene.scene.rigid_subtrees.contains_key(&card_body),
+            "clipped card interior must not register a nested rigid subtree"
+        );
+        assert!(scene.scene.rigid_subtrees.len() <= 1);
+        assert_eq!(
+            drawing(&moved),
+            [
+                (1, PxPosition::new(Px(18), Px(28 + dy))),
+                (2, PxPosition::new(Px(10), Px(120 + dy))),
+            ]
+        );
+    }
+
+    #[test]
+    fn rigid_subtree_resync_damages_old_shifted_bounds_and_syncs_all_descendants() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let scroller = tree.add_node(ComponentNode::new("scroller", NodeRole::Layout));
+        let middle = tree.add_node(ComponentNode::new("middle", NodeRole::Layout));
+        let child = tree.add_node(ComponentNode::new("child", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let viewport = PxSize::new(Px(200), Px(400));
+        for (id, pos, size) in [
+            (root, PxPosition::ZERO, viewport),
+            (
+                scroller,
+                PxPosition::new(Px(0), Px(10)),
+                PxSize::new(Px(200), Px(60)),
+            ),
+            (
+                middle,
+                PxPosition::new(Px(0), Px(0)),
+                PxSize::new(Px(200), Px(60)),
+            ),
+            (
+                child,
+                PxPosition::new(Px(10), Px(10)),
+                PxSize::new(Px(40), Px(20)),
+            ),
+        ] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: size.width,
+                height: size.height,
+            });
+            metadata.rel_position = Some(pos);
+        }
+        tree.metadatas
+            .entry_or_default(scroller)
+            .fragment
+            .push_draw_command(Marker(1));
+        tree.metadatas
+            .entry_or_default(child)
+            .fragment
+            .push_draw_command(Marker(2));
+
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let _ = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+
+        let dy = 80;
+        tree.metadatas.entry_or_default(scroller).rel_position =
+            Some(PxPosition::new(Px(0), Px(10 + dy)));
+        tree.metadatas.geometry_dirty.insert(scroller);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let (moved, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &HashSet::default(),
+            &HashSet::default(),
+            viewport,
+        );
+        assert!(scene.scene.rigid_subtrees.contains_key(&scroller));
+        let shifted_child_rect = PxRect::new(Px(10), Px(20 + dy), Px(40), Px(20));
+
+        // Snap back with a non-translation paint change on `scroller`.
+        tree.metadatas.entry_or_default(scroller).rel_position =
+            Some(PxPosition::new(Px(0), Px(10)));
+        tree.metadatas.geometry_dirty.insert(scroller);
+        tree.metadatas.paint_changed.insert(scroller);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let (resynced, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &HashSet::default(),
+            &HashSet::default(),
+            viewport,
+        );
+        assert!(scene.scene.rigid_subtrees.is_empty());
+        assert_eq!(
+            drawing(&resynced),
+            [
+                (1, PxPosition::new(Px(0), Px(10))),
+                (2, PxPosition::new(Px(10), Px(20))),
+            ]
+        );
+        assert_eq!(
+            scene
+                .scene
+                .branches
+                .get(middle)
+                .and_then(|b| b.last_origin()),
+            Some(PxPosition::new(Px(0), Px(10))),
+            "intermediate non-drawing container origin must resync"
+        );
+        let damage = resynced
+            .damage_since(Some(&moved))
+            .expect("resync must report damage covering old shifted bounds");
+        assert!(
+            damage.intersection(&shifted_child_rect) == Some(shifted_child_rect),
+            "damage {damage:?} must cover previous shifted child bounds {shifted_child_rect:?}"
+        );
+    }
+
+    #[test]
+    fn rigid_translation_updates_ancestor_bounds_for_partial_redraw() {
+        let session = RuntimeSession::new();
+        let _runtime_scope = session.enter();
+        let mut tree = ComponentTree::new();
+        let root = tree.add_node(ComponentNode::new("root", NodeRole::Layout));
+        let scroll_view = tree.add_node(ComponentNode::new("scroll_view", NodeRole::Layout));
+        let content = tree.add_node(ComponentNode::new("content", NodeRole::Layout));
+        let item = tree.add_node(ComponentNode::new("item", NodeRole::Layout));
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+
+        let viewport = PxSize::new(Px(200), Px(400));
+        for (id, pos, size) in [
+            (root, PxPosition::ZERO, viewport),
+            (scroll_view, PxPosition::ZERO, viewport),
+            (content, PxPosition::ZERO, PxSize::new(Px(200), Px(40))),
+            (item, PxPosition::ZERO, PxSize::new(Px(50), Px(40))),
+        ] {
+            let metadata = tree.metadatas.entry_or_default(id);
+            metadata.computed_data = Some(ComputedData {
+                width: size.width,
+                height: size.height,
+            });
+            metadata.rel_position = Some(pos);
+        }
+        tree.metadatas.entry_or_default(scroll_view).clips_children = true;
+        tree.metadatas
+            .entry_or_default(scroll_view)
+            .set_child_clip_bounds(Some(crate::FloatRect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 400.0,
+            }));
+        tree.metadatas
+            .entry_or_default(item)
+            .fragment
+            .push_draw_command(Marker(1));
+
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let mut scene = FrameScene::default();
+        let initial_changed: HashSet<NodeId> = root.descendants(&tree.tree).collect();
+        let _ = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &initial_changed,
+            &HashSet::default(),
+            viewport,
+        );
+
+        let dy = 200;
+        tree.metadatas.entry_or_default(content).rel_position =
+            Some(PxPosition::new(Px(0), Px(dy)));
+        tree.metadatas.geometry_dirty.insert(content);
+        populate_layout_metadata(root, &tree.tree, &mut tree.metadatas);
+        let (moved, _) = scene.update(
+            root,
+            &tree.tree,
+            &tree.metadatas,
+            &HashSet::default(),
+            &HashSet::default(),
+            viewport,
+        );
+        let bottom_damage = PxRect::new(Px(0), Px(dy), Px(50), Px(40));
+        let partial = moved
+            .for_damage(bottom_damage)
+            .expect("partial graph for moved subtree");
+        assert_eq!(drawing(&partial), [(1, PxPosition::new(Px(0), Px(dy)))]);
     }
 }

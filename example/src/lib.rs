@@ -25,7 +25,15 @@ pub fn run() -> EntryPoint {
     #[cfg(not(all(target_family = "wasm", feature = "md3-diagnostics")))]
     let entry = EntryPoint::new(app);
     let mut config = res::application();
-    config.sample_count = if cfg!(target_family = "wasm") { 1 } else { 4 };
+    config.sample_count = if cfg!(any(
+        target_family = "wasm",
+        target_os = "ios",
+        target_os = "android"
+    )) {
+        1
+    } else {
+        4
+    };
     config.window = config.window.with_app_titlebar();
     #[cfg(target_family = "wasm")]
     {

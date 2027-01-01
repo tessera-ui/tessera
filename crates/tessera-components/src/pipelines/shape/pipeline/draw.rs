@@ -130,6 +130,7 @@ impl ShapePipeline {
         target_size: PxSize,
         render_pass: &mut wgpu::RenderPass<'_>,
         commands: &[(&ShapeCommand, tessera_ui::render::DrawGeometry)],
+        blend_space: tessera_ui::render::DrawBlendSpace,
     ) {
         let (bind_group, instances) = self.batches.append_instances(
             gpu,
@@ -149,7 +150,12 @@ impl ShapePipeline {
             }),
         );
 
-        render_pass.set_pipeline(&self.pipeline);
+        let pipeline = if blend_space == tessera_ui::render::DrawBlendSpace::Srgb {
+            self.srgb_pipeline.as_ref().unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
+        render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[]);
         render_pass.set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));
         render_pass.set_index_buffer(self.quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);

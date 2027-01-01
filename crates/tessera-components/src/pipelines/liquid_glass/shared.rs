@@ -22,6 +22,9 @@ pub(super) struct Shared {
     backdrop_shader: wgpu::ShaderModule,
     backdrop_layout: wgpu::BindGroupLayout,
     backdrop_pipeline_layout: wgpu::PipelineLayout,
+    backdrop_fused_shader: wgpu::ShaderModule,
+    backdrop_fused_layout: wgpu::BindGroupLayout,
+    backdrop_fused_pipeline_layout: wgpu::PipelineLayout,
     copy_shader: wgpu::ShaderModule,
     copy_layout: wgpu::BindGroupLayout,
     copy_pipeline_layout: wgpu::PipelineLayout,
@@ -60,6 +63,10 @@ impl Shared {
             label: Some("liquid glass backdrop"),
             source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()),
         });
+        let backdrop_fused_shader = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("liquid glass backdrop fused"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop_fused.wgsl").into()),
+        });
         let copy_shader = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass copy"),
             source: wgpu::ShaderSource::Wgsl(include_str!("copy.wgsl").into()),
@@ -88,16 +95,26 @@ impl Shared {
         let glass_layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("liquid glass layout"),
             entries: &[
-                buffer(
-                    0,
-                    wgpu::ShaderStages::VERTEX | fragment,
-                    wgpu::BufferBindingType::Uniform,
-                ),
-                buffer(
-                    1,
-                    fragment,
-                    wgpu::BufferBindingType::Storage { read_only: true },
-                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | fragment,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(GlassParams::SHADER_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 texture(2, fragment, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
@@ -141,6 +158,49 @@ impl Shared {
                 },
             ],
         });
+        let backdrop_fused_layout =
+            gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("liquid glass backdrop fused layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: Some(BackdropParams::SHADER_SIZE),
+                        },
+                        count: None,
+                    },
+                    texture(1, wgpu::ShaderStages::COMPUTE, true),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
         let copy_layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("liquid glass copy layout"),
             entries: &[
@@ -191,11 +251,17 @@ impl Shared {
                 "liquid glass backdrop pipeline layout",
                 &backdrop_layout,
             ),
+            backdrop_fused_pipeline_layout: layout(
+                "liquid glass backdrop fused pipeline layout",
+                &backdrop_fused_layout,
+            ),
             copy_pipeline_layout: layout("liquid glass copy pipeline layout", &copy_layout),
             glass_shader,
             glass_layout,
             backdrop_shader,
             backdrop_layout,
+            backdrop_fused_shader,
+            backdrop_fused_layout,
             copy_shader,
             copy_layout,
             empty_surface,
@@ -203,6 +269,7 @@ impl Shared {
                 label: Some("liquid glass sampler"),
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
         }
@@ -264,6 +331,22 @@ impl Shared {
             label: Some(entry_point),
             layout: Some(&self.backdrop_pipeline_layout),
             module: &self.backdrop_shader,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache,
+        })
+    }
+
+    pub fn compute_backdrop_fused(
+        &self,
+        gpu: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        entry_point: &str,
+    ) -> wgpu::ComputePipeline {
+        gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(&self.backdrop_fused_pipeline_layout),
+            module: &self.backdrop_fused_shader,
             entry_point: Some(entry_point),
             compilation_options: Default::default(),
             cache,
@@ -333,6 +416,57 @@ impl Shared {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_backdrop_fused_in_pass(
+        &self,
+        graphics: &GraphicsDevice,
+        pass: &mut wgpu::ComputePass<'_>,
+        uniforms: &BackdropParams,
+        source: &wgpu::TextureView,
+        destination: &wgpu::TextureView,
+        destination2: &wgpu::TextureView,
+        dst1_size: [i32; 2],
+    ) {
+        let buffer = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(uniforms));
+        let (raw_buf, dynamic_offset, binding_size) = buffer.dynamic_binding();
+        let bindings = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("liquid glass backdrop fused bindings"),
+            layout: &self.backdrop_fused_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: raw_buf,
+                        offset: 0,
+                        size: Some(binding_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(destination),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(destination2),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        pass.set_bind_group(0, &bindings, &[dynamic_offset]);
+        pass.dispatch_workgroups(
+            (dst1_size[0] as u32).div_ceil(16),
+            (dst1_size[1] as u32).div_ceil(16),
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_copy(
         &self,
         graphics: &GraphicsDevice,
@@ -381,21 +515,31 @@ impl Shared {
         params: &GlassParams,
         elements: &Elements,
         textures: GlassTextures<'_>,
-    ) -> wgpu::BindGroup {
+    ) -> (wgpu::BindGroup, [u32; 2]) {
         let uniforms = graphics.frame_buffer(wgpu::BufferUsages::UNIFORM, &uniform_bytes(params));
         let elements = graphics.frame_buffer(wgpu::BufferUsages::STORAGE, &storage_bytes(elements));
+        let (u_buf, u_offset, u_size) = uniforms.dynamic_binding();
+        let (e_buf, e_offset, e_size) = elements.dynamic_binding();
         let view = wgpu::BindingResource::TextureView;
-        graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
+        let group = graphics.cached_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("liquid glass bindings"),
             layout: &self.glass_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniforms.binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: u_buf,
+                        offset: 0,
+                        size: Some(u_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: elements.binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: e_buf,
+                        offset: 0,
+                        size: Some(e_size),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -414,6 +558,7 @@ impl Shared {
                     resource: view(textures.original),
                 },
             ],
-        })
+        });
+        (group, [u_offset, e_offset])
     }
 }

@@ -25,6 +25,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualSweepPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -32,6 +33,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualFillPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -39,6 +41,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualDialPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -46,6 +49,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualSpokesPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -74,12 +78,24 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.pipeline_cache,
             resources.sample_count,
         )
+        .with_srgb_blend(
+            resources.graphics,
+            resources.srgb_blend_format,
+            resources.pipeline_cache,
+            resources.sample_count,
+        )
     });
 
     context.register_draw_pipeline_factory(|resources| {
         ProgressArcPipeline::new(
             resources.device,
             resources.surface_config,
+            resources.pipeline_cache,
+            resources.sample_count,
+        )
+        .with_srgb_blend(
+            resources.device,
+            resources.srgb_blend_format,
             resources.pipeline_cache,
             resources.sample_count,
         )
@@ -107,6 +123,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
         PerceptualTextPipeline::new(
             resources.device,
             resources.surface_config.format,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -116,6 +133,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.device,
             resources.pipeline_cache,
             resources.surface_config,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -125,6 +143,7 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.device,
             resources.pipeline_cache,
             resources.surface_config,
+            resources.srgb_blend_format,
             resources.sample_count,
         )
     });
@@ -136,12 +155,24 @@ pub(super) fn register(context: &mut PipelineContext<'_>) {
             resources.pipeline_cache,
             resources.sample_count,
         )
+        .with_srgb_blend(
+            resources.graphics,
+            resources.srgb_blend_format,
+            resources.pipeline_cache,
+            resources.sample_count,
+        )
     });
 
     context.register_draw_pipeline_factory(|resources| {
         ImageVectorPipeline::new(
             resources.graphics,
             resources.surface_config,
+            resources.pipeline_cache,
+            resources.sample_count,
+        )
+        .with_srgb_blend(
+            resources.graphics,
+            resources.srgb_blend_format,
             resources.pipeline_cache,
             resources.sample_count,
         )

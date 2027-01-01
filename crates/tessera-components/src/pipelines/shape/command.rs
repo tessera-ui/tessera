@@ -1,7 +1,7 @@
 use glam::{Vec2, Vec4};
 use tessera_ui::{
-    Color, Px, PxPosition, PxSize,
-    render::{DrawCommand, DrawRegion, PaddingRect},
+    Color, Px, PxPosition, PxRect, PxSize,
+    render::{DrawCommand, DrawGeometry, DrawRegion, PaddingRect},
 };
 
 use crate::shape_def::ResolvedShape;
@@ -135,6 +135,10 @@ impl DrawCommand for ShapeCommand {
         true
     }
 
+    fn supports_srgb_blend(&self) -> bool {
+        true
+    }
+
     fn draw_region(&self) -> DrawRegion {
         match self {
             Self::Shadow { smoothness, .. } => {
@@ -148,6 +152,54 @@ impl DrawCommand for ShapeCommand {
             }
             _ => DrawRegion::PaddedLocal(PaddingRect::ZERO),
         }
+    }
+
+    fn opaque_rect(&self, geometry: DrawGeometry) -> Option<PxRect> {
+        let Self::Rect {
+            color,
+            corner_radii,
+            corner_g2,
+        } = self
+        else {
+            return None;
+        };
+        if color.a < 1.0 {
+            return None;
+        }
+        let origin = geometry.window_origin();
+        let [width, height] = geometry.window_size();
+        let scale = geometry.local_to_window.scale();
+        if width <= 0.0 || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let max_r = corner_radii
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .max(0.0);
+        let has_sharp_or_concave = corner_g2.iter().any(|&k| k > 0.0 && k < 2.0);
+        let inset = if max_r <= 0.0 {
+            1.0
+        } else if has_sharp_or_concave {
+            (max_r * scale).ceil() + 2.0
+        } else {
+            (0.30 * max_r * scale).ceil() + 2.0
+        };
+        let x0 = (origin.x + inset).ceil();
+        let y0 = (origin.y + inset).ceil();
+        let x1 = (origin.x + width - inset).floor();
+        let y1 = (origin.y + height - inset).floor();
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(PxRect::new(
+            Px(x0 as i32),
+            Px(y0 as i32),
+            Px(w as i32),
+            Px(h as i32),
+        ))
     }
 
     fn apply_opacity(&mut self, opacity: f32) {

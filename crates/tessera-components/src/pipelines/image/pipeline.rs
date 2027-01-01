@@ -86,6 +86,7 @@ struct CachedImage {
 /// Pipeline for rendering images in UI components.
 pub struct ImagePipeline {
     pipeline: wgpu::RenderPipeline,
+    srgb_pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_layout: wgpu::BindGroupLayout,
     uniform_buffer: tessera_ui::render::TrackedBuffer,
@@ -201,6 +202,7 @@ impl ImagePipeline {
 
         Self {
             pipeline,
+            srgb_pipeline: None,
             bind_group_layout,
             uniform_layout,
             uniform_buffer,
@@ -212,6 +214,60 @@ impl ImagePipeline {
             quad_index_buffer: Arc::clone(shared_quad.index()),
             resources: HashMap::new(),
         }
+    }
+
+    pub(crate) fn with_srgb_blend(
+        mut self,
+        device: &tessera_ui::render::GraphicsDevice,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        sample_count: u32,
+    ) -> Self {
+        self.srgb_pipeline = srgb_blend_format.map(|format| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Image Shader (sRGB)"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()),
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Image Pipeline Layout (sRGB)"),
+                bind_group_layouts: &[Some(&self.uniform_layout), Some(&self.bind_group_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Image Render Pipeline (sRGB)"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main_srgb"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: tessera_ui::render::ui_stencil_state(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: pipeline_cache,
+            })
+        });
+        self
     }
 
     fn get_or_create_resources(
@@ -364,7 +420,12 @@ impl DrawablePipeline<ImageCommand> for ImagePipeline {
     }
 
     fn draw(&mut self, context: &mut DrawContext<ImageCommand>) {
-        context.render_pass.set_pipeline(&self.pipeline);
+        let pipeline = if context.blend_space == tessera_ui::render::DrawBlendSpace::Srgb {
+            self.srgb_pipeline.as_ref().unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
+        context.render_pass.set_pipeline(pipeline);
         context
             .render_pass
             .set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));

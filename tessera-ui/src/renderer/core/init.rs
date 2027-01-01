@@ -251,12 +251,26 @@ impl RenderCore {
         }
     }
 
+    fn unorm_alias_format(format: TextureFormat) -> Option<TextureFormat> {
+        match format {
+            TextureFormat::Bgra8UnormSrgb => Some(TextureFormat::Bgra8Unorm),
+            TextureFormat::Rgba8UnormSrgb => Some(TextureFormat::Rgba8Unorm),
+            _ => None,
+        }
+    }
+
     fn make_msaa_resources(
         device: &wgpu::Device,
         sample_count: u32,
         config: &wgpu::SurfaceConfiguration,
-    ) -> (Option<wgpu::Texture>, Option<wgpu::TextureView>) {
+        srgb_blend_format: Option<TextureFormat>,
+    ) -> (
+        Option<wgpu::Texture>,
+        Option<wgpu::TextureView>,
+        Option<wgpu::TextureView>,
+    ) {
         if sample_count > 1 {
+            let view_formats: &[TextureFormat] = srgb_blend_format.as_slice();
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("MSAA Framebuffer"),
                 size: wgpu::Extent3d {
@@ -269,12 +283,18 @@ impl RenderCore {
                 dimension: wgpu::TextureDimension::D2,
                 format: config.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
+                view_formats,
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (Some(texture), Some(view))
+            let srgb_blend_view = srgb_blend_format.map(|format| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(format),
+                    ..Default::default()
+                })
+            });
+            (Some(texture), Some(view), srgb_blend_view)
         } else {
-            (None, None)
+            (None, None, None)
         }
     }
 
@@ -510,11 +530,28 @@ impl RenderCore {
         // Create pipeline cache if supported
         let pipeline_cache = initialize_cache(&device, &adapter_info);
 
-        // Create MSAA Target
-        let (msaa_texture, msaa_view) =
-            Self::make_msaa_resources(&device, sample_count, &draw_config);
+        let srgb_blend_format = Self::unorm_alias_format(draw_config.format).filter(|&unorm| {
+            if cfg!(target_arch = "wasm32")
+                || !adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::VIEW_FORMATS)
+            {
+                return false;
+            }
+            let features = adapter.get_texture_format_features(unorm);
+            features
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && features.flags.sample_count_supported(sample_count)
+        });
 
-        let offscreen_texture = Self::create_pass_target(&device, &draw_config, "Offscreen");
+        // Create MSAA Target
+        let (msaa_texture, msaa_view, msaa_srgb_blend) =
+            Self::make_msaa_resources(&device, sample_count, &draw_config, srgb_blend_format);
+
+        let (offscreen_texture, offscreen_srgb_blend) =
+            Self::create_offscreen_target(&device, &draw_config, srgb_blend_format);
         let offscreen_copy_texture = surface
             .is_none()
             .then(|| Self::create_pass_target(&device, &config, "Offscreen Copy"));
@@ -671,6 +708,7 @@ impl RenderCore {
             clipper: super::clip::ShapeClipper::new(
                 &device,
                 draw_config.format,
+                srgb_blend_format,
                 sample_count,
                 adapter
                     .get_downlevel_capabilities()
@@ -686,9 +724,14 @@ impl RenderCore {
                 || config.view_formats.contains(&draw_config.format));
         let targets = FrameTargets {
             offscreen: offscreen_texture,
+            offscreen_srgb_blend,
             offscreen_copy: offscreen_copy_texture,
+            scene_copy: None,
+            scene_copy_srgb_blend: None,
             msaa_texture,
             msaa_view,
+            msaa_srgb_blend,
+            srgb_blend_format,
             stencil: Self::create_stencil(&device, &draw_config, sample_count),
             direct_stencil: None,
             sample_count,
@@ -781,6 +824,39 @@ impl RenderCore {
         }
     }
 
+    pub(super) fn create_offscreen_target(
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+        srgb_blend_format: Option<TextureFormat>,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+        let view_formats: &[TextureFormat] = srgb_blend_format.as_slice();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Pass Offscreen Texture"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let srgb_blend_view = srgb_blend_format.map(|format| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(format),
+                ..Default::default()
+            })
+        });
+        (view, srgb_blend_view)
+    }
+
     pub(super) fn create_pass_target(
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
@@ -807,6 +883,36 @@ impl RenderCore {
         };
         let texture = device.create_texture(&texture_descriptor);
         texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    pub(super) fn create_scene_copy(
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+        let view_formats = srgb_blend_format
+            .filter(|alias| *alias != format)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Scene Copy Texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &view_formats,
+        });
+        let linear = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let srgb_blend = srgb_blend_format.map(|alias| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(alias),
+                ..Default::default()
+            })
+        });
+        (linear, srgb_blend)
     }
 
     pub(super) fn create_stencil(
@@ -927,9 +1033,19 @@ impl RenderCore {
             return;
         }
         self.targets.offscreen.texture().destroy();
+        self.targets.scene_copy_srgb_blend = None;
+        if let Some(view) = self.targets.scene_copy.take() {
+            view.texture().destroy();
+        }
         self.targets.stencil.texture().destroy();
 
-        self.targets.offscreen = Self::create_pass_target(&self.device, &allocation, "Offscreen");
+        let (offscreen, offscreen_srgb_blend) = Self::create_offscreen_target(
+            &self.device,
+            &allocation,
+            self.targets.srgb_blend_format,
+        );
+        self.targets.offscreen = offscreen;
+        self.targets.offscreen_srgb_blend = offscreen_srgb_blend;
         self.targets.stencil =
             Self::create_stencil(&self.device, &allocation, self.targets.sample_count);
 
@@ -937,10 +1053,15 @@ impl RenderCore {
             if let Some(t) = self.targets.msaa_texture.take() {
                 t.destroy();
             }
-            let (msaa_texture, msaa_view) =
-                Self::make_msaa_resources(&self.device, self.targets.sample_count, &allocation);
+            let (msaa_texture, msaa_view, msaa_srgb_blend) = Self::make_msaa_resources(
+                &self.device,
+                self.targets.sample_count,
+                &allocation,
+                self.targets.srgb_blend_format,
+            );
             self.targets.msaa_texture = msaa_texture;
             self.targets.msaa_view = msaa_view;
+            self.targets.msaa_srgb_blend = msaa_srgb_blend;
         }
     }
 

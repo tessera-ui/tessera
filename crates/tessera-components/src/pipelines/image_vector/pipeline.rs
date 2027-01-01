@@ -79,6 +79,7 @@ pub struct ImageVectorPipeline {
     raster_pipeline: wgpu::RenderPipeline,
     raster_bind_group: wgpu::BindGroup,
     sample_pipeline: wgpu::RenderPipeline,
+    sample_pipeline_srgb: Option<wgpu::RenderPipeline>,
     sample_bind_group_layout: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
     atlas: VectorAtlas,
@@ -284,6 +285,7 @@ impl ImageVectorPipeline {
             raster_pipeline,
             raster_bind_group,
             sample_pipeline,
+            sample_pipeline_srgb: None,
             sample_bind_group_layout,
             atlas_sampler,
             atlas: VectorAtlas::default(),
@@ -295,6 +297,57 @@ impl ImageVectorPipeline {
             sample_stride: (AtlasSampleUniforms::min_size().get() as usize)
                 .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize),
         }
+    }
+
+    pub(crate) fn with_srgb_blend(
+        mut self,
+        device: &tessera_ui::render::GraphicsDevice,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        sample_count: u32,
+    ) -> Self {
+        self.sample_pipeline_srgb = srgb_blend_format.map(|format| {
+            let sample_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Image Vector Atlas Sample Shader (sRGB)"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("atlas_sample.wgsl").into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Image Vector Atlas Sample Pipeline (sRGB)"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("image_vector_sample_pipeline_layout_srgb"),
+                        bind_group_layouts: &[Some(&self.sample_bind_group_layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                vertex: wgpu::VertexState {
+                    module: &sample_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sample_shader,
+                    entry_point: Some("fs_main_srgb"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: tessera_ui::render::ui_stencil_state(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: pipeline_cache,
+            })
+        });
+        self
     }
 
     fn create_resources(
@@ -510,7 +563,14 @@ impl DrawablePipeline<ImageVectorCommand> for ImageVectorPipeline {
             }
         }
 
-        context.render_pass.set_pipeline(&self.sample_pipeline);
+        let pipeline = if context.blend_space == tessera_ui::render::DrawBlendSpace::Srgb {
+            self.sample_pipeline_srgb
+                .as_ref()
+                .unwrap_or(&self.sample_pipeline)
+        } else {
+            &self.sample_pipeline
+        };
+        context.render_pass.set_pipeline(pipeline);
 
         for (command, geometry) in context.commands.iter() {
             let Some((width, height)) = physical_dimensions(*geometry) else {

@@ -37,6 +37,7 @@ pub struct ShapeUniforms {
 /// Pipeline for rendering vector shapes in UI components.
 pub struct ShapePipeline {
     pipeline: wgpu::RenderPipeline,
+    srgb_pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
     quad_vertex_buffer: Arc<wgpu::Buffer>,
     quad_index_buffer: Arc<wgpu::Buffer>,
@@ -120,11 +121,71 @@ impl ShapePipeline {
 
         Self {
             pipeline,
+            srgb_pipeline: None,
             bind_group_layout,
             quad_vertex_buffer: Arc::clone(shared_quad.vertex()),
             quad_index_buffer: Arc::clone(shared_quad.index()),
             batches: draw::BatchResources::default(),
         }
+    }
+
+    pub(crate) fn with_srgb_blend(
+        mut self,
+        gpu: &tessera_ui::render::GraphicsDevice,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        sample_count: u32,
+    ) -> Self {
+        self.srgb_pipeline = srgb_blend_format.map(|format| {
+            let shader = gpu.create_shader_module(include_wgsl!("shape.wgsl"));
+            let pipeline_layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Shape Pipeline Layout (sRGB)"),
+                bind_group_layouts: &[Some(&self.bind_group_layout)],
+                immediate_size: 0,
+            });
+            gpu.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Shape Pipeline (sRGB)"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main_srgb"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    })],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: tessera_ui::render::ui_stencil_state(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main_srgb"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache,
+            })
+        });
+        self
     }
 }
 
@@ -146,6 +207,7 @@ impl DrawablePipeline<ShapeCommand> for ShapePipeline {
             context.target_size,
             context.render_pass,
             context.commands,
+            context.blend_space,
         );
     }
 }

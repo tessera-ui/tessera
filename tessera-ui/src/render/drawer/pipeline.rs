@@ -49,6 +49,8 @@ pub struct DrawContext<'a, 'b, 'c, T> {
     pub scene_rect: PxRect,
     /// An optional clipping rectangle for the draw call.
     pub clip_rect: Option<PxRect>,
+    /// Active hardware blending space of the current render pass.
+    pub blend_space: crate::render::DrawBlendSpace,
 }
 
 /// Resources for preparing one draw before its render pass begins.
@@ -132,6 +134,8 @@ pub(crate) struct ErasedDrawContext<'a, 'b> {
     pub scene_rect: PxRect,
     /// Optional clipping rectangle applied to the submission.
     pub clip_rect: Option<PxRect>,
+    /// Active hardware blending space of the current render pass.
+    pub blend_space: crate::render::DrawBlendSpace,
 }
 
 /// Draws commands of type `T`.
@@ -251,6 +255,7 @@ impl<T: DrawCommand + 'static, P: DrawablePipeline<T> + 'static> ErasedDrawableP
             scene_texture_view,
             scene_rect,
             clip_rect,
+            blend_space,
         } = context;
 
         if commands[0].0.is::<T>() {
@@ -279,6 +284,7 @@ impl<T: DrawCommand + 'static, P: DrawablePipeline<T> + 'static> ErasedDrawableP
                 scene_texture_view,
                 scene_rect,
                 clip_rect,
+                blend_space,
             });
             #[cfg(feature = "profiling")]
             if let Some(timer) = batch_timer {

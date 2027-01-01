@@ -62,6 +62,28 @@ fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance:
     );
 }
 
+@vertex
+fn vs_main_srgb(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let u = instances[instance];
+    let corners = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+    let window = u.raster_rect.xy + corners[index] * u.raster_rect.zw;
+    let ndc = window / u.viewport_scene.xy * 2.0 - 1.0;
+    var color = u.color;
+    if u.outline.y <= 0.5 {
+        color = vec4(encode(color.rgb), color.a);
+    }
+    return VertexOut(
+        vec4(ndc.x, -ndc.y, 0.0, 1.0),
+        instance,
+        u.clip_rect,
+        u.rect,
+        vec4(u.viewport_scene.z, u.viewport_scene.w, u.outline.x, u.stroke_color.a),
+        color,
+        u.corner,
+        u.outline.yz,
+    );
+}
+
 fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let c0 = 1.52866495;
     let c1 = -0.528664947;
@@ -70,6 +92,9 @@ fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f3
         return max(p_abs.x - half_size.x, p_abs.y - half_size.y);
     }
     let len = r * c0;
+    if len <= half_size.x && len <= half_size.y && p_abs.x <= half_size.x - len && p_abs.y <= half_size.y - len {
+        return max(p_abs.x - half_size.x, p_abs.y - half_size.y);
+    }
     let wx = select(clamp((len - half_size.x) / (len - r), 0.0, 1.0), 0.0, len == r);
     let wy = select(clamp((len - half_size.y) / (len - r), 0.0, 1.0), 0.0, len == r);
     let extent = len + (r - len) * max(wx, wy);
@@ -91,13 +116,17 @@ fn continuous_box_sdf(p_abs: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f3
     return min(max(qe.x, qe.y), 0.0) + len * f;
 }
 
-@fragment
-fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+struct FillEval {
+    fill_rgb: vec3<f32>,
+    alpha: f32,
+    stroke_alpha: f32,
+};
+
+fn eval_main(input: VertexOut) -> FillEval {
     let position = input.position;
     let rect = input.rect;
     let clip_rect = input.clip_rect;
     let corner = input.corner;
-    let scene_origin = input.scene_outline_stroke.xy;
     let outline_width = input.scene_outline_stroke.z;
     let stroke_color_a = input.scene_outline_stroke.w;
     let half_size = rect.zw * 0.5;
@@ -170,14 +199,23 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         }
         stroke_alpha = stroke_color_a * stroke_coverage * coverage;
     }
+    return FillEval(fill_color.rgb, alpha, stroke_alpha);
+}
+
+@fragment
+fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+    let eval = eval_main(input);
+    let alpha = eval.alpha;
+    let stroke_alpha = eval.stroke_alpha;
     if alpha == 0.0 && stroke_alpha == 0.0 { discard; }
     if stroke_alpha == 0.0 && alpha >= 1.0 {
-        return vec4(fill_color.rgb, 1.0);
+        return vec4(eval.fill_rgb, 1.0);
     }
-    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - scene_origin)), 0);
+    let scene_origin = input.scene_outline_stroke.xy;
+    let background = textureLoad(backdrop, vec2<i32>(floor(input.position.xy - scene_origin)), 0);
     let straight = encode(background.rgb / max(background.a, 0.000001));
     let fill_alpha = background.a + alpha * (1.0 - background.a);
-    let fill = encode(fill_color.rgb) * alpha + straight * background.a * (1.0 - alpha);
+    let fill = encode(eval.fill_rgb) * alpha + straight * background.a * (1.0 - alpha);
     if stroke_alpha == 0.0 {
         return vec4(decode(fill / fill_alpha) * fill_alpha, fill_alpha);
     }
@@ -185,6 +223,20 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let output_alpha = fill_alpha + stroke_alpha * (1.0 - fill_alpha);
     let color = (encode(stroke_rgb) * stroke_alpha + fill * (1.0 - stroke_alpha)) / output_alpha;
     return vec4(decode(color) * output_alpha, output_alpha);
+}
+
+@fragment
+fn fs_main_srgb(input: VertexOut) -> @location(0) vec4<f32> {
+    let eval = eval_main(input);
+    if eval.alpha == 0.0 && eval.stroke_alpha == 0.0 { discard; }
+    let fg = select(eval.fill_rgb, encode(eval.fill_rgb), input.grad_meta.x > 0.5);
+    if eval.stroke_alpha == 0.0 {
+        return vec4(fg * eval.alpha, eval.alpha);
+    }
+    let st = encode(instances[input.instance].stroke_color.rgb);
+    let src_a = eval.alpha + eval.stroke_alpha * (1.0 - eval.alpha);
+    let src_rgb = st * eval.stroke_alpha + fg * eval.alpha * (1.0 - eval.stroke_alpha);
+    return vec4(src_rgb, src_a);
 }
 
 fn segment_distance(point: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f32 {
@@ -202,8 +254,16 @@ fn capsule_coverage(point: vec2<f32>, radius: f32, stretch: vec2<f32>) -> f32 {
     return clamp(0.5 - (distance - radius) / max(footprint, 0.000001), 0.0, 1.0);
 }
 
-@fragment
-fn fs_sweep(input: VertexOut) -> @location(0) vec4<f32> {
+struct SweepEval {
+    track_rgb: vec3<f32>,
+    track_alpha: f32,
+    accent_rgb: vec3<f32>,
+    accent_alpha: f32,
+    opacity: f32,
+    scene_origin: vec2<f32>,
+};
+
+fn eval_sweep(input: VertexOut) -> SweepEval {
     let position = input.position;
     let u = instances[input.instance];
     let local = position.xy - u.rect.xy;
@@ -224,19 +284,32 @@ fn fs_sweep(input: VertexOut) -> @location(0) vec4<f32> {
     let bottom = clamp(local.y - u.rect.w * 0.5 - radius + 1.5, 0.0, 1.0);
     let track_alpha = (u.color.a + profile.w * bottom) * coverage;
     let accent_alpha = u.stroke_color.a * highlight * gradient;
+    return SweepEval(u.color.rgb, track_alpha, u.stroke_color.rgb, accent_alpha, opacity, u.viewport_scene.zw);
+}
 
-    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - u.viewport_scene.zw)), 0);
+@fragment
+fn fs_sweep(input: VertexOut) -> @location(0) vec4<f32> {
+    let eval = eval_sweep(input);
+    let background = textureLoad(backdrop, vec2<i32>(floor(input.position.xy - eval.scene_origin)), 0);
     let premultiplied = encode(background.rgb / max(background.a, 0.000001)) * background.a;
-    let track = mix(premultiplied, encode(u.color.rgb), track_alpha);
-    let track_coverage = mix(background.a, 1.0, track_alpha);
-    let foreground = mix(track, encode(u.stroke_color.rgb), accent_alpha);
-    let output_alpha = mix(background.a, mix(track_coverage, 1.0, accent_alpha), opacity);
-    let straight = mix(premultiplied, foreground, opacity) / max(output_alpha, 0.000001);
+    let track = mix(premultiplied, encode(eval.track_rgb), eval.track_alpha);
+    let track_coverage = mix(background.a, 1.0, eval.track_alpha);
+    let foreground = mix(track, encode(eval.accent_rgb), eval.accent_alpha);
+    let output_alpha = mix(background.a, mix(track_coverage, 1.0, eval.accent_alpha), eval.opacity);
+    let straight = mix(premultiplied, foreground, eval.opacity) / max(output_alpha, 0.000001);
     return vec4(decode(straight) * output_alpha, output_alpha);
 }
 
 @fragment
-fn fs_spokes(input: VertexOut) -> @location(0) vec4<f32> {
+fn fs_sweep_srgb(input: VertexOut) -> @location(0) vec4<f32> {
+    let eval = eval_sweep(input);
+    let combined_a = eval.track_alpha + eval.accent_alpha * (1.0 - eval.track_alpha);
+    let combined_rgb = encode(eval.accent_rgb) * eval.accent_alpha
+        + encode(eval.track_rgb) * eval.track_alpha * (1.0 - eval.accent_alpha);
+    return vec4(combined_rgb * eval.opacity, combined_a * eval.opacity);
+}
+
+fn eval_spokes(input: VertexOut) -> f32 {
     let position = input.position;
     let u = instances[input.instance];
     let diagonal = inverseSqrt(2.0);
@@ -254,14 +327,28 @@ fn fs_spokes(input: VertexOut) -> @location(0) vec4<f32> {
         let coverage = clamp(0.5 - distance / profile.w, 0.0, 1.0);
         transmission *= 1.0 - coverage * weights[i / 4u][i % 4u];
     }
-    let alpha = u.color.a * (1.0 - transmission);
+    return u.color.a * (1.0 - transmission);
+}
+
+@fragment
+fn fs_spokes(input: VertexOut) -> @location(0) vec4<f32> {
+    let alpha = eval_spokes(input);
     if alpha <= 0.0 { discard; }
-    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - u.viewport_scene.zw)), 0);
+    let u = instances[input.instance];
+    let background = textureLoad(backdrop, vec2<i32>(floor(input.position.xy - u.viewport_scene.zw)), 0);
     let straight = encode(background.rgb / max(background.a, 0.000001));
     let remaining = background.a * (1.0 - alpha);
     let output_alpha = remaining + alpha;
     let color = (encode(u.color.rgb) * alpha + straight * remaining) / output_alpha;
     return vec4(decode(color) * output_alpha, output_alpha);
+}
+
+@fragment
+fn fs_spokes_srgb(input: VertexOut) -> @location(0) vec4<f32> {
+    let alpha = eval_spokes(input);
+    if alpha <= 0.0 { discard; }
+    let u = instances[input.instance];
+    return vec4(encode(u.color.rgb) * alpha, alpha);
 }
 
 fn dial_coverage(u: Uniforms, point: vec2<f32>) -> f32 {
@@ -301,8 +388,7 @@ fn dial_coverage(u: Uniforms, point: vec2<f32>) -> f32 {
     return coverage;
 }
 
-@fragment
-fn fs_dial(input: VertexOut) -> @location(0) vec4<f32> {
+fn eval_dial(input: VertexOut) -> vec4<f32> {
     let position = input.position;
     let u = instances[input.instance];
     let point = position.xy - u.rect.xy - u.rect.zw * 0.5;
@@ -327,14 +413,28 @@ fn fs_dial(input: VertexOut) -> @location(0) vec4<f32> {
         let t = mix(u.path_params.x, u.path_params.y, clamp(t_raw, 0.0, 1.0));
         dial_color = sample_stops(u, grad_count, t);
     }
-    let alpha = dial_color.a * coverage;
+    return vec4(dial_color.rgb, dial_color.a * coverage);
+}
+
+@fragment
+fn fs_dial(input: VertexOut) -> @location(0) vec4<f32> {
+    let dial = eval_dial(input);
+    let alpha = dial.a;
     if alpha <= 0.0 { discard; }
-    let background = textureLoad(backdrop, vec2<i32>(floor(position.xy - u.viewport_scene.zw)), 0);
+    let u = instances[input.instance];
+    let background = textureLoad(backdrop, vec2<i32>(floor(input.position.xy - u.viewport_scene.zw)), 0);
     let straight = encode(background.rgb / max(background.a, 0.000001));
     let remaining = background.a * (1.0 - alpha);
     let output_alpha = remaining + alpha;
-    let color = (encode(dial_color.rgb) * alpha + straight * remaining) / output_alpha;
+    let color = (encode(dial.rgb) * alpha + straight * remaining) / output_alpha;
     return vec4(decode(color) * output_alpha, output_alpha);
+}
+
+@fragment
+fn fs_dial_srgb(input: VertexOut) -> @location(0) vec4<f32> {
+    let dial = eval_dial(input);
+    if dial.a <= 0.0 { discard; }
+    return vec4(encode(dial.rgb) * dial.a, dial.a);
 }
 
 fn mask_coverage(u: Uniforms, point: vec2<f32>, start: vec2<f32>, joint: vec2<f32>, end: vec2<f32>) -> f32 {

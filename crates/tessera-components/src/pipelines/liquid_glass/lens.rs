@@ -4,7 +4,7 @@ use glam::{IVec4, Vec4};
 use tessera_ui::{
     Px,
     render::{
-        DrawCommand, DrawContext, DrawGeometry, DrawPreparationContext, DrawRegion,
+        DrawBlendSpace, DrawCommand, DrawContext, DrawGeometry, DrawPreparationContext, DrawRegion,
         DrawablePipeline, FrameContext, PaddingRect, SampleRegion, ScratchFit, ScratchTexture,
         ScratchTextureDescriptor,
     },
@@ -93,6 +93,14 @@ impl DrawCommand for LiquidLensCommand {
         true
     }
 
+    fn blend_space(&self) -> DrawBlendSpace {
+        DrawBlendSpace::Srgb
+    }
+
+    fn samples_scene_in_srgb_blend(&self) -> bool {
+        true
+    }
+
     fn draw_region(&self) -> DrawRegion {
         DrawRegion::PaddedLocal(PaddingRect::uniform(self.padding()))
     }
@@ -115,9 +123,11 @@ struct Prepared {
 pub(crate) struct LiquidLensPipeline {
     shared: Shared,
     copy: wgpu::ComputePipeline,
+    copy_srgb: Option<wgpu::ComputePipeline>,
     displace: wgpu::RenderPipeline,
     background: wgpu::RenderPipeline,
     lens: wgpu::RenderPipeline,
+    lens_srgb: Option<wgpu::RenderPipeline>,
     prepared: HashMap<(usize, [u32; 2], u32), Prepared>,
 }
 
@@ -135,11 +145,23 @@ impl LiquidLensPipeline {
         gpu: &wgpu::Device,
         pipeline_cache: Option<&wgpu::PipelineCache>,
         config: &wgpu::SurfaceConfiguration,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
         sample_count: u32,
     ) -> Self {
         let shared = Shared::new(gpu);
+        let lens_srgb = srgb_blend_format.map(|format| {
+            shared.render(
+                gpu,
+                pipeline_cache,
+                ["vs_main", "fs_lens_srgb"],
+                Some((format, sample_count)),
+            )
+        });
+        let copy_srgb =
+            srgb_blend_format.map(|_| shared.compute_copy(gpu, pipeline_cache, "cs_copy_srgb"));
         Self {
             copy: shared.compute_copy(gpu, pipeline_cache, "cs_copy"),
+            copy_srgb,
             displace: shared.render(gpu, pipeline_cache, ["vs_region", "fs_lens_displace"], None),
             background: shared.render(
                 gpu,
@@ -153,6 +175,7 @@ impl LiquidLensPipeline {
                 ["vs_main", "fs_lens"],
                 Some((config.format, sample_count)),
             ),
+            lens_srgb,
             shared,
             prepared: HashMap::new(),
         }
@@ -167,7 +190,7 @@ impl LiquidLensPipeline {
         source: &wgpu::TextureView,
         output: &wgpu::TextureView,
     ) {
-        let bindings = self.shared.bindings(
+        let (bindings, offsets) = self.shared.bindings(
             context.graphics,
             params,
             elements,
@@ -195,8 +218,10 @@ impl LiquidLensPipeline {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        pass.set_viewport(0.0, 0.0, params.levels[0].z, params.levels[0].w, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, params.levels[0].z as u32, params.levels[0].w as u32);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
+        pass.set_bind_group(0, &bindings, &offsets);
         pass.draw(0..6, 0..1);
     }
 
@@ -225,7 +250,7 @@ impl LiquidLensPipeline {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                 sample_count: 1,
                 mip_level_count: 1,
-                fit: ScratchFit::Exact,
+                fit: ScratchFit::Approx,
             })
         };
         let original = lease(context, wgpu::TextureUsages::STORAGE_BINDING);
@@ -235,7 +260,7 @@ impl LiquidLensPipeline {
         self.shared.dispatch_copy(
             context.graphics,
             context.encoder,
-            &self.copy,
+            self.copy_srgb.as_ref().unwrap_or(&self.copy),
             &BackdropParams {
                 region: IVec4::new(x0, y0, 0, 0),
                 capture: IVec4::ZERO,
@@ -302,7 +327,7 @@ impl DrawablePipeline<LiquidLensCommand> for LiquidLensPipeline {
             let Some(prepared) = self.prepared.get(&key(command, geometry)) else {
                 continue;
             };
-            let bindings = self.shared.bindings(
+            let (bindings, offsets) = self.shared.bindings(
                 context.graphics,
                 &prepared.params,
                 &params::element_data(&command.glass()),
@@ -312,8 +337,10 @@ impl DrawablePipeline<LiquidLensCommand> for LiquidLensPipeline {
                     original: &prepared.original,
                 },
             );
-            context.render_pass.set_pipeline(&self.lens);
-            context.render_pass.set_bind_group(0, &bindings, &[]);
+            context
+                .render_pass
+                .set_pipeline(self.lens_srgb.as_ref().unwrap_or(&self.lens));
+            context.render_pass.set_bind_group(0, &bindings, &offsets);
             context.render_pass.draw(0..6, 0..1);
         }
     }

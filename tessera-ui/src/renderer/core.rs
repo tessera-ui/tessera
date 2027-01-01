@@ -50,10 +50,19 @@ type PipelineFactory = Box<dyn FnOnce(&mut RenderCore) + Send>;
 
 struct FrameTargets {
     offscreen: wgpu::TextureView,
+    // Non-sRGB view aliasing `offscreen` for hardware sRGB-space blending.
+    offscreen_srgb_blend: Option<wgpu::TextureView>,
     // Only surface-less cores render into a copy for readback.
     offscreen_copy: Option<wgpu::TextureView>,
+    // Lazily allocated reusable scene snapshot for `reads_scene` passes.
+    scene_copy: Option<wgpu::TextureView>,
+    // Non-sRGB view aliasing `scene_copy` for `DrawBlendSpace::Srgb` sampling.
+    scene_copy_srgb_blend: Option<wgpu::TextureView>,
     msaa_texture: Option<wgpu::Texture>,
     msaa_view: Option<wgpu::TextureView>,
+    // Non-sRGB view aliasing `msaa_texture` for hardware sRGB-space blending.
+    msaa_srgb_blend: Option<wgpu::TextureView>,
+    srgb_blend_format: Option<wgpu::TextureFormat>,
     stencil: wgpu::TextureView,
     // Lazily allocated exact-size stencil for direct-to-swapchain rendering
     // when `stencil` is larger due to `retained_dimension` rounding.
@@ -74,6 +83,15 @@ pub(crate) struct RenderTimingBreakdown {
     pub submit: Duration,
     /// Time spent presenting the swapchain image.
     pub present: Duration,
+    /// Total draw passes executed in the frame.
+    #[cfg(feature = "profiling")]
+    pub render_passes: u32,
+    /// Draw passes executed in `DrawBlendSpace::Srgb`.
+    #[cfg(feature = "profiling")]
+    pub srgb_passes: u32,
+    /// Draw passes that snapshot/read the scene texture.
+    #[cfg(feature = "profiling")]
+    pub reads_scene_passes: u32,
 }
 
 /// Error returned when reading back an offscreen frame fails.
@@ -226,6 +244,9 @@ pub struct RenderResources<'a> {
     pub queue: &'a wgpu::Queue,
     /// Configuration of the color targets used by render pipelines.
     pub surface_config: &'a wgpu::SurfaceConfiguration,
+    /// Non-sRGB attachment format aliasing the scene target for commands that
+    /// declare [`crate::render::DrawBlendSpace::Srgb`], when supported.
+    pub srgb_blend_format: Option<wgpu::TextureFormat>,
     /// Optional pipeline cache when supported by the adapter.
     pub pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// MSAA sample count for render pipelines.
@@ -303,6 +324,7 @@ impl RenderCore {
             device: &self.device,
             queue: &self.queue,
             surface_config: &self.draw_config,
+            srgb_blend_format: self.targets.srgb_blend_format,
             pipeline_cache: self.pipeline_cache.as_ref(),
             sample_count: self.targets.sample_count,
         }

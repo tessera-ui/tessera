@@ -72,7 +72,8 @@ impl ChainLayout {
         let sx0 = (rx0 - reach).div_euclid(align) * align;
         let sy0 = (ry0 - reach).div_euclid(align) * align;
         let offset = [(rx0 - sx0) / 2, (ry0 - sy0) / 2];
-        let round = |value: i32| (value + 63) / 64 * 64;
+        let step = 1 << levels.saturating_sub(1);
+        let round = |value: i32| (value + step - 1) / step * step;
         Self {
             region: [rx0, ry0, rx1, ry1],
             texels,
@@ -108,8 +109,13 @@ impl ChainLayout {
 pub(crate) struct LiquidGlassPipeline {
     shared: Shared,
     glass: wgpu::RenderPipeline,
+    glass_srgb: Option<wgpu::RenderPipeline>,
     base: wgpu::ComputePipeline,
+    base_srgb: Option<wgpu::ComputePipeline>,
+    base_fused: wgpu::ComputePipeline,
+    base_fused_srgb: Option<wgpu::ComputePipeline>,
     downsample: wgpu::ComputePipeline,
+    downsample_fused: wgpu::ComputePipeline,
     prepared: HashMap<PreparedKey, Prepared>,
     pending_chains: Vec<PendingChain>,
 }
@@ -119,9 +125,22 @@ impl LiquidGlassPipeline {
         gpu: &wgpu::Device,
         pipeline_cache: Option<&wgpu::PipelineCache>,
         config: &wgpu::SurfaceConfiguration,
+        srgb_blend_format: Option<wgpu::TextureFormat>,
         sample_count: u32,
     ) -> Self {
         let shared = Shared::new(gpu);
+        let glass_srgb = srgb_blend_format.map(|format| {
+            shared.render(
+                gpu,
+                pipeline_cache,
+                ["vs_main", "fs_main_srgb"],
+                Some((format, sample_count)),
+            )
+        });
+        let base_srgb =
+            srgb_blend_format.map(|_| shared.compute_backdrop(gpu, pipeline_cache, "cs_base_srgb"));
+        let base_fused_srgb = srgb_blend_format
+            .map(|_| shared.compute_backdrop_fused(gpu, pipeline_cache, "cs_base_2_srgb"));
         Self {
             glass: shared.render(
                 gpu,
@@ -129,8 +148,13 @@ impl LiquidGlassPipeline {
                 ["vs_main", "fs_main"],
                 Some((config.format, sample_count)),
             ),
+            glass_srgb,
             base: shared.compute_backdrop(gpu, pipeline_cache, "cs_base"),
+            base_srgb,
+            base_fused: shared.compute_backdrop_fused(gpu, pipeline_cache, "cs_base_2"),
+            base_fused_srgb,
             downsample: shared.compute_backdrop(gpu, pipeline_cache, "cs_downsample"),
+            downsample_fused: shared.compute_backdrop_fused(gpu, pipeline_cache, "cs_downsample_2"),
             shared,
             prepared: HashMap::new(),
             pending_chains: Vec::new(),
@@ -168,8 +192,8 @@ impl LiquidGlassPipeline {
         let scene = [context.scene_rect.x.0, context.scene_rect.y.0];
 
         let mut glass = params::material_params(command, scale);
-        let field_padding = command.field_padding() + command.material.shadow_offset.abs();
-        let pad = field_padding * scale;
+        let [pad_top, pad_right, pad_bottom, pad_left] =
+            command.draw_padding().map(|side| side * scale);
         glass.origin_scale = Vec4::new(origin.x, origin.y, scale, command.opacity);
         glass.target_scene = Vec4::new(
             target[0] as f32,
@@ -178,10 +202,10 @@ impl LiquidGlassPipeline {
             scene[1] as f32,
         );
         glass.draw_rect = Vec4::new(
-            (left - pad).floor().max(0.0),
-            (top - pad).floor().max(0.0),
-            (right + pad).ceil().min(target[0] as f32),
-            (bottom + pad).ceil().min(height),
+            (left - pad_left).floor().max(0.0),
+            (top - pad_top).floor().max(0.0),
+            (right + pad_right).ceil().min(target[0] as f32),
+            (bottom + pad_bottom).ceil().min(height),
         );
 
         if !command.material.needs_backdrop_chain() {
@@ -216,7 +240,7 @@ impl LiquidGlassPipeline {
             layout.surface_origin[0] as f32,
             layout.surface_origin[1] as f32,
             layout.levels as f32,
-            0.0,
+            glass.surface.w,
         );
         for (level, rect) in rects.iter().enumerate().take(MAX_LEVELS) {
             glass.levels[level] = Vec4::new(
@@ -269,6 +293,14 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
             self.pending_chains.clear();
             return;
         }
+        let has_base_fused = self
+            .pending_chains
+            .iter()
+            .any(|chain| chain.layout.levels >= 2);
+        let has_base_single = self
+            .pending_chains
+            .iter()
+            .any(|chain| chain.layout.levels == 1);
         {
             let mut pass = context
                 .encoder
@@ -276,87 +308,178 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
                     label: Some("liquid glass backdrop level 0"),
                     timestamp_writes: None,
                 });
-            pass.set_pipeline(&self.base);
-            for pending in &self.pending_chains {
-                let Some(chain) = self
-                    .prepared
-                    .get(&pending.key)
-                    .and_then(|prepared| prepared.atlas.as_ref())
-                else {
-                    continue;
-                };
-                let rect = pending.rects[0];
-                let offset = pending.layout.capture_offset();
-                let uniforms = BackdropParams {
-                    region: IVec4::new(
-                        pending.layout.region[0],
-                        pending.layout.region[1],
-                        pending.layout.texels[0],
-                        pending.layout.texels[1],
-                    ),
-                    capture: IVec4::new(offset[0], offset[1], pending.target_height, 0),
-                    scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
-                    levels: IVec4::ZERO,
-                    sizes: IVec4::new(0, 0, rect[2], rect[3]),
-                };
-                self.shared.dispatch_backdrop_in_pass(
-                    context.graphics,
-                    &mut pass,
-                    &uniforms,
-                    context.scene_texture_view,
-                    chain.mip_view(0),
-                    [rect[2], rect[3]],
-                );
+            if has_base_fused {
+                pass.set_pipeline(self.base_fused_srgb.as_ref().unwrap_or(&self.base_fused));
+                for pending in &self.pending_chains {
+                    if pending.layout.levels < 2 {
+                        continue;
+                    }
+                    let Some(chain) = self
+                        .prepared
+                        .get(&pending.key)
+                        .and_then(|prepared| prepared.atlas.as_ref())
+                    else {
+                        continue;
+                    };
+                    let rect0 = pending.rects[0];
+                    let rect1 = pending.rects[1];
+                    let offset = pending.layout.capture_offset();
+                    let uniforms = BackdropParams {
+                        region: IVec4::new(
+                            pending.layout.region[0],
+                            pending.layout.region[1],
+                            pending.layout.texels[0],
+                            pending.layout.texels[1],
+                        ),
+                        capture: IVec4::new(offset[0], offset[1], pending.target_height, 0),
+                        scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
+                        levels: IVec4::new(0, 0, rect1[2], rect1[3]),
+                        sizes: IVec4::new(0, 0, rect0[2], rect0[3]),
+                    };
+                    self.shared.dispatch_backdrop_fused_in_pass(
+                        context.graphics,
+                        &mut pass,
+                        &uniforms,
+                        context.scene_texture_view,
+                        chain.mip_view(0),
+                        chain.mip_view(1),
+                        [rect0[2], rect0[3]],
+                    );
+                }
+            }
+            if has_base_single {
+                pass.set_pipeline(self.base_srgb.as_ref().unwrap_or(&self.base));
+                for pending in &self.pending_chains {
+                    if pending.layout.levels != 1 {
+                        continue;
+                    }
+                    let Some(chain) = self
+                        .prepared
+                        .get(&pending.key)
+                        .and_then(|prepared| prepared.atlas.as_ref())
+                    else {
+                        continue;
+                    };
+                    let rect = pending.rects[0];
+                    let offset = pending.layout.capture_offset();
+                    let uniforms = BackdropParams {
+                        region: IVec4::new(
+                            pending.layout.region[0],
+                            pending.layout.region[1],
+                            pending.layout.texels[0],
+                            pending.layout.texels[1],
+                        ),
+                        capture: IVec4::new(offset[0], offset[1], pending.target_height, 0),
+                        scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
+                        levels: IVec4::ZERO,
+                        sizes: IVec4::new(0, 0, rect[2], rect[3]),
+                    };
+                    self.shared.dispatch_backdrop_in_pass(
+                        context.graphics,
+                        &mut pass,
+                        &uniforms,
+                        context.scene_texture_view,
+                        chain.mip_view(0),
+                        [rect[2], rect[3]],
+                    );
+                }
             }
         }
-        for level in 1..max_levels {
+        let mut level = 2;
+        while level < max_levels {
+            let has_pair = self
+                .pending_chains
+                .iter()
+                .any(|chain| chain.layout.levels > level + 1);
+            let has_single = self
+                .pending_chains
+                .iter()
+                .any(|chain| chain.layout.levels == level + 1);
             let mut pass = context
                 .encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("liquid glass backdrop downsample"),
                     timestamp_writes: None,
                 });
-            pass.set_pipeline(&self.downsample);
-            for pending in &self.pending_chains {
-                if pending.layout.levels <= level {
-                    continue;
+            if has_pair {
+                pass.set_pipeline(&self.downsample_fused);
+                for pending in &self.pending_chains {
+                    if pending.layout.levels <= level + 1 {
+                        continue;
+                    }
+                    let Some(chain) = self
+                        .prepared
+                        .get(&pending.key)
+                        .and_then(|prepared| prepared.atlas.as_ref())
+                    else {
+                        continue;
+                    };
+                    let source_rect = pending.rects[level - 1];
+                    let rect1 = pending.rects[level];
+                    let rect2 = pending.rects[level + 1];
+                    let offset = pending.layout.capture_offset();
+                    let uniforms = BackdropParams {
+                        region: IVec4::new(
+                            pending.layout.region[0],
+                            pending.layout.region[1],
+                            pending.layout.texels[0],
+                            pending.layout.texels[1],
+                        ),
+                        capture: IVec4::new(offset[0], offset[1], pending.target_height, 0),
+                        scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
+                        levels: IVec4::new(0, 0, rect2[2], rect2[3]),
+                        sizes: IVec4::new(source_rect[2], source_rect[3], rect1[2], rect1[3]),
+                    };
+                    self.shared.dispatch_backdrop_fused_in_pass(
+                        context.graphics,
+                        &mut pass,
+                        &uniforms,
+                        chain.mip_view((level - 1) as u32),
+                        chain.mip_view(level as u32),
+                        chain.mip_view((level + 1) as u32),
+                        [rect1[2], rect1[3]],
+                    );
                 }
-                let Some(chain) = self
-                    .prepared
-                    .get(&pending.key)
-                    .and_then(|prepared| prepared.atlas.as_ref())
-                else {
-                    continue;
-                };
-                let rect = pending.rects[level];
-                let source_rect = pending.rects[level - 1];
-                let offset = pending.layout.capture_offset();
-                let uniforms = BackdropParams {
-                    region: IVec4::new(
-                        pending.layout.region[0],
-                        pending.layout.region[1],
-                        pending.layout.texels[0],
-                        pending.layout.texels[1],
-                    ),
-                    capture: IVec4::new(
-                        offset[0],
-                        offset[1],
-                        pending.target_height,
-                        i32::from(level == 1),
-                    ),
-                    scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
-                    levels: IVec4::ZERO,
-                    sizes: IVec4::new(source_rect[2], source_rect[3], rect[2], rect[3]),
-                };
-                self.shared.dispatch_backdrop_in_pass(
-                    context.graphics,
-                    &mut pass,
-                    &uniforms,
-                    chain.mip_view((level - 1) as u32),
-                    chain.mip_view(level as u32),
-                    [rect[2], rect[3]],
-                );
             }
+            if has_single {
+                pass.set_pipeline(&self.downsample);
+                for pending in &self.pending_chains {
+                    if pending.layout.levels != level + 1 {
+                        continue;
+                    }
+                    let Some(chain) = self
+                        .prepared
+                        .get(&pending.key)
+                        .and_then(|prepared| prepared.atlas.as_ref())
+                    else {
+                        continue;
+                    };
+                    let rect = pending.rects[level];
+                    let source_rect = pending.rects[level - 1];
+                    let offset = pending.layout.capture_offset();
+                    let uniforms = BackdropParams {
+                        region: IVec4::new(
+                            pending.layout.region[0],
+                            pending.layout.region[1],
+                            pending.layout.texels[0],
+                            pending.layout.texels[1],
+                        ),
+                        capture: IVec4::new(offset[0], offset[1], pending.target_height, 0),
+                        scene: IVec4::new(pending.scene[0], pending.scene[1], 0, 0),
+                        levels: IVec4::ZERO,
+                        sizes: IVec4::new(source_rect[2], source_rect[3], rect[2], rect[3]),
+                    };
+                    self.shared.dispatch_backdrop_in_pass(
+                        context.graphics,
+                        &mut pass,
+                        &uniforms,
+                        chain.mip_view((level - 1) as u32),
+                        chain.mip_view(level as u32),
+                        [rect[2], rect[3]],
+                    );
+                }
+            }
+            level += 2;
         }
         self.pending_chains.clear();
     }
@@ -371,7 +494,7 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
             let Some(prepared) = self.prepared.get(&PreparedKey::new(command, geometry)) else {
                 continue;
             };
-            let bindings = self.shared.bindings(
+            let (bindings, offsets) = self.shared.bindings(
                 context.graphics,
                 &prepared.params,
                 &params::element_data(command),
@@ -384,8 +507,10 @@ impl DrawablePipeline<LiquidGlassCommand> for LiquidGlassPipeline {
                     original: context.scene_texture_view,
                 },
             );
-            context.render_pass.set_pipeline(&self.glass);
-            context.render_pass.set_bind_group(0, &bindings, &[]);
+            context
+                .render_pass
+                .set_pipeline(self.glass_srgb.as_ref().unwrap_or(&self.glass));
+            context.render_pass.set_bind_group(0, &bindings, &offsets);
             context.render_pass.draw(0..6, 0..1);
         }
     }
@@ -403,12 +528,12 @@ mod tests {
         assert_eq!(regular.region, [0, 874, 1596, 1026]);
         assert_eq!(regular.texels, [798, 76]);
         assert_eq!(regular.surface_origin, [-64, 800]);
-        assert_eq!(regular.surface_size, [896, 192]);
+        assert_eq!(regular.surface_size, [864, 160]);
 
         let clear = ChainLayout::new([32.0, 430.0, 1560.0, 510.0], 6.0, [1600, 1040], 2);
         assert_eq!(clear.region, [26, 424, 1566, 516]);
         assert_eq!(clear.surface_origin, [20, 416]);
-        assert_eq!(clear.surface_size, [832, 64]);
-        assert_eq!(clear.level_rects(), vec![[0, 0, 832, 64], [0, 0, 416, 32]]);
+        assert_eq!(clear.surface_size, [776, 54]);
+        assert_eq!(clear.level_rects(), vec![[0, 0, 776, 54], [0, 0, 388, 27]]);
     }
 }
