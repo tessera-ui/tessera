@@ -9,6 +9,7 @@ mod web;
 
 use std::{borrow::Cow, cell::RefCell, io, rc::Rc, sync::Arc};
 
+use rustc_hash::FxHashMap;
 use skrifa::FontRef;
 use tessera_ui::{
     Asset, Dispatcher, EntryRegistry, LoadState, ModelStore, Resource, State, TesseraPackage,
@@ -18,7 +19,7 @@ use tessera_ui::{
 pub use tessera_ui::FontAsset as Font;
 
 use crate::pipelines::text::pipeline::{
-    any_uncovered_char, is_family_installed, register_font_source,
+    is_family_installed, register_font_source, uncovered_chars,
 };
 
 #[cfg(target_family = "wasm")]
@@ -162,6 +163,9 @@ struct FontRegistry {
     stylesheets: Vec<Stylesheet>,
     requests: Vec<FontRequest>,
     revision: u64,
+    prepare_cache: FxHashMap<Option<&'static str>, FxHashMap<Box<str>, u64>>,
+    prepare_cache_len: usize,
+    prepare_cache_version: (u64, usize, usize),
 }
 
 impl Default for FontRegistry {
@@ -184,6 +188,9 @@ impl Default for FontRegistry {
             stylesheets,
             requests: Vec::new(),
             revision: 0,
+            prepare_cache: FxHashMap::default(),
+            prepare_cache_len: 0,
+            prepare_cache_version: (0, 0, 0),
         }
     }
 }
@@ -238,10 +245,25 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
         stylesheets,
         requests,
         revision,
+        prepare_cache,
+        prepare_cache_len,
+        prepare_cache_version,
         ..
     } = &mut *registry;
     if sources.is_empty() && stylesheets.is_empty() {
         return Some(dynamic_key);
+    }
+
+    let version = (*revision, sources.len(), stylesheets.len());
+    if *prepare_cache_version != version {
+        prepare_cache.clear();
+        *prepare_cache_len = 0;
+        *prepare_cache_version = version;
+    } else if let Some(&cached_key) = prepare_cache
+        .get(&family)
+        .and_then(|entries| entries.get(text))
+    {
+        return Some(dynamic_key.max(cached_key));
     }
 
     let initial_sources_len = sources.len();
@@ -266,9 +288,9 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
     }
 
     if !named_loading {
+        let uncovered = uncovered_chars(family, text);
         let needs_stylesheets = !stylesheets.is_empty()
-            && (family.is_some_and(|name| !is_family_installed(name))
-                || any_uncovered_char(family, text, |_| true));
+            && (family.is_some_and(|name| !is_family_installed(name)) || !uncovered.is_empty());
         if needs_stylesheets {
             stylesheets.retain_mut(|sheet| {
                 match sheet
@@ -300,7 +322,7 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
             let is_needed = if is_named {
                 named_needed(font, text)
             } else {
-                fallback_needed(font, family, text)
+                fallback_needed(font, &uncovered)
             };
             if !is_needed {
                 continue;
@@ -312,7 +334,26 @@ pub(crate) fn prepare(text: &str, family: Option<&'static str>) -> Option<u64> {
         }
     }
 
-    (!pending).then_some(key)
+    if pending {
+        return None;
+    }
+
+    let next_version = (*revision, sources.len(), stylesheets.len());
+    if *prepare_cache_version != next_version {
+        prepare_cache.clear();
+        *prepare_cache_len = 0;
+        *prepare_cache_version = next_version;
+    }
+    const MAX_PREPARE_CACHE_ENTRIES: usize = 1024;
+    if *prepare_cache_len >= MAX_PREPARE_CACHE_ENTRIES {
+        prepare_cache.clear();
+        *prepare_cache_len = 0;
+    }
+    let entries = prepare_cache.entry(family).or_default();
+    if entries.insert(Box::from(text), key).is_none() {
+        *prepare_cache_len += 1;
+    }
+    Some(key)
 }
 
 fn poll_request(
@@ -368,9 +409,9 @@ fn named_needed(font: &FontSource, text: &str) -> bool {
     font.coverage.is_empty() || text.chars().any(|c| contains(&font.coverage, c))
 }
 
-fn fallback_needed(font: &FontSource, family: Option<&str>, text: &str) -> bool {
+fn fallback_needed(font: &FontSource, uncovered: &[char]) -> bool {
     !font.fallback.is_empty()
-        && any_uncovered_char(family, text, |c| {
+        && uncovered.iter().copied().any(|c| {
             (font.coverage.is_empty() || contains(&font.coverage, c)) && contains(&font.fallback, c)
         })
 }

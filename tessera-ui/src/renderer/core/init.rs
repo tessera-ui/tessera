@@ -185,10 +185,12 @@ impl RenderCore {
         adapter: &wgpu::Adapter,
         max_bindings: u32,
     ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
-        let mut required_limits = if cfg!(target_arch = "wasm32") {
+        let is_webgl2 = cfg!(target_arch = "wasm32")
+            && adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
+        let mut required_limits = if is_webgl2 {
             wgpu::Limits::downlevel_webgl2_defaults()
         } else {
-            wgpu::Limits::default()
+            wgpu::Limits::default().using_resolution(adapter.limits())
         };
         // D3D12 reserves the entire descriptor heap when the device is created.
         required_limits.max_non_sampler_bindings =
@@ -449,26 +451,31 @@ impl RenderCore {
                     TextureFormat::Bgra8Unorm => TextureFormat::Bgra8UnormSrgb,
                     other => other,
                 };
-                let surface_view_formats = if draw_srgb_format != format
-                    && !cfg!(target_arch = "wasm32")
-                    && adapter
-                        .get_downlevel_capabilities()
-                        .flags
-                        .contains(wgpu::DownlevelFlags::VIEW_FORMATS)
-                {
-                    let features = adapter.get_texture_format_features(draw_srgb_format);
-                    if features
-                        .allowed_usages
-                        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-                        && features.flags.sample_count_supported(1)
-                    {
-                        vec![draw_srgb_format]
-                    } else {
-                        vec![]
+                let supports_view_formats = (!cfg!(target_arch = "wasm32")
+                    || adapter_info.backend == wgpu::Backend::BrowserWebGpu)
+                    && adapter.get_downlevel_capabilities().flags.contains(
+                        wgpu::DownlevelFlags::VIEW_FORMATS
+                            | wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS,
+                    );
+                let mut surface_view_formats = Vec::new();
+                if supports_view_formats {
+                    let mut maybe_add = |candidate: TextureFormat| {
+                        if candidate != format && !surface_view_formats.contains(&candidate) {
+                            let features = adapter.get_texture_format_features(candidate);
+                            if features
+                                .allowed_usages
+                                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                                && features.flags.sample_count_supported(1)
+                            {
+                                surface_view_formats.push(candidate);
+                            }
+                        }
+                    };
+                    maybe_add(draw_srgb_format);
+                    if let Some(unorm) = Self::unorm_alias_format(draw_srgb_format) {
+                        maybe_add(unorm);
                     }
-                } else {
-                    vec![]
-                };
+                }
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     format,
@@ -531,7 +538,9 @@ impl RenderCore {
         let pipeline_cache = initialize_cache(&device, &adapter_info);
 
         let srgb_blend_format = Self::unorm_alias_format(draw_config.format).filter(|&unorm| {
-            if cfg!(target_arch = "wasm32")
+            let is_webgl2 = cfg!(target_arch = "wasm32")
+                && adapter_info.backend != wgpu::Backend::BrowserWebGpu;
+            if is_webgl2
                 || !adapter
                     .get_downlevel_capabilities()
                     .flags
@@ -722,6 +731,10 @@ impl RenderCore {
         let surface_supports_draw_format_view = surface.is_some()
             && (draw_config.format == config.format
                 || config.view_formats.contains(&draw_config.format));
+        let surface_supports_srgb_blend_view = surface.is_some()
+            && srgb_blend_format.is_some_and(|alias| {
+                alias == config.format || config.view_formats.contains(&alias)
+            });
         let targets = FrameTargets {
             offscreen: offscreen_texture,
             offscreen_srgb_blend,
@@ -800,9 +813,12 @@ impl RenderCore {
             linux_composition_active: false,
             #[cfg(target_family = "wasm")]
             web_slice_surfaces: Vec::new(),
+            #[cfg(target_family = "wasm")]
+            web_composition_active: false,
             targets,
             blit,
             surface_supports_draw_format_view,
+            surface_supports_srgb_blend_view,
             offscreen_valid: false,
             frame_index: 0,
             previous_graph: None,

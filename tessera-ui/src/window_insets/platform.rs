@@ -38,6 +38,31 @@ pub(crate) fn refresh(window: &Window, _event_loop: &ActiveEventLoop) {
 }
 
 #[cfg(target_os = "android")]
+struct AndroidInsetsCache {
+    dirty: std::cell::Cell<bool>,
+    last_state: std::cell::Cell<Option<([i32; 4], u64)>>,
+}
+
+#[cfg(target_os = "android")]
+impl Default for AndroidInsetsCache {
+    fn default() -> Self {
+        Self {
+            dirty: std::cell::Cell::new(true),
+            last_state: std::cell::Cell::new(None),
+        }
+    }
+}
+
+pub(crate) fn mark_dirty() {
+    #[cfg(target_os = "android")]
+    {
+        crate::local_runtime_resource::<AndroidInsetsCache>()
+            .dirty
+            .set(true);
+    }
+}
+
+#[cfg(target_os = "android")]
 fn android(window: &Window, app: &AndroidApp) -> Option<(Insets, Insets)> {
     use crate::jni::{
         JavaVM,
@@ -51,6 +76,12 @@ fn android(window: &Window, app: &AndroidApp) -> Option<(Insets, Insets)> {
     }
     let scale = window.scale_factor() as f64;
     let surface = [rect.left, rect.top, rect.right, rect.bottom];
+    let cache = crate::local_runtime_resource::<AndroidInsetsCache>();
+    let current = (surface, scale.to_bits());
+    if !cache.dirty.replace(false) && cache.last_state.get() == Some(current) {
+        return None;
+    }
+    cache.last_state.set(Some(current));
     // SAFETY: Android owns the VM and activity for the active window lifecycle.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;

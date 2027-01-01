@@ -47,10 +47,12 @@ fn uniform_bytes<T: ShaderSize + WriteInto>(value: &T) -> SmallVec<[u8; 640]> {
     content
 }
 
-fn storage_bytes<T: ShaderType + WriteInto>(value: &T) -> Vec<u8> {
-    let mut content = StorageBuffer::new(Vec::<u8>::new());
-    content.write(value).expect("liquid glass storage");
-    content.into_inner()
+fn storage_bytes<T: ShaderType + WriteInto>(value: &T) -> SmallVec<[u8; 512]> {
+    let mut content: SmallVec<[u8; 512]> = smallvec![0u8; value.size().get() as usize];
+    StorageBuffer::new(content.as_mut_slice())
+        .write(value)
+        .expect("liquid glass storage");
+    content
 }
 
 impl Shared {

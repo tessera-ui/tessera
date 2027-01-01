@@ -176,10 +176,13 @@ pub struct RenderCore {
     linux_composition_active: bool,
     #[cfg(target_family = "wasm")]
     web_slice_surfaces: Vec<wgpu::Surface<'static>>,
+    #[cfg(target_family = "wasm")]
+    web_composition_active: bool,
 
     targets: FrameTargets,
     blit: BlitState,
     surface_supports_draw_format_view: bool,
+    surface_supports_srgb_blend_view: bool,
     offscreen_valid: bool,
     frame_index: u64,
     previous_graph: Option<crate::render::RenderGraph>,

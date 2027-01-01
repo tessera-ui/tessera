@@ -1,10 +1,10 @@
-use std::{hash::BuildHasherDefault, mem};
+use std::{hash::BuildHasherDefault, mem, num::NonZeroUsize};
 
 use etagere::{Allocation, BucketedAtlasAllocator, size2};
 use lru::LruCache;
 use parley::{FontData, Layout, PositionedLayoutItem};
 use rustc_hash::FxHasher;
-use skrifa::instance::NormalizedCoord;
+use skrifa::{instance::NormalizedCoord, outline::HintingInstance};
 use smallvec::SmallVec;
 use tessera_ui::wgpu::{
     self, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -220,10 +220,21 @@ impl InnerAtlas {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct HintingCacheKey {
+    font_id: u64,
+    font_index: u32,
+    font_size_bits: u32,
+    coords_hash: u64,
+}
+
+const HINTING_CACHE_CAPACITY: usize = 64;
+
 /// Shared GPU glyph atlas backing mask and color text rendering.
 pub(crate) struct GlyphAtlas {
     mask: InnerAtlas,
     color: InnerAtlas,
+    hinting_cache: LruCache<HintingCacheKey, Option<HintingInstance>, FxBuildHasher>,
     atlas_layout: BindGroupLayout,
     uniforms_layout: BindGroupLayout,
     sampler: Sampler,
@@ -382,6 +393,10 @@ impl GlyphAtlas {
         Self {
             mask,
             color,
+            hinting_cache: LruCache::with_hasher(
+                NonZeroUsize::new(HINTING_CACHE_CAPACITY).expect("nonzero hinting cache capacity"),
+                FxBuildHasher::default(),
+            ),
             atlas_layout,
             uniforms_layout,
             sampler,
@@ -477,8 +492,23 @@ impl GlyphAtlas {
             ));
         }
 
-        let rasterized = rasterizer::rasterize_glyph(
-            font_data, glyph_id, font_size, coords, offset, skew_deg, embolden, fg_rgba,
+        let hint_key = HintingCacheKey {
+            font_id: key.font_id,
+            font_index: key.font_index,
+            font_size_bits: key.font_size_bits,
+            coords_hash: key.coords_hash,
+        };
+        let hinting = if let Some(cached) = self.hinting_cache.get(&hint_key) {
+            cached.as_ref()
+        } else {
+            let instance = rasterizer::create_hinting_instance(font_data, font_size, coords);
+            self.hinting_cache.put(hint_key, instance);
+            self.hinting_cache
+                .peek(&hint_key)
+                .and_then(|cached| cached.as_ref())
+        };
+        let rasterized = rasterizer::rasterize_glyph_with_hinting(
+            font_data, glyph_id, font_size, coords, offset, skew_deg, embolden, fg_rgba, hinting,
         )?;
 
         if rasterized.width == 0 || rasterized.height == 0 {

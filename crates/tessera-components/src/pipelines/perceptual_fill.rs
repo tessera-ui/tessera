@@ -280,10 +280,53 @@ impl PerceptualFillCommand {
 
 type InstanceData = [[f32; 4]; 18];
 
+const INITIAL_BATCH_INSTANCES: usize = 256;
+
+struct BatchBuffer {
+    buffer: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+    capacity: usize,
+    instances: Vec<InstanceData>,
+}
+
+impl BatchBuffer {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        srgb_blend: bool,
+        capacity: usize,
+    ) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Perceptual fill storage"),
+            size: (capacity * std::mem::size_of::<InstanceData>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = srgb_blend.then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Perceptual fill"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            })
+        });
+        Self {
+            buffer,
+            bind_group,
+            capacity,
+            instances: Vec::with_capacity(capacity),
+        }
+    }
+}
+
 pub(crate) struct PerceptualFillPipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     srgb_blend: bool,
+    batches: Vec<BatchBuffer>,
+    current_batch: usize,
     scratch: Vec<InstanceData>,
 }
 
@@ -398,31 +441,74 @@ impl PerceptualFillPipeline {
             pipeline,
             layout,
             srgb_blend,
+            batches: Vec::new(),
+            current_batch: 0,
             scratch: Vec::new(),
         }
     }
 
+    fn begin_frame(&mut self) {
+        self.current_batch = 0;
+        for batch in &mut self.batches {
+            batch.instances.clear();
+        }
+    }
+
+    fn end_frame(&self, queue: &wgpu::Queue) {
+        for batch in self
+            .batches
+            .iter()
+            .take(self.current_batch + 1)
+            .filter(|batch| !batch.instances.is_empty())
+        {
+            queue.write_buffer(&batch.buffer, 0, bytemuck::cast_slice(&batch.instances));
+        }
+    }
+
     fn flush_instances<T: DrawCommand>(&mut self, context: &mut DrawContext<'_, '_, '_, T>) {
-        if self.scratch.is_empty() {
+        let count = self.scratch.len();
+        if count == 0 {
             return;
         }
-        let buffer = context.graphics.frame_buffer(
-            wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&self.scratch),
-        );
-        let bindings = if self.srgb_blend {
-            context
-                .graphics
-                .cached_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Perceptual fill"),
-                    layout: &self.layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.binding(),
-                    }],
-                })
+        if self.batches.get(self.current_batch).is_some_and(|batch| {
+            !batch.instances.is_empty() && batch.instances.len() + count > batch.capacity
+        }) {
+            self.current_batch += 1;
+        }
+        let index = self.current_batch;
+        if self
+            .batches
+            .get(index)
+            .is_none_or(|batch| batch.capacity < count)
+        {
+            let stride = std::mem::size_of::<InstanceData>();
+            let max_instances =
+                (context.device.limits().max_storage_buffer_binding_size as usize / stride).max(1);
+            let capacity = count
+                .max(INITIAL_BATCH_INSTANCES)
+                .checked_next_power_of_two()
+                .unwrap_or(max_instances)
+                .min(max_instances);
+            assert!(
+                capacity >= count,
+                "Perceptual fill instance batch exceeds storage binding limit"
+            );
+            let batch = BatchBuffer::new(context.device, &self.layout, self.srgb_blend, capacity);
+            if index == self.batches.len() {
+                self.batches.push(batch);
+            } else {
+                self.batches[index] = batch;
+            }
+        }
+        let batch = &mut self.batches[index];
+        let start = batch.instances.len() as u32;
+        batch.instances.extend_from_slice(&self.scratch);
+        let end = batch.instances.len() as u32;
+        context.render_pass.set_pipeline(&self.pipeline);
+        if let Some(bindings) = &batch.bind_group {
+            context.render_pass.set_bind_group(0, bindings, &[]);
         } else {
-            context
+            let bindings = context
                 .graphics
                 .cached_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Perceptual fill"),
@@ -430,7 +516,7 @@ impl PerceptualFillPipeline {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: buffer.binding(),
+                            resource: batch.buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -439,15 +525,22 @@ impl PerceptualFillPipeline {
                             ),
                         },
                     ],
-                })
-        };
-        context.render_pass.set_pipeline(&self.pipeline);
-        context.render_pass.set_bind_group(0, &bindings, &[]);
-        context.render_pass.draw(0..6, 0..self.scratch.len() as u32);
+                });
+            context.render_pass.set_bind_group(0, &bindings, &[]);
+        }
+        context.render_pass.draw(0..6, start..end);
     }
 }
 
 impl DrawablePipeline<PerceptualFillCommand> for PerceptualFillPipeline {
+    fn begin_frame(&mut self, _: &tessera_ui::render::FrameContext<'_>) {
+        PerceptualFillPipeline::begin_frame(self);
+    }
+
+    fn end_frame(&mut self, context: &tessera_ui::render::FrameContext<'_>) {
+        PerceptualFillPipeline::end_frame(self, context.queue);
+    }
+
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualFillCommand>) {
         self.scratch.clear();
         for (command, geometry) in context.commands {
@@ -617,6 +710,14 @@ impl PerceptualSpokesPipeline {
 }
 
 impl DrawablePipeline<PerceptualSpokesCommand> for PerceptualSpokesPipeline {
+    fn begin_frame(&mut self, _: &tessera_ui::render::FrameContext<'_>) {
+        self.0.begin_frame();
+    }
+
+    fn end_frame(&mut self, context: &tessera_ui::render::FrameContext<'_>) {
+        self.0.end_frame(context.queue);
+    }
+
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualSpokesCommand>) {
         self.0.scratch.clear();
         for (command, geometry) in context.commands {
@@ -673,6 +774,14 @@ impl PerceptualDialPipeline {
 }
 
 impl DrawablePipeline<PerceptualDialCommand> for PerceptualDialPipeline {
+    fn begin_frame(&mut self, _: &tessera_ui::render::FrameContext<'_>) {
+        self.0.begin_frame();
+    }
+
+    fn end_frame(&mut self, context: &tessera_ui::render::FrameContext<'_>) {
+        self.0.end_frame(context.queue);
+    }
+
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualDialCommand>) {
         self.0.scratch.clear();
         for (command, geometry) in context.commands {
@@ -740,6 +849,14 @@ impl PerceptualSweepPipeline {
 }
 
 impl DrawablePipeline<PerceptualSweepCommand> for PerceptualSweepPipeline {
+    fn begin_frame(&mut self, _: &tessera_ui::render::FrameContext<'_>) {
+        self.0.begin_frame();
+    }
+
+    fn end_frame(&mut self, context: &tessera_ui::render::FrameContext<'_>) {
+        self.0.end_frame(context.queue);
+    }
+
     fn draw(&mut self, context: &mut DrawContext<'_, '_, '_, PerceptualSweepCommand>) {
         self.0.scratch.clear();
         for (command, geometry) in context.commands {

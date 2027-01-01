@@ -386,6 +386,7 @@ pub struct Renderer<F> {
     #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
     system_theme_observer: Option<crate::window_theme::SystemThemeObserver>,
     frame_index: u64,
+    last_cursor_icon: Option<winit::window::CursorIcon>,
     redraw_request_pending: Arc<AtomicBool>,
     pending_close_requested: bool,
     resize_in_progress: bool,
@@ -476,6 +477,7 @@ where
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
             system_theme_observer: None,
             frame_index: 0,
+            last_cursor_icon: None,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
             resize_in_progress: false,
@@ -546,6 +548,7 @@ where
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
             system_theme_observer: None,
             frame_index: 0,
+            last_cursor_icon: None,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
             resize_in_progress: false,
@@ -638,6 +641,7 @@ where
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
             system_theme_observer: None,
             frame_index: 0,
+            last_cursor_icon: None,
             redraw_request_pending: Arc::new(AtomicBool::new(false)),
             pending_close_requested: false,
             resize_in_progress: false,
@@ -669,6 +673,7 @@ struct RenderFrameContext<'a, F> {
     decorations: bool,
     window_label: &'a str,
     frame_idx: u64,
+    last_cursor_icon: Option<winit::window::CursorIcon>,
     #[cfg(feature = "profiling")]
     redraw_reasons: Vec<RedrawReason>,
 }
@@ -678,6 +683,7 @@ struct RenderFrameOutcome {
     request_window_drag: Option<WindowDragRequest>,
     runtime_pending_work: RuntimePendingWork,
     render_outcome: RenderSurfaceOutcome,
+    applied_cursor_icon: Option<winit::window::CursorIcon>,
     #[cfg(target_os = "android")]
     restart_ime_input: bool,
     #[cfg(feature = "profiling")]
@@ -1251,6 +1257,7 @@ where
             decorations,
             window_label,
             frame_idx,
+            last_cursor_icon,
             #[cfg(feature = "profiling")]
             redraw_reasons,
         } = context;
@@ -1430,11 +1437,15 @@ where
             Self::cursor_resize_direction(cursor_position, window_size, Self::RESIZE_EDGE_THRESHOLD)
         });
 
+        let mut applied_cursor_icon = last_cursor_icon;
         if let Some(direction) = resize_direction.flatten() {
             let icon = Self::cursor_icon_for_resize(direction);
-            args.app
-                .window()
-                .set_cursor(winit::window::Cursor::Icon(icon));
+            if applied_cursor_icon != Some(icon) {
+                args.app
+                    .window()
+                    .set_cursor(winit::window::Cursor::Icon(icon));
+                applied_cursor_icon = Some(icon);
+            }
         } else {
             let should_set_cursor = Self::should_set_cursor_pos(
                 cursor_position,
@@ -1443,10 +1454,11 @@ where
                 Self::RESIZE_EDGE_THRESHOLD,
             );
 
-            if should_set_cursor {
+            if should_set_cursor && applied_cursor_icon != Some(window_requests.cursor_icon) {
                 args.app
                     .window()
                     .set_cursor(winit::window::Cursor::Icon(window_requests.cursor_icon));
+                applied_cursor_icon = Some(window_requests.cursor_icon);
             }
         }
 
@@ -1472,6 +1484,7 @@ where
             request_window_drag,
             runtime_pending_work,
             render_outcome,
+            applied_cursor_icon,
             #[cfg(target_os = "android")]
             restart_ime_input,
             #[cfg(feature = "profiling")]
@@ -1945,6 +1958,7 @@ where
         // Clear cursor position when it leaves the window
         // This also set the position to None
         self.cursor_state.clear();
+        self.last_cursor_icon = None;
         debug!("Cursor left the window");
     }
 
@@ -2301,6 +2315,7 @@ where
             request_window_drag,
             runtime_pending_work,
             render_outcome,
+            applied_cursor_icon,
             #[cfg(target_os = "android")]
             restart_ime_input,
             #[cfg(feature = "profiling")]
@@ -2322,10 +2337,12 @@ where
                 decorations: self.config.window.decorations,
                 window_label,
                 frame_idx,
+                last_cursor_icon: self.last_cursor_icon,
                 #[cfg(feature = "profiling")]
                 redraw_reasons,
             })
         };
+        self.last_cursor_icon = applied_cursor_icon;
 
         if let Some(request) = request_window_drag {
             self.apply_window_drag(app.window(), request);
@@ -2503,6 +2520,7 @@ where
         event_loop.set_control_flow(ControlFlow::Wait);
         let app_titlebar = self.config.window.app_titlebar();
         crate::local_runtime_resource::<Cell<AppTitleBar>>().set(app_titlebar);
+        crate::window_insets::platform::mark_dirty();
         #[cfg(feature = "profiling")]
         submit_runtime_meta(RuntimeMeta {
             kind: RuntimeEventKind::Resumed,
@@ -2795,6 +2813,7 @@ where
             self.keyboard_state = KeyboardState::default();
             self.ime_state = ImeState::default();
             self.ime_bridge_state.reset();
+            self.last_cursor_icon = None;
             self.resize_in_progress = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -2889,6 +2908,7 @@ where
                 self.handle_close_requested(event_loop);
             }
             WindowEvent::Resized(size) => {
+                crate::window_insets::platform::mark_dirty();
                 self.handle_resized(size);
                 request_redraw = true;
                 #[cfg(feature = "profiling")]
@@ -3021,6 +3041,7 @@ where
                 redraw_reasons.push(RedrawReason::TouchInput);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                crate::window_insets::platform::mark_dirty();
                 set_scale_factor(scale_factor);
                 #[cfg(target_family = "wasm")]
                 if let Some(size) = self
@@ -3132,6 +3153,7 @@ where
                         .set_owner_focused(focused);
                 });
                 if focused {
+                    crate::window_insets::platform::mark_dirty();
                     let controller = crate::SystemThemeController::current();
                     controller
                         .set_reduce_transparency(crate::window_theme::read_reduce_transparency());
@@ -3224,6 +3246,7 @@ where
             }
             #[cfg(target_os = "android")]
             RendererUserEvent::AndroidInsetsChanged => {
+                crate::window_insets::platform::mark_dirty();
                 self.request_redraw_now();
             }
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
