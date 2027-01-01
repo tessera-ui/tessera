@@ -219,6 +219,14 @@ cupertino-cancel = 取消
 
 cupertino-ok = 确定
 
+cupertino-cut = 剪切
+
+cupertino-copy = 复制
+
+cupertino-paste = 粘贴
+
+cupertino-select-all = 全选
+
 cupertino-done = 完成
 
 cupertino-back = 返回

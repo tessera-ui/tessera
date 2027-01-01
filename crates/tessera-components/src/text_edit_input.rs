@@ -1,21 +1,19 @@
 use tessera_ui::{
-    AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, ComputedData,
-    CursorEventContent, Dp, ImeInput, ImeInputModifierNode, ImeRequest, KeyboardInput,
-    KeyboardInputModifierNode, KeyboardType, Modifier, PressKeyEventType, Px, PxPosition, PxSize,
-    SemanticsModifierNode, State,
+    AccessibilityActionHandler, AccessibilityNode, Callback, CallbackWith, ComputedData, Dp,
+    ImeInput, ImeInputModifierNode, ImeRequest, KeyboardInput, KeyboardInputModifierNode,
+    KeyboardType, Modifier, Px, PxPosition, PxSize, SemanticsModifierNode, State,
     accesskit::{Action, Role},
     clipboard::{ClipboardAction, ClipboardInput, ClipboardInputModifierNode},
-    modifier::{CursorModifierExt as _, FocusModifierExt as _, ModifierCapabilityExt as _},
+    modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     winit,
 };
 
 use crate::{
     pipelines::text::editor::{TextEditAction, TextEditMotion},
-    pos_misc::is_position_inside_bounds,
     text_edit_core::{
-        ClickType, PlannedImeEvent, RectDef, TextEditorController, effective_logical_key,
-        shortcut_key_letter,
+        PlannedImeEvent, RectDef, TextEditorController, effective_logical_key, shortcut_key_letter,
     },
+    text_edit_overlay::is_context_menu_shortcut,
 };
 
 const OUTER_CARET_REVEAL_MARGIN_DP: Dp = Dp(16.0);
@@ -99,6 +97,9 @@ impl ClipboardInputModifierNode for TextInputClipboardModifierNode {
                 }
             }
             ClipboardAction::Copy | ClipboardAction::Cut => {
+                if self.args.is_secure {
+                    return;
+                }
                 if self.args.read_only && matches!(input.action, ClipboardAction::Cut) {
                     return;
                 }
@@ -145,179 +146,35 @@ impl ImeInputModifierNode for TextInputImeModifierNode {
     }
 }
 
-pub(crate) fn attach_text_edit_input(
+pub(crate) fn attach_text_edit_non_pointer_input(
     base: Modifier,
     args: TextEditInput,
     controller: State<TextEditorController>,
 ) -> Modifier {
-    let modifier = if args.enabled {
-        base.hover_cursor_icon(winit::window::CursorIcon::Text)
-    } else {
-        base
-    };
-    modifier
-        .on_focus_changed(move |focus: tessera_ui::FocusState| {
-            if !focus.is_focused()
-                && controller.is_alive()
-                && controller.with(|c| c.composition().is_some())
-            {
-                controller.with_mut(|c| c.clear_composition());
-            }
-        })
-        .push_semantics(TextInputSemanticsModifierNode {
-            args: args.clone(),
-            controller,
-        })
-        .pointer_input((controller, args.clone()), {
-            let args = args.clone();
-            move |scope| run_text_edit_pointer_input(scope, args.clone(), controller)
-        })
-        .push_keyboard_input(TextInputKeyboardModifierNode {
-            args: args.clone(),
-            controller,
-        })
-        .push_clipboard_input(TextInputClipboardModifierNode {
-            args: args.clone(),
-            controller,
-        })
-        .push_ime_input(TextInputImeModifierNode { args, controller })
+    base.on_focus_changed(move |focus: tessera_ui::FocusState| {
+        if !focus.is_focused()
+            && controller.is_alive()
+            && controller.with(|c| c.composition().is_some())
+        {
+            controller.with_mut(|c| c.clear_composition());
+        }
+    })
+    .push_semantics(TextInputSemanticsModifierNode {
+        args: args.clone(),
+        controller,
+    })
+    .push_keyboard_input(TextInputKeyboardModifierNode {
+        args: args.clone(),
+        controller,
+    })
+    .push_clipboard_input(TextInputClipboardModifierNode {
+        args: args.clone(),
+        controller,
+    })
+    .push_ime_input(TextInputImeModifierNode { args, controller })
 }
 
-async fn run_text_edit_pointer_input(
-    mut scope: tessera_ui::PointerInputScope,
-    args: TextEditInput,
-    controller: State<TextEditorController>,
-) {
-    struct SelectionLease(State<TextEditorController>);
-    impl Drop for SelectionLease {
-        fn drop(&mut self) {
-            if self.0.is_alive() {
-                self.0.with_mut(|controller| controller.stop_drag());
-            }
-        }
-    }
-    let _lease = SelectionLease(controller);
-    let mut active: Option<tessera_ui::PointerId> = None;
-    loop {
-        let event = scope
-            .await_pointer_event(tessera_ui::PointerEventPass::Main)
-            .await;
-        if event.is_cancelled() {
-            return;
-        }
-        let cursor = event.cursor_position;
-        let mut pressed = false;
-        let bounds = ComputedData {
-            width: event.size.width,
-            height: event.size.height,
-        };
-        let inside = cursor.is_some_and(|position| is_position_inside_bounds(bounds, position));
-        for mut change in event.changes.iter().cloned() {
-            match change.content {
-                CursorEventContent::Pressed(PressKeyEventType::Left)
-                    if args.enabled && inside && !change.is_consumed() =>
-                {
-                    let Some(cursor) = cursor else { continue };
-                    if !controller.with(|s| s.focus_handler().is_focused()) {
-                        controller.with(|s| *s.focus_handler()).request_focus();
-                    }
-                    let position = click_selection_pointer_position(cursor, &args, bounds);
-                    let window = change
-                        .position()
-                        .unwrap_or_else(|| event.local_to_window.map_point(cursor));
-                    let kind =
-                        controller.with_mut(|s| s.handle_click(position, window, change.timestamp));
-                    if kind == ClickType::Single && event.key_modifiers.shift_key() {
-                        controller.with_mut(|s| {
-                            s.extend_selection_to_point(position);
-                        });
-                    } else {
-                        controller.with_mut(|s| {
-                            s.click_at_point(kind, position);
-                        });
-                    }
-                    controller.with_mut(|s| s.start_drag(kind));
-                    pressed = true;
-                    active = Some(change.pointer_id);
-                    change.consume();
-                }
-                CursorEventContent::Moved(_) if controller.with(|s| s.is_dragging()) => {
-                    if let (Some(cursor), Some(pointer)) = (cursor, active)
-                        && pointer == change.pointer_id
-                    {
-                        let target = drag_selection_pointer_position(cursor, &args, bounds);
-                        auto_scroll_drag_selection(&target, &controller);
-                        let target = drag_selection_pointer_position(cursor, &args, bounds);
-                        if controller.with(|s| s.would_drag_change_selection(target.position)) {
-                            controller.with_mut(|s| {
-                                s.drag_to_point(target.position);
-                            });
-                        }
-                        change.consume();
-                    }
-                }
-                CursorEventContent::Released(_) | CursorEventContent::Cancelled(_)
-                    if active == Some(change.pointer_id) =>
-                {
-                    controller.with_mut(|s| s.stop_drag());
-                    active = None;
-                    change.consume();
-                }
-                CursorEventContent::Scroll(scroll) if inside && args.enabled => {
-                    let (dx, dy) = scroll.pixel_delta();
-                    let mut remainder = scroll;
-                    if controller.with(|s| s.single_line()) {
-                        let requested = if dx.abs() > f32::EPSILON { dx } else { dy };
-                        if requested.abs() > f32::EPSILON
-                            && controller.with_mut(|s| s.has_horizontal_overflow())
-                        {
-                            let consumed =
-                                controller.with_mut(|s| s.scroll_horizontal_consumed(-requested));
-                            if dx.abs() > f32::EPSILON {
-                                remainder.delta_x = dx + consumed;
-                                remainder.delta_y = dy;
-                            } else {
-                                remainder.delta_y = dy + consumed;
-                                remainder.delta_x = dx;
-                            }
-                            remainder.unit = tessera_ui::ScrollDeltaUnit::Pixel;
-                        }
-                    } else if dy.abs() > f32::EPSILON
-                        && controller.with_mut(|s| s.has_vertical_overflow())
-                    {
-                        let consumed = controller.with_mut(|s| s.scroll_vertical_consumed(-dy));
-                        remainder.delta_y = dy + consumed;
-                        remainder.delta_x = dx;
-                        remainder.unit = tessera_ui::ScrollDeltaUnit::Pixel;
-                    }
-                    event.set_scroll_remainder(change.pointer_id, remainder);
-                }
-                _ => {}
-            }
-        }
-        let focused = controller.with(|s| s.focus_handler().is_focused());
-        if focused && inside {
-            event.block_cursor();
-        }
-        if args.enabled && !args.read_only && focused {
-            let request = current_ime_request(&args, &controller, bounds);
-            if pressed {
-                event.show_ime(request);
-            } else {
-                event.update_ime(request);
-            }
-        }
-    }
-}
-
-fn click_selection_pointer_position(
-    cursor_pos: PxPosition,
-    args: &TextEditInput,
-    size: ComputedData,
-) -> PxPosition {
-    drag_selection_pointer_position(cursor_pos, args, size).position
-}
-
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DragSelectionPointerPosition {
     position: PxPosition,
@@ -325,14 +182,7 @@ struct DragSelectionPointerPosition {
     overflow_y: Px,
 }
 
-fn drag_selection_pointer_position(
-    cursor_pos: PxPosition,
-    args: &TextEditInput,
-    size: ComputedData,
-) -> DragSelectionPointerPosition {
-    drag_selection_pointer_position_in_viewport(cursor_pos, size, args.content_insets.origin())
-}
-
+#[cfg(test)]
 fn drag_selection_pointer_position_in_viewport(
     cursor_pos: PxPosition,
     size: ComputedData,
@@ -367,6 +217,7 @@ fn drag_selection_pointer_position_in_viewport(
     }
 }
 
+#[cfg(test)]
 fn text_viewport_size_from_origin(size: ComputedData, text_origin: PxPosition) -> ComputedData {
     let width = (size.width.0 as f32 - text_origin.x * 2.0).round() as i32;
     let height = (size.height.0 as f32 - text_origin.y * 2.0).round() as i32;
@@ -374,23 +225,6 @@ fn text_viewport_size_from_origin(size: ComputedData, text_origin: PxPosition) -
         width: Px(width).max(Px::ZERO),
         height: Px(height).max(Px::ZERO),
     }
-}
-
-fn auto_scroll_drag_selection(
-    drag_target: &DragSelectionPointerPosition,
-    controller: &State<TextEditorController>,
-) {
-    controller.with_mut(|s| {
-        if s.single_line() {
-            if drag_target.overflow_x != Px::ZERO {
-                s.scroll_horizontal_by(drag_target.overflow_x.to_f32());
-            }
-            return;
-        }
-        if drag_target.overflow_y != Px::ZERO {
-            s.scroll_vertical_by(drag_target.overflow_y.to_f32());
-        }
-    });
 }
 
 fn handle_editor_escape(
@@ -470,12 +304,14 @@ fn handle_text_input_keyboard(
             #[cfg(not(target_family = "wasm"))]
             match behavior {
                 ClipboardShortcutBehavior::Copy => {
-                    controller.with(|s| {
-                        s.copy_selection_to_clipboard();
-                    });
+                    if !args.is_secure {
+                        controller.with(|s| {
+                            s.copy_selection_to_clipboard();
+                        });
+                    }
                 }
                 ClipboardShortcutBehavior::Cut => {
-                    if !args.read_only {
+                    if !args.read_only && !args.is_secure {
                         controller.with_mut(|s| {
                             s.cut_selection_with_pipeline(*on_change, *input_transform);
                         });
@@ -513,6 +349,10 @@ fn handle_text_input_keyboard(
             continue;
         }
 
+        if is_context_menu_shortcut(input.key_modifiers, &logical_key) {
+            continue;
+        }
+
         should_block_keyboard = true;
         if let Some(command) = editor_shortcut_for_key_event(
             input.key_modifiers,
@@ -526,12 +366,14 @@ fn handle_text_input_keyboard(
                     controller.with_mut(|s| s.select_all());
                 }
                 EditorShortcutCommand::Copy => {
-                    controller.with(|s| {
-                        s.copy_selection_to_clipboard();
-                    });
+                    if !args.is_secure {
+                        controller.with(|s| {
+                            s.copy_selection_to_clipboard();
+                        });
+                    }
                 }
                 EditorShortcutCommand::Cut => {
-                    if !args.read_only {
+                    if !args.read_only && !args.is_secure {
                         controller.with_mut(|s| {
                             s.cut_selection_with_pipeline(*on_change, *input_transform);
                         });

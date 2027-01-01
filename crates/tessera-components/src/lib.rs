@@ -76,6 +76,7 @@ pub mod row;
 pub mod spacer;
 mod text_edit_core;
 mod text_edit_input;
+mod text_edit_overlay;
 mod text_shared;
 
 #[cfg(test)]

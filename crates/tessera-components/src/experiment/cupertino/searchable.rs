@@ -283,9 +283,15 @@ fn suggestion_list(suggestions: Vec<String>, choose: CallbackWith<usize>, dismis
             menu_item(suggestion).on_click(move || choose.call(index));
         }
     });
-    provide_context(MenuContext { dismiss }, move || {
-        suggestion_column(items);
-    });
+    provide_context(
+        MenuContext {
+            dismiss,
+            steals_focus: true,
+        },
+        move || {
+            suggestion_column(items);
+        },
+    );
 }
 
 /// A capsule token in a search bar; clicking it requests its removal.

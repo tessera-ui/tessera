@@ -188,6 +188,37 @@ fn handle_response(response: ClipboardResponse) {
     }
 }
 
+pub(super) fn request_paste() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let clipboard = window.navigator().clipboard();
+    let value: &web_sys::wasm_bindgen::JsValue = clipboard.as_ref();
+    if value.is_undefined() || value.is_null() {
+        return false;
+    }
+    let Some(session) = tessera_ui::RuntimeSession::current().map(|session| session.downgrade())
+    else {
+        return false;
+    };
+    spawn_local(async move {
+        let Ok(result) = JsFuture::from(clipboard.read_text()).await else {
+            warn!("Browser clipboard read was not accepted");
+            return;
+        };
+        let Some(text) = result.as_string() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let _ = session.run(|| {
+            request_clipboard_action(ClipboardAction::Paste(text), handle_response);
+        });
+    });
+    true
+}
+
 pub(super) fn write_text(text: String, completion: impl FnOnce(bool) + 'static) {
     let session = tessera_ui::RuntimeSession::current().map(|session| session.downgrade());
     let completion = move |succeeded| {

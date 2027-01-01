@@ -1009,3 +1009,500 @@ fn remote_keyboard_and_accessibility_actions_update_cupertino_fields() {
     assert_eq!(secret_controller.with(|c| c.text()), "");
     assert_eq!(probe.secret_value.get(), "");
 }
+
+fn has_menu_item(ui: &UiTest, label: &str) -> bool {
+    ui.accessibility_snapshot()
+        .expect("accessibility snapshot")
+        .nodes
+        .iter()
+        .any(|(_, node)| node.role() == Role::MenuItem && node.label() == Some(label))
+}
+
+fn has_any_menu_item(ui: &UiTest) -> bool {
+    ui.accessibility_snapshot()
+        .expect("accessibility snapshot")
+        .nodes
+        .iter()
+        .any(|(_, node)| node.role() == Role::MenuItem)
+}
+
+fn has_placed_component(ui: &UiTest, name: &str) -> bool {
+    ui.inspect_components()
+        .nodes()
+        .iter()
+        .any(|node| node.name() == name && node.layout_coordinates().is_some())
+}
+
+fn click_menu_item(ui: &mut UiTest, label: &str) {
+    let (id, _) = ui.accessibility_node(label);
+    assert!(ui.accessibility_action(id, Action::Click));
+    ui.frames(2);
+}
+
+#[tessera]
+fn cupertino_ctx_body(
+    controller: State<TextFieldController>,
+    label: String,
+    read_only: bool,
+    centered: bool,
+) {
+    if centered {
+        boxed()
+            .modifier(Modifier::new().fill_max_size())
+            .alignment(crate::alignment::Alignment::Center)
+            .children(move || {
+                text_field()
+                    .controller(controller)
+                    .read_only(read_only)
+                    .accessibility_label(label.clone());
+            });
+    } else {
+        boxed()
+            .modifier(Modifier::new().fill_max_size())
+            .children(move || {
+                text_field()
+                    .controller(controller)
+                    .read_only(read_only)
+                    .accessibility_label(label.clone());
+            });
+    }
+}
+
+#[tessera]
+fn cupertino_ctx_fixture(
+    probe: TestProbe<Option<State<TextFieldController>>>,
+    initial: String,
+    label: String,
+    read_only: bool,
+    touch_idiom: bool,
+    centered: bool,
+) {
+    let controller = remember(|| {
+        let mut c = TextFieldController::new(Dp(17.0), Some(Dp(22.0)));
+        c.set_text(&initial);
+        c
+    });
+    probe.set(Some(controller));
+    if touch_idiom {
+        provide_context(CupertinoIdiom::Touch, move || {
+            cupertino_ctx_body(controller, label.clone(), read_only, centered);
+        });
+    } else {
+        cupertino_ctx_body(controller, label, read_only, centered);
+    }
+}
+
+#[tessera]
+fn cupertino_secure_ctx_fixture(
+    probe: TestProbe<Option<State<TextFieldController>>>,
+    secret_probe: TestProbe<String>,
+) {
+    let controller = remember(|| TextFieldController::new(Dp(13.0), Some(Dp(16.0))));
+    probe.set(Some(controller));
+    secure_field()
+        .controller(controller)
+        .initial_text("topsecret")
+        .accessibility_label("Cupertino secret ctx")
+        .on_change(move |value| {
+            secret_probe.set(value.clone());
+            value
+        });
+}
+
+#[tessera]
+fn cupertino_search_and_editor_fixture(
+    search_probe: TestProbe<Option<State<TextFieldController>>>,
+    editor_probe: TestProbe<Option<State<TextFieldController>>>,
+) {
+    let search = remember(|| {
+        let mut c = TextFieldController::new(Dp(13.0), Some(Dp(16.0)));
+        c.set_text("query");
+        c
+    });
+    let editor = remember(|| {
+        let mut c = TextFieldController::new(Dp(13.0), Some(Dp(16.0)));
+        c.set_text("line one\nline two");
+        c
+    });
+    search_probe.set(Some(search));
+    editor_probe.set(Some(editor));
+    column().children(move || {
+        search_field()
+            .controller(search)
+            .accessibility_label("Cupertino search ctx");
+        text_editor()
+            .controller(editor)
+            .accessibility_label("Cupertino editor ctx");
+    });
+}
+
+#[test]
+fn right_click_opens_cupertino_context_menu_selects_all_preserves_focus_and_dismisses_outside() {
+    use tessera_ui::{MOUSE_POINTER_ID, PressKeyEventType};
+
+    let controller_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let mut ui = UiTest::new().viewport(420, 260).content(move || {
+        cupertino_ctx_fixture(
+            probe.clone(),
+            "hello cupertino".to_string(),
+            "Cupertino ctx field".to_string(),
+            false,
+            false,
+            false,
+        );
+    });
+    ui.frames(2);
+    let controller = controller_probe.get().expect("controller");
+    let (_, node) = ui.accessibility_node("Cupertino ctx field");
+    let bounds = node.bounds().expect("field bounds");
+    let center = PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    ui.pointer_press(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(2);
+
+    assert!(controller.with(|c| c.focus_handler().is_focused()));
+    assert!(has_menu_item(&ui, "Cut"));
+    assert!(has_menu_item(&ui, "Copy"));
+    assert!(has_menu_item(&ui, "Paste"));
+    assert!(has_menu_item(&ui, "Select All"));
+
+    click_menu_item(&mut ui, "Select All");
+    assert_eq!(
+        controller.with(|c| c.selected_text()),
+        Some("hello cupertino".to_string())
+    );
+    assert!(controller.with(|c| c.focus_handler().is_focused()));
+
+    ui.pointer_press(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(2);
+    assert!(has_any_menu_item(&ui));
+
+    let outside = PxPosition::from_f32_xy(380.0, 220.0);
+    ui.pointer_press(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, outside, PressKeyEventType::Left);
+    for _ in 0..15 {
+        ui.advance(std::time::Duration::from_millis(20));
+    }
+    assert!(!has_any_menu_item(&ui));
+}
+
+#[test]
+fn context_menu_keyboard_shortcuts_open_cupertino_menu() {
+    use tessera_ui::winit::keyboard::{Key, KeyLocation, PhysicalKey};
+
+    let controller_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let mut ui = UiTest::new().viewport(420, 260).content(move || {
+        cupertino_ctx_fixture(
+            probe.clone(),
+            "keyboard menu".to_string(),
+            "Cupertino kb menu".to_string(),
+            false,
+            false,
+            false,
+        );
+    });
+    ui.frames(2);
+    let controller = controller_probe.get().expect("controller");
+    ui.run(|| controller.with(|c| c.request_focus()));
+    ui.frames(2);
+
+    ui.inject_key_event(KeyboardEvent {
+        physical_key: PhysicalKey::Code(tessera_ui::winit::keyboard::KeyCode::ContextMenu),
+        logical_key: Key::Named(NamedKey::ContextMenu),
+        text: None,
+        location: KeyLocation::Standard,
+        state: ElementState::Pressed,
+        repeat: false,
+    });
+    ui.frames(2);
+    assert!(has_menu_item(&ui, "Select All"));
+    assert!(controller.with(|c| c.focus_handler().is_focused()));
+}
+
+#[test]
+fn touch_long_press_selects_word_shows_magnifier_then_opens_menu_and_handles_on_release() {
+    let controller_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let mut ui = UiTest::new().viewport(400, 260).content(move || {
+        cupertino_ctx_fixture(
+            probe.clone(),
+            "alpha beta gamma".to_string(),
+            "Cupertino touch field".to_string(),
+            false,
+            true,
+            true,
+        );
+    });
+    ui.frames(2);
+    let controller = controller_probe.get().expect("controller");
+    let editor_bounds = ui.node("text_edit_core").bounds();
+    let alpha_rect = controller
+        .with(|c| c.visual_cursor_for_offset(2))
+        .expect("caret inside alpha");
+    let alpha_pt = PxPosition::from_f32_xy(
+        editor_bounds.x.to_f32() + alpha_rect.x.to_f32(),
+        editor_bounds.y.to_f32() + alpha_rect.y.to_f32() + alpha_rect.height.to_f32() * 0.5,
+    );
+
+    ui.touch_start(1, alpha_pt);
+    for _ in 0..2 {
+        ui.advance(std::time::Duration::from_millis(200));
+    }
+    assert!(!has_placed_component(
+        &ui,
+        "cupertino_touch_magnifier_popup"
+    ));
+    for _ in 0..2 {
+        ui.advance(std::time::Duration::from_millis(200));
+    }
+
+    assert_eq!(
+        controller.with(|c| c.selected_text()),
+        Some("alpha".to_string())
+    );
+    assert!(has_placed_component(&ui, "cupertino_touch_magnifier_popup"));
+    assert!(has_placed_component(
+        &ui,
+        "cupertino_touch_selection_handle_popup"
+    ));
+    assert!(!has_any_menu_item(&ui));
+
+    ui.touch_end(1);
+    ui.frames(3);
+    assert!(!has_placed_component(
+        &ui,
+        "cupertino_touch_magnifier_popup"
+    ));
+    assert!(has_placed_component(
+        &ui,
+        "cupertino_touch_selection_handle_popup"
+    ));
+    assert!(has_menu_item(&ui, "Copy"));
+}
+
+#[test]
+fn touch_handle_drag_updates_selection_and_activates_magnifier() {
+    let controller_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let mut ui = UiTest::new().viewport(400, 260).content(move || {
+        cupertino_ctx_fixture(
+            probe.clone(),
+            "alpha beta gamma".to_string(),
+            "Cupertino drag handle field".to_string(),
+            false,
+            true,
+            true,
+        );
+    });
+    ui.frames(2);
+    let controller = controller_probe.get().expect("controller");
+    let editor_bounds = ui.node("text_edit_core").bounds();
+    let alpha_rect = controller
+        .with(|c| c.visual_cursor_for_offset(2))
+        .expect("caret inside alpha");
+    let alpha_pt = PxPosition::from_f32_xy(
+        editor_bounds.x.to_f32() + alpha_rect.x.to_f32(),
+        editor_bounds.y.to_f32() + alpha_rect.y.to_f32() + alpha_rect.height.to_f32() * 0.5,
+    );
+
+    ui.touch_start(1, alpha_pt);
+    for _ in 0..3 {
+        ui.advance(std::time::Duration::from_millis(260));
+    }
+    ui.touch_end(1);
+    ui.frames(3);
+    assert_eq!(
+        controller.with(|c| c.selected_text()),
+        Some("alpha".to_string())
+    );
+
+    let snapshot = ui.inspect_components();
+    let handles = snapshot
+        .nodes()
+        .iter()
+        .filter(|n| {
+            n.name() == "cupertino_touch_selection_handle_popup" && n.layout_coordinates().is_some()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(handles.len(), 2, "expected Start and End selection handles");
+
+    // End handle sits below the end of "alpha" (rightmost handle).
+    let end_handle = handles
+        .iter()
+        .max_by(|a, b| {
+            let ax = a.bounds().expect("a bounds").x;
+            let bx = b.bounds().expect("b bounds").x;
+            ax.total_cmp(&bx)
+        })
+        .expect("end handle");
+    let end_box = end_handle.bounds().expect("end handle bounds");
+    let handle_center = PxPosition::from_f32_xy(
+        end_box.x + end_box.width * 0.5,
+        end_box.y + end_box.height * 0.5,
+    );
+    let gamma_rect = controller
+        .with(|c| c.visual_cursor_for_offset(14))
+        .expect("caret inside gamma");
+    let drag_target = PxPosition::from_f32_xy(
+        editor_bounds.x.to_f32() + gamma_rect.x.to_f32(),
+        handle_center.y,
+    );
+
+    ui.touch_start(2, handle_center);
+    ui.frames(1);
+    assert!(has_placed_component(&ui, "cupertino_touch_magnifier_popup"));
+    ui.touch_move(2, drag_target);
+    ui.frames(2);
+    let selected = controller.with(|c| c.selected_text()).unwrap_or_default();
+    assert!(
+        selected.len() > "alpha".len(),
+        "dragging End handle should extend selection, got {selected:?}"
+    );
+    ui.touch_end(2);
+    ui.frames(2);
+    assert!(!has_placed_component(
+        &ui,
+        "cupertino_touch_magnifier_popup"
+    ));
+}
+
+#[test]
+fn secure_field_hides_copy_and_cut_and_blocks_clipboard_leak_while_allowing_paste() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tessera_ui::{
+        MOUSE_POINTER_ID, PressKeyEventType,
+        clipboard::{ClipboardAction, ClipboardResponse, request_clipboard_action},
+    };
+
+    let controller_probe = TestProbe::default();
+    let secret_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let s_probe = secret_probe.clone();
+    let mut ui = UiTest::new().viewport(420, 260).content(move || {
+        cupertino_secure_ctx_fixture(probe.clone(), s_probe.clone());
+    });
+    ui.frames(2);
+    let controller = controller_probe.get().expect("controller");
+    let (_, node) = ui.accessibility_node("Cupertino secret ctx");
+    let bounds = node.bounds().expect("bounds");
+    let center = PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    ui.pointer_press(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(2);
+    assert!(!has_menu_item(&ui, "Copy"));
+    assert!(!has_menu_item(&ui, "Cut"));
+    assert!(has_menu_item(&ui, "Paste"));
+    assert!(has_menu_item(&ui, "Select All"));
+
+    click_menu_item(&mut ui, "Select All");
+    let copied = Rc::new(RefCell::new(None::<String>));
+    let copied_clone = copied.clone();
+    ui.run(move || {
+        request_clipboard_action(ClipboardAction::Copy, move |resp| {
+            if let ClipboardResponse::Write(write) = resp {
+                *copied_clone.borrow_mut() = Some(write.text().to_owned());
+                write.complete(true);
+            }
+        });
+    });
+    ui.frames(1);
+    assert_eq!(copied.borrow().as_deref(), None);
+
+    ui.run(|| {
+        request_clipboard_action(ClipboardAction::Paste("hunter2".into()), |_| {});
+    });
+    ui.frames(2);
+    assert_eq!(secret_probe.get(), "hunter2");
+    assert_eq!(
+        controller.with(|c| c.text()),
+        std::iter::repeat_n(BULLET, "hunter2".len()).collect::<String>()
+    );
+}
+
+#[test]
+fn read_only_field_hides_cut_and_paste_and_allows_copy_and_select_all() {
+    use tessera_ui::{MOUSE_POINTER_ID, PressKeyEventType};
+
+    let controller_probe = TestProbe::default();
+    let probe = controller_probe.clone();
+    let mut ui = UiTest::new().viewport(420, 260).content(move || {
+        cupertino_ctx_fixture(
+            probe.clone(),
+            "read only".to_string(),
+            "Cupertino ro ctx".to_string(),
+            true,
+            false,
+            false,
+        );
+    });
+    ui.frames(2);
+    let (_, node) = ui.accessibility_node("Cupertino ro ctx");
+    let bounds = node.bounds().expect("bounds");
+    let center = PxPosition::from_f32_xy(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    ui.pointer_press(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, center, PressKeyEventType::Right);
+    ui.frames(2);
+    assert!(!has_menu_item(&ui, "Cut"));
+    assert!(!has_menu_item(&ui, "Paste"));
+    assert!(has_menu_item(&ui, "Copy"));
+    assert!(has_menu_item(&ui, "Select All"));
+}
+
+#[test]
+fn search_field_and_text_editor_context_menu_and_clear_button_work() {
+    use tessera_ui::{MOUSE_POINTER_ID, PressKeyEventType};
+
+    let search_probe = TestProbe::default();
+    let editor_probe = TestProbe::default();
+    let sp = search_probe.clone();
+    let ep = editor_probe.clone();
+    let mut ui = UiTest::new().viewport(420, 320).content(move || {
+        cupertino_search_and_editor_fixture(sp.clone(), ep.clone());
+    });
+    ui.frames(2);
+    let search = search_probe.get().expect("search");
+    let editor = editor_probe.get().expect("editor");
+
+    let (_, editor_node) = ui.accessibility_node("Cupertino editor ctx");
+    let eb = editor_node.bounds().expect("editor bounds");
+    let editor_center = PxPosition::from_f32_xy(
+        ((eb.x0 + eb.x1) * 0.5) as f32,
+        ((eb.y0 + eb.y1) * 0.5) as f32,
+    );
+    ui.pointer_press(MOUSE_POINTER_ID, editor_center, PressKeyEventType::Right);
+    ui.frames(1);
+    ui.pointer_release(MOUSE_POINTER_ID, editor_center, PressKeyEventType::Right);
+    ui.frames(2);
+    assert!(has_menu_item(&ui, "Select All"));
+    click_menu_item(&mut ui, "Select All");
+    assert_eq!(
+        editor.with(|c| c.selected_text()),
+        Some("line one\nline two".to_string())
+    );
+
+    let (clear_id, _) = ui.accessibility_node("Clear text");
+    assert!(ui.accessibility_action(clear_id, Action::Click));
+    ui.frames(2);
+    assert_eq!(search.with(|c| c.text()), "");
+}
