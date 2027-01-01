@@ -40,27 +40,33 @@ struct SampleBuffer {
 }
 
 impl SampleBuffer {
-    fn map_uptime(&mut self, uptime_ms: i64) -> Instant {
-        let now = Instant::now();
+    fn map_uptime(&mut self, phase: jint, uptime_ms: i64, now: Instant) -> Instant {
         if uptime_ms <= 0 {
             return now;
         }
-        let mapped = match &self.anchor {
-            Some(anchor) => {
-                let delta_ms = uptime_ms - anchor.uptime_ms;
-                if delta_ms >= 0 {
-                    anchor
-                        .instant
-                        .checked_add(Duration::from_millis(delta_ms as u64))
-                        .unwrap_or(now)
-                } else {
-                    anchor
-                        .instant
-                        .checked_sub(Duration::from_millis((-delta_ms) as u64))
-                        .unwrap_or(anchor.instant)
-                }
+        let candidate = self.anchor.as_ref().map(|anchor| {
+            let delta_ms = uptime_ms - anchor.uptime_ms;
+            if delta_ms >= 0 {
+                anchor
+                    .instant
+                    .checked_add(Duration::from_millis(delta_ms as u64))
+                    .unwrap_or(now)
+            } else {
+                anchor
+                    .instant
+                    .checked_sub(Duration::from_millis((-delta_ms) as u64))
+                    .unwrap_or(anchor.instant)
             }
-            None => {
+        });
+        let mapped = match candidate {
+            Some(mapped)
+                if phase != 0
+                    || (mapped <= now
+                        && now.saturating_duration_since(mapped) <= Duration::from_millis(200)) =>
+            {
+                mapped
+            }
+            _ => {
                 self.anchor = Some(ClockAnchor {
                     uptime_ms,
                     instant: now,
@@ -72,16 +78,15 @@ impl SampleBuffer {
             Some(prev) if mapped < prev => prev,
             _ => mapped,
         };
-        let clamped = if monotonic > now { now } else { monotonic };
-        self.last_instant = Some(clamped);
-        clamped
+        self.last_instant = Some(monotonic);
+        monotonic
     }
 
     fn push(&mut self, pointer_id: u64, phase: jint, x: f32, y: f32, uptime_ms: i64) {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        let timestamp = self.map_uptime(uptime_ms);
+        let timestamp = self.map_uptime(phase, uptime_ms, Instant::now());
         if self.samples.len() >= MAX_BUFFERED_SAMPLES {
             self.samples.pop_front();
         }
@@ -91,6 +96,100 @@ impl SampleBuffer {
             position: PxPosition::from_f32_xy(x, y),
             timestamp,
         });
+    }
+
+    fn take_samples(
+        &mut self,
+        pointer_id: u64,
+        phase: winit::event::TouchPhase,
+    ) -> (Vec<AndroidTouchSample>, Option<Instant>) {
+        if self.samples.is_empty() {
+            return (Vec::new(), None);
+        }
+        let target_phase = match phase {
+            winit::event::TouchPhase::Started => 0,
+            winit::event::TouchPhase::Moved => 2,
+            winit::event::TouchPhase::Ended => 3,
+            winit::event::TouchPhase::Cancelled => 4,
+        };
+        let mut historical = Vec::new();
+        let mut terminal_time = None;
+        match phase {
+            winit::event::TouchPhase::Started => {
+                if !self
+                    .samples
+                    .iter()
+                    .any(|entry| entry.pointer_id == pointer_id && entry.phase == 0)
+                {
+                    return (historical, None);
+                }
+                let mut idx = 0;
+                while idx < self.samples.len() {
+                    let entry = self.samples[idx];
+                    if entry.pointer_id != pointer_id {
+                        idx += 1;
+                        continue;
+                    }
+                    self.samples.remove(idx);
+                    if entry.phase == 0 {
+                        terminal_time = Some(entry.timestamp);
+                        break;
+                    }
+                }
+            }
+            winit::event::TouchPhase::Moved => {
+                let mut idx = 0;
+                while idx < self.samples.len() {
+                    let entry = self.samples[idx];
+                    if entry.pointer_id != pointer_id {
+                        idx += 1;
+                        continue;
+                    }
+                    if entry.phase == 1 {
+                        if let Some(removed) = self.samples.remove(idx) {
+                            historical.push(removed);
+                        }
+                        continue;
+                    }
+                    if entry.phase == 0 {
+                        // Drop stale start entry so moved samples never stall behind it.
+                        self.samples.remove(idx);
+                        continue;
+                    }
+                    if entry.phase == 2 {
+                        if let Some(removed) = self.samples.remove(idx) {
+                            terminal_time = Some(removed.timestamp);
+                        }
+                        break;
+                    }
+                    // Encountered Ended/Cancelled before a matching Moved; stop without consuming it.
+                    break;
+                }
+            }
+            winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
+                if !self
+                    .samples
+                    .iter()
+                    .any(|entry| entry.pointer_id == pointer_id && entry.phase == target_phase)
+                {
+                    return (historical, None);
+                }
+                let mut idx = 0;
+                while idx < self.samples.len() {
+                    let entry = self.samples[idx];
+                    if entry.pointer_id != pointer_id {
+                        idx += 1;
+                        continue;
+                    }
+                    self.samples.remove(idx);
+                    if entry.phase == target_phase {
+                        terminal_time = Some(entry.timestamp);
+                        break;
+                    }
+                }
+            }
+        }
+        (historical, terminal_time)
     }
 }
 
@@ -194,38 +293,5 @@ pub(crate) fn take_touch_samples(
     if !ACTIVE.load(Ordering::Acquire) {
         return (Vec::new(), None);
     }
-    let mut guard = BUFFER.lock();
-    if guard.samples.is_empty() {
-        return (Vec::new(), None);
-    }
-    let target_phase = match phase {
-        winit::event::TouchPhase::Started => 0,
-        winit::event::TouchPhase::Moved => 2,
-        winit::event::TouchPhase::Ended => 3,
-        winit::event::TouchPhase::Cancelled => 4,
-    };
-    let mut historical = Vec::new();
-    let mut terminal_time = None;
-    let mut idx = 0;
-    while idx < guard.samples.len() {
-        let entry = guard.samples[idx];
-        if entry.pointer_id != pointer_id {
-            idx += 1;
-            continue;
-        }
-        if phase == winit::event::TouchPhase::Moved && entry.phase == 1 {
-            if let Some(removed) = guard.samples.remove(idx) {
-                historical.push(removed);
-            }
-            continue;
-        }
-        if entry.phase == target_phase {
-            if let Some(removed) = guard.samples.remove(idx) {
-                terminal_time = Some(removed.timestamp);
-            }
-            break;
-        }
-        break;
-    }
-    (historical, terminal_time)
+    BUFFER.lock().take_samples(pointer_id, phase)
 }

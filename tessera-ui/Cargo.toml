@@ -106,7 +106,7 @@ parking_lot.workspace = true
 tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "tracing-log"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "MediaQueryList", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
+web-sys = { workspace = true, features = ["AddEventListenerOptions", "console", "CssStyleDeclaration", "Document", "Element", "HtmlCanvasElement", "MediaQueryList", "Performance", "PointerEvent", "Window", "Response", "Url", "HtmlElement", "Event", "EventTarget", "DomRect", "VisualViewport", "Node"] }
 web-time.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]

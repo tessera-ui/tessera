@@ -467,3 +467,71 @@ fn nested_list_inside_scroll_view_scrolls_with_single_pointer_drag_without_click
     ui.frame();
     assert_eq!(selected.get(), Some(2), "tap must still select the row");
 }
+
+#[tessera]
+fn tall_scroll_fixture() {
+    column().children(|| {
+        scroll_view()
+            .edge_effect(ScrollEdgeEffectStyle::None)
+            .modifier(Modifier::new().size(Dp(100.0), Dp(100.0)))
+            .child(|| {
+                for index in 0..100 {
+                    row_item(index);
+                }
+            });
+    });
+}
+
+#[test]
+fn touch_drag_scrolls_one_to_one_without_double_scrolling() {
+    let mut ui = UiTest::new()
+        .viewport(200, 200)
+        .scale_factor(1.0)
+        .content(tall_scroll_fixture);
+    ui.frame();
+    assert_eq!(top(&mut ui, 0), 0);
+
+    ui.touch_start(1, PxPosition::from_f32_xy(50.0, 90.0));
+    ui.frame();
+    for step in 1..=6 {
+        ui.advance(Duration::from_millis(80));
+        ui.touch_move(1, PxPosition::from_f32_xy(50.0, 90.0 - (step * 10) as f32));
+        ui.frame();
+    }
+    let after_drag = top(&mut ui, 0);
+    // 60px total movement scrolls 1:1 (previously ~-112px due to double scrolling).
+    assert!(
+        (-62..=-58).contains(&after_drag),
+        "touch drag must scroll 1:1 with pointer movement (expected ~-60), got {after_drag}"
+    );
+    ui.advance(Duration::from_millis(80));
+    ui.touch_end(1);
+    ui.frame();
+}
+
+#[test]
+fn hitch_coalesced_touch_release_does_not_teleport() {
+    let mut ui = UiTest::new()
+        .viewport(200, 200)
+        .scale_factor(1.0)
+        .content(tall_scroll_fixture);
+    ui.frame();
+
+    ui.touch_start(1, PxPosition::from_f32_xy(50.0, 95.0));
+    ui.frame();
+    ui.advance(Duration::from_millis(50));
+    // First post-hitch move plus coalesced moves dispatched within sub-millisecond burst.
+    for step in 1..=6 {
+        ui.touch_move(1, PxPosition::from_f32_xy(50.0, 95.0 - (step * 12) as f32));
+        ui.advance(Duration::from_micros(20));
+    }
+    ui.touch_end(1);
+    ui.frame();
+    ui.advance(Duration::from_millis(16));
+    ui.frame();
+    let offset = -top(&mut ui, 0);
+    assert!(
+        offset < 150,
+        "hitch-coalesced touch release must not teleport scroll offset: got {offset}"
+    );
+}

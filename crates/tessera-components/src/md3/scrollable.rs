@@ -2051,6 +2051,7 @@ impl ScrollableViewportPointerModifierNode {
         let is_cursor_in_component = cursor_position_rel
             .map(|pos| is_position_inside_bounds(computed_data, pos))
             .unwrap_or(false);
+        let mut started_inertia_this_call = false;
         for change in changes {
             let changes = std::slice::from_mut(change);
             let is_touch_scroll = matches!(
@@ -2253,17 +2254,20 @@ impl ScrollableViewportPointerModifierNode {
                     .as_ref()
                     .map(|connection| connection.pre_fling(available_velocity))
                     .unwrap_or(ScrollVelocity::ZERO);
+                let start_time = now.unwrap_or(release_timestamp);
                 let inertia_started = self.controller.with_mut(|c| {
-                    c.start_inertia(release_timestamp, available_velocity - consumed_velocity);
+                    c.start_inertia(start_time, available_velocity - consumed_velocity);
                     c.active_inertia.is_some()
                 });
+                started_inertia_this_call = inertia_started;
                 self.inertia_active.set(inertia_started);
                 if !inertia_started && let Some(connection) = &connection {
                     connection.post_fling(ScrollVelocity::ZERO);
                 }
             }
         }
-        if let Some(now) = now
+        if !started_inertia_this_call
+            && let Some(now) = now
             && self.controller.with(|c| c.active_inertia.is_some())
         {
             self.advance_inertia(now, &computed_data, transform);
@@ -3194,6 +3198,49 @@ mod scroll_tests {
                 outer.with(|c| c.child_position().y),
                 0.0,
                 "cross-axis vertical drift must not leak into outer vertical scroller"
+            );
+        }
+
+        #[tessera]
+        fn hitch_release_case(
+            controller_out: tessera_ui::testing::TestProbe<Option<State<ScrollableController>>>,
+        ) {
+            let controller = remember(ScrollableController::new);
+            controller_out.set(Some(controller));
+            crate::md3::scrollable::scrollable()
+                .vertical(true)
+                .controller(controller)
+                .scrollbar_behavior(crate::md3::scrollable::ScrollBarBehavior::Hidden)
+                .child(|| {
+                    spacer().modifier(Modifier::new().fill_max_width().height(Dp(4000.0)));
+                });
+        }
+
+        #[test]
+        fn hitch_before_touch_release_does_not_jump_on_lift_frame() {
+            let controller_probe = tessera_ui::testing::TestProbe::default();
+            let cp = controller_probe.clone();
+            let mut session = UiTest::new()
+                .content(move || hitch_release_case(cp.clone()))
+                .viewport(360, 640);
+            session.frame();
+            let controller = controller_probe.get().expect("controller");
+
+            session.touch_start(1, PxPosition::from_f32_xy(180.0, 500.0));
+            session.frame();
+            session.advance(std::time::Duration::from_millis(55));
+            session.touch_move(1, PxPosition::from_f32_xy(180.0, 440.0));
+            session.advance(std::time::Duration::from_micros(50));
+            session.touch_move(1, PxPosition::from_f32_xy(180.0, 380.0));
+            session.frame();
+            let before_release = controller.with(|c| c.child_position().y);
+            session.advance(std::time::Duration::from_micros(50));
+            session.touch_end(1);
+            session.frame();
+            let on_release = controller.with(|c| c.child_position().y);
+            assert!(
+                (on_release - before_release).abs() < 1.0,
+                "release frame must not jump ahead from stale timestamp: before={before_release}, on_release={on_release}"
             );
         }
     }

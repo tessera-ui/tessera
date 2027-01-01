@@ -35,6 +35,8 @@ pub mod linux_platform_views;
 pub mod macos_platform_views;
 #[cfg(target_family = "wasm")]
 pub mod web_platform_views;
+#[cfg(target_family = "wasm")]
+mod web_touch_history;
 #[cfg(target_os = "windows")]
 pub mod windows_platform_views;
 mod work;
