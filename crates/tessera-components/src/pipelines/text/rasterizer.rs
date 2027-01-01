@@ -841,12 +841,28 @@ fn rasterize_color_glyph(
     None
 }
 
-/// Rasterizes a glyph using `skrifa` and `tiny-skia` with outline hinting.
-///
-/// Handles COLRv0/COLRv1 color vector glyphs, embedded PNG bitmap strikes
-/// (`sbix`/`CBDT`), and hinted or unhinted monochrome outlines.
+/// Creates a reusable TrueType/CFF hinting instance for `(font, size, coords)`.
+pub(crate) fn create_hinting_instance(
+    font_data: &FontData,
+    font_size: f32,
+    normalized_coords: &[NormalizedCoord],
+) -> Option<HintingInstance> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let font = FontRef::from_index(font_data.data.data(), font_data.index).ok()?;
+    HintingInstance::new(
+        &font.outline_glyphs(),
+        Size::new(font_size),
+        LocationRef::new(normalized_coords),
+        HintingOptions::default(),
+    )
+    .ok()
+}
+
+/// Rasterizes a hinted glyph using a caller-cached [`HintingInstance`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rasterize_glyph(
+pub(crate) fn rasterize_glyph_with_hinting(
     font_data: &FontData,
     glyph_id: u32,
     font_size: f32,
@@ -855,6 +871,7 @@ pub(crate) fn rasterize_glyph(
     skew_deg: f32,
     embolden: bool,
     fg_rgba: [u8; 4],
+    hinting: Option<&HintingInstance>,
 ) -> Option<RasterizedGlyph> {
     rasterize_glyph_inner(
         font_data,
@@ -865,7 +882,7 @@ pub(crate) fn rasterize_glyph(
         skew_deg,
         embolden,
         fg_rgba,
-        true,
+        hinting,
     )
 }
 
@@ -890,7 +907,7 @@ pub(crate) fn rasterize_glyph_unhinted(
         skew_deg,
         embolden,
         fg_rgba,
-        false,
+        None,
     )
 }
 
@@ -904,7 +921,7 @@ fn rasterize_glyph_inner(
     skew_deg: f32,
     embolden: bool,
     fg_rgba: [u8; 4],
-    hinted: bool,
+    hinting: Option<&HintingInstance>,
 ) -> Option<RasterizedGlyph> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -919,18 +936,7 @@ fn rasterize_glyph_inner(
     }
 
     let size = Size::new(font_size);
-    let hinting = hinted
-        .then(|| {
-            HintingInstance::new(
-                &font.outline_glyphs(),
-                size,
-                location,
-                HintingOptions::default(),
-            )
-            .ok()
-        })
-        .flatten();
-    let path = outline_to_path(&font, gid, size, location, hinting.as_ref())
+    let path = outline_to_path(&font, gid, size, location, hinting)
         .or_else(|| outline_to_path(&font, gid, size, location, None));
     #[cfg(target_vendor = "apple")]
     let path = match path {

@@ -106,6 +106,7 @@ impl GraphicsWorkDiagnostics {
 pub struct GraphicsDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    limits: Arc<wgpu::Limits>,
     work: Arc<Mutex<GraphicsWorkDiagnostics>>,
     frame_uploads: Arc<FrameUploads>,
     prelude: Arc<Mutex<Option<wgpu::CommandEncoder>>>,
@@ -121,9 +122,11 @@ struct FrameUploads {
 
 impl GraphicsDevice {
     pub(crate) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let limits = Arc::new(device.limits());
         Self {
             device,
             queue,
+            limits,
             work: Arc::new(Mutex::new(GraphicsWorkDiagnostics {
                 owner: crate::next_unique_id(),
                 groups: FxHashMap::default(),

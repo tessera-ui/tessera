@@ -198,15 +198,25 @@ impl RenderCore {
         }
 
         #[cfg(all(
-            any(target_family = "wasm", target_os = "ios", target_os = "macos"),
+            any(
+                target_family = "wasm",
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos"
+            ),
             not(feature = "debug-dirty-overlay")
         ))]
         {
+            #[cfg(target_os = "android")]
+            let composition_active = self
+                .android_platform_view_host
+                .as_ref()
+                .is_some_and(|host| host.has_composition());
             #[cfg(target_os = "ios")]
             let composition_active = self.ios_composition_active;
             #[cfg(target_os = "macos")]
             let composition_active = self.macos_composition_active;
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
             let composition_active = false;
             if !self.size_changed
                 && !graph.has_platform_views()
@@ -268,7 +278,10 @@ impl RenderCore {
             .clone()
             .filter(|_| graph.has_platform_views() || self.linux_composition_active);
         #[cfg(target_family = "wasm")]
-        let web_host = self.web_platform_views.clone();
+        let web_host = self
+            .web_platform_views
+            .clone()
+            .filter(|_| graph.has_platform_views() || self.web_composition_active);
         #[cfg(target_os = "ios")]
         let has_platform_host = ios_host.is_some();
         #[cfg(target_os = "macos")]
@@ -288,7 +301,7 @@ impl RenderCore {
         )))]
         let has_platform_host = false;
 
-        if !has_platform_host {
+        if !has_platform_host && !cfg!(target_family = "wasm") {
             // Defer swapchain acquisition for offscreen frames so drawable waits
             // do not stall pass planning, compute work, or offscreen encoding.
             let (output_frame, reconfigure_after_present) = match self.render_into_view_inner(
@@ -605,6 +618,7 @@ impl RenderCore {
             ) {
                 warn!(%error, "Failed to apply Web DOM scene order");
             }
+            self.web_composition_active = !placements.is_empty();
             graph
         } else {
             graph
@@ -864,10 +878,6 @@ impl RenderCore {
         } else {
             None
         };
-        let raw_is_full = raw_damage.is_none_or(|d| {
-            d.intersection(&target_rect)
-                .is_some_and(|rect| rect == target_rect)
-        });
         let has_damage =
             damage.is_some_and(|damage| damage.width > Px::ZERO && damage.height > Px::ZERO);
         let local_graph = damage
@@ -883,11 +893,26 @@ impl RenderCore {
         } else {
             damage
         };
-        let full_redraw = damage.is_none();
-        let damage = damage
-            .unwrap_or(target_rect)
-            .intersection(&target_rect)
-            .unwrap_or(PxRect::ZERO);
+        let mut full_redraw = damage.is_none();
+        // Scrolling screens with fixed chrome typically damage >80% of the
+        // viewport. Upgrading large damage to a full redraw avoids a separate
+        // `Damage Clear Pass` and lets non-sampling frames render directly to
+        // the swapchain without an intermediate offscreen blit.
+        if !cfg!(feature = "debug-dirty-overlay")
+            && !full_redraw
+            && let Some(rect) = damage.and_then(|d| d.intersection(&target_rect))
+            && rect_area(rect) * 2 >= rect_area(target_rect)
+        {
+            full_redraw = true;
+        }
+        let damage = if full_redraw {
+            target_rect
+        } else {
+            damage
+                .unwrap_or(target_rect)
+                .intersection(&target_rect)
+                .unwrap_or(PxRect::ZERO)
+        };
         let local_graph = local_graph.as_ref().filter(|_| !full_redraw);
         #[cfg(not(feature = "debug-dirty-overlay"))]
         if self.surface.is_none()
@@ -997,15 +1022,15 @@ impl RenderCore {
             SurfaceOutput::Acquired { direct_texture, .. } => direct_texture.is_some(),
             SurfaceOutput::Deferred { .. } => self.surface.is_some() && !graph.has_platform_views(),
         };
+        let direct_srgb_ok = !has_srgb_blend || self.surface_supports_srgb_blend_view;
         let use_direct = !cfg!(feature = "debug-dirty-overlay")
             && self.surface_supports_draw_format_view
+            && direct_srgb_ok
             && self.targets.msaa_view.is_none()
             && self.config.width == self.draw_config.width
             && self.config.height == self.draw_config.height
-            && raw_is_full
             && (full_redraw || damage == target_rect)
             && !has_scene_read_or_compute
-            && !has_srgb_blend
             && can_target_swapchain;
 
         let mut acquired_frame: Option<(wgpu::SurfaceTexture, bool)> = None;
@@ -1031,6 +1056,26 @@ impl RenderCore {
             tex.map(|tex| {
                 tex.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(self.draw_config.format),
+                    ..Default::default()
+                })
+            })
+        } else {
+            None
+        };
+        let direct_srgb_view = if use_direct
+            && has_srgb_blend
+            && let Some(srgb_format) = self.targets.srgb_blend_format
+            && srgb_format != self.config.format
+        {
+            let tex = match output {
+                SurfaceOutput::Acquired { direct_texture, .. } => direct_texture,
+                SurfaceOutput::Deferred { .. } => {
+                    acquired_frame.as_ref().map(|(frame, _)| &frame.texture)
+                }
+            };
+            tex.map(|tex| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(srgb_format),
                     ..Default::default()
                 })
             })
@@ -1080,12 +1125,15 @@ impl RenderCore {
                 blit: &self.blit,
             };
             let direct_target = use_direct.then(|| {
-                let color = direct_view.as_ref().unwrap_or_else(|| match output {
+                let output_view = match output {
                     SurfaceOutput::Acquired { view, .. } => view,
                     SurfaceOutput::Deferred { .. } => deferred_output_view
                         .as_ref()
                         .expect("direct surface view acquired before encoding"),
-                });
+                };
+                let color = direct_view.as_ref().unwrap_or(output_view);
+                let srgb_color =
+                    has_srgb_blend.then(|| direct_srgb_view.as_ref().unwrap_or(output_view));
                 let stencil = if state.targets.stencil.texture().size() == texture_size {
                     &state.targets.stencil
                 } else {
@@ -1095,7 +1143,7 @@ impl RenderCore {
                         .as_ref()
                         .expect("direct stencil allocated when sizes differ")
                 };
-                (color, stencil)
+                (color, srgb_color, stencil)
             });
             // Sampling must see this frame's empty scene, not the retained predecessor.
             let clear_before_sampling = !use_direct
@@ -1195,7 +1243,7 @@ impl RenderCore {
 
             if use_direct && !scene_written {
                 // An empty direct frame still needs to clear the acquired swapchain image.
-                let (color, _) = direct_target.expect("direct target present");
+                let (color, _, _) = direct_target.expect("direct target present");
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Direct Clear Pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1499,7 +1547,11 @@ impl RenderCore {
         resolve_msaa: bool,
         clip_stack: &mut SmallVec<[PxRect; 16]>,
         damage: PxRect,
-        direct_target: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
+        direct_target: Option<(
+            &wgpu::TextureView,
+            Option<&wgpu::TextureView>,
+            &wgpu::TextureView,
+        )>,
     ) {
         match pass {
             RenderPassRef::Compute(items) => {
@@ -1545,22 +1597,25 @@ impl RenderCore {
                 };
                 let (write_target, stencil_view, msaa_view) = match blend_space {
                     DrawBlendSpace::Linear => match direct_target {
-                        Some((color, stencil)) => (color, stencil, None),
+                        Some((color, _, stencil)) => (color, stencil, None),
                         None => (
                             &state.targets.offscreen,
                             &state.targets.stencil,
                             state.targets.msaa_view.as_ref(),
                         ),
                     },
-                    DrawBlendSpace::Srgb => (
-                        state
-                            .targets
-                            .offscreen_srgb_blend
-                            .as_ref()
-                            .expect("sRGB blend target initialized"),
-                        &state.targets.stencil,
-                        state.targets.msaa_srgb_blend.as_ref(),
-                    ),
+                    DrawBlendSpace::Srgb => match direct_target {
+                        Some((_, Some(srgb_color), stencil)) => (srgb_color, stencil, None),
+                        _ => (
+                            state
+                                .targets
+                                .offscreen_srgb_blend
+                                .as_ref()
+                                .expect("sRGB blend target initialized"),
+                            &state.targets.stencil,
+                            state.targets.msaa_srgb_blend.as_ref(),
+                        ),
+                    },
                 };
                 render_current_pass(RenderPassParams {
                     msaa_view,

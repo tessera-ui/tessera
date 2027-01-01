@@ -381,16 +381,12 @@ pub(crate) fn is_family_installed(family_name: &str) -> bool {
     engine.font_cx.collection.family_id(family_name).is_some()
 }
 
-pub(crate) fn any_uncovered_char(
-    family_name: Option<&str>,
-    text: &str,
-    mut predicate: impl FnMut(char) -> bool,
-) -> bool {
+pub(crate) fn uncovered_chars(family_name: Option<&str>, text: &str) -> SmallVec<[char; 16]> {
     if text.is_empty() {
-        return false;
+        return SmallVec::new();
     }
     let Some(family_name) = family_name else {
-        return text.chars().any(predicate);
+        return text.chars().filter(|ch| !ch.is_control()).collect();
     };
     let faces: SmallVec<[(Blob<u8>, CharmapIndex); 4]> = {
         let resources = tessera_ui::runtime_resource::<TextResources>();
@@ -398,7 +394,7 @@ pub(crate) fn any_uncovered_char(
         let engine = &mut *guard;
         let Some(family) = engine.font_cx.collection.family_by_name(family_name) else {
             drop(guard);
-            return text.chars().any(predicate);
+            return text.chars().filter(|ch| !ch.is_control()).collect();
         };
         family
             .fonts()
@@ -411,24 +407,25 @@ pub(crate) fn any_uncovered_char(
             .collect()
     };
     if faces.is_empty() {
-        return text.chars().any(predicate);
+        return text.chars().filter(|ch| !ch.is_control()).collect();
     }
     let charmaps: SmallVec<[Charmap<'_>; 4]> = faces
         .iter()
         .filter_map(|(blob, index)| index.charmap(blob.data()))
         .collect();
+    let mut uncovered = SmallVec::new();
     for ch in text.chars() {
-        if ch.is_control() {
+        if ch.is_control() || uncovered.contains(&ch) {
             continue;
         }
         let covered = charmaps
             .iter()
             .any(|charmap| charmap.map(ch as u32).is_some_and(|gid| gid != 0));
-        if !covered && predicate(ch) {
-            return true;
+        if !covered {
+            uncovered.push(ch);
         }
     }
-    false
+    uncovered
 }
 
 fn linear_to_srgb_channel(value: f32) -> f32 {

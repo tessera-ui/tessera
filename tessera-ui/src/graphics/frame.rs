@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 #[derive(Debug)]
 struct Page {
@@ -21,7 +22,7 @@ enum Binding {
 #[derive(Debug, Hash, Eq, PartialEq)]
 struct GroupKey {
     layout: wgpu::BindGroupLayout,
-    entries: Vec<(u32, Binding)>,
+    entries: SmallVec<[(u32, Binding); 8]>,
 }
 
 #[derive(Debug, Default)]
@@ -82,7 +83,7 @@ impl super::GraphicsDevice {
             usage == wgpu::BufferUsages::UNIFORM || usage == wgpu::BufferUsages::STORAGE,
             "frame buffers must be uniform or storage buffers"
         );
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let (alignment, maximum) = if usage == wgpu::BufferUsages::UNIFORM {
             (
                 limits.min_uniform_buffer_offset_alignment,
@@ -166,7 +167,7 @@ impl super::GraphicsDevice {
     /// Reuses bindings for buffer ranges, textures and samplers across frames.
     /// Array bindings are not reused.
     pub fn cached_bind_group(&self, descriptor: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
-        let entries: Option<Vec<_>> = descriptor
+        let entries: Option<SmallVec<[(u32, Binding); 8]>> = descriptor
             .entries
             .iter()
             .map(|entry| {
