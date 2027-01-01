@@ -4253,6 +4253,9 @@ impl TextEditorController {
             self.clear_composition();
             self.edit_state.apply_action(action);
             let after_text = self.text();
+            self.reset_cursor_blink();
+            self.ensure_cursor_visible();
+            self.invalidate_text_layout();
             if after_text != before_text {
                 let kind = coalesce_kind_for_action(action, &before_selection, &self.selection());
                 self.undo_history.record_edit(
@@ -4264,9 +4267,6 @@ impl TextEditorController {
                     Instant::now(),
                 );
             }
-            self.reset_cursor_blink();
-            self.ensure_cursor_visible();
-            self.invalidate_text_layout();
             return;
         }
 
@@ -7304,6 +7304,10 @@ mod tests {
         let runtime = tessera_ui::RuntimeSession::new();
         let _scope = runtime.enter();
         let mut controller = TextEditorController::new(Dp(16.0), Some(Dp(24.0)));
+        // Warm up the font database before the timed typing sequence so cold
+        // shaper initialization cannot span the undo coalescing window.
+        controller.set_text(" ");
+        controller.set_text("");
         assert!(!controller.can_undo());
         assert!(!controller.can_redo());
 
