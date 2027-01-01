@@ -115,6 +115,8 @@ enum RendererUserEvent {
     #[cfg(target_os = "ios")]
     DisplayLinkTick,
     #[cfg(target_os = "android")]
+    ChoreographerTick,
+    #[cfg(target_os = "android")]
     AndroidInsetsChanged,
     #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
     SystemDisplayPreferencesChanged,
@@ -367,6 +369,10 @@ pub struct Renderer<F> {
     _android_touch_history: Option<crate::android::touch_history::TouchHistoryBridge>,
     #[cfg(target_os = "android")]
     android_platform_view_host: Option<crate::android::platform_views::PlatformViewHost>,
+    #[cfg(target_os = "android")]
+    android_choreographer: Option<crate::android::choreographer::AndroidChoreographer>,
+    #[cfg(target_os = "android")]
+    android_suspended: bool,
     #[cfg(target_os = "ios")]
     ios_platform_views: Rc<RefCell<crate::ios::platform_views::IosPlatformViews>>,
     #[cfg(target_os = "ios")]
@@ -399,6 +405,8 @@ pub struct Renderer<F> {
     web_init_epoch: u64,
     #[cfg(target_family = "wasm")]
     web_init_in_progress: bool,
+    #[cfg(target_family = "wasm")]
+    _web_touch_history: Option<crate::web_touch_history::WebTouchHistoryBridge>,
     #[cfg(feature = "profiling")]
     pending_redraw_reasons: BTreeSet<RedrawReason>,
 }
@@ -490,6 +498,8 @@ where
             web_init_epoch: 0,
             #[cfg(target_family = "wasm")]
             web_init_in_progress: false,
+            #[cfg(target_family = "wasm")]
+            _web_touch_history: None,
             #[cfg(feature = "profiling")]
             pending_redraw_reasons: BTreeSet::new(),
         };
@@ -558,6 +568,7 @@ where
             pending_web_inits: Rc::new(RefCell::new(Vec::new())),
             web_init_epoch: 0,
             web_init_in_progress: false,
+            _web_touch_history: None,
             #[cfg(feature = "profiling")]
             pending_redraw_reasons: BTreeSet::new(),
         };
@@ -637,6 +648,8 @@ where
             _android_insets: android_insets,
             _android_touch_history: android_touch_history,
             android_platform_view_host,
+            android_choreographer: None,
+            android_suspended: false,
             pending_desktop_window_action: Rc::default(),
             #[cfg(any(target_os = "macos", target_os = "ios", target_family = "wasm"))]
             system_theme_observer: None,
@@ -1616,14 +1629,36 @@ where
         if self.ios_suspended {
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.android_suspended {
+            return;
+        }
         let _session = self.session.enter();
         #[cfg(target_os = "ios")]
         if self.ios_display_link.is_some() {
             self.redraw_request_pending.store(true, Ordering::Release);
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Some(choreographer) = self.android_choreographer.as_ref() {
+            self.redraw_request_pending.store(true, Ordering::Release);
+            choreographer.schedule();
+            return;
+        }
         if let Some(app) = self.app.as_ref() {
             Self::try_request_redraw(app.window(), self.redraw_request_pending.as_ref());
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn ensure_android_choreographer(&mut self) {
+        if self.android_choreographer.is_none()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            self.android_choreographer =
+                crate::android::choreographer::AndroidChoreographer::new(move || {
+                    let _ = proxy.send_event(RendererUserEvent::ChoreographerTick);
+                });
         }
     }
 
@@ -1699,6 +1734,14 @@ where
             module.register_pipelines(&mut context);
         }
 
+        let web_touch_history = {
+            use winit::platform::web::WindowExtWebSys;
+            render_core
+                .window()
+                .canvas()
+                .and_then(|canvas| crate::web_touch_history::WebTouchHistoryBridge::new(&canvas))
+        };
+        self._web_touch_history = web_touch_history;
         self.app = Some(render_core);
         self.web_init_in_progress = false;
         self.apply_pending_window_size();
@@ -1719,6 +1762,10 @@ where
     fn request_redraw_with_reasons(&mut self, source: WakeSource, mut reasons: Vec<RedrawReason>) {
         #[cfg(target_os = "ios")]
         if self.ios_suspended {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.android_suspended {
             return;
         }
         let _session = self.session.enter();
@@ -2096,7 +2143,11 @@ where
             );
             (samples, hardware_time.unwrap_or_else(Instant::now))
         };
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_family = "wasm")]
+        let event_time =
+            crate::web_touch_history::take_touch_timestamp(touch_event.id, touch_event.phase)
+                .unwrap_or_else(Instant::now);
+        #[cfg(all(not(target_os = "android"), not(target_family = "wasm")))]
         let event_time = Instant::now();
 
         match touch_event.phase {
@@ -2555,6 +2606,11 @@ where
                 }
                 crate::system_bars::reapply_current();
             }
+            #[cfg(target_os = "android")]
+            {
+                self.android_suspended = false;
+                self.ensure_android_choreographer();
+            }
             if let Some(app) = self.app.as_ref() {
                 sync_system_theme(app.window());
             }
@@ -2721,12 +2777,16 @@ where
             #[cfg(target_os = "ios")]
             self.ensure_ios_display_link();
             #[cfg(target_os = "android")]
-            TesseraRuntime::with_mut(|runtime| {
-                runtime
-                    .component_tree
-                    .focus_owner_mut()
-                    .set_owner_focused(window.has_focus());
-            });
+            {
+                self.android_suspended = false;
+                self.ensure_android_choreographer();
+                TesseraRuntime::with_mut(|runtime| {
+                    runtime
+                        .component_tree
+                        .focus_owner_mut()
+                        .set_owner_focused(window.has_focus());
+                });
+            }
             self.install_runtime_redraw_waker();
 
             if let Some(context) = self.plugin_context(event_loop) {
@@ -2764,9 +2824,13 @@ where
         let _session = self.session.enter();
         debug!("Suspending renderer; tearing down WGPU resources.");
         #[cfg(target_os = "android")]
-        if let Some(back) = self.android_back.as_mut() {
-            back.set_enabled(false);
-            crate::system_back::dispatch(crate::system_back::SystemBackEvent::Cancelled);
+        {
+            self.android_suspended = true;
+            self.android_choreographer = None;
+            if let Some(back) = self.android_back.as_mut() {
+                back.set_enabled(false);
+                crate::system_back::dispatch(crate::system_back::SystemBackEvent::Cancelled);
+            }
         }
         #[cfg(feature = "profiling")]
         submit_runtime_meta(RuntimeMeta {
@@ -2822,6 +2886,7 @@ where
             self.redraw_request_pending.store(false, Ordering::Release);
             #[cfg(target_family = "wasm")]
             {
+                self._web_touch_history = None;
                 self.web_init_epoch = self.web_init_epoch.wrapping_add(1);
                 self.web_init_in_progress = false;
                 self.pending_web_inits.borrow_mut().clear();
@@ -2875,8 +2940,17 @@ where
             }
         }
         #[cfg(not(target_os = "ios"))]
-        if let Some(app) = self.app.as_ref() {
-            crate::window_insets::platform::refresh(app.window(), event_loop);
+        {
+            #[cfg(target_os = "android")]
+            if !self.android_suspended
+                && self.redraw_request_pending.load(Ordering::Acquire)
+                && let Some(choreographer) = self.android_choreographer.as_ref()
+            {
+                choreographer.schedule();
+            }
+            if let Some(app) = self.app.as_ref() {
+                crate::window_insets::platform::refresh(app.window(), event_loop);
+            }
         }
     }
 
@@ -3187,6 +3261,15 @@ where
                     }
                     return;
                 }
+                #[cfg(target_os = "android")]
+                if let Some(choreographer) = self.android_choreographer.as_ref() {
+                    if !self.android_suspended {
+                        // Pace redraws through `AChoreographer` so touch wakeups align to VSync.
+                        self.redraw_request_pending.store(true, Ordering::Release);
+                        choreographer.schedule();
+                    }
+                    return;
+                }
                 self.handle_redraw_requested(event_loop);
             }
             _ => (),
@@ -3242,6 +3325,20 @@ where
                 let still_pending = self.redraw_request_pending.load(Ordering::Acquire);
                 if let Some(link) = self.ios_display_link.as_mut() {
                     link.set_active(still_pending);
+                }
+            }
+            #[cfg(target_os = "android")]
+            RendererUserEvent::ChoreographerTick => {
+                if self.android_suspended {
+                    return;
+                }
+                if self.redraw_request_pending.load(Ordering::Acquire) {
+                    self.handle_redraw_requested(event_loop);
+                }
+                if self.redraw_request_pending.load(Ordering::Acquire)
+                    && let Some(choreographer) = self.android_choreographer.as_ref()
+                {
+                    choreographer.schedule();
                 }
             }
             #[cfg(target_os = "android")]

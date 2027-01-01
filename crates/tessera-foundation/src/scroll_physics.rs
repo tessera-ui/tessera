@@ -7,7 +7,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use tessera_ui::time::Instant;
 
-const MIN_SAMPLE_INTERVAL: Duration = Duration::from_micros(1500);
+const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(4);
 const VELOCITY_EMA_TIME_CONSTANT_SECS: f32 = 0.010;
 
 const SPLINE_INFLEXION: f32 = 0.35;
@@ -42,7 +42,7 @@ impl ScrollVelocity {
 /// A bounded, recency-weighted velocity estimator for pointer samples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrollVelocityTracker {
-    samples: VecDeque<(Instant, Duration, ScrollVelocity)>,
+    samples: VecDeque<(Instant, Duration, f32, f32)>,
     pending_delta: ScrollVelocity,
     last_sample_time: Instant,
     has_moved: bool,
@@ -78,31 +78,41 @@ impl ScrollVelocityTracker {
         if duration < MIN_SAMPLE_INTERVAL {
             return;
         }
-        let dt = duration.as_secs_f32();
+        let dx = self.pending_delta.x;
+        let dy = self.pending_delta.y;
+        self.pending_delta = ScrollVelocity::default();
         self.last_sample_time = now;
         self.has_moved = true;
-        let velocity = ScrollVelocity::new(self.pending_delta.x / dt, self.pending_delta.y / dt);
-        self.pending_delta = ScrollVelocity::default();
-        if velocity.x.is_finite() && velocity.y.is_finite() {
-            self.samples.push_back((now, duration, velocity));
+        if dx.is_finite() && dy.is_finite() {
+            self.samples.push_back((now, duration, dx, dy));
             self.prune(now);
         }
     }
 
     /// Returns the estimated release velocity at `now`, if recent samples exist.
     pub fn resolve(&mut self, now: Instant) -> Option<ScrollVelocity> {
-        if now >= self.last_sample_time {
+        if now >= self.last_sample_time
+            && (self.pending_delta.x != 0.0 || self.pending_delta.y != 0.0)
+        {
             let tail_dt = now.duration_since(self.last_sample_time);
-            if (self.pending_delta.x != 0.0 || self.pending_delta.y != 0.0) && !tail_dt.is_zero() {
-                let dt = tail_dt.as_secs_f32();
-                let velocity =
-                    ScrollVelocity::new(self.pending_delta.x / dt, self.pending_delta.y / dt);
-                self.pending_delta = ScrollVelocity::default();
+            let dx = self.pending_delta.x;
+            let dy = self.pending_delta.y;
+            self.pending_delta = ScrollVelocity::default();
+            if tail_dt >= MIN_SAMPLE_INTERVAL {
                 self.last_sample_time = now;
                 self.has_moved = true;
-                if velocity.x.is_finite() && velocity.y.is_finite() {
-                    self.samples.push_back((now, tail_dt, velocity));
+                if dx.is_finite() && dy.is_finite() {
+                    self.samples.push_back((now, tail_dt, dx, dy));
                 }
+            } else if let Some(last) = self.samples.back_mut()
+                && now.saturating_duration_since(last.0) < self.idle_cutoff
+            {
+                last.0 = now;
+                last.1 += tail_dt;
+                last.2 += dx;
+                last.3 += dy;
+                self.last_sample_time = now;
+                self.has_moved = true;
             }
         }
 
@@ -112,13 +122,22 @@ impl ScrollVelocityTracker {
 
         self.prune(now);
         let mut iter = self.samples.iter().copied();
-        let (_, _, first_vel) = iter.next()?;
-        let mut estimate = first_vel;
-        for (_, duration, sample_vel) in iter {
-            let dt = duration.as_secs_f32().max(1e-4);
-            let alpha = (1.0 - (-dt / VELOCITY_EMA_TIME_CONSTANT_SECS).exp()).clamp(0.05, 1.0);
-            estimate.x += (sample_vel.x - estimate.x) * alpha;
-            estimate.y += (sample_vel.y - estimate.y) * alpha;
+        let (_, first_duration, first_dx, first_dy) = iter.next()?;
+        let first_dt = first_duration.as_secs_f32();
+        if first_dt <= 0.0 {
+            return None;
+        }
+        let mut estimate = ScrollVelocity::new(first_dx / first_dt, first_dy / first_dt);
+        for (_, duration, dx, dy) in iter {
+            let dt = duration.as_secs_f32();
+            if dt <= 0.0 {
+                continue;
+            }
+            let sample_vx = dx / dt;
+            let sample_vy = dy / dt;
+            let alpha = (1.0 - (-dt / VELOCITY_EMA_TIME_CONSTANT_SECS).exp()).clamp(0.0, 1.0);
+            estimate.x += (sample_vx - estimate.x) * alpha;
+            estimate.y += (sample_vy - estimate.y) * alpha;
         }
         Some(estimate)
     }
@@ -129,7 +148,7 @@ impl ScrollVelocityTracker {
     }
 
     fn prune(&mut self, now: Instant) {
-        while let Some(&(timestamp, _, _)) = self.samples.front() {
+        while let Some(&(timestamp, _, _, _)) = self.samples.front() {
             if now.saturating_duration_since(timestamp) > self.sample_window
                 || self.samples.len() > 128
             {
@@ -519,6 +538,37 @@ mod velocity_tests {
                     < 0.01
             );
         }
+    }
+
+    #[test]
+    fn hitch_coalesced_burst_before_release_does_not_spike_velocity() {
+        let now = Instant::now();
+        let mut tracker =
+            ScrollVelocityTracker::new(now, Duration::from_millis(90), Duration::from_millis(45));
+        // 50ms hitch followed by first post-hitch move and 11 coalesced moves over 0.11ms.
+        let post_hitch = now + Duration::from_millis(50);
+        tracker.push_delta(post_hitch, 0.0, -15.0);
+        for i in 1..=11_u64 {
+            tracker.push_delta(post_hitch + Duration::from_micros(i * 10), 0.0, -15.0);
+        }
+        // Release arrives 0.09ms later (tail_dt = 0.2ms).
+        let resolved = tracker
+            .resolve(post_hitch + Duration::from_micros(200))
+            .expect("coalesced post-hitch burst should resolve");
+        assert!(
+            resolved.y > -4000.0 && resolved.y < -3000.0,
+            "coalesced burst must merge into prior segment instead of spiking: got {}",
+            resolved.y
+        );
+    }
+
+    #[test]
+    fn isolated_sub_millisecond_burst_does_not_explode() {
+        let now = Instant::now();
+        let mut tracker =
+            ScrollVelocityTracker::new(now, Duration::from_millis(90), Duration::from_millis(45));
+        tracker.push_delta(now + Duration::from_micros(50), 0.0, -100.0);
+        assert_eq!(tracker.resolve(now + Duration::from_micros(100)), None);
     }
 }
 

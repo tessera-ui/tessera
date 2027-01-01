@@ -53,7 +53,10 @@ const SCROLLER_HOLD: Duration = Duration::from_secs(1);
 const SCROLLER_FADE: Duration = Duration::from_millis(250);
 const STRETCH_HOLD: Duration = Duration::from_millis(80);
 const STRETCH_DECAY: f32 = 16.0;
-const INERTIA_DECAY: f32 = 3.5;
+const INERTIA_DECAY: f32 = 2.0;
+const MAX_FLING_SPEED_DP: f32 = 6000.0;
+const FIRST_FLING_FRAME_MAX_DT: Duration = Duration::from_millis(32);
+const FLING_FRAME_MAX_DT: Duration = Duration::from_millis(100);
 const MIN_FLING_SPEED: f32 = 40.0;
 const STOP_FLING_SPEED: f32 = 8.0;
 const SOFT_EDGE: f64 = 24.0;
@@ -362,11 +365,19 @@ fn restart_fling(
     dragging: State<bool>,
     shown: State<Eased>,
     extents: Rc<Cell<Extents>>,
-    velocity: ScrollVelocity,
+    mut velocity: ScrollVelocity,
+    release_time: tessera_ui::time::Instant,
 ) {
-    if velocity.is_zero() {
+    let speed = velocity.x.hypot(velocity.y);
+    let max_speed = MAX_FLING_SPEED_DP * (tessera_ui::dp::scale_factor() as f32).max(1.0);
+    if !speed.is_finite() || velocity.is_zero() {
         fling_slot.borrow_mut().take();
         return;
+    }
+    if speed > max_speed {
+        let scale = max_speed / speed;
+        velocity.x *= scale;
+        velocity.y *= scale;
     }
     let activity_slot = activity_slot.clone();
     let task = spawn_local(async move {
@@ -376,7 +387,8 @@ fn restart_fling(
         shown.set_if_changed(Eased::new(1.0, SCROLLER_FADE));
         let mut moved = false;
         let mut inertia = ExponentialInertia::new(0.0, 0.0, velocity, INERTIA_DECAY);
-        let mut last = None;
+        let mut last = Some(release_time);
+        let mut first_step = true;
         run_frames(offset, |current_offset, now| {
             if dragging.is_alive() && dragging.get() {
                 return false;
@@ -384,10 +396,16 @@ fn restart_fling(
             let Some(prev) = last.replace(now) else {
                 return true;
             };
-            let dt = now.saturating_duration_since(prev);
+            let max_dt = if first_step {
+                FIRST_FLING_FRAME_MAX_DT
+            } else {
+                FLING_FRAME_MAX_DT
+            };
+            let dt = now.saturating_duration_since(prev).min(max_dt);
             if dt.is_zero() {
                 return true;
             }
+            first_step = false;
             let step = inertia.advance(dt);
             let (max_x, max_y) = extents.get().max_offset();
             let (mut next_x, mut next_y) = *current_offset;
@@ -667,7 +685,7 @@ pub fn scroll_view(
                     &mut scope,
                     ScrollGestureConfig { consume: false },
                     |event, _change, scroll| {
-                        if !event.is_pointer_inside() {
+                        if !event.is_pointer_inside() || scroll.source == ScrollEventSource::Touch {
                             return;
                         }
                         wheel_fling.borrow_mut().take();
@@ -787,6 +805,7 @@ pub fn scroll_view(
                                 shown,
                                 drag_extents.clone(),
                                 velocity,
+                                change.timestamp,
                             );
                         }
                     },
