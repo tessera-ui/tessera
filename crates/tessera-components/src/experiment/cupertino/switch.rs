@@ -22,7 +22,10 @@ use crate::{
     boxed::boxed,
     modifier::ModifierExt as _,
     pipelines::{
-        liquid_glass::{LiquidGlassElement, lens::LiquidLensCommand},
+        liquid_glass::{
+            LiquidGlassElement,
+            lens::{LiquidLensCommand, LiquidLensOptics},
+        },
         perceptual_fill::PerceptualFillCommand,
         shape::command::ShapeCommand,
     },
@@ -549,6 +552,7 @@ impl DrawModifierNode for ThumbLens {
                 },
                 pixels_per_point: Dp(1.0).to_pixels_f32(),
                 opacity: self.opacity,
+                optics: LiquidLensOptics::default(),
             });
         content.draw(context.render_input);
     }

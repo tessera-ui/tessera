@@ -11,15 +11,15 @@ use tessera_ui::{
     ComputedData, Constraint, CursorEventContent, Dp, DrawModifierContent, DrawModifierContext,
     DrawModifierNode, FocusRequester, GestureState, LayoutPolicy, LayoutResult, MeasurementError,
     Modifier, PointerEventPass, PointerId, PointerInput, PointerInputModifierNode,
-    PressKeyEventType, Px, PxPosition, PxSize, RenderSlot, RenderSlotWith, SemanticsModifierNode,
-    State, WindowInsets,
+    PressKeyEventType, Px, PxPosition, RenderSlot, RenderSlotWith, SemanticsModifierNode, State,
+    WindowInsets,
     accesskit::{Action as AxAction, Role, Toggled},
     launch,
     layout::{LayoutChild, MeasureScope, Stack, layout},
     modifier::{FocusModifierExt as _, ModifierCapabilityExt as _},
     provide_context, remember, tessera,
     time::Instant,
-    use_context,
+    use_context, visual_layer,
 };
 
 use crate::{
@@ -29,12 +29,14 @@ use crate::{
     column::column,
     modifier::ModifierExt as _,
     pipelines::{
-        liquid_glass::{LiquidGlassCommand, LiquidGlassElement, lens::LiquidLensCommand},
+        liquid_glass::{
+            LiquidGlassCommand, LiquidGlassElement,
+            lens::{LiquidLensCommand, LiquidLensOptics},
+        },
         perceptual_fill::{PerceptualFillCommand, PerceptualLine},
-        shape::command::ShapeCommand,
     },
     row::row,
-    shape_def::{ResolvedShape, Shape},
+    shape_def::Shape,
     spacer::spacer,
 };
 
@@ -672,12 +674,17 @@ fn sidebar_tab_column(
         });
 }
 
-const TAB_TRAVEL_SPRING: (f32, f32) = (16.0, 0.82);
-const TAB_SCRUB_SPRING: (f32, f32) = (26.0, 0.92);
-const TAB_FLIGHT_LIFT_SPRING: (f32, f32) = (22.0, 0.88);
-const FLOATING_TAB_LENS_GROW_W: f32 = 18.0;
-const FLOATING_TAB_LENS_GROW_H: f32 = 16.0;
-const FLOATING_TAB_LENS_EDGE_OVERHANG: f32 = 8.0;
+const TAB_TRAVEL_SPRING: (f32, f32) = (17.5, 0.66);
+const TAB_SCRUB_SPRING: (f32, f32) = (28.0, 0.72);
+const TAB_FLIGHT_LIFT_SPRING: (f32, f32) = (24.0, 0.62);
+const TAB_STRETCH_SPRING: (f32, f32) = (24.0, 0.48);
+const TAB_BAR_SCALE_SPRING: (f32, f32) = (22.0, 0.64);
+const TAB_BAR_SHIFT_SPRING: (f32, f32) = (22.0, 0.70);
+const FLOATING_TAB_LENS_GROW_W: f32 = 30.0;
+const FLOATING_TAB_LENS_GROW_H: f32 = 18.0;
+const FLOATING_TAB_LENS_EDGE_OVERHANG: f32 = 11.0;
+const FLOATING_TAB_LENS_STRETCH_W: f32 = 34.0;
+const FLOATING_TAB_LENS_STRETCH_H: f32 = -14.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct TabScrubPress {
@@ -688,6 +695,7 @@ pub(super) struct TabScrubPress {
     pub start_x: f32,
     pub start_y: f32,
     pub scrubbing: bool,
+    pub edge_overshoot: f32,
 }
 
 fn scrub_metrics(rel_x: f32, width: f32, count: usize) -> (usize, f32) {
@@ -701,10 +709,27 @@ fn scrub_metrics(rel_x: f32, width: f32, count: usize) -> (usize, f32) {
     (index, position)
 }
 
+fn edge_overshoot_dp(rel_x: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    let scale = Dp(1.0).to_pixels_f32().max(f32::EPSILON);
+    let raw_px = if rel_x < 0.0 {
+        rel_x
+    } else if rel_x > width {
+        rel_x - width
+    } else {
+        0.0
+    };
+    let raw_dp = raw_px / scale;
+    (raw_dp / 60.0).tanh() * 4.5
+}
+
 pub(super) struct FloatingTabPointer {
     pub press: State<Option<TabScrubPress>>,
     pub count: usize,
     pub allow_vertical_scroll_yield: bool,
+    pub commit_on_release: bool,
     pub on_select: Option<CallbackWith<usize>>,
 }
 
@@ -754,6 +779,7 @@ impl PointerInputModifierNode for FloatingTabPointer {
                                 start_x: x,
                                 start_y: y,
                                 scrubbing: false,
+                                edge_overshoot: 0.0,
                             });
                         }
                     }
@@ -780,13 +806,16 @@ impl PointerInputModifierNode for FloatingTabPointer {
                                 let (index, scrub_pos) =
                                     scrub_metrics(sample_pos.x, width, self.count);
                                 active.position = scrub_pos;
+                                active.edge_overshoot = edge_overshoot_dp(sample_pos.x, width);
                                 if change.gesture_state == GestureState::Dragged {
                                     change.consume();
                                     if index != active.index {
                                         active.index = index;
-                                        active.committed = Some(index);
-                                        if let Some(on_select) = self.on_select {
-                                            on_select.call(index);
+                                        if !self.commit_on_release {
+                                            active.committed = Some(index);
+                                            if let Some(on_select) = self.on_select {
+                                                on_select.call(index);
+                                            }
                                         }
                                     }
                                 } else {
@@ -841,14 +870,19 @@ impl PointerInputModifierNode for FloatingTabPointer {
 pub(super) struct TabLensTarget {
     pub position: f32,
     pub held: bool,
+    pub edge_overshoot: f32,
 }
 
-/// Spring-driven position and refractive lens lift for floating capsule navigation controls.
+/// Spring-driven position, refractive lens lift, jelly squash-and-stretch, and outer bar response
+/// for floating capsule navigation controls.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct TabLensMotion {
     position: Animatable,
     press_lift: LensLiftMotion,
     flight_lift: Animatable,
+    stretch: Animatable,
+    bar_scale: Animatable,
+    bar_shift: Animatable,
     held: bool,
     delta: FrameDelta,
 }
@@ -863,6 +897,9 @@ impl TabLensMotion {
                 TAB_FLIGHT_LIFT_SPRING.0,
                 TAB_FLIGHT_LIFT_SPRING.1,
             ),
+            stretch: Animatable::spring(0.0, TAB_STRETCH_SPRING.0, TAB_STRETCH_SPRING.1),
+            bar_scale: Animatable::spring(1.0, TAB_BAR_SCALE_SPRING.0, TAB_BAR_SCALE_SPRING.1),
+            bar_shift: Animatable::spring(0.0, TAB_BAR_SHIFT_SPRING.0, TAB_BAR_SHIFT_SPRING.1),
             held: false,
             delta: FrameDelta::default(),
         }
@@ -872,10 +909,31 @@ impl TabLensMotion {
         self.position.value()
     }
 
+    /// Clamped lift factor in `[0.0, 1.0]` for opacity, blending, and rest-pill crossfade.
     pub(super) fn lift(&self) -> f32 {
         self.press_lift
             .value()
             .max(self.flight_lift.value().clamp(0.0, 1.0))
+    }
+
+    /// Non-negative lift factor preserving spring overshoot above `1.0` for lens geometry.
+    pub(super) fn lift_scale(&self) -> f32 {
+        self.press_lift
+            .scale_value()
+            .max(self.flight_lift.value().max(0.0))
+    }
+
+    /// Signed velocity-driven jelly deformation (`> 0` stretched wide/flat, `< 0` landing bounce).
+    pub(super) fn stretch(&self) -> f32 {
+        self.stretch.value()
+    }
+
+    pub(super) fn bar_scale(&self) -> f32 {
+        self.bar_scale.value().clamp(0.95, 1.08)
+    }
+
+    pub(super) fn bar_shift_dp(&self) -> f32 {
+        self.bar_shift.value()
     }
 
     fn flight_drive(&self) -> f32 {
@@ -884,7 +942,30 @@ impl TabLensMotion {
         }
         let travel = (self.position.value() - self.position.target()).abs();
         let speed = self.position.velocity().abs();
-        (travel.min(1.0) * 0.90 + (speed / 6.0).min(1.0) * 0.40).clamp(0.0, 1.0)
+        (travel.min(1.0) * 1.05 + (speed / 7.0).min(1.0) * 0.55).clamp(0.0, 1.0)
+    }
+
+    fn stretch_drive(&self, prev_speed: f32, dt: f32) -> f32 {
+        if self.position.is_idle() {
+            return 0.0;
+        }
+        let speed = self.position.velocity().abs();
+        let speed_term = (speed / 13.0).tanh();
+        let speed_rate = if dt > 1.0e-5 {
+            (speed - prev_speed) / dt
+        } else {
+            0.0
+        };
+        let brake_term = ((-speed_rate).max(0.0) / 95.0).min(0.60);
+        (speed_term - brake_term).clamp(-0.55, 1.0)
+    }
+
+    fn bar_scale_drive(&self) -> f32 {
+        if self.held {
+            1.038
+        } else {
+            1.0 + 0.015 * self.flight_lift.value().clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -898,6 +979,12 @@ impl Motion for TabLensMotion {
             && self.press_lift.is_idle_at(target.held)
             && self.flight_lift.target() == 0.0
             && self.flight_lift.is_idle()
+            && self.stretch.target() == 0.0
+            && self.stretch.is_idle()
+            && self.bar_scale.target() == (if target.held { 1.038 } else { 1.0 })
+            && self.bar_scale.is_idle()
+            && self.bar_shift.target() == target.edge_overshoot
+            && self.bar_shift.is_idle()
     }
 
     fn retarget(&mut self, target: TabLensTarget, now: Instant) {
@@ -914,15 +1001,28 @@ impl Motion for TabLensMotion {
         }
         self.position.set_target(target.position);
         self.press_lift.set_held(target.held, now);
+        self.bar_shift.set_target(target.edge_overshoot);
+        self.bar_scale.set_target(self.bar_scale_drive());
     }
 
     fn advance(&mut self, now: Instant) -> bool {
         let dt = self.delta.step(now);
+        let prev_speed = self.position.velocity().abs();
         self.position.tick(dt);
         self.flight_lift.set_target(self.flight_drive());
         self.flight_lift.tick(dt);
+        self.stretch.set_target(self.stretch_drive(prev_speed, dt));
+        self.stretch.tick(dt);
+        self.bar_scale.set_target(self.bar_scale_drive());
+        self.bar_scale.tick(dt);
+        self.bar_shift.tick(dt);
         let lifting = self.press_lift.tick(dt, now);
-        lifting || !self.position.is_idle() || !self.flight_lift.is_idle()
+        lifting
+            || !self.position.is_idle()
+            || !self.flight_lift.is_idle()
+            || !self.stretch.is_idle()
+            || !self.bar_scale.is_idle()
+            || !self.bar_shift.is_idle()
     }
 }
 
@@ -931,34 +1031,105 @@ impl Motion for TabLensMotion {
 pub(super) struct FloatingLensSpec {
     pub position: f32,
     pub lift: f32,
+    pub lift_scale: f32,
+    pub stretch: f32,
     pub count: usize,
     pub grow_w: f32,
     pub grow_h: f32,
+    pub stretch_w: f32,
+    pub stretch_h: f32,
     pub edge_overhang: f32,
     pub inset: f32,
 }
 
 impl FloatingLensSpec {
+    fn effective_growth(self, height_dp: f32) -> (f32, f32, f32) {
+        let lift_alpha = self.lift.clamp(0.0, 1.0);
+        let lift_geom = self.lift_scale.max(0.0);
+        let base_h = (height_dp - self.inset * 2.0).max(0.0);
+        let grow_w = (self.grow_w * lift_geom + self.stretch_w * self.stretch * lift_alpha)
+            .max(-(self.grow_w.max(0.0) * 0.5));
+        let raw_grow_h = self.grow_h * lift_geom + self.stretch_h * self.stretch * lift_alpha;
+        let min_lens_h = (base_h - 4.0).max(1.0);
+        let grow_h = (base_h + raw_grow_h).max(min_lens_h) - base_h;
+        let overhang = self.edge_overhang * lift_geom + 4.0 * self.stretch.abs() * lift_alpha;
+        (grow_w, grow_h, overhang)
+    }
+
     pub(super) fn rect_dp(self, width_dp: f32, height_dp: f32) -> Option<[f32; 4]> {
-        let lift = self.lift.clamp(0.0, 1.0);
-        if self.count == 0 || lift <= 0.001 || width_dp <= 0.0 || height_dp <= 0.0 {
+        let lift_alpha = self.lift.clamp(0.0, 1.0);
+        if self.count == 0 || lift_alpha <= 0.001 || width_dp <= 0.0 || height_dp <= 0.0 {
             return None;
         }
         let slot_w = width_dp / self.count as f32;
-        let clamped = self.position.clamp(0.0, (self.count - 1) as f32);
         let base_w = (slot_w - self.inset * 2.0).max(0.0);
         let base_h = (height_dp - self.inset * 2.0).max(0.0);
-        let grow_w = self.grow_w * lift;
-        let grow_h = self.grow_h * lift;
+        let (grow_w, grow_h, overhang) = self.effective_growth(height_dp);
         let lens_w = base_w + grow_w;
         let lens_h = base_h + grow_h;
-        let ideal_x = slot_w * clamped + self.inset - grow_w * 0.5;
-        let overhang = self.edge_overhang * lift;
+        let ideal_x = slot_w * self.position + self.inset - grow_w * 0.5;
         let min_x = -overhang;
         let max_x = (width_dp - lens_w + overhang).max(min_x);
         let lens_x = ideal_x.clamp(min_x, max_x);
         let lens_y = self.inset - grow_h * 0.5;
         Some([lens_x, lens_y, lens_w, lens_h])
+    }
+
+    fn invert_bar_size_dp(self, lens_w_dp: f32, lens_h_dp: f32) -> [f32; 2] {
+        let lift_alpha = self.lift.clamp(0.0, 1.0);
+        let lift_geom = self.lift_scale.max(0.0);
+        let grow_w = (self.grow_w * lift_geom + self.stretch_w * self.stretch * lift_alpha)
+            .max(-(self.grow_w.max(0.0) * 0.5));
+        let raw_grow_h = self.grow_h * lift_geom + self.stretch_h * self.stretch * lift_alpha;
+        let bar_w = ((lens_w_dp - grow_w + self.inset * 2.0) * self.count as f32).max(1.0);
+        let candidate_h = lens_h_dp - raw_grow_h + self.inset * 2.0;
+        let bar_h = candidate_h.max(1.0);
+        let (_, eff_grow_h, _) = self.effective_growth(bar_h);
+        let exact_h = (lens_h_dp - eff_grow_h + self.inset * 2.0).max(1.0);
+        [bar_w, exact_h]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LensAlignedContentLayout {
+    spec: FloatingLensSpec,
+}
+
+impl LayoutPolicy for LensAlignedContentLayout {
+    fn measure_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn placement_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn measure(&self, scope: &mut MeasureScope<'_>) -> Result<LayoutResult, MeasurementError> {
+        let parent = *scope.parent_constraint().as_ref();
+        let lens_w = parent.width.resolve_max().unwrap_or(Px::ZERO);
+        let lens_h = parent.height.resolve_max().unwrap_or(Px::ZERO);
+        let mut result = LayoutResult::new(ComputedData {
+            width: lens_w,
+            height: lens_h,
+        });
+        if let Some(&content) = scope.children().first() {
+            let scale = Dp(1.0).to_pixels_f32().max(f32::EPSILON);
+            let [bar_w_dp, bar_h_dp] = self
+                .spec
+                .invert_bar_size_dp(lens_w.to_f32() / scale, lens_h.to_f32() / scale);
+            let bar_w = Px((bar_w_dp * scale).round() as i32).max(Px::ZERO);
+            let bar_h = Px((bar_h_dp * scale).round() as i32).max(Px::ZERO);
+            content.measure(scope, &Constraint::exact(bar_w, bar_h))?;
+            if let Some([lx, ly, _, _]) = self.spec.rect_dp(bar_w_dp, bar_h_dp) {
+                result.place_child(
+                    content,
+                    PxPosition::from_f32_xy((-lx * scale).round(), (-ly * scale).round()),
+                );
+            } else {
+                result.place_child(content, PxPosition::ZERO);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -1012,6 +1183,7 @@ impl LayoutPolicy for FloatingLensOverlayLayout {
 #[derive(Clone, Copy, PartialEq)]
 struct FloatingLensOverlayDraw {
     opacity: f32,
+    optics: LiquidLensOptics,
 }
 
 impl DrawModifierNode for FloatingLensOverlayDraw {
@@ -1035,6 +1207,7 @@ impl DrawModifierNode for FloatingLensOverlayDraw {
                         },
                         pixels_per_point: scale,
                         opacity: self.opacity.clamp(0.0, 1.0),
+                        optics: self.optics,
                     });
             }
         }
@@ -1044,7 +1217,7 @@ impl DrawModifierNode for FloatingLensOverlayDraw {
 
 /// Renders only the foreground refractive lens surface with pass-through input and semantics.
 #[tessera]
-pub(super) fn floating_lens_overlay(opacity: f32) {
+pub(super) fn floating_lens_overlay(opacity: f32, optics: Option<LiquidLensOptics>) {
     let treatment = super::glass::resolve_glass_treatment(
         use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
     );
@@ -1054,11 +1227,14 @@ pub(super) fn floating_lens_overlay(opacity: f32) {
     spacer().modifier(
         Modifier::new()
             .fill_max_size()
-            .push_draw(FloatingLensOverlayDraw { opacity }),
+            .push_draw(FloatingLensOverlayDraw {
+                opacity,
+                optics: optics.unwrap_or_default(),
+            }),
     );
 }
 
-/// Draws the resting recessed pill and lifted drop shadow behind floating capsule items.
+/// Draws the resting recessed pill behind floating capsule items.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct FloatingTabPillDraw {
     pub dark: bool,
@@ -1106,32 +1282,6 @@ impl DrawModifierNode for FloatingTabPillDraw {
                 .fragment_mut()
                 .push_draw_command(command);
         }
-        if !self.treatment.reduce_transparency
-            && let Some([lens_x, lens_y, lens_w, lens_h]) = self.spec.rect_dp(width, height)
-        {
-            let lens_size = PxSize::new(
-                Px((lens_w * scale).round() as i32).max(Px::ZERO),
-                Px((lens_h * scale).round() as i32).max(Px::ZERO),
-            );
-            if lens_size.width > Px::ZERO && lens_size.height > Px::ZERO {
-                let mut metadata = ctx.render_input.metadata_mut();
-                let fragment = metadata.fragment_mut();
-                let shadow_index = fragment.push_draw_command(ShapeCommand::Shadow {
-                    color: Color::BLACK.with_alpha((if self.dark { 0.24 } else { 0.14 }) * lift),
-                    shape: ResolvedShape::Rounded {
-                        corner_radii: [lens_w.min(lens_h) * 0.5 * scale; 4],
-                        corner_g2: [2.0; 4],
-                    },
-                    smoothness: Dp(12.0).to_pixels_f32(),
-                });
-                let shadow_op = &mut fragment.ops_mut()[shadow_index as usize];
-                shadow_op.position_override = Some(PxPosition::from_f32_xy(
-                    (lens_x * scale).round(),
-                    ((lens_y + 2.5) * scale).round(),
-                ));
-                shadow_op.size_override = Some(lens_size);
-            }
-        }
         content.draw(ctx.render_input);
     }
 }
@@ -1177,6 +1327,54 @@ impl SemanticsModifierNode for FloatingCapsuleItemSemantics {
 }
 
 #[tessera]
+fn floating_tab_lens_content(
+    items: Vec<TabItem>,
+    selection: usize,
+    spec: FloatingLensSpec,
+    tint_color: Color,
+    theme: CupertinoTheme,
+) {
+    let lift_alpha = spec.lift.clamp(0.0, 1.0);
+    layout(LensAlignedContentLayout { spec })
+        .modifier(
+            Modifier::new()
+                .fill_max_size()
+                .clip_shape(Shape::CAPSULE)
+                .alpha(lift_alpha),
+        )
+        .child(move || {
+            let items = items.clone();
+            row()
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .modifier(Modifier::new().fill_max_size())
+                .children(move || {
+                    for (index, item) in items.iter().cloned().enumerate() {
+                        floating_tab_item_visual(item, index == selection, tint_color, theme);
+                    }
+                });
+        });
+}
+
+#[tessera]
+fn floating_tab_lens_layer(
+    items: Vec<TabItem>,
+    selection: usize,
+    spec: FloatingLensSpec,
+    tint_color: Color,
+    theme: CupertinoTheme,
+    dark: bool,
+) {
+    let lift_alpha = spec.lift.clamp(0.0, 1.0);
+    layout(Stack)
+        .modifier(Modifier::new().fill_max_size())
+        .child(move || {
+            floating_tab_lens_content(items.clone(), selection, spec, tint_color, theme);
+            floating_lens_overlay(lift_alpha)
+                .optics(LiquidLensOptics::floating_tab(dark, lift_alpha));
+        });
+}
+
+#[tessera]
 fn floating_tab_capsule(
     selection: usize,
     items: Vec<TabItem>,
@@ -1199,18 +1397,34 @@ fn floating_tab_capsule(
         Some(active) => TabLensTarget {
             position: active.position,
             held: true,
+            edge_overshoot: active.edge_overshoot,
         },
         None => TabLensTarget {
             position: rest_index,
             held: false,
+            edge_overshoot: 0.0,
         },
     };
     let lens_motion = remember(|| TabLensMotion::new(rest_index));
     launch(
-        (lens_target.position.to_bits(), lens_target.held),
+        (
+            lens_target.position.to_bits(),
+            lens_target.held,
+            lens_target.edge_overshoot.to_bits(),
+        ),
         animate_to(lens_motion, lens_target),
     );
-    let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
+    let (animated_pos, lift, lift_scale, stretch, bar_scale, bar_shift_dp) =
+        lens_motion.with(|m| {
+            (
+                m.position(),
+                m.lift(),
+                m.lift_scale(),
+                m.stretch(),
+                m.bar_scale(),
+                m.bar_shift_dp(),
+            )
+        });
     let dark = theme.appearance == Appearance::Dark;
     let treatment = super::glass::resolve_glass_treatment(
         use_context::<super::theme::LiquidGlassPreference>().map(|pref| pref.get()),
@@ -1218,62 +1432,157 @@ fn floating_tab_capsule(
     let spec = FloatingLensSpec {
         position: animated_pos,
         lift,
+        lift_scale,
+        stretch,
         count,
         grow_w: FLOATING_TAB_LENS_GROW_W,
         grow_h: FLOATING_TAB_LENS_GROW_H,
+        stretch_w: FLOATING_TAB_LENS_STRETCH_W,
+        stretch_h: FLOATING_TAB_LENS_STRETCH_H,
         edge_overhang: FLOATING_TAB_LENS_EDGE_OVERHANG,
         inset: 0.0,
     };
-    glass()
-        .material(GlassMaterial::Regular)
-        .appearance(GlassAppearance::from(theme.appearance))
-        .padding(Dp(4.0))
-        .block_input(true)
-        .accessibility_role(Role::TabList)
-        .modifier(Modifier::new().fill_max_size())
+    let lens_active = lift > 0.001 && !treatment.reduce_transparency;
+    let bar_shift_px = Dp(f64::from(bar_shift_dp)).to_pixels_f32();
+    visual_layer()
+        .scale(bar_scale)
+        .translation(PxPosition::from_f32_xy(bar_shift_px, 0.0))
+        .pivot([0.5, 0.5])
         .child(move || {
             let items = items.clone();
-            layout(FloatingLensOverlayLayout { spec })
+            glass()
+                .material(GlassMaterial::Regular)
+                .appearance(GlassAppearance::from(theme.appearance))
+                .padding(Dp(4.0))
+                .block_input(true)
+                .accessibility_role(Role::TabList)
                 .modifier(Modifier::new().fill_max_size())
                 .child(move || {
                     let items = items.clone();
-                    row()
-                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .modifier(
-                            Modifier::new()
-                                .fill_max_size()
-                                .push_pointer_input(FloatingTabPointer {
-                                    press,
-                                    count,
-                                    allow_vertical_scroll_yield: false,
-                                    on_select,
-                                })
-                                .push_draw(FloatingTabPillDraw {
-                                    dark,
+                    layout(FloatingLensOverlayLayout { spec })
+                        .modifier(Modifier::new().fill_max_size())
+                        .child(move || {
+                            let items_for_overlay = items.clone();
+                            row()
+                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                .modifier(
+                                    Modifier::new()
+                                        .fill_max_size()
+                                        .push_pointer_input(FloatingTabPointer {
+                                            press,
+                                            count,
+                                            allow_vertical_scroll_yield: false,
+                                            commit_on_release: true,
+                                            on_select,
+                                        })
+                                        .push_draw(FloatingTabPillDraw {
+                                            dark,
+                                            spec,
+                                            treatment,
+                                        }),
+                                )
+                                .children(move || {
+                                    for (index, item) in items.iter().cloned().enumerate() {
+                                        let active_weight = if lens_active {
+                                            let base = (1.0 - (index as f32 - animated_pos).abs())
+                                                .clamp(0.0, 1.0);
+                                            base * (1.0 - lift)
+                                        } else {
+                                            (1.0 - (index as f32 - animated_pos).abs())
+                                                .clamp(0.0, 1.0)
+                                        };
+                                        let tab_item = floating_tab_item(
+                                            index,
+                                            item,
+                                            index == selection,
+                                            active_weight,
+                                            tint_color,
+                                            theme,
+                                        );
+                                        if let Some(on_select) = on_select {
+                                            tab_item.on_select_shared(on_select);
+                                        }
+                                    }
+                                });
+                            if lens_active {
+                                floating_tab_lens_layer(
+                                    items_for_overlay,
+                                    selection,
                                     spec,
-                                    treatment,
-                                }),
-                        )
-                        .children(move || {
-                            for (index, item) in items.iter().cloned().enumerate() {
-                                let active_weight =
-                                    (1.0 - (index as f32 - animated_pos).abs()).clamp(0.0, 1.0);
-                                let tab_item = floating_tab_item(
-                                    index,
-                                    item,
-                                    index == selection,
-                                    active_weight,
                                     tint_color,
                                     theme,
+                                    dark,
                                 );
-                                if let Some(on_select) = on_select {
-                                    tab_item.on_select_shared(on_select);
-                                }
                             }
                         });
-                    if lift > 0.001 && !treatment.reduce_transparency {
-                        floating_lens_overlay(lift);
+                });
+        });
+}
+
+#[tessera]
+fn floating_tab_item_visual(item: TabItem, is_selected: bool, ink: Color, theme: CupertinoTheme) {
+    let title = item.title;
+    let badge = item.badge;
+    let icon = item.icon;
+    let custom_icon = item.custom_icon;
+    let has_icon = custom_icon.is_some() || icon.is_some();
+    let badge_bg = theme.system_red();
+    boxed()
+        .alignment(Alignment::Center)
+        .modifier(
+            Modifier::new()
+                .weight(1.0)
+                .fill_max_height()
+                .clear_and_set_semantics(SemanticsArgs {
+                    hidden: true,
+                    ..Default::default()
+                }),
+        )
+        .children(move || {
+            let badge = badge.clone();
+            let title = title.clone();
+            column()
+                .main_axis_alignment(MainAxisAlignment::Center)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    if has_icon {
+                        let badge = badge.clone();
+                        boxed().alignment(Alignment::TopEnd).children(move || {
+                            boxed()
+                                .modifier(Modifier::new().padding_symmetric(Dp(6.0), Dp(1.0)))
+                                .children(move || {
+                                    if let Some(slot) = custom_icon {
+                                        provide_context(ContentColor(ink), move || {
+                                            slot.render();
+                                        });
+                                    } else if let Some(symbol) = icon {
+                                        symbol_glyph(symbol, ink);
+                                    }
+                                });
+                            if let Some(badge_text) = badge.clone() {
+                                tab_badge_pill(badge_text, badge_bg);
+                            }
+                        });
+                        spacer().modifier(Modifier::new().height(Dp(2.0)));
                     }
+                    let badge_inline = if !has_icon { badge.clone() } else { None };
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            text(title.clone())
+                                .single_line(true)
+                                .style(TextStyle {
+                                    font_size: Dp(10.0),
+                                    line_height: Dp(12.0),
+                                    font_weight: if is_selected { 600 } else { 500 },
+                                    ..Default::default()
+                                })
+                                .color(ink);
+                            if let Some(badge_text) = badge_inline.clone() {
+                                spacer().modifier(Modifier::new().width(Dp(4.0)));
+                                tab_badge_pill(badge_text, badge_bg);
+                            }
+                        });
                 });
         });
 }

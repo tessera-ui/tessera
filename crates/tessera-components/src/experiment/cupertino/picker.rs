@@ -720,18 +720,25 @@ fn floating_capsule_picker(
         Some(active) => TabLensTarget {
             position: active.position,
             held: true,
+            edge_overshoot: active.edge_overshoot,
         },
         None => TabLensTarget {
             position: rest_index,
             held: false,
+            edge_overshoot: 0.0,
         },
     };
     let lens_motion = remember(|| TabLensMotion::new(rest_index));
     launch(
-        (lens_target.position.to_bits(), lens_target.held),
+        (
+            lens_target.position.to_bits(),
+            lens_target.held,
+            lens_target.edge_overshoot.to_bits(),
+        ),
         animate_to(lens_motion, lens_target),
     );
-    let (animated_pos, lift) = lens_motion.with(|m| (m.position(), m.lift()));
+    let (animated_pos, lift, lift_scale, stretch) =
+        lens_motion.with(|m| (m.position(), m.lift(), m.lift_scale(), m.stretch()));
 
     let mut container_modifier = modifier
         .unwrap_or_default()
@@ -759,9 +766,13 @@ fn floating_capsule_picker(
     let spec = FloatingLensSpec {
         position: animated_pos,
         lift,
+        lift_scale,
+        stretch,
         count,
         grow_w: FLOATING_CAPSULE_LENS_GROW_W,
         grow_h: FLOATING_CAPSULE_LENS_GROW_H,
+        stretch_w: 18.0,
+        stretch_h: -6.0,
         edge_overhang: FLOATING_CAPSULE_LENS_EDGE_OVERHANG,
         inset: 0.0,
     };
@@ -784,6 +795,7 @@ fn floating_capsule_picker(
                         press,
                         count,
                         allow_vertical_scroll_yield: true,
+                        commit_on_release: false,
                         on_select,
                     });
                 }

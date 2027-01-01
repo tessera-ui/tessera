@@ -62,6 +62,58 @@ const BODY: LiquidGlassMaterial = LiquidGlassMaterial {
     ],
 };
 
+/// Optical displacement, magnification, chromatic dispersion, and shadow settings for a
+/// [`LiquidLensCommand`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiquidLensOptics {
+    pub displacement_height: f32,
+    pub displacement_strength: f32,
+    pub magnification: f32,
+    pub aberration_strength: f32,
+    pub aberration_offset: f32,
+    pub edge_start: f32,
+    pub shadow_opacity: f32,
+    pub shadow_radius: f32,
+    pub shadow_offset: f32,
+}
+
+impl Default for LiquidLensOptics {
+    fn default() -> Self {
+        Self {
+            displacement_height: 31.0,
+            displacement_strength: 7.75,
+            magnification: 0.0,
+            aberration_strength: 1.631_579,
+            aberration_offset: 17.222_22,
+            edge_start: -6.2,
+            shadow_opacity: 0.001,
+            shadow_radius: 8.0,
+            shadow_offset: 7.0,
+        }
+    }
+}
+
+impl LiquidLensOptics {
+    /// Calibrated optics matching the native iOS floating tab bar Liquid Glass lens.
+    ///
+    /// `lift` scales displacement, magnification, and chromatic dispersion smoothly to zero as the
+    /// lens settles so the background and lens interior never double-expose during fade-out.
+    pub(crate) fn floating_tab(dark: bool, lift: f32) -> Self {
+        let strength = lift.clamp(0.0, 1.0);
+        Self {
+            displacement_height: 36.0,
+            displacement_strength: 18.0 * strength,
+            magnification: 0.095 * strength,
+            aberration_strength: 4.8 * strength,
+            aberration_offset: 22.0,
+            edge_start: -10.5,
+            shadow_opacity: (if dark { 0.22 } else { 0.11 }) * strength,
+            shadow_radius: 10.0,
+            shadow_offset: 1.5,
+        }
+    }
+}
+
 /// Draw command for a pressed control rendered as a refracting lens.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiquidLensCommand {
@@ -69,16 +121,34 @@ pub(crate) struct LiquidLensCommand {
     pub element: LiquidGlassElement,
     pub pixels_per_point: f32,
     pub opacity: f32,
+    pub optics: LiquidLensOptics,
 }
 
 impl LiquidLensCommand {
+    fn reach_dp(&self) -> f32 {
+        if self.optics.shadow_opacity > 0.005 {
+            REACH.max(self.optics.shadow_radius * 2.4 + self.optics.shadow_offset.abs() + 2.0)
+        } else {
+            REACH
+        }
+    }
+
     fn padding(&self) -> Px {
-        Px((REACH * self.pixels_per_point).ceil() as i32)
+        Px((self.reach_dp() * self.pixels_per_point).ceil() as i32)
     }
 
     fn glass(&self) -> LiquidGlassCommand {
+        let mut material = BODY;
+        material.shadow_opacity = self.optics.shadow_opacity;
+        material.shadow_radius = self.optics.shadow_radius;
+        material.shadow_offset = self.optics.shadow_offset;
+        if self.optics.shadow_opacity > 0.005 {
+            material.field_extent = BODY
+                .field_extent
+                .max(self.optics.shadow_radius * 2.4 + self.optics.shadow_offset.abs());
+        }
         LiquidGlassCommand {
-            material: BODY,
+            material,
             elements: vec![self.element],
             smoothness: 0.0,
             pixels_per_point: self.pixels_per_point,
@@ -233,7 +303,7 @@ impl LiquidLensPipeline {
         let scale = command.pixels_per_point * context.geometry.local_to_window.scale();
         let origin = context.geometry.window_origin();
         let target = [context.target_size.width.0, context.target_size.height.0];
-        let reach = REACH * scale;
+        let reach = command.reach_dp() * scale;
         let element = command.element;
         let x0 = ((origin.x + element.x * scale - reach).floor() as i32).max(0);
         let y0 = ((origin.y + element.y * scale - reach).floor() as i32).max(0);
@@ -281,11 +351,22 @@ impl LiquidLensPipeline {
         params.surface = Vec4::new(0.0, 0.0, 1.0, 0.0);
         params.levels[0] = Vec4::new(0.0, 0.0, size[0] as f32, size[1] as f32);
         params.sampling = Vec4::new(scale, 0.0, 0.0, 0.0);
-        params.lens_displacement = Vec4::new(31.0, 1.0, 7.75 * scale, 0.0);
-        params.lens_aberration = Vec4::new(1.631_579, f32::MAX, 17.222_22, 0.0);
+        let optics = command.optics;
+        params.lens_displacement = Vec4::new(
+            optics.displacement_height,
+            1.0,
+            optics.displacement_strength * scale,
+            optics.magnification,
+        );
+        params.lens_aberration = Vec4::new(
+            optics.aberration_strength,
+            f32::MAX,
+            optics.aberration_offset,
+            0.0,
+        );
         let angle = -std::f32::consts::PI / 12.0;
         params.lens_directions = Vec4::new(angle.cos(), angle.sin(), 1.0, 0.0);
-        params.lens_edge = Vec4::new(-6.2, 0.0, 1.0, 0.0);
+        params.lens_edge = Vec4::new(optics.edge_start, 0.0, 1.0, 0.0);
         let elements = params::element_data(&glass);
         self.region_pass(
             context,

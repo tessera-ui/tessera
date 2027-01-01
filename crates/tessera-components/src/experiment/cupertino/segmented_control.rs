@@ -1338,6 +1338,7 @@ pub(super) fn segmented_control(
         let (position, presence, position_idle) =
             pill_motion.with(|m| (m.position(), m.presence(), m.is_position_idle()));
         let press_lift = lens_lift.with(LensLiftMotion::value);
+        let press_lift_scale = lens_lift.with(LensLiftMotion::scale_value);
         let flight_lift = if position_idle {
             0.0
         } else {
@@ -1346,12 +1347,17 @@ pub(super) fn segmented_control(
                 .unwrap_or(0.0)
         };
         let lift = press_lift.max(flight_lift);
+        let lift_scale = press_lift_scale.max(flight_lift);
         let spec = FloatingLensSpec {
             position,
             lift,
+            lift_scale,
+            stretch: 0.0,
             count: segment_count,
             grow_w: CAPSULE_LENS_GROW_W,
             grow_h: CAPSULE_LENS_GROW_H,
+            stretch_w: 0.0,
+            stretch_h: 0.0,
             edge_overhang: CAPSULE_LENS_EDGE_OVERHANG,
             inset: metrics.pill_inset as f32,
         };
