@@ -453,10 +453,10 @@ impl RenderCore {
                 };
                 let supports_view_formats = (!cfg!(target_arch = "wasm32")
                     || adapter_info.backend == wgpu::Backend::BrowserWebGpu)
-                    && adapter
-                        .get_downlevel_capabilities()
-                        .flags
-                        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+                    && adapter.get_downlevel_capabilities().flags.contains(
+                        wgpu::DownlevelFlags::VIEW_FORMATS
+                            | wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS,
+                    );
                 let mut surface_view_formats = Vec::new();
                 if supports_view_formats {
                     let mut maybe_add = |candidate: TextureFormat| {
